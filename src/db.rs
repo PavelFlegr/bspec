@@ -277,14 +277,17 @@ impl Db {
             CREATE TABLE IF NOT EXISTS events (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                system_name TEXT NOT NULL DEFAULT '',
                 name        TEXT NOT NULL,
-                params_decl TEXT NOT NULL
+                params_decl TEXT NOT NULL,
+                calls_csv   TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS event_handlers (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 sort_order  INTEGER NOT NULL DEFAULT 0,
                 state_name  TEXT NOT NULL,
+                calls_csv   TEXT NOT NULL DEFAULT '',
                 spawns_csv  TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS delegations (
@@ -438,29 +441,34 @@ impl Db {
         )?;
 
         let ev_rec = self.execute(
-            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'ReconciliationRequired', 't: Transfer')",
+            "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
-        for (ord, st) in [(0, "Pending"), (1, "Reconciling"), (2, "Settled"), (3, "Failed")] {
+        for (ord, st, cl) in [
+            (0, "Pending", ""),
+            (1, "Reconciling", "Ledger.PostTransfer"),
+            (2, "Settled", ""),
+            (3, "Failed", ""),
+        ] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, '')",
-                &[BindVal::Int(ev_rec), BindVal::Int(ord), BindVal::Text(st)],
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, '')",
+                &[BindVal::Int(ev_rec), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(cl)],
             )?;
         }
 
         let ev_col = self.execute(
-            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'CollectionsAlert', 'acc: Account')",
+            "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'CollectionsAlert', 'acc: Account', '')",
             &[BindVal::Int(anal)],
         )?;
         for (ord, st) in [(0, "Active"), (1, "Overdrawn"), (2, "Frozen"), (3, "Closed")] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, '')",
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, '', '')",
                 &[BindVal::Int(ev_col), BindVal::Int(ord), BindVal::Text(st)],
             )?;
         }
 
         let ev_a = self.execute(
-            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'ChargebackReceived', 'acc: Account, amount: int')",
+            "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ChargebackReceived', 'acc: Account, amount: int', '')",
             &[BindVal::Int(anal)],
         )?;
         for (ord, st, sp) in [
@@ -470,7 +478,7 @@ impl Db {
             (3, "Closed", "CollectionsAlert"),
         ] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, ?)",
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, '', ?)",
                 &[BindVal::Int(ev_a), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(sp)],
             )?;
         }
@@ -707,16 +715,35 @@ impl Db {
         }
 
         for ev in &spec.events {
+            let sys_name = ev
+                .system_idx
+                .and_then(|i| spec.systems.get(i))
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
             let params = format_params(&ev.params);
+            let ccsv = ev.calls.join(", ");
             let eid = self.execute(
-                "INSERT INTO events (layer_id, name, params_decl) VALUES (?, ?, ?)",
-                &[BindVal::Int(lid_for(ev.layer_idx)), BindVal::Text(&ev.name), BindVal::Text(&params)],
+                "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(ev.layer_idx)),
+                    BindVal::Text(sys_name),
+                    BindVal::Text(&ev.name),
+                    BindVal::Text(&params),
+                    BindVal::Text(&ccsv),
+                ],
             )?;
             for (ord, h) in ev.handlers.iter().enumerate() {
+                let hc = h.calls.join(", ");
                 let sp = h.spawns.join(", ");
                 self.execute(
-                    "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, ?)",
-                    &[BindVal::Int(eid), BindVal::Int(ord as i64), BindVal::Text(&h.state_name), BindVal::Text(&sp)],
+                    "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        BindVal::Int(eid),
+                        BindVal::Int(ord as i64),
+                        BindVal::Text(&h.state_name),
+                        BindVal::Text(&hc),
+                        BindVal::Text(&sp),
+                    ],
                 )?;
             }
         }
@@ -959,23 +986,34 @@ impl Db {
 
         // Events
         let events = self.query(
-            "SELECT id, name, params_decl FROM events WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2)),
+            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
         )?;
-        for (eid, name, params) in events {
-            out.push_str(&format!("event {}({}) {{\n", name, params));
+        for (eid, sys_name, name, params, calls_csv) in events {
+            if !sys_name.trim().is_empty() {
+                out.push_str(&format!("system {}\n", sys_name.trim()));
+            }
+            let calls_clause = if calls_csv.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" calls {}", calls_csv.trim())
+            };
+            out.push_str(&format!("event {}({}){} {{\n", name, params, calls_clause));
             let handlers = self.query(
-                "SELECT state_name, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
+                "SELECT state_name, calls_csv, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(eid)],
-                |r| (r.text(0), r.text(1)),
+                |r| (r.text(0), r.text(1), r.text(2)),
             )?;
-            for (st, sp) in handlers {
-                if sp.trim().is_empty() {
-                    out.push_str(&format!("    on {}\n", st));
-                } else {
-                    out.push_str(&format!("    on {} spawns {}\n", st, sp.trim()));
+            for (st, cl, sp) in handlers {
+                out.push_str(&format!("    on {}", st));
+                if !cl.trim().is_empty() {
+                    out.push_str(&format!(" calls {}", cl.trim()));
                 }
+                if !sp.trim().is_empty() {
+                    out.push_str(&format!(" spawns {}", sp.trim()));
+                }
+                out.push('\n');
             }
             out.push_str("}\n\n");
         }

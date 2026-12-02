@@ -814,6 +814,50 @@ impl<'a> Verifier<'a> {
             }
             self.solver.pop();
         }
+
+        // Cross-system authorization for actions called by this event (if owned by a declared system).
+        if let Some(caller_sys_idx) = ev.system_idx {
+            let caller_sys_name = self.spec.systems[caller_sys_idx].name.clone();
+            let caller_slot = (self.opts.scope + caller_sys_idx) as i64;
+            let ev_name = ev.name.clone();
+            let ev_loc = ev.loc;
+            let mut all_calls: Vec<String> = ev.calls.clone();
+            for h in &ev.handlers {
+                for c in &h.calls {
+                    if !all_calls.contains(c) {
+                        all_calls.push(c.clone());
+                    }
+                }
+            }
+            for callee_name in all_calls {
+                let Some(callee_idx) = self.spec.actions.iter().position(|a| a.name == callee_name) else {
+                    continue;
+                };
+                if !self.spec.permissions.iter().any(|p| p.action_idx == Some(callee_idx)) {
+                    continue;
+                }
+                self.solver.push();
+                let allowed = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                self.solver.pop();
+                if !allowed {
+                    self.report(
+                        "UNAUTHORIZED_SYSTEM_CALL",
+                        &ev_name,
+                        None,
+                        ev_loc,
+                        &format!(
+                            "Event '{}' (in system '{}') calls '{}', which does not permit actor '{}'.",
+                            ev_name, caller_sys_name, callee_name, caller_sys_name
+                        ),
+                        Some(format!(
+                            "{{\"caller_system\":{},\"target_action\":{}}}",
+                            json_escape_str(&caller_sys_name),
+                            json_escape_str(&callee_name)
+                        )),
+                    );
+                }
+            }
+        }
     }
 
     fn verify_event_spawn_cycles(&mut self) {

@@ -675,17 +675,29 @@ impl<'a, 's> Parser<'a, 's> {
         self.expect(&TokenKind::Event)?;
         let name = self.parse_qualified_name()?;
         let params = self.parse_params()?;
+        let calls = self.parse_optional_calls()?;
         self.expect(&TokenKind::LBrace)?;
         let mut handlers = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
             let hloc = self.cur.loc;
             self.expect(&TokenKind::On)?;
             let state_name = self.expect_ident()?;
-            let spawns = self.parse_optional_spawns()?;
+            let mut h_calls = Vec::new();
+            let mut spawns = Vec::new();
+            loop {
+                if self.cur.kind == TokenKind::Calls {
+                    h_calls.extend(self.parse_optional_calls()?);
+                } else if self.cur.kind == TokenKind::Spawns {
+                    spawns.extend(self.parse_optional_spawns()?);
+                } else {
+                    break;
+                }
+            }
             handlers.push(EventHandler {
                 loc: hloc,
                 state_name,
                 state_idx: None,
+                calls: h_calls,
                 spawns,
             });
         }
@@ -696,6 +708,7 @@ impl<'a, 's> Parser<'a, 's> {
             layer_idx: self.current_layer,
             system_idx: self.current_system,
             params,
+            calls,
             handlers,
         })
     }

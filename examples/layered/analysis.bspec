@@ -39,9 +39,11 @@ refine action InitiateTransfer {
     on PaymentRailTimeout spawns ReconciliationRequired
 }
 
+system Payments
+
 event ReconciliationRequired(t: Transfer) {
     on Pending
-    on Reconciling
+    on Reconciling calls Ledger.PostTransfer
     on Settled
     on Failed
 }

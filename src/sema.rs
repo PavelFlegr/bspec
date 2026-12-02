@@ -173,8 +173,20 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         }
     }
 
-    /* Check events: resolve each `on <State>` and any spawned events */
+    /* Check events: resolve each `on <State>`, called actions, and spawned events */
     for ev in &mut spec.events {
+        for callee in &ev.calls {
+            if !action_names.contains(callee) {
+                errors.push(fmt_err(
+                    filename,
+                    ev.loc,
+                    format!(
+                        "event '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
+                        ev.name, callee
+                    ),
+                ));
+            }
+        }
         let primary_res = ev.params.iter().find_map(|p| match p.ty {
             ValueType::Resource { res_idx: Some(r), .. } => Some(r),
             _ => None,
@@ -198,6 +210,18 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                     h.loc,
                     format!("event '{}' has no resource parameter for state '{}'", ev.name, h.state_name),
                 ));
+            }
+            for callee in &h.calls {
+                if !action_names.contains(callee) {
+                    errors.push(fmt_err(
+                        filename,
+                        h.loc,
+                        format!(
+                            "event '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
+                            ev.name, callee
+                        ),
+                    ));
+                }
             }
             for sp in &h.spawns {
                 if !event_names.contains(sp) {

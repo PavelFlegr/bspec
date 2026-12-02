@@ -306,6 +306,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let obj = parse_json_object(body)?;
         let event_id = req_i64(&obj, "event_id")?;
         let state_name = req_str(&obj, "state_name")?;
+        let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
         let spawns_csv = opt_str(&obj, "spawns_csv").unwrap_or_default();
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM event_handlers WHERE event_id = ?",
@@ -313,11 +314,12 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             |r| r.int(0),
         )?[0];
         db.execute(
-            "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, ?)",
+            "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, ?)",
             &[
                 BindVal::Int(event_id),
                 BindVal::Int(max_ord + 1),
                 BindVal::Text(&state_name),
+                BindVal::Text(&calls_csv),
                 BindVal::Text(&spawns_csv),
             ],
         )?;
@@ -610,26 +612,26 @@ fn build_state_json(db: &Db) -> Result<String, String> {
     // Events (with state handlers nested)
     out.push_str("],\"events\":[");
     let events = db.query(
-        "SELECT id, layer_id, name, params_decl FROM events ORDER BY id",
+        "SELECT id, layer_id, system_name, name, params_decl, calls_csv FROM events ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.text(4), r.text(5)),
     )?;
-    for (i, (id, lid, name, params)) in events.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"params_decl\":{},\"handlers\":[",
-            id, lid, json_escape_str(name), json_escape_str(params)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), json_escape_str(params), json_escape_str(calls_csv)
         ));
         let handlers = db.query(
-            "SELECT id, state_name, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
+            "SELECT id, state_name, calls_csv, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
             &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2)),
+            |r| (r.int(0), r.text(1), r.text(2), r.text(3)),
         )?;
-        for (hi, (hid, st, sp)) in handlers.iter().enumerate() {
+        for (hi, (hid, st, cl, sp)) in handlers.iter().enumerate() {
             if hi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"state_name\":{},\"spawns_csv\":{}}}",
-                hid, json_escape_str(st), json_escape_str(sp)
+                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{}}}",
+                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp)
             ));
         }
         out.push_str("]}");

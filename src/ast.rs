@@ -278,6 +278,7 @@ pub struct EventHandler {
     pub loc: SrcLoc,
     pub state_name: String,
     pub state_idx: Option<usize>,
+    pub calls: Vec<String>,
     pub spawns: Vec<String>,
 }
 
@@ -304,6 +305,7 @@ pub struct EventDecl {
     pub layer_idx: usize,
     pub system_idx: Option<usize>,
     pub params: Vec<ParamDecl>,
+    pub calls: Vec<String>,
     pub handlers: Vec<EventHandler>,
 }
 
