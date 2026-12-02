@@ -1,0 +1,19 @@
+// Engineering layer:
+//  - Explicitly declares infrastructure faults for `InitiateTransfer`.
+//  - Absorbs `PaymentRailDown` and `PaymentRailRejected`, and delegates
+//    `PaymentRailTimeout` + `ChargebackReceived` up to `analysis`.
+
+import "analysis.bspec"
+
+subsystem Payments
+layer engineering refines analysis
+
+delegate to analysis {
+    action InitiateTransfer { PaymentRailTimeout }
+    event ChargebackReceived
+}
+
+refine action InitiateTransfer faults { PaymentRailDown, PaymentRailTimeout, PaymentRailRejected } {
+    on PaymentRailDown
+    on PaymentRailRejected
+}

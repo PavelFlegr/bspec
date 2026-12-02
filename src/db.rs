@@ -1,0 +1,718 @@
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::ptr;
+
+/* ---- Minimal FFI to system libsqlite3.so (zero external crates) ---- */
+
+enum Sqlite3 {}
+enum Sqlite3Stmt {}
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
+const SQLITE_TRANSIENT: isize = -1;
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
+    fn sqlite3_close(db: *mut Sqlite3) -> c_int;
+    fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
+    fn sqlite3_exec(
+        db: *mut Sqlite3,
+        sql: *const c_char,
+        cb: *const c_void,
+        arg: *mut c_void,
+        errmsg: *mut *mut c_char,
+    ) -> c_int;
+    fn sqlite3_free(ptr: *mut c_void);
+    fn sqlite3_prepare_v2(
+        db: *mut Sqlite3,
+        sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut Sqlite3Stmt,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_bind_int64(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut Sqlite3Stmt,
+        idx: c_int,
+        val: *const c_char,
+        n: c_int,
+        destructor: isize,
+    ) -> c_int;
+    fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
+    fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
+    fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+    fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+    fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+    fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
+}
+
+pub enum BindVal<'a> {
+    Int(i64),
+    Text(&'a str),
+    OptText(Option<&'a str>),
+}
+
+pub struct Db {
+    handle: *mut Sqlite3,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sqlite3_close(self.handle) };
+        }
+    }
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let cpath = CString::new(path).map_err(|_| "invalid db path".to_string())?;
+        let mut handle: *mut Sqlite3 = ptr::null_mut();
+        let rc = unsafe { sqlite3_open(cpath.as_ptr(), &mut handle) };
+        if rc != SQLITE_OK {
+            let msg = if handle.is_null() {
+                "sqlite3_open failed".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(handle)) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sqlite3_close(handle) };
+                s
+            };
+            return Err(msg);
+        }
+        let db = Self { handle };
+        db.exec("PRAGMA foreign_keys = ON;")?;
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn exec(&self, sql: &str) -> Result<(), String> {
+        let csql = CString::new(sql).map_err(|_| "invalid sql".to_string())?;
+        let mut errmsg: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_exec(
+                self.handle,
+                csql.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut errmsg,
+            )
+        };
+        if rc != SQLITE_OK {
+            let msg = if errmsg.is_null() {
+                self.last_error()
+            } else {
+                let s = unsafe { CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
+                unsafe { sqlite3_free(errmsg as *mut c_void) };
+                s
+            };
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    fn last_error(&self) -> String {
+        unsafe { CStr::from_ptr(sqlite3_errmsg(self.handle)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn execute(&self, sql: &str, params: &[BindVal<'_>]) -> Result<i64, String> {
+        let stmt = self.prepare_and_bind(sql, params)?;
+        let rc = unsafe { sqlite3_step(stmt) };
+        unsafe { sqlite3_finalize(stmt) };
+        if rc != SQLITE_DONE && rc != SQLITE_ROW {
+            return Err(self.last_error());
+        }
+        Ok(unsafe { sqlite3_last_insert_rowid(self.handle) })
+    }
+
+    pub fn query<T, F>(&self, sql: &str, params: &[BindVal<'_>], mut f: F) -> Result<Vec<T>, String>
+    where
+        F: FnMut(&Row) -> T,
+    {
+        let stmt = self.prepare_and_bind(sql, params)?;
+        let mut rows = Vec::new();
+        loop {
+            let rc = unsafe { sqlite3_step(stmt) };
+            if rc == SQLITE_ROW {
+                rows.push(f(&Row { stmt }));
+            } else if rc == SQLITE_DONE {
+                break;
+            } else {
+                unsafe { sqlite3_finalize(stmt) };
+                return Err(self.last_error());
+            }
+        }
+        unsafe { sqlite3_finalize(stmt) };
+        Ok(rows)
+    }
+
+    fn prepare_and_bind(&self, sql: &str, params: &[BindVal<'_>]) -> Result<*mut Sqlite3Stmt, String> {
+        let csql = CString::new(sql).map_err(|_| "invalid sql".to_string())?;
+        let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_prepare_v2(self.handle, csql.as_ptr(), -1, &mut stmt, ptr::null_mut())
+        };
+        if rc != SQLITE_OK {
+            return Err(self.last_error());
+        }
+        for (i, p) in params.iter().enumerate() {
+            let idx = (i + 1) as c_int;
+            let brc = match p {
+                BindVal::Int(v) => unsafe { sqlite3_bind_int64(stmt, idx, *v) },
+                BindVal::Text(s) => unsafe {
+                    sqlite3_bind_text(
+                        stmt,
+                        idx,
+                        s.as_ptr() as *const c_char,
+                        s.len() as c_int,
+                        SQLITE_TRANSIENT,
+                    )
+                },
+                BindVal::OptText(Some(s)) => unsafe {
+                    sqlite3_bind_text(
+                        stmt,
+                        idx,
+                        s.as_ptr() as *const c_char,
+                        s.len() as c_int,
+                        SQLITE_TRANSIENT,
+                    )
+                },
+                BindVal::OptText(None) => unsafe { sqlite3_bind_null(stmt, idx) },
+            };
+            if brc != SQLITE_OK {
+                unsafe { sqlite3_finalize(stmt) };
+                return Err(self.last_error());
+            }
+        }
+        Ok(stmt)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        self.exec(
+            r#"
+            CREATE TABLE IF NOT EXISTS layers (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                name        TEXT NOT NULL UNIQUE,
+                parent_name TEXT,
+                subsystem   TEXT NOT NULL DEFAULT 'Payments',
+                sort_order  INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS groups (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                parents_csv TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS resources (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name          TEXT NOT NULL,
+                is_refinement INTEGER NOT NULL DEFAULT 0,
+                initial_state TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS resource_states (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                mapped_to   TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS resource_fields (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                field_type  TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS relations (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                left_type   TEXT NOT NULL,
+                right_type  TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rules (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                body        TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS permissions (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                action_name TEXT NOT NULL,
+                params_csv  TEXT NOT NULL,
+                body        TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS actions (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name          TEXT NOT NULL,
+                is_refinement INTEGER NOT NULL DEFAULT 0,
+                params_decl   TEXT NOT NULL DEFAULT '',
+                faults_csv    TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS action_branches (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_id   INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
+                sort_order  INTEGER NOT NULL DEFAULT 0,
+                category    TEXT NOT NULL,
+                subcode     TEXT NOT NULL DEFAULT '',
+                spawns_csv  TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                params_decl TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_handlers (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                sort_order  INTEGER NOT NULL DEFAULT 0,
+                state_name  TEXT NOT NULL,
+                spawns_csv  TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS delegations (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_layer_id INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                target_layer  TEXT NOT NULL,
+                item_kind     TEXT NOT NULL,
+                item_name     TEXT NOT NULL,
+                categories    TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )
+    }
+
+    pub fn seed_if_empty(&self) -> Result<(), String> {
+        let count = self.query("SELECT COUNT(*) FROM layers", &[], |r| r.int(0))?[0];
+        if count == 0 {
+            self.reset_to_banking_example()?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_to_banking_example(&self) -> Result<(), String> {
+        self.exec("DELETE FROM layers;")?;
+
+        // 1. Product Owner layer
+        let prod = self.execute(
+            "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES (?, NULL, 'Payments', 0)",
+            &[BindVal::Text("product")],
+        )?;
+        self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Customer', '')", &[BindVal::Int(prod)])?;
+        self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Staff', '')", &[BindVal::Int(prod)])?;
+
+        let acc_p = self.execute(
+            "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, 'Account', 0, 'Active')",
+            &[BindVal::Int(prod)],
+        )?;
+        for st in ["Active", "Frozen", "Closed"] {
+            self.execute("INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, '')", &[BindVal::Int(acc_p), BindVal::Text(st)])?;
+        }
+        self.execute("INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, 'balance', 'int')", &[BindVal::Int(acc_p)])?;
+
+        let tr_p = self.execute(
+            "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, 'Transfer', 0, 'Pending')",
+            &[BindVal::Int(prod)],
+        )?;
+        for st in ["Pending", "Settled", "Failed"] {
+            self.execute("INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, '')", &[BindVal::Int(tr_p), BindVal::Text(st)])?;
+        }
+        for (fnm, fty) in [("src", "ref Account"), ("dst", "ref Account"), ("amount", "int"), ("initiator", "ref Actor")] {
+            self.execute("INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)", &[BindVal::Int(tr_p), BindVal::Text(fnm), BindVal::Text(fty)])?;
+        }
+
+        self.execute("INSERT INTO relations (layer_id, name, left_type, right_type) VALUES (?, 'owner', 'Actor', 'Account')", &[BindVal::Int(prod)])?;
+        self.execute("INSERT INTO relations (layer_id, name, left_type, right_type) VALUES (?, 'signatory', 'Actor', 'Account')", &[BindVal::Int(prod)])?;
+
+        self.execute(
+            "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_ACTIVE_NON_NEGATIVE', 'forall a: Account => a.state == Active -> a.balance >= 0')",
+            &[BindVal::Int(prod)],
+        )?;
+        self.execute(
+            "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_TRANSFER_POSITIVE', 'forall t: Transfer => t.amount > 0 and t.src != t.dst')",
+            &[BindVal::Int(prod)],
+        )?;
+
+        self.execute(
+            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_INITIATE_TRANSFER', 'InitiateTransfer', 'actor, src, dst, amount', '(actor in Customer and (owner(actor, src) or signatory(actor, src))) or (actor in Staff)')",
+            &[BindVal::Int(prod)],
+        )?;
+
+        let act_p = self.execute(
+            "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '')",
+            &[BindVal::Int(prod)],
+        )?;
+        for (ord, cat, sub) in [
+            (0, "Unauthorized", ""),
+            (1, "InvalidState", ""),
+            (2, "RuleViolation", "bad_amount"),
+            (3, "RuleViolation", "insufficient_funds"),
+            (4, "Ok", ""),
+        ] {
+            self.execute(
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
+                &[BindVal::Int(act_p), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub)],
+            )?;
+        }
+
+        // 2. Analyst layer
+        let anal = self.execute(
+            "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES ('analysis', 'product', 'Payments', 1)",
+            &[],
+        )?;
+        self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Compliance', 'Staff')", &[BindVal::Int(anal)])?;
+        self.execute(
+            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, InvalidState, RuleViolation, Ok')",
+            &[BindVal::Int(anal)],
+        )?;
+
+        let acc_a = self.execute(
+            "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, 'Account', 1, '')",
+            &[BindVal::Int(anal)],
+        )?;
+        self.execute("INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, 'Overdrawn', 'Frozen')", &[BindVal::Int(acc_a)])?;
+        self.execute("INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, 'reserved', 'int')", &[BindVal::Int(acc_a)])?;
+
+        let tr_a = self.execute(
+            "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, 'Transfer', 1, '')",
+            &[BindVal::Int(anal)],
+        )?;
+        self.execute("INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, 'Reconciling', 'Pending')", &[BindVal::Int(tr_a)])?;
+
+        self.execute(
+            "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_RESERVED_BOUNDS', 'forall a: Account => a.state == Active -> (a.reserved >= 0 and a.reserved <= a.balance)')",
+            &[BindVal::Int(anal)],
+        )?;
+        self.execute(
+            "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_OVERDRAWN_NEGATIVE', 'forall a: Account => a.state == Overdrawn -> a.balance < 0')",
+            &[BindVal::Int(anal)],
+        )?;
+
+        let act_a = self.execute(
+            "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
+            &[BindVal::Int(anal)],
+        )?;
+        self.execute(
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, 0, 'PaymentRailTimeout', '', 'ReconciliationRequired')",
+            &[BindVal::Int(act_a)],
+        )?;
+
+        let ev_rec = self.execute(
+            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'ReconciliationRequired', 't: Transfer')",
+            &[BindVal::Int(anal)],
+        )?;
+        for (ord, st) in [(0, "Pending"), (1, "Reconciling"), (2, "Settled"), (3, "Failed")] {
+            self.execute(
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, '')",
+                &[BindVal::Int(ev_rec), BindVal::Int(ord), BindVal::Text(st)],
+            )?;
+        }
+
+        let ev_col = self.execute(
+            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'CollectionsAlert', 'acc: Account')",
+            &[BindVal::Int(anal)],
+        )?;
+        for (ord, st) in [(0, "Active"), (1, "Overdrawn"), (2, "Frozen"), (3, "Closed")] {
+            self.execute(
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, '')",
+                &[BindVal::Int(ev_col), BindVal::Int(ord), BindVal::Text(st)],
+            )?;
+        }
+
+        let ev_a = self.execute(
+            "INSERT INTO events (layer_id, name, params_decl) VALUES (?, 'ChargebackReceived', 'acc: Account, amount: int')",
+            &[BindVal::Int(anal)],
+        )?;
+        for (ord, st, sp) in [
+            (0, "Active", ""),
+            (1, "Overdrawn", "CollectionsAlert"),
+            (2, "Frozen", ""),
+            (3, "Closed", "CollectionsAlert"),
+        ] {
+            self.execute(
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, ?)",
+                &[BindVal::Int(ev_a), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(sp)],
+            )?;
+        }
+
+        // 3. Engineering layer: manually defines infrastructure faults
+        let eng = self.execute(
+            "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES ('engineering', 'analysis', 'Payments', 2)",
+            &[],
+        )?;
+        self.execute(
+            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'analysis', 'action', 'InitiateTransfer', 'PaymentRailTimeout')",
+            &[BindVal::Int(eng)],
+        )?;
+        self.execute(
+            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'analysis', 'event', 'ChargebackReceived', '')",
+            &[BindVal::Int(eng)],
+        )?;
+
+        let act_e = self.execute(
+            "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', 'PaymentRailDown, PaymentRailTimeout, PaymentRailRejected')",
+            &[BindVal::Int(eng)],
+        )?;
+        for (ord, cat) in [(0, "PaymentRailDown"), (1, "PaymentRailRejected")] {
+            self.execute(
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, '')",
+                &[BindVal::Int(act_e), BindVal::Int(ord), BindVal::Text(cat)],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_layers(&self) -> Result<Vec<LayerRow>, String> {
+        self.query(
+            "SELECT id, name, parent_name, subsystem, sort_order FROM layers ORDER BY sort_order, id",
+            &[],
+            |r| LayerRow {
+                id: r.int(0),
+                name: r.text(1),
+                parent_name: r.opt_text(2),
+                subsystem: r.text(3),
+                _sort_order: r.int(4),
+            },
+        )
+    }
+
+    pub fn render_layer_bspec(&self, layer: &LayerRow) -> Result<String, String> {
+        let mut out = String::new();
+        out.push_str(&format!("subsystem {}\n", layer.subsystem));
+        if let Some(ref p) = layer.parent_name {
+            out.push_str(&format!("layer {} refines {}\n\n", layer.name, p));
+        } else {
+            out.push_str(&format!("layer {}\n\n", layer.name));
+        }
+
+        // Groups
+        let groups = self.query(
+            "SELECT name, parents_csv FROM groups WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1)),
+        )?;
+        for (name, parents) in groups {
+            if parents.trim().is_empty() {
+                out.push_str(&format!("group {}\n", name));
+            } else {
+                out.push_str(&format!("group {} in {}\n", name, parents));
+            }
+        }
+        out.push('\n');
+
+        // Delegations grouped by target_layer
+        let dels = self.query(
+            "SELECT target_layer, item_kind, item_name, categories FROM delegations WHERE from_layer_id = ? ORDER BY target_layer, id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
+        )?;
+        let mut cur_target: Option<String> = None;
+        for (tgt, kind, name, cats) in dels {
+            if cur_target.as_deref() != Some(tgt.as_str()) {
+                if cur_target.is_some() {
+                    out.push_str("}\n\n");
+                }
+                out.push_str(&format!("delegate to {} {{\n", tgt));
+                cur_target = Some(tgt);
+            }
+            match kind.as_str() {
+                "action" => out.push_str(&format!("    action {} {{ {} }}\n", name, cats)),
+                "event" => out.push_str(&format!("    event {}\n", name)),
+                "state" => out.push_str(&format!("    state {}\n", name)),
+                _ => {}
+            }
+        }
+        if cur_target.is_some() {
+            out.push_str("}\n\n");
+        }
+
+        // Resources & Refinements
+        let resources = self.query(
+            "SELECT id, name, is_refinement, initial_state FROM resources WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.int(0), r.text(1), r.int(2) != 0, r.text(3)),
+        )?;
+        for (rid, name, is_ref, init_st) in resources {
+            if is_ref {
+                out.push_str(&format!("refine resource {} {{\n", name));
+            } else {
+                out.push_str(&format!("resource {} {{\n", name));
+            }
+            let states = self.query(
+                "SELECT name, mapped_to FROM resource_states WHERE resource_id = ? ORDER BY id",
+                &[BindVal::Int(rid)],
+                |r| (r.text(0), r.text(1)),
+            )?;
+            if !states.is_empty() {
+                let names: Vec<&str> = states.iter().map(|(n, _)| n.as_str()).collect();
+                out.push_str(&format!("    states {{ {} }}\n", names.join(", ")));
+            }
+            if !is_ref && !init_st.is_empty() {
+                out.push_str(&format!("    initial {}\n", init_st));
+            }
+            for (sn, mapped) in &states {
+                if !mapped.trim().is_empty() {
+                    out.push_str(&format!("    map {} -> {}\n", sn, mapped));
+                }
+            }
+            let fields = self.query(
+                "SELECT name, field_type FROM resource_fields WHERE resource_id = ? ORDER BY id",
+                &[BindVal::Int(rid)],
+                |r| (r.text(0), r.text(1)),
+            )?;
+            for (fnm, fty) in fields {
+                out.push_str(&format!("    {} : {}\n", fnm, fty));
+            }
+            out.push_str("}\n\n");
+        }
+
+        // Relations
+        let rels = self.query(
+            "SELECT name, left_type, right_type FROM relations WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2)),
+        )?;
+        for (name, lt, rt) in rels {
+            out.push_str(&format!("relation {}({}, {})\n", name, lt, rt));
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+
+        // Rules
+        let rules = self.query(
+            "SELECT name, body FROM rules WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1)),
+        )?;
+        for (name, body) in rules {
+            out.push_str(&format!("rule {} {{\n    {}\n}}\n\n", name, body));
+        }
+
+        // Permissions
+        let perms = self.query(
+            "SELECT name, action_name, params_csv, body FROM permissions WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
+        )?;
+        for (name, act, params, body) in perms {
+            out.push_str(&format!(
+                "permission {} on {}({}) {{\n    {}\n}}\n\n",
+                name, act, params, body
+            ));
+        }
+
+        // Actions & Refinements
+        let actions = self.query(
+            "SELECT id, name, is_refinement, params_decl, faults_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.int(0), r.text(1), r.int(2) != 0, r.text(3), r.text(4)),
+        )?;
+        for (aid, name, is_ref, params, faults_csv) in actions {
+            let faults_clause = if faults_csv.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" faults {{ {} }}", faults_csv.trim())
+            };
+            if is_ref {
+                out.push_str(&format!("refine action {}{} {{\n", name, faults_clause));
+            } else {
+                out.push_str(&format!("action {}({}){} {{\n", name, params, faults_clause));
+            }
+            let branches = self.query(
+                "SELECT category, subcode, spawns_csv FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
+                &[BindVal::Int(aid)],
+                |r| (r.text(0), r.text(1), r.text(2)),
+            )?;
+            for (cat, sub, sp) in branches {
+                out.push_str(&format!("    on {}", cat));
+                if !sub.trim().is_empty() {
+                    out.push_str(&format!("(\"{}\")", sub));
+                }
+                if !sp.trim().is_empty() {
+                    out.push_str(&format!(" spawns {}", sp.trim()));
+                }
+                out.push('\n');
+            }
+            out.push_str("}\n\n");
+        }
+
+        // Events
+        let events = self.query(
+            "SELECT id, name, params_decl FROM events WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.int(0), r.text(1), r.text(2)),
+        )?;
+        for (eid, name, params) in events {
+            out.push_str(&format!("event {}({}) {{\n", name, params));
+            let handlers = self.query(
+                "SELECT state_name, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
+                &[BindVal::Int(eid)],
+                |r| (r.text(0), r.text(1)),
+            )?;
+            for (st, sp) in handlers {
+                if sp.trim().is_empty() {
+                    out.push_str(&format!("    on {}\n", st));
+                } else {
+                    out.push_str(&format!("    on {} spawns {}\n", st, sp.trim()));
+                }
+            }
+            out.push_str("}\n\n");
+        }
+
+        Ok(out)
+    }
+
+    pub fn render_all_bspec(&self) -> Result<String, String> {
+        let layers = self.load_layers()?;
+        let mut all = String::new();
+        for l in &layers {
+            all.push_str(&self.render_layer_bspec(l)?);
+        }
+        Ok(all)
+    }
+}
+
+pub struct Row {
+    stmt: *mut Sqlite3Stmt,
+}
+
+impl Row {
+    pub fn int(&self, col: c_int) -> i64 {
+        unsafe { sqlite3_column_int64(self.stmt, col) }
+    }
+
+    pub fn opt_text(&self, col: c_int) -> Option<String> {
+        let ptr = unsafe { sqlite3_column_text(self.stmt, col) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { CStr::from_ptr(ptr as *const c_char) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    }
+
+    pub fn text(&self, col: c_int) -> String {
+        self.opt_text(col).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LayerRow {
+    pub id: i64,
+    pub name: String,
+    pub parent_name: Option<String>,
+    pub subsystem: String,
+    pub _sort_order: i64,
+}

@@ -1,0 +1,61 @@
+// Analyst layer:
+//  - Refines `product` with operational states mapped back to `product` states.
+//  - Handles ONLY faults & events delegated upward by Engineering.
+
+import "product.bspec"
+
+subsystem Payments
+layer analysis refines product
+
+group Compliance in Staff
+
+delegate to product {
+    action InitiateTransfer { Unauthorized, InvalidState, RuleViolation, Ok }
+}
+
+refine resource Account {
+    states { Overdrawn }
+    map Overdrawn -> Frozen
+
+    reserved : int
+}
+
+refine resource Transfer {
+    states { Reconciling }
+    map Reconciling -> Pending
+}
+
+rule R_RESERVED_BOUNDS {
+    forall a: Account =>
+        a.state == Active -> (a.reserved >= 0 and a.reserved <= a.balance)
+}
+
+rule R_OVERDRAWN_NEGATIVE {
+    forall a: Account =>
+        a.state == Overdrawn -> a.balance < 0
+}
+
+refine action InitiateTransfer {
+    on PaymentRailTimeout spawns ReconciliationRequired
+}
+
+event ReconciliationRequired(t: Transfer) {
+    on Pending
+    on Reconciling
+    on Settled
+    on Failed
+}
+
+event CollectionsAlert(acc: Account) {
+    on Active
+    on Overdrawn
+    on Frozen
+    on Closed
+}
+
+event ChargebackReceived(acc: Account, amount: int) {
+    on Active
+    on Overdrawn spawns CollectionsAlert
+    on Frozen
+    on Closed    spawns CollectionsAlert
+}

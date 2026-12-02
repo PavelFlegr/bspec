@@ -1,0 +1,870 @@
+use crate::ast::*;
+use crate::lexer::{Lexer, Token, TokenKind};
+
+pub fn parse_into_spec(filename: &str, src: &str, spec: &mut Spec) -> Result<(), String> {
+    let mut p = Parser::new(filename, src, spec);
+    p.parse()
+}
+
+struct Parser<'a, 's> {
+    filename: &'a str,
+    lex: Lexer<'a>,
+    cur: Token,
+    spec: &'s mut Spec,
+    current_layer: usize,
+}
+
+impl<'a, 's> Parser<'a, 's> {
+    fn new(filename: &'a str, src: &'a str, spec: &'s mut Spec) -> Self {
+        let mut lex = Lexer::new(src);
+        let cur = lex.next_token();
+        Self {
+            filename,
+            lex,
+            cur,
+            spec,
+            current_layer: 0,
+        }
+    }
+
+    fn ensure_default_layer(&mut self) {
+        if self.spec.layers.is_empty() {
+            self.spec.layers.push(LayerDecl {
+                name: "default".to_string(),
+                parent_name: None,
+                parent_idx: None,
+                loc: SrcLoc { line: 1, col: 1 },
+            });
+            self.current_layer = 0;
+        }
+    }
+
+    fn err(&self, loc: SrcLoc, msg: impl Into<String>) -> String {
+        format!(
+            "{}:{}:{}: parse error: {}",
+            self.filename,
+            loc.line,
+            loc.col,
+            msg.into()
+        )
+    }
+
+    fn advance(&mut self) -> Token {
+        let prev = std::mem::replace(&mut self.cur, self.lex.next_token());
+        prev
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        if &self.cur.kind == kind {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, kind: &TokenKind) -> Result<(), String> {
+        if &self.cur.kind == kind {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.err(
+                self.cur.loc,
+                format!("expected {:?}, got {:?}", kind, self.cur.kind),
+            ))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, String> {
+        let loc = self.cur.loc;
+        match self.cur.kind.clone() {
+            TokenKind::Ident(s) => {
+                self.advance();
+                Ok(s)
+            }
+            other => Err(self.err(loc, format!("expected identifier, got {:?}", other))),
+        }
+    }
+
+    fn expect_field_name(&mut self) -> Result<String, String> {
+        if self.eat(&TokenKind::State) {
+            return Ok("state".to_string());
+        }
+        self.expect_ident()
+    }
+
+    fn expect_string(&mut self) -> Result<String, String> {
+        let loc = self.cur.loc;
+        match self.cur.kind.clone() {
+            TokenKind::Str(s) => {
+                self.advance();
+                Ok(s)
+            }
+            other => Err(self.err(loc, format!("expected string literal, got {:?}", other))),
+        }
+    }
+
+    fn expect_type(&mut self) -> Result<ValueType, String> {
+        let is_ref = self.eat(&TokenKind::Ref);
+        let name = self.expect_ident()?;
+        if !is_ref && name == "int" {
+            Ok(ValueType::Int)
+        } else if !is_ref && name == "bool" {
+            Ok(ValueType::Bool)
+        } else if name == "Actor" {
+            Ok(ValueType::Actor)
+        } else {
+            Ok(ValueType::Resource {
+                name,
+                res_idx: None,
+            })
+        }
+    }
+
+    fn parse(&mut self) -> Result<(), String> {
+        while self.cur.kind != TokenKind::Eof {
+            match self.cur.kind {
+                TokenKind::Subsystem => {
+                    self.advance();
+                    let name = self.expect_ident()?;
+                    self.spec.subsystems.push(name);
+                }
+                TokenKind::Import => {
+                    self.advance();
+                    let path = self.expect_string()?;
+                    self.spec.imports.push(path);
+                }
+                TokenKind::Layer => self.parse_layer()?,
+                TokenKind::Refine => {
+                    self.ensure_default_layer();
+                    self.parse_refine()?;
+                }
+                TokenKind::Delegate => {
+                    self.ensure_default_layer();
+                    let d = self.parse_delegate()?;
+                    self.spec.delegates.push(d);
+                }
+                TokenKind::Group => {
+                    self.ensure_default_layer();
+                    let g = self.parse_group()?;
+                    self.spec.groups.push(g);
+                }
+                TokenKind::Resource => {
+                    self.ensure_default_layer();
+                    let r = self.parse_resource()?;
+                    self.spec.resources.push(r);
+                }
+                TokenKind::Relation => {
+                    self.ensure_default_layer();
+                    let r = self.parse_relation()?;
+                    self.spec.relations.push(r);
+                }
+                TokenKind::Rule => {
+                    self.ensure_default_layer();
+                    let r = self.parse_rule()?;
+                    self.spec.rules.push(r);
+                }
+                TokenKind::Permission => {
+                    self.ensure_default_layer();
+                    let p = self.parse_permission()?;
+                    self.spec.permissions.push(p);
+                }
+                TokenKind::Action => {
+                    self.ensure_default_layer();
+                    let a = self.parse_action()?;
+                    self.spec.actions.push(a);
+                }
+                TokenKind::Event => {
+                    self.ensure_default_layer();
+                    let e = self.parse_event()?;
+                    self.spec.events.push(e);
+                }
+                _ => {
+                    return Err(self.err(
+                        self.cur.loc,
+                        format!("unexpected top-level token {:?}", self.cur.kind),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_layer(&mut self) -> Result<(), String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Layer)?;
+        let name = self.expect_ident()?;
+        let parent_name = if self.eat(&TokenKind::Refines) {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if let Some(idx) = self.spec.layers.iter().position(|l| l.name == name) {
+            self.current_layer = idx;
+            if self.spec.layers[idx].parent_name.is_none() && parent_name.is_some() {
+                self.spec.layers[idx].parent_name = parent_name;
+            }
+        } else {
+            self.current_layer = self.spec.layers.len();
+            self.spec.layers.push(LayerDecl {
+                name,
+                parent_name,
+                parent_idx: None,
+                loc,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_refine(&mut self) -> Result<(), String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Refine)?;
+        if self.eat(&TokenKind::Resource) {
+            let name = self.expect_ident()?;
+            self.expect(&TokenKind::LBrace)?;
+            let mut added_states = Vec::new();
+            let mut state_maps = Vec::new();
+            let mut added_fields = Vec::new();
+            while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+                if self.eat(&TokenKind::States) {
+                    self.expect(&TokenKind::LBrace)?;
+                    loop {
+                        added_states.push(self.expect_ident()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace)?;
+                } else if self.eat(&TokenKind::Map) {
+                    let mloc = self.cur.loc;
+                    self.eat(&TokenKind::State);
+                    let child_state = self.expect_ident()?;
+                    self.expect(&TokenKind::Arrow)?;
+                    let parent_state = self.expect_ident()?;
+                    state_maps.push(StateMapEntry {
+                        child_state,
+                        parent_state,
+                        loc: mloc,
+                    });
+                } else {
+                    let floc = self.cur.loc;
+                    let fname = self.expect_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let ty = self.expect_type()?;
+                    added_fields.push(FieldDecl {
+                        name: fname,
+                        loc: floc,
+                        ty,
+                    });
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            self.spec.refine_resources.push(RefineResourceDecl {
+                name,
+                loc,
+                added_states,
+                state_maps,
+                added_fields,
+                layer_idx: self.current_layer,
+            });
+            Ok(())
+        } else if self.eat(&TokenKind::Action) {
+            let name = self.expect_ident()?;
+            let declared_faults = self.parse_optional_faults()?;
+            self.expect(&TokenKind::LBrace)?;
+            let branches = self.parse_action_branches()?;
+            self.expect(&TokenKind::RBrace)?;
+            self.spec.refine_actions.push(RefineActionDecl {
+                name,
+                loc,
+                declared_faults,
+                branches,
+                layer_idx: self.current_layer,
+            });
+            Ok(())
+        } else {
+            Err(self.err(
+                self.cur.loc,
+                "expected 'resource' or 'action' after 'refine'",
+            ))
+        }
+    }
+
+    fn parse_delegate(&mut self) -> Result<DelegateDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Delegate)?;
+        self.expect(&TokenKind::To)?;
+        let target_layer_name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut items = Vec::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let iloc = self.cur.loc;
+            if self.eat(&TokenKind::Action) {
+                let action_name = self.expect_ident()?;
+                self.expect(&TokenKind::LBrace)?;
+                let mut categories = Vec::new();
+                loop {
+                    let cname = self.expect_ident()?;
+                    categories.push(ErrorCategory::from_name(&cname));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                items.push(DelegateItem::ActionCategories {
+                    action_name,
+                    categories,
+                    loc: iloc,
+                });
+            } else if self.eat(&TokenKind::Event) {
+                let event_name = self.expect_ident()?;
+                items.push(DelegateItem::Event {
+                    event_name,
+                    loc: iloc,
+                });
+            } else if self.eat(&TokenKind::State) {
+                let res_name = self.expect_ident()?;
+                self.expect(&TokenKind::Dot)?;
+                let state_name = self.expect_ident()?;
+                items.push(DelegateItem::State {
+                    res_name,
+                    state_name,
+                    loc: iloc,
+                });
+            } else {
+                return Err(self.err(
+                    iloc,
+                    "expected 'action', 'event', or 'state' inside delegate block",
+                ));
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(DelegateDecl {
+            from_layer: self.current_layer,
+            target_layer_name,
+            target_layer_idx: None,
+            loc,
+            items,
+        })
+    }
+
+    fn parse_group(&mut self) -> Result<GroupDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Group)?;
+        let name = self.expect_ident()?;
+        let mut parents = Vec::new();
+        if self.eat(&TokenKind::In) {
+            loop {
+                parents.push(self.expect_ident()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(GroupDecl { name, loc, parents })
+    }
+
+    fn parse_resource(&mut self) -> Result<ResourceDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Resource)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut states = Vec::new();
+        let mut initial_state = None;
+        let mut fields = Vec::new();
+
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            if self.eat(&TokenKind::States) {
+                self.expect(&TokenKind::LBrace)?;
+                loop {
+                    states.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+            } else if self.eat(&TokenKind::Initial) {
+                initial_state = Some(self.expect_ident()?);
+            } else {
+                let floc = self.cur.loc;
+                let fname = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let ty = self.expect_type()?;
+                fields.push(FieldDecl {
+                    name: fname,
+                    loc: floc,
+                    ty,
+                });
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let n_states = states.len();
+        Ok(ResourceDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            states,
+            state_layer: vec![self.current_layer; n_states],
+            state_parent_map: vec![None; n_states],
+            initial_state,
+            initial_state_idx: None,
+            fields,
+        })
+    }
+
+    fn parse_relation(&mut self) -> Result<RelationDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Relation)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+        let left_type = self.expect_type()?;
+        self.expect(&TokenKind::Comma)?;
+        let right_type = self.expect_type()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(RelationDecl {
+            name,
+            loc,
+            left_type,
+            right_type,
+        })
+    }
+
+    fn parse_rule(&mut self) -> Result<RuleDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Rule)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let body = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace)?;
+        Ok(RuleDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            body,
+        })
+    }
+
+    fn parse_permission(&mut self) -> Result<PermissionDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Permission)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::On)?;
+        let action_name = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+        let mut param_names = Vec::new();
+        if self.cur.kind != TokenKind::RParen {
+            loop {
+                param_names.push(self.expect_ident()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::LBrace)?;
+        let body = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace)?;
+        Ok(PermissionDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            action_name,
+            action_idx: None,
+            param_names,
+            body,
+        })
+    }
+
+    fn parse_params(&mut self) -> Result<Vec<ParamDecl>, String> {
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        if self.cur.kind != TokenKind::RParen {
+            loop {
+                let loc = self.cur.loc;
+                let name = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let ty = self.expect_type()?;
+                params.push(ParamDecl { _name: name, loc, ty });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(params)
+    }
+
+    fn parse_optional_faults(&mut self) -> Result<Vec<String>, String> {
+        let mut faults = Vec::new();
+        if self.eat(&TokenKind::Faults) {
+            self.expect(&TokenKind::LBrace)?;
+            if self.cur.kind != TokenKind::RBrace {
+                loop {
+                    faults.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        }
+        Ok(faults)
+    }
+
+    fn parse_optional_spawns(&mut self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if self.eat(&TokenKind::Spawns) {
+            loop {
+                out.push(self.expect_ident()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_action_branches(&mut self) -> Result<Vec<Branch>, String> {
+        let mut branches = Vec::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let bloc = self.cur.loc;
+            self.expect(&TokenKind::On)?;
+            let cat_name = self.expect_ident()?;
+            let category = ErrorCategory::from_name(&cat_name);
+            let subcode = if self.eat(&TokenKind::LParen) {
+                let sloc = self.cur.loc;
+                let s = match self.cur.kind.clone() {
+                    TokenKind::Str(v) => {
+                        self.advance();
+                        v
+                    }
+                    other => {
+                        return Err(self.err(sloc, format!("expected string subcode, got {:?}", other)));
+                    }
+                };
+                self.expect(&TokenKind::RParen)?;
+                Some(s)
+            } else {
+                None
+            };
+            let spawns = self.parse_optional_spawns()?;
+            branches.push(Branch {
+                loc: bloc,
+                category,
+                subcode,
+                spawns,
+            });
+        }
+        Ok(branches)
+    }
+
+    fn parse_action(&mut self) -> Result<ActionDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Action)?;
+        let name = self.expect_ident()?;
+        let params = self.parse_params()?;
+        let declared_faults = self.parse_optional_faults()?;
+        self.expect(&TokenKind::LBrace)?;
+        let branches = self.parse_action_branches()?;
+        self.expect(&TokenKind::RBrace)?;
+        Ok(ActionDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            params,
+            declared_faults: declared_faults.clone(),
+            required_faults: declared_faults,
+            branches,
+        })
+    }
+
+    fn parse_event(&mut self) -> Result<EventDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Event)?;
+        let name = self.expect_ident()?;
+        let params = self.parse_params()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut handlers = Vec::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let hloc = self.cur.loc;
+            self.expect(&TokenKind::On)?;
+            let state_name = self.expect_ident()?;
+            let spawns = self.parse_optional_spawns()?;
+            handlers.push(EventHandler {
+                loc: hloc,
+                state_name,
+                state_idx: None,
+                spawns,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(EventDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            params,
+            handlers,
+        })
+    }
+
+    /* ---- Expressions ---- */
+
+    fn mk_expr(&self, loc: SrcLoc, kind: ExprKind) -> Expr {
+        Expr {
+            loc,
+            kind,
+            ty: ValueType::Unknown,
+            origin_layer: self.current_layer,
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_implies()
+    }
+
+    fn parse_implies(&mut self) -> Result<Expr, String> {
+        let lhs = self.parse_or()?;
+        if self.eat(&TokenKind::Arrow) {
+            let loc = lhs.loc;
+            let rhs = self.parse_implies()?;
+            Ok(self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op: BinaryOp::Implies,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            ))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_and()?;
+        while self.eat(&TokenKind::Or) {
+            let loc = lhs.loc;
+            let rhs = self.parse_and()?;
+            lhs = self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op: BinaryOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            );
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_cmp()?;
+        while self.eat(&TokenKind::And) {
+            let loc = lhs.loc;
+            let rhs = self.parse_cmp()?;
+            lhs = self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op: BinaryOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            );
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let lhs = self.parse_add()?;
+        if self.eat(&TokenKind::In) {
+            let loc = lhs.loc;
+            let group_name = self.expect_ident()?;
+            return Ok(self.mk_expr(
+                loc,
+                ExprKind::InGroup {
+                    actor: Box::new(lhs),
+                    group_name,
+                    group_idx: None,
+                },
+            ));
+        }
+        let op = match self.cur.kind {
+            TokenKind::Eq => Some(BinaryOp::Eq),
+            TokenKind::Neq => Some(BinaryOp::Neq),
+            TokenKind::Lt => Some(BinaryOp::Lt),
+            TokenKind::Le => Some(BinaryOp::Le),
+            TokenKind::Gt => Some(BinaryOp::Gt),
+            TokenKind::Ge => Some(BinaryOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let loc = self.cur.loc;
+            self.advance();
+            let rhs = self.parse_add()?;
+            Ok(self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            ))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.cur.kind {
+                TokenKind::Plus => BinaryOp::Add,
+                TokenKind::Minus => BinaryOp::Sub,
+                _ => break,
+            };
+            let loc = self.cur.loc;
+            self.advance();
+            let rhs = self.parse_mul()?;
+            lhs = self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            );
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        while self.eat(&TokenKind::Star) {
+            let loc = lhs.loc;
+            let rhs = self.parse_unary()?;
+            lhs = self.mk_expr(
+                loc,
+                ExprKind::Binary {
+                    op: BinaryOp::Mul,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            );
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        let loc = self.cur.loc;
+        if self.eat(&TokenKind::Bang) {
+            let operand = self.parse_unary()?;
+            return Ok(self.mk_expr(
+                loc,
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(operand),
+                },
+            ));
+        }
+        if self.eat(&TokenKind::Minus) {
+            let operand = self.parse_unary()?;
+            return Ok(self.mk_expr(
+                loc,
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(operand),
+                },
+            ));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        while self.eat(&TokenKind::Dot) {
+            let loc = self.cur.loc;
+            let field = self.expect_field_name()?;
+            expr = self.mk_expr(
+                loc,
+                ExprKind::Field {
+                    target: Box::new(expr),
+                    field,
+                    res_idx: None,
+                    field_idx: None,
+                },
+            );
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        let loc = self.cur.loc;
+        match self.cur.kind.clone() {
+            TokenKind::Int(v) => {
+                self.advance();
+                Ok(self.mk_expr(loc, ExprKind::IntLit(v)))
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(self.mk_expr(loc, ExprKind::BoolLit(true)))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(self.mk_expr(loc, ExprKind::BoolLit(false)))
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let inner = self.parse_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(inner)
+            }
+            TokenKind::Forall | TokenKind::Exists => {
+                let is_forall = self.cur.kind == TokenKind::Forall;
+                self.advance();
+                let var_name = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let res_name = self.expect_ident()?;
+                self.expect(&TokenKind::FatArrow)?;
+                let body = self.parse_expr()?;
+                Ok(self.mk_expr(
+                    loc,
+                    ExprKind::Quant {
+                        is_forall,
+                        var_name,
+                        res_name,
+                        res_idx: None,
+                        body: Box::new(body),
+                    },
+                ))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                if self.eat(&TokenKind::LParen) {
+                    let arg0 = self.parse_expr()?;
+                    self.expect(&TokenKind::Comma)?;
+                    let arg1 = self.parse_expr()?;
+                    self.expect(&TokenKind::RParen)?;
+                    Ok(self.mk_expr(
+                        loc,
+                        ExprKind::RelCall {
+                            name,
+                            arg0: Box::new(arg0),
+                            arg1: Box::new(arg1),
+                            rel_idx: None,
+                        },
+                    ))
+                } else {
+                    Ok(self.mk_expr(
+                        loc,
+                        ExprKind::Ident {
+                            name,
+                            state_res_idx: None,
+                            state_val_idx: None,
+                        },
+                    ))
+                }
+            }
+            other => Err(self.err(loc, format!("unexpected token {:?} in expression", other))),
+        }
+    }
+}

@@ -1,0 +1,21 @@
+// Intentional layering/delegation bugs:
+//  1. Engineering delegates `PaymentRailRejected` to `analysis`, which never handles it (UNHANDLED_DELEGATION).
+//  2. Engineering adds state `Account.Suspended` without `map` or `delegate` (UNMAPPED_REFINEMENT_STATE).
+
+import "analysis.bspec"
+
+subsystem Payments
+layer engineering refines analysis
+
+delegate to analysis {
+    action InitiateTransfer { PaymentRailTimeout, PaymentRailRejected }
+    event ChargebackReceived
+}
+
+refine resource Account {
+    states { Suspended }
+}
+
+refine action InitiateTransfer faults { PaymentRailDown, PaymentRailTimeout, PaymentRailRejected } {
+    on PaymentRailDown
+}

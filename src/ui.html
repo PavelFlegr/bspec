@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>bspec — Layered Formal Spec Studio</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1c222b;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --ok: #3fb950;
+    --err: #f85149;
+    --warn: #d29922;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px; line-height: 1.45;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10; flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; font-size: 16px; letter-spacing: 0.3px; color: var(--accent); font-family: var(--mono); }
+  .layer-tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .tab {
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+    border-radius: 6px; border: 1px solid var(--border); background: var(--panel2);
+    color: var(--text); cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  .tab.active { border-color: var(--accent); background: #1f2e43; color: #fff; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot.ok { background: var(--ok); }
+  .dot.err { background: var(--err); }
+  .ms { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .spacer { flex: 1; }
+  .btn {
+    padding: 6px 11px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); cursor: pointer; font-size: 12px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .btn.danger { color: var(--err); border-color: #5c2828; }
+  .btn.small { padding: 3px 7px; font-size: 11px; }
+  .layout {
+    display: grid; grid-template-columns: 1fr 390px; gap: 0; min-height: calc(100vh - 54px);
+  }
+  @media (max-width: 1050px) { .layout { grid-template-columns: 1fr; } }
+  main { padding: 18px 22px; overflow-y: auto; }
+  aside {
+    border-left: 1px solid var(--border); background: var(--panel);
+    padding: 16px 18px; overflow-y: auto;
+  }
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 16px; gap: 12px; flex-wrap: wrap;
+  }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .seg button {
+    border: 0; background: var(--panel2); color: var(--muted);
+    padding: 5px 11px; cursor: pointer; font-size: 12px;
+  }
+  .seg button.active { background: #1f2e43; color: var(--text); font-weight: 600; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    margin-bottom: 16px; overflow: hidden;
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-weight: 600; font-size: 13px;
+  }
+  .card-body { padding: 12px 14px; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px;
+    font-size: 11px; font-family: var(--mono); border: 1px solid var(--border);
+    background: var(--bg); color: var(--muted); margin-right: 5px;
+  }
+  .badge.layer { color: var(--purple); border-color: #463266; }
+  .badge.map { color: var(--warn); border-color: #5c4619; }
+  .badge.ok { color: var(--ok); border-color: #214e2b; }
+  .badge.err { color: var(--err); border-color: #5c2828; }
+  .badge.ext { color: var(--accent); border-color: #224773; }
+  .row-item {
+    border: 1px solid var(--border); border-radius: 6px; padding: 9px 11px;
+    margin-bottom: 8px; background: var(--bg);
+  }
+  .row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .code {
+    font-family: var(--mono); font-size: 12px; color: #c9d1d9;
+    white-space: pre-wrap; margin-top: 5px;
+  }
+  .inline-form {
+    display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px;
+    padding-top: 10px; border-top: 1px dashed var(--border);
+  }
+  input, select, textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 5px 8px; font-family: var(--mono); font-size: 12px;
+  }
+  textarea { width: 100%; min-height: 54px; resize: vertical; }
+  .finding {
+    border: 1px solid #6e2b2b; background: #211215; border-radius: 7px;
+    padding: 10px 12px; margin-bottom: 10px;
+  }
+  .finding-title { font-weight: 600; color: var(--err); font-family: var(--mono); font-size: 12px; }
+  .finding-msg { font-size: 12px; margin: 4px 0 6px; color: var(--text); }
+  .cx {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 5px;
+    padding: 7px 9px; font-family: var(--mono); font-size: 11px; overflow-x: auto;
+    white-space: pre-wrap; color: #d2a8ff;
+  }
+  .ok-box {
+    border: 1px solid #214e2b; background: #0f2116; color: var(--ok);
+    border-radius: 7px; padding: 12px; font-weight: 500;
+  }
+  pre.bspec {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 12px; font-family: var(--mono); font-size: 12px; overflow-x: auto;
+    color: #c9d1d9; margin: 0;
+  }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">bspec</span>
+  <div id="layerTabs" class="layer-tabs"></div>
+  <button class="btn small" onclick="promptNewLayer()">+ Layer</button>
+  <div class="spacer"></div>
+  <button class="btn" onclick="resetDb()">Reset Banking Example</button>
+</header>
+
+<div class="layout">
+  <main>
+    <div class="toolbar">
+      <div>
+        <span id="layerHeading" style="font-size:17px;font-weight:700;"></span>
+        <span id="layerSub" class="muted" style="margin-left:8px;"></span>
+      </div>
+      <div class="seg">
+        <button id="viewOwned" class="active" onclick="setViewMode('owned')">This Layer Only</button>
+        <button id="viewEffective" onclick="setViewMode('effective')">Effective (Inherited)</button>
+        <button id="viewSource" onclick="setViewMode('source')">Generated .bspec</button>
+      </div>
+    </div>
+    <div id="content"></div>
+  </main>
+
+  <aside>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+      <strong>Live SMT Verifier</strong>
+      <span id="verifyMs" class="ms"></span>
+    </div>
+    <div id="verifyPanel"></div>
+  </aside>
+</div>
+
+<script>
+let STATE = null;
+let ACTIVE_LAYER = null;
+let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'source'
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if (!r.ok) {
+    alert(data.error || 'Request failed');
+    return;
+  }
+  STATE = data;
+  if (!ACTIVE_LAYER && STATE.layers.length) {
+    ACTIVE_LAYER = STATE.layers[0].name;
+  }
+  render();
+}
+
+function setViewMode(m) {
+  VIEW_MODE = m;
+  ['viewOwned', 'viewEffective', 'viewSource'].forEach(id =>
+    document.getElementById(id).classList.remove('active'));
+  document.getElementById(
+    m === 'owned' ? 'viewOwned' : m === 'effective' ? 'viewEffective' : 'viewSource'
+  ).classList.add('active');
+  render();
+}
+
+function getLayerByName(name) {
+  return STATE.layers.find(l => l.name === name);
+}
+function getLayerById(id) {
+  return STATE.layers.find(l => l.id === id);
+}
+
+function getChainIds(layerName) {
+  const ids = [];
+  let cur = getLayerByName(layerName);
+  let guard = 0;
+  while (cur && guard++ < 32) {
+    ids.push(cur.id);
+    cur = cur.parent_name ? getLayerByName(cur.parent_name) : null;
+  }
+  return ids;
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function render() {
+  if (!STATE) return;
+  const tabs = document.getElementById('layerTabs');
+  tabs.innerHTML = STATE.layers.map(l => {
+    const ok = l.verify.ok;
+    const act = l.name === ACTIVE_LAYER ? 'active' : '';
+    return `<button class="tab ${act}" onclick="selectLayer('${esc(l.name)}')">
+      <span class="dot ${ok ? 'ok' : 'err'}"></span>
+      <span>${esc(l.name)}</span>
+      <span class="ms">${l.verify.elapsed_ms.toFixed(1)}ms</span>
+    </button>`;
+  }).join('');
+
+  const cur = getLayerByName(ACTIVE_LAYER) || STATE.layers[0];
+  if (!cur) return;
+  ACTIVE_LAYER = cur.name;
+
+  document.getElementById('layerHeading').textContent = `layer ${cur.name}`;
+  document.getElementById('layerSub').textContent =
+    cur.parent_name ? `refines ${cur.parent_name} • subsystem ${cur.subsystem}` : `root layer • subsystem ${cur.subsystem}`;
+
+  renderVerifyPanel(cur);
+
+  const content = document.getElementById('content');
+  if (VIEW_MODE === 'source') {
+    content.innerHTML = `<div class="card"><div class="card-hdr">Synthesized .bspec for layer "${esc(cur.name)}"</div>
+      <div class="card-body"><pre class="bspec">${esc(cur.bspec)}</pre></div></div>`;
+    return;
+  }
+
+  const visibleIds = VIEW_MODE === 'owned' ? [cur.id] : getChainIds(cur.name);
+  const has = id => visibleIds.includes(id);
+
+  let html = '';
+
+  // 1. Delegations (incoming to this layer + outgoing from this layer)
+  const outgoing = STATE.delegations.filter(d => d.from_layer_id === cur.id);
+  const incoming = STATE.delegations.filter(d => d.target_layer === cur.name);
+  html += `<div class="card"><div class="card-hdr"><span>Delegations</span>
+    <span class="muted">Incoming from lower layers &amp; outgoing to parent</span></div><div class="card-body">`;
+  if (incoming.length) {
+    html += `<div class="muted" style="margin-bottom:6px;">Delegated TO <b>${esc(cur.name)}</b> (must be handled here):</div>`;
+    for (const d of incoming) {
+      const fromL = getLayerById(d.from_layer_id);
+      html += `<div class="row-item"><div class="row-top">
+        <div><span class="badge layer">from ${esc(fromL?.name)}</span>
+          <b>${esc(d.item_kind)} ${esc(d.item_name)}</b>
+          ${d.categories ? `<span class="badge ext">${esc(d.categories)}</span>` : ''}
+        </div>
+        <button class="btn small danger" onclick="delItem('/api/delegations/${d.id}')">Remove</button>
+      </div></div>`;
+    }
+  }
+  if (outgoing.length) {
+    html += `<div class="muted" style="margin:8px 0 6px;">Delegated BY <b>${esc(cur.name)}</b> upward:</div>`;
+    for (const d of outgoing) {
+      html += `<div class="row-item"><div class="row-top">
+        <div><span class="badge layer">to ${esc(d.target_layer)}</span>
+          <b>${esc(d.item_kind)} ${esc(d.item_name)}</b>
+          ${d.categories ? `<span class="badge ext">${esc(d.categories)}</span>` : ''}
+        </div>
+        <button class="btn small danger" onclick="delItem('/api/delegations/${d.id}')">Remove</button>
+      </div></div>`;
+    }
+  }
+  if (!incoming.length && !outgoing.length) {
+    html += `<div class="muted">No delegations for this layer.</div>`;
+  }
+  if (cur.parent_name) {
+    html += `<div class="inline-form">
+      <select id="delKind"><option value="action">action</option><option value="event">event</option><option value="state">state</option></select>
+      <input id="delName" placeholder="InitiateTransfer / ChargebackReceived / Account.X" style="flex:1" />
+      <input id="delCats" placeholder="ExternalTimeout, ExternalRejected (for action)" style="flex:1" />
+      <button class="btn primary small" onclick="addDelegation(${cur.id}, '${esc(cur.parent_name)}')">Delegate to ${esc(cur.parent_name)}</button>
+    </div>`;
+  }
+  html += `</div></div>`;
+
+  // 2. Resources
+  const resList = STATE.resources.filter(r => has(r.layer_id));
+  html += `<div class="card"><div class="card-hdr"><span>Resources &amp; State Mappings</span>
+    <span class="muted">${resList.length} declaration(s)</span></div><div class="card-body">`;
+  for (const r of resList) {
+    const lname = getLayerById(r.layer_id)?.name;
+    html += `<div class="row-item">
+      <div class="row-top">
+        <div><span class="badge layer">${esc(lname)}</span>
+          <b>${r.is_refinement ? 'refine ' : ''}resource ${esc(r.name)}</b>
+          ${r.initial_state ? `<span class="badge ok">initial ${esc(r.initial_state)}</span>` : ''}
+        </div>
+      </div>
+      <div style="margin-top:7px;">
+        <span class="muted">States: </span>
+        ${r.states.map(s => `<span class="badge">${esc(s.name)}${s.mapped_to ? ` → ${esc(s.mapped_to)}` : ''}
+          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/resource_states/${s.id}');return false;">×</a></span>`).join('')}
+      </div>
+      <div style="margin-top:6px;">
+        <span class="muted">Fields: </span>
+        ${r.fields.map(f => `<span class="badge">${esc(f.name)}: ${esc(f.field_type)}
+          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/resource_fields/${f.id}');return false;">×</a></span>`).join('')}
+      </div>
+      <div class="inline-form">
+        <input id="stName_${r.id}" placeholder="NewState" style="width:120px" />
+        <input id="stMap_${r.id}" placeholder="map -> ParentState" style="width:150px" />
+        <button class="btn small" onclick="addState(${r.id})">+ State</button>
+        <input id="fName_${r.id}" placeholder="field" style="width:100px;margin-left:8px" />
+        <input id="fType_${r.id}" placeholder="int / bool / ref X" style="width:120px" />
+        <button class="btn small" onclick="addField(${r.id})">+ Field</button>
+      </div>
+    </div>`;
+  }
+  html += `</div></div>`;
+
+  // 3. Rules
+  const rulesList = STATE.rules.filter(r => has(r.layer_id));
+  html += `<div class="card"><div class="card-hdr"><span>Business Rules (Invariants)</span>
+    <span class="muted">${rulesList.length} rule(s)</span></div><div class="card-body">`;
+  for (const r of rulesList) {
+    const lname = getLayerById(r.layer_id)?.name;
+    html += `<div class="row-item">
+      <div class="row-top">
+        <div><span class="badge layer">${esc(lname)}</span><b>${esc(r.name)}</b></div>
+        <div>
+          <button class="btn small" onclick="editRule(${r.id})">Edit</button>
+          <button class="btn small danger" onclick="delItem('/api/rules/${r.id}')">Delete</button>
+        </div>
+      </div>
+      <div class="code">${esc(r.body)}</div>
+    </div>`;
+  }
+  html += `<div class="inline-form">
+    <input id="newRuleName" placeholder="R_MY_RULE" style="width:180px" />
+    <input id="newRuleBody" placeholder="forall a: Account => ..." style="flex:1" />
+    <button class="btn primary small" onclick="addRule(${cur.id})">+ Add Rule</button>
+  </div></div></div>`;
+
+  // 4. Actions & Error Branches
+  const actList = STATE.actions.filter(a => has(a.layer_id));
+  html += `<div class="card"><div class="card-hdr"><span>Actions &amp; Error Category Handlers</span>
+    <span class="muted">${actList.length} declaration(s)</span></div><div class="card-body">`;
+  for (const a of actList) {
+    const lname = getLayerById(a.layer_id)?.name;
+    html += `<div class="row-item">
+      <div class="row-top">
+        <div>
+          <span class="badge layer">${esc(lname)}</span>
+          <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}</b>
+          ${a.faults_csv ? `<span class="badge ext">faults { ${esc(a.faults_csv)} }</span>` : ''}
+        </div>
+        <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
+      </div>
+      <div style="margin-top:8px;">
+        ${a.branches.map(b => `<span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
+          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>`).join('')}
+      </div>
+      <div class="inline-form">
+        <input id="abCat_${a.id}" placeholder="Ok / RuleViolation / CustomFault" style="flex:1" />
+        <input id="abSub_${a.id}" placeholder="subcode" style="width:110px" />
+        <input id="abSpawns_${a.id}" placeholder="spawns EventA, EventB (optional)" style="flex:1" />
+        <button class="btn primary small" onclick="addActionBranch(${a.id})">+ Outcome</button>
+      </div></div>`;
+  }
+  html += `</div></div>`;
+
+  // 5. System Events
+  const evList = STATE.events.filter(e => has(e.layer_id));
+  html += `<div class="card"><div class="card-hdr"><span>System Events</span>
+    <span class="muted">${evList.length} event(s) visible in this view</span></div><div class="card-body">`;
+  if (!evList.length) {
+    html += `<div class="muted">No system events visible in layer "${esc(cur.name)}".</div>`;
+  }
+  for (const e of evList) {
+    const lname = getLayerById(e.layer_id)?.name;
+    html += `<div class="row-item">
+      <div class="row-top">
+        <div><span class="badge layer">${esc(lname)}</span>
+          <b>event ${esc(e.name)}(${esc(e.params_decl)})</b>
+        </div>
+      </div>
+      <div style="margin-top:8px;">
+        <span class="muted">Handled states: </span>
+        ${e.handlers.map(h => `<span class="badge ok">on ${esc(h.state_name)}${h.spawns_csv ? ` ⟶ ${esc(h.spawns_csv)}` : ''}
+          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/event_handlers/${h.id}');return false;">×</a></span>`).join('')}
+      </div>
+      <div class="inline-form">
+        <input id="ehState_${e.id}" placeholder="State (e.g. Active, Frozen)" style="width:170px" />
+        <input id="ehSpawns_${e.id}" placeholder="spawns EventA, EventB (optional)" style="flex:1" />
+        <button class="btn primary small" onclick="addEventHandler(${e.id})">+ State Handler</button>
+      </div></div>`;
+  }
+  html += `</div></div>`;
+
+  content.innerHTML = html;
+}
+
+function renderVerifyPanel(layer) {
+  const v = layer.verify;
+  document.getElementById('verifyMs').textContent = `${v.elapsed_ms.toFixed(2)} ms`;
+  const panel = document.getElementById('verifyPanel');
+  if (v.ok) {
+    panel.innerHTML = `<div class="ok-box">✓ Layer "${esc(layer.name)}" verified cleanly.<br>
+      <span style="font-size:12px;font-weight:400;color:var(--muted);">No rule contradictions, no unhandled edge cases, no dead branches, and all delegations &amp; state mappings satisfied.</span>
+    </div>`;
+    return;
+  }
+  let html = '';
+  for (const err of v.errors) {
+    html += `<div class="finding"><div class="finding-title">SPEC / LAYER ERROR</div>
+      <div class="finding-msg">${esc(err)}</div></div>`;
+  }
+  for (const f of v.findings) {
+    html += `<div class="finding">
+      <div class="finding-title">[${esc(f.kind)}] ${esc(f.subject)}${f.branch ? ' :: ' + esc(f.branch) : ''}${f.rule ? ' → ' + esc(f.rule) : ''}</div>
+      <div class="finding-msg">${esc(f.message)}</div>
+      ${f.counterexample ? `<div class="cx">${esc(JSON.stringify(f.counterexample, null, 2))}</div>` : ''}
+    </div>`;
+  }
+  panel.innerHTML = html;
+}
+
+function selectLayer(name) { ACTIVE_LAYER = name; render(); }
+function resetDb() { api('POST', '/api/reset'); }
+function delItem(path) { api('DELETE', path); }
+
+function promptNewLayer() {
+  const name = prompt('New layer name (e.g. compliance, qa):');
+  if (!name) return;
+  const parent = prompt('Refines parent layer (leave blank for root):', ACTIVE_LAYER || '');
+  api('POST', '/api/layers', { name: name.trim(), parent_name: (parent || '').trim(), subsystem: 'Payments' });
+  ACTIVE_LAYER = name.trim();
+}
+
+function addRule(layerId) {
+  const name = document.getElementById('newRuleName').value.trim();
+  const body = document.getElementById('newRuleBody').value.trim();
+  if (!name || !body) return;
+  api('POST', '/api/rules', { layer_id: layerId, name, body });
+}
+
+function editRule(id) {
+  const r = STATE.rules.find(x => x.id === id);
+  const name = prompt('Rule name:', r.name);
+  if (name === null) return;
+  const body = prompt('Rule expression:', r.body);
+  if (body === null) return;
+  api('PUT', `/api/rules/${id}`, { name, body });
+}
+
+function addState(resId) {
+  const name = document.getElementById(`stName_${resId}`).value.trim();
+  const mapped_to = document.getElementById(`stMap_${resId}`).value.trim();
+  if (!name) return;
+  api('POST', '/api/resource_states', { resource_id: resId, name, mapped_to });
+}
+
+function addField(resId) {
+  const name = document.getElementById(`fName_${resId}`).value.trim();
+  const field_type = document.getElementById(`fType_${resId}`).value.trim();
+  if (!name || !field_type) return;
+  api('POST', '/api/resource_fields', { resource_id: resId, name, field_type });
+}
+
+function editActionFaults(actionId) {
+  const a = STATE.actions.find(x => x.id === actionId);
+  const faults_csv = prompt('Declared infrastructure faults (comma-separated, blank for none):', a.faults_csv);
+  if (faults_csv === null) return;
+  api('PUT', `/api/actions/${actionId}/faults`, { faults_csv: faults_csv.trim() });
+}
+
+function addActionBranch(actionId) {
+  const category = document.getElementById(`abCat_${actionId}`).value.trim();
+  if (!category) return;
+  api('POST', '/api/action_branches', {
+    action_id: actionId,
+    category,
+    subcode: document.getElementById(`abSub_${actionId}`).value.trim(),
+    spawns_csv: document.getElementById(`abSpawns_${actionId}`).value.trim(),
+  });
+}
+
+function addEventHandler(eventId) {
+  const state_name = document.getElementById(`ehState_${eventId}`).value.trim();
+  if (!state_name) return;
+  api('POST', '/api/event_handlers', {
+    event_id: eventId,
+    state_name,
+    spawns_csv: document.getElementById(`ehSpawns_${eventId}`).value.trim(),
+  });
+}
+
+function addDelegation(fromLayerId, targetLayer) {
+  const item_kind = document.getElementById('delKind').value;
+  const item_name = document.getElementById('delName').value.trim();
+  const categories = document.getElementById('delCats').value.trim();
+  if (!item_name) return;
+  api('POST', '/api/delegations', { from_layer_id: fromLayerId, target_layer: targetLayer, item_kind, item_name, categories });
+}
+
+api('GET', '/api/state');
+</script>
+</body>
+</html>

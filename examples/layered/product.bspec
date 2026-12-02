@@ -1,0 +1,51 @@
+// Product Owner layer:
+//  - Sees ONLY user-facing states, user actions, and user-facing outcomes/errors.
+
+subsystem Payments
+layer product
+
+group Customer
+group Staff
+
+resource Account {
+    states { Active, Frozen, Closed }
+    initial Active
+
+    balance : int
+}
+
+resource Transfer {
+    states { Pending, Settled, Failed }
+    initial Pending
+
+    src       : ref Account
+    dst       : ref Account
+    amount    : int
+    initiator : ref Actor
+}
+
+relation owner(Actor, Account)
+relation signatory(Actor, Account)
+
+rule R_ACTIVE_NON_NEGATIVE {
+    forall a: Account =>
+        a.state == Active -> a.balance >= 0
+}
+
+rule R_TRANSFER_POSITIVE {
+    forall t: Transfer =>
+        t.amount > 0 and t.src != t.dst
+}
+
+permission P_INITIATE_TRANSFER on InitiateTransfer(actor, src, dst, amount) {
+    (actor in Customer and (owner(actor, src) or signatory(actor, src)))
+    or (actor in Staff)
+}
+
+action InitiateTransfer(src: Account, dst: Account, amount: int) {
+    on Unauthorized
+    on InvalidState
+    on RuleViolation("bad_amount")
+    on RuleViolation("insufficient_funds")
+    on Ok
+}

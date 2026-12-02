@@ -1,0 +1,309 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SrcLoc {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueType {
+    Unknown,
+    Int,
+    Bool,
+    Actor,
+    Resource { name: String, res_idx: Option<usize> },
+    State { res_idx: usize },
+}
+
+/// Built-in business categories plus user-defined infrastructure faults declared by engineering.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ErrorCategory {
+    Ok,
+    Unauthorized,
+    InvalidState,
+    RuleViolation,
+    Fault(String),
+}
+
+impl ErrorCategory {
+    pub fn as_str(&self) -> &str {
+        match self {
+            ErrorCategory::Ok => "Ok",
+            ErrorCategory::Unauthorized => "Unauthorized",
+            ErrorCategory::InvalidState => "InvalidState",
+            ErrorCategory::RuleViolation => "RuleViolation",
+            ErrorCategory::Fault(name) => name.as_str(),
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "Ok" => Self::Ok,
+            "Unauthorized" => Self::Unauthorized,
+            "InvalidState" => Self::InvalidState,
+            "RuleViolation" => Self::RuleViolation,
+            other => Self::Fault(other.to_string()),
+        }
+    }
+
+    pub fn fault_name(&self) -> Option<&str> {
+        match self {
+            ErrorCategory::Fault(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Implies,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub loc: SrcLoc,
+    pub kind: ExprKind,
+    pub ty: ValueType,
+    /// Layer index where this expression was authored (used for `map state` projection).
+    pub origin_layer: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    IntLit(i64),
+    BoolLit(bool),
+    Ident {
+        name: String,
+        state_res_idx: Option<usize>,
+        state_val_idx: Option<usize>,
+    },
+    Field {
+        target: Box<Expr>,
+        field: String,
+        res_idx: Option<usize>,
+        /// None = `.state`, Some(idx) = user field index
+        field_idx: Option<usize>,
+    },
+    RelCall {
+        name: String,
+        arg0: Box<Expr>,
+        arg1: Box<Expr>,
+        rel_idx: Option<usize>,
+    },
+    InGroup {
+        actor: Box<Expr>,
+        group_name: String,
+        group_idx: Option<usize>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Quant {
+        is_forall: bool,
+        var_name: String,
+        res_name: String,
+        res_idx: Option<usize>,
+        body: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub parents: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub ty: ValueType,
+}
+
+#[derive(Debug, Clone)]
+pub struct StateMapEntry {
+    pub child_state: String,
+    pub parent_state: String,
+    pub loc: SrcLoc,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefineResourceDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub added_states: Vec<String>,
+    pub state_maps: Vec<StateMapEntry>,
+    pub added_fields: Vec<FieldDecl>,
+    pub layer_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefineActionDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub declared_faults: Vec<String>,
+    pub branches: Vec<Branch>,
+    pub layer_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum DelegateItem {
+    ActionCategories {
+        action_name: String,
+        categories: Vec<ErrorCategory>,
+        loc: SrcLoc,
+    },
+    Event {
+        event_name: String,
+        loc: SrcLoc,
+    },
+    State {
+        res_name: String,
+        state_name: String,
+        loc: SrcLoc,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DelegateDecl {
+    pub from_layer: usize,
+    pub target_layer_name: String,
+    pub target_layer_idx: Option<usize>,
+    pub loc: SrcLoc,
+    pub items: Vec<DelegateItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LayerDecl {
+    pub name: String,
+    pub parent_name: Option<String>,
+    pub parent_idx: Option<usize>,
+    pub loc: SrcLoc,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResourceDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub states: Vec<String>,
+    pub state_layer: Vec<usize>,
+    pub state_parent_map: Vec<Option<usize>>,
+    pub initial_state: Option<String>,
+    pub initial_state_idx: Option<usize>,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelationDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub left_type: ValueType,
+    pub right_type: ValueType,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamDecl {
+    pub _name: String,
+    pub loc: SrcLoc,
+    pub ty: ValueType,
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub action_name: String,
+    pub action_idx: Option<usize>,
+    pub param_names: Vec<String>,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct Branch {
+    pub loc: SrcLoc,
+    pub category: ErrorCategory,
+    pub subcode: Option<String>,
+    pub spawns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventHandler {
+    pub loc: SrcLoc,
+    pub state_name: String,
+    pub state_idx: Option<usize>,
+    pub spawns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub params: Vec<ParamDecl>,
+    /// Infrastructure faults explicitly declared on this action (or refined onto it).
+    pub declared_faults: Vec<String>,
+    /// Active faults that must be covered when verifying the target layer.
+    pub required_faults: Vec<String>,
+    pub branches: Vec<Branch>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub params: Vec<ParamDecl>,
+    pub handlers: Vec<EventHandler>,
+}
+
+#[derive(Debug, Default)]
+pub struct Spec {
+    pub subsystems: Vec<String>,
+    pub imports: Vec<String>,
+    pub layers: Vec<LayerDecl>,
+    pub refine_resources: Vec<RefineResourceDecl>,
+    pub refine_actions: Vec<RefineActionDecl>,
+    pub delegates: Vec<DelegateDecl>,
+
+    pub groups: Vec<GroupDecl>,
+    pub group_closure: Vec<Vec<bool>>,
+    pub resources: Vec<ResourceDecl>,
+    pub relations: Vec<RelationDecl>,
+    pub rules: Vec<RuleDecl>,
+    pub permissions: Vec<PermissionDecl>,
+    pub actions: Vec<ActionDecl>,
+    pub events: Vec<EventDecl>,
+}

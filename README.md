@@ -1,0 +1,39 @@
+# bspec
+
+A layered, declarative formal specification language, zero-dependency Rust SMT verifier (`QF_LIA`), and SQLite-backed web studio for separating business definitions from technical implementation.
+
+## Highlights
+- **Zero external Cargo dependencies** — pure Rust `std` (plus system `libsqlite3` for the web studio).
+- **Built-in `QF_LIA` SMT solver** (`src/smt/`) — Tseitin CNF + DPLL(T) with minimal UNSAT-core theory lemma learning + Dutertre–de Moura Simplex + Branch-and-Bound over exact `i128` rationals.
+- **User-defined refinement layers & delegation** (`layer`, `refines`, `refine resource`, `refine action`, `map <State> -> <ParentState>`, `delegate to <layer>`) so Product, Analysis, and Engineering each work in their own scoped view while the verifier enforces cross-layer consistency.
+- **Engineering-defined faults & event spawning** — infrastructure faults are declared explicitly via `faults { ... }` and actions/events can spawn downstream events via `spawns <Event>` with automatic cycle detection.
+- **Fast** — ~2 ms cold CLI verification on a 3-layer banking stack; ~0.2 ms in-process verification in the web studio. Cranelift (`rustc_codegen_cranelift`) is configured for fast `dev` builds.
+
+## Quick Start
+
+### CLI Verification
+```bash
+cargo build --release
+
+# Verify individual layer views or the full 3-layer banking stack
+./target/release/bspec-rs check --layer product examples/layered/engineering.bspec
+./target/release/bspec-rs check --layer analysis examples/layered/engineering.bspec
+./target/release/bspec-rs check examples/layered/engineering.bspec
+
+# Machine-readable JSON output for agents
+./target/release/bspec-rs check --json examples/layered/engineering.bspec
+```
+
+### Web Studio (SQLite + Live Verification)
+```bash
+./target/release/bspec-rs serve --port 8090 --db bspec.db
+# Open http://127.0.0.1:8090
+```
+
+## Verification Checks
+- `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable.
+- `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
+- `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
+- `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
+- `UNMAPPED_REFINEMENT_STATE`: checks that every new state added by a lower layer either maps to a parent state (`map Child -> Parent`) or is explicitly delegated upward.
+- `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.

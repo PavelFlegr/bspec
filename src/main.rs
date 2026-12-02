@@ -1,0 +1,167 @@
+mod ast;
+mod db;
+mod layers;
+mod lexer;
+mod parser;
+mod sema;
+mod smt;
+mod verify;
+mod web;
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  bspec-rs check [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs serve [--port 8080] [--db bspec.db]");
+}
+
+fn load_file_recursive(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    spec: &mut ast::Spec,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("error: cannot open '{}': {}", path.display(), e))?;
+    if !visited.insert(canon.clone()) {
+        return Ok(());
+    }
+    let src = fs::read_to_string(&canon)
+        .map_err(|e| format!("error: cannot read '{}': {}", path.display(), e))?;
+
+    let prev_imports = spec.imports.len();
+    parser::parse_into_spec(&path.to_string_lossy(), &src, spec)?;
+
+    // Recursively load any newly discovered `import "..."` relative to this file's directory.
+    let new_imports: Vec<String> = spec.imports[prev_imports..].to_vec();
+    let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    for imp in new_imports {
+        let imp_path = base_dir.join(&imp);
+        load_file_recursive(&imp_path, visited, spec)?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        process::exit(2);
+    }
+
+    if args[1] == "serve" {
+        let mut port: u16 = 8080;
+        let mut db_path = "bspec.db".to_string();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--port" if i + 1 < args.len() => {
+                    i += 1;
+                    port = args[i].parse().unwrap_or(8080);
+                }
+                "--db" if i + 1 < args.len() => {
+                    i += 1;
+                    db_path = args[i].clone();
+                }
+                other => {
+                    eprintln!("error: unknown serve argument '{}'", other);
+                    print_usage();
+                    process::exit(2);
+                }
+            }
+            i += 1;
+        }
+        if let Err(e) = web::run_server(&db_path, port) {
+            eprintln!("error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.len() < 3 || args[1] != "check" {
+        print_usage();
+        process::exit(2);
+    }
+
+    let mut opts = verify::VerifyOptions {
+        scope: 3,
+        json_mode: false,
+    };
+    let mut target_layer: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => opts.json_mode = true,
+            "--layer" => {
+                i += 1;
+                if i >= args.len() {
+                    print_usage();
+                    process::exit(2);
+                }
+                target_layer = Some(args[i].clone());
+            }
+            "--scope" => {
+                i += 1;
+                if i >= args.len() {
+                    print_usage();
+                    process::exit(2);
+                }
+                opts.scope = args[i].parse().unwrap_or(3);
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag '{}'", flag);
+                print_usage();
+                process::exit(2);
+            }
+            p => paths.push(p.to_string()),
+        }
+        i += 1;
+    }
+
+    if paths.is_empty() {
+        print_usage();
+        process::exit(2);
+    }
+
+    let mut spec = ast::Spec::default();
+    let mut visited = HashSet::new();
+    for p in &paths {
+        if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
+    }
+
+    let display_name = if let Some(ref l) = target_layer {
+        format!("{} [layer={}]", paths[0], l)
+    } else if spec.layers.len() > 1 {
+        format!("{} [layers={}]", paths[0], spec.layers.len())
+    } else {
+        paths[0].clone()
+    };
+
+    if let Err(errs) = layers::resolve_layers(&display_name, &mut spec, target_layer.as_deref()) {
+        for e in errs {
+            eprintln!("{}", e);
+        }
+        process::exit(1);
+    }
+
+    if let Err(errs) = sema::sema_check(&display_name, &mut spec) {
+        for e in errs {
+            eprintln!("{}", e);
+        }
+        process::exit(1);
+    }
+
+    let findings = verify::verify_spec(&display_name, &spec, opts);
+    if findings > 0 {
+        process::exit(1);
+    }
+}
