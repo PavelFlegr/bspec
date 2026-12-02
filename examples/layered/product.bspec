@@ -51,6 +51,8 @@ action Ledger.PostTransfer(src: Account, dst: Account, amount: int, req_id: key)
     on Unauthorized
     on InvalidState
     on RuleViolation("insufficient_funds")
+    on ResourceUnavailable
+    on Timeout
     on Ok
 }
 
@@ -66,6 +68,8 @@ action InitiateTransfer(src: Account, dst: Account, amount: int, req_id: key) id
     on InvalidState
     on RuleViolation("bad_amount")
     on RuleViolation("insufficient_funds")
+    on ResourceUnavailable
+    on Timeout
     on Ok {
         tx "DebitAccount" locks(src) {
             src.balance = src.balance - amount

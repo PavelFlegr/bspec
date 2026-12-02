@@ -380,7 +380,9 @@ impl Db {
             (0, "Unauthorized", ""),
             (1, "InvalidState", ""),
             (2, "RuleViolation", "insufficient_funds"),
-            (3, "Ok", ""),
+            (3, "ResourceUnavailable", ""),
+            (4, "Timeout", ""),
+            (5, "Ok", ""),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
@@ -398,7 +400,9 @@ impl Db {
             (1, "InvalidState", "", ""),
             (2, "RuleViolation", "bad_amount", ""),
             (3, "RuleViolation", "insufficient_funds", ""),
-            (4, "Ok", "", prod_ok_flow),
+            (4, "ResourceUnavailable", "", ""),
+            (5, "Timeout", "", ""),
+            (6, "Ok", "", prod_ok_flow),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, ?, ?)",
@@ -414,7 +418,7 @@ impl Db {
         self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Compliance', 'Staff')", &[BindVal::Int(anal)])?;
         self.execute("INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, 'FraudEngine', 'InternalSystem')", &[BindVal::Int(anal)])?;
         self.execute(
-            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, InvalidState, RuleViolation, Ok')",
+            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, InvalidState, RuleViolation, ResourceUnavailable, Timeout, Ok')",
             &[BindVal::Int(anal)],
         )?;
 
@@ -450,7 +454,9 @@ impl Db {
         )?;
         for (ord, cat, body) in [
             (0, "Unauthorized", ""),
-            (1, "Ok", "return 0"),
+            (1, "ResourceUnavailable", ""),
+            (2, "Timeout", ""),
+            (3, "Ok", "return 0"),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, '', ?)",

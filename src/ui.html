@@ -478,7 +478,7 @@ function render() {
         </div>`).join('')}
       </div>
       <div class="inline-form">
-        <input id="abCat_${a.id}" placeholder="Ok / RuleViolation / CustomFault" style="flex:1" />
+        <input id="abCat_${a.id}" placeholder="Ok / ResourceUnavailable / Timeout / RuleViolation" style="flex:1" />
         <input id="abSub_${a.id}" placeholder="subcode" style="width:100px" />
         <input id="abBody_${a.id}" placeholder="statement (e.g. call X / spawn Y)" style="flex:1.4" />
         <button class="btn primary small" onclick="addActionBranch(${a.id})">+ Outcome</button>

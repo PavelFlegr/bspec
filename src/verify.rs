@@ -585,16 +585,22 @@ impl<'a> Verifier<'a> {
     fn verify_action(&mut self, action_idx: usize) {
         let act = &self.spec.actions[action_idx];
 
-        // 1. Must declare `on Ok` (accepted outcome).
-        if !act.branches.iter().any(|b| b.category == ErrorCategory::Ok) {
-            self.report(
-                "UNHANDLED_EDGE_CASE",
-                &act.name,
-                None,
-                act.loc,
-                "Action has no `on Ok` (accepted) outcome.",
-                Some("{\"missing\":\"Ok\"}".to_string()),
-            );
+        // 1. Must declare `on Ok` and universal operational error states (`ResourceUnavailable`, `Timeout`).
+        for (cat, desc) in [
+            (ErrorCategory::Ok, "`on Ok` (accepted) outcome"),
+            (ErrorCategory::ResourceUnavailable, "`on ResourceUnavailable` (universal error state)"),
+            (ErrorCategory::Timeout, "`on Timeout` (universal error state)"),
+        ] {
+            if !act.branches.iter().any(|b| b.category == cat) {
+                self.report(
+                    "UNHANDLED_EDGE_CASE",
+                    &act.name,
+                    None,
+                    act.loc,
+                    &format!("Action '{}' does not handle {}.", act.name, desc),
+                    Some(format!("{{\"missing\":{}}}", json_escape_str(cat.as_str()))),
+                );
+            }
         }
 
         // 2. Every required infrastructure fault must be handled.

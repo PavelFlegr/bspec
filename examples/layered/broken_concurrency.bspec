@@ -26,6 +26,8 @@ permission P_POST on Ledger.Post(actor, acc, amount, req_id) {
 
 action Ledger.Post(acc: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
+    on ResourceUnavailable
+    on Timeout
     on Ok
 }
 
@@ -37,6 +39,8 @@ permission P_DEBIT on BadDebit(actor, acc, amount, req_id, other_id) {
 
 action BadDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent {
     on Unauthorized
+    on ResourceUnavailable
+    on Timeout
     on Ok {
         // 1. Mutation outside tx -> UNPROTECTED_MUTATION
         // 2. Read-modify-write without tx locks(acc) -> CONCURRENT_WRITE_RACE
@@ -56,6 +60,8 @@ permission P_SPLIT on SplitKeyedDebit(actor, acc, amount, req_id, other_id) {
 
 action SplitKeyedDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent by(req_id) {
     on Unauthorized
+    on ResourceUnavailable
+    on Timeout
     on Ok {
         // 5. Split sequential tx under idempotent by(req_id) -> SPLIT_TX_IDEMPOTENCY_HAZARD
         tx "Step1" locks(acc) {

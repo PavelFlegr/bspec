@@ -15,13 +15,15 @@ pub enum ValueType {
     State { res_idx: usize },
 }
 
-/// Built-in business categories plus user-defined infrastructure faults declared by engineering.
+/// Built-in universal error/outcome categories plus user-defined infrastructure faults declared by engineering.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ErrorCategory {
     Ok,
     Unauthorized,
     InvalidState,
     RuleViolation,
+    ResourceUnavailable,
+    Timeout,
     Fault(String),
 }
 
@@ -32,6 +34,8 @@ impl ErrorCategory {
             ErrorCategory::Unauthorized => "Unauthorized",
             ErrorCategory::InvalidState => "InvalidState",
             ErrorCategory::RuleViolation => "RuleViolation",
+            ErrorCategory::ResourceUnavailable => "ResourceUnavailable",
+            ErrorCategory::Timeout => "Timeout",
             ErrorCategory::Fault(name) => name.as_str(),
         }
     }
@@ -42,6 +46,8 @@ impl ErrorCategory {
             "Unauthorized" => Self::Unauthorized,
             "InvalidState" => Self::InvalidState,
             "RuleViolation" => Self::RuleViolation,
+            "ResourceUnavailable" => Self::ResourceUnavailable,
+            "Timeout" => Self::Timeout,
             other => Self::Fault(other.to_string()),
         }
     }
