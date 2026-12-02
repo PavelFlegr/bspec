@@ -202,9 +202,10 @@
 let STATE = null;
 let ACTIVE_LAYER = null;
 let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'source'
-let GRAPH_SIM = { nodes: new Map(), edges: [], raf: null, running: true, alpha: 0, layerKey: '' };
+let GRAPH_SIM = { nodes: new Map(), edges: [], raf: null, running: true, alpha: 0, layerKey: '', showLabels: true };
 let GRAPH_CAM = { x: 0, y: 0, k: 1 };
 let SELECTED_NODE = null;
+let SELECTED_EDGE = null;
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
@@ -640,10 +641,42 @@ function renderSystemGraph(cur, container) {
     }
   }
 
-  const topologyChanged = GRAPH_SIM.layerKey !== `${cur.name}:${nextNodes.size}:${edges.length}`;
+  // Bundle all edges with the same (from -> to) direction into ONE combined arrow!
+  const bundleMap = new Map();
+  for (const e of edges) {
+    const bkey = `${e.from}-->${e.to}`;
+    if (!bundleMap.has(bkey)) {
+      bundleMap.set(bkey, {
+        id: bkey, from: e.from, to: e.to, items: [],
+        calls: 0, spawns: 0, perms: 0, error: false
+      });
+    }
+    const b = bundleMap.get(bkey);
+    b.items.push(e);
+    if (e.kind === 'call') b.calls++;
+    else if (e.kind === 'spawn') b.spawns++;
+    else b.perms++;
+    if (e.error) b.error = true;
+  }
+  const bundledEdges = Array.from(bundleMap.values()).map(b => {
+    const kind = b.calls > 0 ? 'call' : b.spawns > 0 ? 'spawn' : 'perm';
+    let label;
+    if (b.items.length === 1) {
+      label = b.items[0].label;
+    } else {
+      const parts = [];
+      if (b.calls) parts.push(`${b.calls} call${b.calls > 1 ? 's' : ''}`);
+      if (b.spawns) parts.push(`${b.spawns} spawn${b.spawns > 1 ? 's' : ''}`);
+      if (b.perms) parts.push(`${b.perms} perm`);
+      label = parts.join(' · ');
+    }
+    return { ...b, kind, label };
+  });
+
+  const topologyChanged = GRAPH_SIM.layerKey !== `${cur.name}:${nextNodes.size}:${bundledEdges.length}`;
   GRAPH_SIM.nodes = nextNodes;
-  GRAPH_SIM.edges = edges;
-  GRAPH_SIM.layerKey = `${cur.name}:${nextNodes.size}:${edges.length}`;
+  GRAPH_SIM.edges = bundledEdges;
+  GRAPH_SIM.layerKey = `${cur.name}:${nextNodes.size}:${bundledEdges.length}`;
 
   if (topologyChanged) {
     initCleanLayout();
@@ -663,6 +696,7 @@ function renderSystemGraph(cur, container) {
           <button class="btn small" onclick="zoomGraph(1/1.2)">−</button>
           <button class="btn small" onclick="fitGraphCamera(); drawGraphSvg();">Fit</button>
           <button class="btn small" onclick="relayoutGraph()">Re-layout</button>
+          <button class="btn small" id="lblBtn" onclick="toggleGraphLabels()">Labels: ${GRAPH_SIM.showLabels ? 'On' : 'Off'}</button>
           <button class="btn small" id="physBtn" onclick="togglePhysics()">Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}</button>
         </div>
       </div>
@@ -675,6 +709,9 @@ function renderSystemGraph(cur, container) {
         </defs>
         <g id="graphViewport"></g>
       </svg>
+      <div id="graphInspector" style="padding:8px 14px;background:var(--panel2);border-top:1px solid var(--border);font-size:12px;min-height:34px;color:var(--muted);">
+        Click any arrow or node to inspect bundled interactions.
+      </div>
     </div>`;
 
   wireGraphInteractions();
@@ -891,16 +928,25 @@ function drawGraphSvg() {
     const stroke = e.error ? '#f85149' : e.kind === 'call' ? '#58a6ff' : e.kind === 'spawn' ? '#d29922' : '#bc8cff';
     const dash = e.kind === 'perm' ? '5,4' : '';
     const marker = e.error ? 'url(#arr-err)' : e.kind === 'call' ? 'url(#arr-call)' : e.kind === 'spawn' ? 'url(#arr-spawn)' : 'url(#arr-perm)';
-    const dim = SELECTED_NODE && SELECTED_NODE !== e.from && SELECTED_NODE !== e.to ? 'opacity="0.16"' : '';
+    const isFocused = (SELECTED_EDGE === e.id) || (SELECTED_NODE && (SELECTED_NODE === e.from || SELECTED_NODE === e.to));
+    const dim = (SELECTED_NODE || SELECTED_EDGE) && !isFocused ? 'opacity="0.14"' : '';
+    const showLbl = GRAPH_SIM.showLabels || isFocused || e.error;
     const labelTxt = e.label.length > 26 ? e.label.slice(0, 25) + '…' : e.label;
-    const lw = Math.max(58, labelTxt.length * 6.4 + 14);
+    const lw = Math.max(54, labelTxt.length * 6.4 + 14);
+    const width = e.error ? 2.8 : isFocused ? 2.6 : Math.min(3.2, 1.7 + (e.items.length - 1) * 0.35);
 
-    return `<g ${dim}>
-      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
-            fill="none" stroke="${stroke}" stroke-width="${e.error ? 2.6 : 1.9}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
+    const lblSvg = showLbl ? `
       <rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="4"
-            fill="#0d1117" stroke="${stroke}" stroke-opacity="0.55" stroke-width="1" />
-      <text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="10.5" font-family="ui-monospace, monospace">${esc(labelTxt)}</text>
+            fill="#0d1117" stroke="${stroke}" stroke-opacity="0.65" stroke-width="1" />
+      <text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="10.5" font-family="ui-monospace, monospace">${esc(labelTxt)}</text>` : '';
+
+    return `<g class="g-edge" data-edge="${esc(e.id)}" style="cursor:pointer;" ${dim}>
+      <title>${esc(e.items.map(x => x.label).join('\n'))}</title>
+      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
+            fill="none" stroke="transparent" stroke-width="14" />
+      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
+            fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
+      ${lblSvg}
     </g>`;
   }).join('');
 
@@ -928,6 +974,43 @@ function drawGraphSvg() {
   }).join('');
 
   vp.innerHTML = edgeSvg + nodeSvg;
+  updateGraphInspector();
+}
+
+function updateGraphInspector() {
+  const el = document.getElementById('graphInspector');
+  if (!el) return;
+  if (SELECTED_EDGE) {
+    const e = GRAPH_SIM.edges.find(x => x.id === SELECTED_EDGE);
+    if (e) {
+      const a = GRAPH_SIM.nodes.get(e.from)?.title || e.from;
+      const b = GRAPH_SIM.nodes.get(e.to)?.title || e.to;
+      el.innerHTML = `<b style="color:var(--text);">${esc(a)} → ${esc(b)}</b> (${e.items.length} bundled): ` +
+        e.items.map(it => `<span class="badge ${it.error ? 'err' : it.kind === 'call' ? 'ext' : it.kind === 'spawn' ? 'map' : 'layer'}">${esc(it.label)}</span>`).join('');
+      return;
+    }
+  }
+  if (SELECTED_NODE) {
+    const n = GRAPH_SIM.nodes.get(SELECTED_NODE);
+    if (n) {
+      const rel = GRAPH_SIM.edges.filter(e => e.from === n.id || e.to === n.id);
+      el.innerHTML = `<b style="color:var(--text);">${esc(n.title)}</b>: ` +
+        (rel.length ? rel.map(e => {
+          const other = GRAPH_SIM.nodes.get(e.from === n.id ? e.to : e.from)?.title;
+          const dir = e.from === n.id ? `→ ${other}` : `← ${other}`;
+          return `<span class="badge">${esc(dir)} (${esc(e.label)})</span>`;
+        }).join('') : 'No connections in this layer.');
+      return;
+    }
+  }
+  el.textContent = 'Click any arrow or node to inspect bundled interactions.';
+}
+
+function toggleGraphLabels() {
+  GRAPH_SIM.showLabels = !GRAPH_SIM.showLabels;
+  const btn = document.getElementById('lblBtn');
+  if (btn) btn.textContent = `Labels: ${GRAPH_SIM.showLabels ? 'On' : 'Off'}`;
+  drawGraphSvg();
 }
 
 function startGraphLoop() {
@@ -1017,6 +1100,7 @@ function wireGraphInteractions() {
 
   svg.addEventListener('mousedown', ev => {
     const nodeEl = ev.target.closest('.g-node');
+    const edgeEl = ev.target.closest('.g-edge');
     moved = false;
     if (nodeEl) {
       const id = nodeEl.getAttribute('data-id');
@@ -1024,6 +1108,11 @@ function wireGraphInteractions() {
       if (!n) return;
       n.pinned = true;
       dragNode = { node: n, startX: ev.clientX, startY: ev.clientY, origX: n.x, origY: n.y };
+    } else if (edgeEl) {
+      const eid = edgeEl.getAttribute('data-edge');
+      SELECTED_NODE = null;
+      SELECTED_EDGE = SELECTED_EDGE === eid ? null : eid;
+      drawGraphSvg();
     } else {
       pan = { startX: ev.clientX, startY: ev.clientY, origX: GRAPH_CAM.x, origY: GRAPH_CAM.y };
     }
@@ -1055,6 +1144,7 @@ function wireGraphInteractions() {
     if (dragNode) {
       dragNode.node.pinned = false;
       if (!moved) {
+        SELECTED_EDGE = null;
         SELECTED_NODE = SELECTED_NODE === dragNode.node.id ? null : dragNode.node.id;
         drawGraphSvg();
       } else if (GRAPH_SIM.running) {
@@ -1064,8 +1154,9 @@ function wireGraphInteractions() {
       dragNode = null;
     }
     if (pan) {
-      if (!moved && SELECTED_NODE) {
+      if (!moved && (SELECTED_NODE || SELECTED_EDGE)) {
         SELECTED_NODE = null;
+        SELECTED_EDGE = null;
         drawGraphSvg();
       }
       pan = null;
