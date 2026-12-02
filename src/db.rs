@@ -1310,22 +1310,24 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
     let pad = "    ".repeat(indent);
     for st in stmts {
         match &st.kind {
-            StmtKind::LetCall { var_name, callee, args, retries } => {
+            StmtKind::LetCall { var_name, callee, args, retries, best_effort } => {
+                let t_pfx = if *best_effort { "try " } else { "" };
                 let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
                 if args.is_empty() {
-                    lines.push(format!("{}let {} = call {}{}", pad, var_name, callee, r_sfx));
+                    lines.push(format!("{}let {} = {}call {}{}", pad, var_name, t_pfx, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
-                    lines.push(format!("{}let {} = call {}({}){}", pad, var_name, callee, a.join(", "), r_sfx));
+                    lines.push(format!("{}let {} = {}call {}({}){}", pad, var_name, t_pfx, callee, a.join(", "), r_sfx));
                 }
             }
-            StmtKind::Call { callee, args, retries } => {
+            StmtKind::Call { callee, args, retries, best_effort } => {
+                let t_pfx = if *best_effort { "try " } else { "" };
                 let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
                 if args.is_empty() {
-                    lines.push(format!("{}call {}{}", pad, callee, r_sfx));
+                    lines.push(format!("{}{}call {}{}", pad, t_pfx, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
-                    lines.push(format!("{}call {}({}){}", pad, callee, a.join(", "), r_sfx));
+                    lines.push(format!("{}{}call {}({}){}", pad, t_pfx, callee, a.join(", "), r_sfx));
                 }
             }
             StmtKind::Spawn { event_name, args } => {

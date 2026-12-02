@@ -3001,10 +3001,24 @@ impl<'a> Verifier<'a> {
                 .filter_map(|b| b.category.fault_name().map(|s| s.to_string()))
                 .collect();
 
-            for callee_name in &act_calls {
+            // Collect all non-best-effort call targets from this action's branches (and header `calls`)
+            let mut strict_calls: Vec<String> = Vec::new();
+            let branches_clone = self.spec.actions[aidx].branches.clone();
+            let mut has_any_body_call = false;
+            for br in &branches_clone {
+                Self::collect_strict_calls(&br.body, &mut strict_calls, &mut has_any_body_call);
+            }
+            if !has_any_body_call {
+                strict_calls = act_calls.clone();
+            }
+
+            for callee_name in &strict_calls {
                 let Some(callee) = self.spec.actions.iter().find(|a| a.name == *callee_name) else {
                     continue;
                 };
+                if callee.best_effort {
+                    continue;
+                }
                 let callee_faults = callee.required_faults.clone();
                 for f in callee_faults {
                     if !act_handled_faults.contains(&f) {
@@ -3026,6 +3040,36 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn collect_strict_calls(
+        stmts: &[Stmt],
+        out: &mut Vec<String>,
+        saw_any: &mut bool,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Call { callee, best_effort, .. }
+                | StmtKind::LetCall { callee, best_effort, .. } => {
+                    *saw_any = true;
+                    if !*best_effort && !out.contains(callee) {
+                        out.push(callee.clone());
+                    }
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    Self::collect_strict_calls(body, out, saw_any);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_strict_calls(then_body, out, saw_any);
+                    Self::collect_strict_calls(else_body, out, saw_any);
+                }
+                _ => {}
             }
         }
     }
@@ -3750,10 +3794,12 @@ impl<'a> Verifier<'a> {
                     }
                     let _ = body;
                 }
-                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                    if seen_tx_write {
+                StmtKind::Call { callee, best_effort, .. }
+                | StmtKind::LetCall { callee, best_effort, .. } => {
+                    if seen_tx_write && !*best_effort {
                         if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
-                            if owner_sys.is_some()
+                            if !target.best_effort
+                                && owner_sys.is_some()
                                 && target.system_idx.is_some()
                                 && owner_sys != target.system_idx
                             {

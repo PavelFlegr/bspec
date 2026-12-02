@@ -270,6 +270,9 @@ pub fn resolve_layers(
             if let Some(ref dl) = ra.distributed_lock {
                 spec.actions[aidx].distributed_lock = Some(dl.clone());
             }
+            if ra.best_effort {
+                spec.actions[aidx].best_effort = true;
+            }
             if let Some(t) = ra.timeout_ms {
                 spec.actions[aidx].timeout_ms = Some(t);
             }

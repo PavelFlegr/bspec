@@ -298,6 +298,21 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(Some(n.saturating_mul(mult)))
     }
 
+    fn parse_call_modifiers(&mut self, initial_best_effort: bool) -> Result<(u32, bool), String> {
+        let mut retries = 0u32;
+        let mut best_effort = initial_best_effort;
+        loop {
+            if self.cur.kind == TokenKind::Retries {
+                retries = self.parse_optional_retries()?;
+            } else if self.eat(&TokenKind::BestEffort) {
+                best_effort = true;
+            } else {
+                break;
+            }
+        }
+        Ok((retries, best_effort))
+    }
+
     fn parse_optional_retries(&mut self) -> Result<u32, String> {
         if !self.eat(&TokenKind::Retries) {
             return Ok(0);
@@ -459,6 +474,7 @@ impl<'a, 's> Parser<'a, 's> {
             let mut idempotent = false;
             let mut idempotency_key = None;
             let mut distributed_lock = None;
+            let mut best_effort = false;
             let mut timeout_ms = None;
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
@@ -470,6 +486,8 @@ impl<'a, 's> Parser<'a, 's> {
                     }
                 } else if self.cur.kind == TokenKind::Serialized {
                     distributed_lock = self.parse_optional_distributed_lock(&name)?;
+                } else if self.eat(&TokenKind::BestEffort) {
+                    best_effort = true;
                 } else if self.cur.kind == TokenKind::TimeoutKw {
                     timeout_ms = self.parse_optional_timeout_ms()?;
                 } else if self.cur.kind == TokenKind::Faults {
@@ -489,6 +507,7 @@ impl<'a, 's> Parser<'a, 's> {
                 idempotent,
                 idempotency_key,
                 distributed_lock,
+                best_effort,
                 timeout_ms,
                 declared_faults,
                 calls,
@@ -903,13 +922,14 @@ impl<'a, 's> Parser<'a, 's> {
                         },
                     });
                 } else {
+                    let is_try = self.eat(&TokenKind::Try);
                     self.expect(&TokenKind::Call)?;
                     let callee = self.parse_qualified_name()?;
                     let args = self.parse_call_args()?;
-                    let retries = self.parse_optional_retries()?;
+                    let (retries, best_effort) = self.parse_call_modifiers(is_try)?;
                     stmts.push(Stmt {
                         loc,
-                        kind: StmtKind::LetCall { var_name, callee, args, retries },
+                        kind: StmtKind::LetCall { var_name, callee, args, retries, best_effort },
                     });
                 }
             } else if self.eat(&TokenKind::For) {
@@ -972,13 +992,22 @@ impl<'a, 's> Parser<'a, 's> {
                     loc,
                     kind: StmtKind::Delete { target_name, by_key },
                 });
+            } else if self.eat(&TokenKind::Try) {
+                self.expect(&TokenKind::Call)?;
+                let callee = self.parse_qualified_name()?;
+                let args = self.parse_call_args()?;
+                let (retries, best_effort) = self.parse_call_modifiers(true)?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Call { callee, args, retries, best_effort },
+                });
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;
                 let args = self.parse_call_args()?;
-                let retries = self.parse_optional_retries()?;
+                let (retries, best_effort) = self.parse_call_modifiers(false)?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args, retries },
+                    kind: StmtKind::Call { callee, args, retries, best_effort },
                 });
             } else if self.eat(&TokenKind::Spawn) {
                 let event_name = self.parse_qualified_name()?;
@@ -1140,6 +1169,7 @@ impl<'a, 's> Parser<'a, 's> {
         let mut idempotent = false;
         let mut idempotency_key = None;
         let mut distributed_lock = None;
+        let mut best_effort = false;
         let mut timeout_ms = None;
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
@@ -1151,6 +1181,8 @@ impl<'a, 's> Parser<'a, 's> {
                 }
             } else if self.cur.kind == TokenKind::Serialized {
                 distributed_lock = self.parse_optional_distributed_lock(&name)?;
+            } else if self.eat(&TokenKind::BestEffort) {
+                best_effort = true;
             } else if self.cur.kind == TokenKind::TimeoutKw {
                 timeout_ms = self.parse_optional_timeout_ms()?;
             } else if self.cur.kind == TokenKind::Faults {
@@ -1172,6 +1204,7 @@ impl<'a, 's> Parser<'a, 's> {
             idempotent,
             idempotency_key,
             distributed_lock,
+            best_effort,
             timeout_ms,
             params,
             return_type,
