@@ -202,7 +202,7 @@
 let STATE = null;
 let ACTIVE_LAYER = null;
 let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'source'
-let GRAPH_SIM = { nodes: new Map(), edges: [], raf: null, running: true, layerKey: '' };
+let GRAPH_SIM = { nodes: new Map(), edges: [], raf: null, running: true, alpha: 0, layerKey: '' };
 let GRAPH_CAM = { x: 0, y: 0, k: 1 };
 let SELECTED_NODE = null;
 
@@ -646,7 +646,7 @@ function renderSystemGraph(cur, container) {
   GRAPH_SIM.layerKey = `${cur.name}:${nextNodes.size}:${edges.length}`;
 
   if (topologyChanged) {
-    for (let i = 0; i < 140; i++) stepGraphPhysics(0.85);
+    initCleanLayout();
     fitGraphCamera();
   }
 
@@ -682,71 +682,156 @@ function renderSystemGraph(cur, container) {
   startGraphLoop();
 }
 
-function stepGraphPhysics(damping = 0.82) {
+// Deterministic barycenter ordering + cooled force pass so complex graphs always settle cleanly.
+function initCleanLayout() {
+  const nodes = Array.from(GRAPH_SIM.nodes.values());
+  const edges = GRAPH_SIM.edges;
+  if (!nodes.length) return;
+
+  // Group into columns (0=groups, 1=systems, 2=events) and space vertically without overlap.
+  const cols = [[], [], []];
+  for (const n of nodes) cols[n.col].push(n);
+
+  const placeCols = () => {
+    const colX = [160, 560, 980];
+    for (let c = 0; c < 3; c++) {
+      let y = 80;
+      for (const n of cols[c]) {
+        n.targetX = colX[c];
+        n.x = colX[c];
+        n.y = y + n.h / 2;
+        n.vx = 0; n.vy = 0;
+        y += n.h + 56;
+      }
+      // Vertically center each column around y = 300
+      if (cols[c].length) {
+        const mid = (cols[c][0].y + cols[c][cols[c].length - 1].y) / 2;
+        for (const n of cols[c]) n.y += (300 - mid);
+      }
+    }
+  };
+  placeCols();
+
+  // 3 sweeps of barycenter ordering to minimize edge crossings before physics.
+  for (let sweep = 0; sweep < 3; sweep++) {
+    for (const c of [1, 2, 0, 1]) {
+      cols[c].sort((a, b) => {
+        const avgY = n => {
+          let sum = 0, cnt = 0;
+          for (const e of edges) {
+            if (e.from === n.id) { const o = GRAPH_SIM.nodes.get(e.to); if (o && o.col !== n.col) { sum += o.y; cnt++; } }
+            if (e.to === n.id) { const o = GRAPH_SIM.nodes.get(e.from); if (o && o.col !== n.col) { sum += o.y; cnt++; } }
+          }
+          return cnt ? sum / cnt : n.y;
+        };
+        return avgY(a) - avgY(b);
+      });
+      placeCols();
+    }
+  }
+
+  // Cooled warm-up pass (alpha 1.0 -> 0.02) so connected nodes align smoothly without jitter.
+  GRAPH_SIM.alpha = 1.0;
+  for (let i = 0; i < 80; i++) {
+    stepGraphPhysics();
+  }
+  GRAPH_SIM.alpha = 0;
+}
+
+function stepGraphPhysics() {
   const nodes = Array.from(GRAPH_SIM.nodes.values());
   const edges = GRAPH_SIM.edges;
   if (!nodes.length) return 0;
 
-  // 1. Repulsion (box-aware so cards never overlap)
+  const alpha = Math.max(0.01, GRAPH_SIM.alpha);
+  const damping = 0.68;
+
+  // 1. Mild inverse-distance repulsion (scaled by alpha so it cools smoothly)
   for (let i = 0; i < nodes.length; i++) {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      if (Math.abs(dx) < 0.1 && Math.abs(dy) < 0.1) { dx = 1; dy = 1; }
-      const minDx = (a.w + b.w) / 2 + 70;
-      const minDy = (a.h + b.h) / 2 + 58;
+      const dx = (b.x - a.x) || 0.5;
+      const dy = (b.y - a.y) || 0.5;
       const dist = Math.hypot(dx, dy) || 1;
-
-      // Strong box-overlap separation + inverse-square repulsion
-      let fx = 0, fy = 0;
-      if (Math.abs(dx) < minDx && Math.abs(dy) < minDy) {
-        const pushX = (minDx - Math.abs(dx)) * 0.25 * (dx >= 0 ? 1 : -1);
-        const pushY = (minDy - Math.abs(dy)) * 0.35 * (dy >= 0 ? 1 : -1);
-        fx += pushX; fy += pushY;
-      }
-      const rep = 42000 / (dist * dist + 400);
-      fx += (dx / dist) * rep;
-      fy += (dy / dist) * rep;
-
+      const rep = (12000 / (dist * dist + 1200)) * alpha;
+      const fx = (dx / dist) * rep;
+      const fy = (dy / dist) * rep;
       if (!a.pinned) { a.vx -= fx; a.vy -= fy; }
       if (!b.pinned) { b.vx += fx; b.vy += fy; }
     }
   }
 
-  // 2. Edge springs (pull connected nodes to ~310px spacing)
+  // 2. Gentle vertical alignment along edges (pulls connected nodes toward similar Y)
   for (const e of edges) {
     const a = GRAPH_SIM.nodes.get(e.from);
     const b = GRAPH_SIM.nodes.get(e.to);
     if (!a || !b || a === b) continue;
-    const dx = b.x - a.x;
     const dy = b.y - a.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const ideal = e.kind === 'call' ? 300 : 330;
-    const force = (dist - ideal) * 0.018;
-    const fx = (dx / dist) * force;
-    const fy = (dy / dist) * force;
-    if (!a.pinned) { a.vx += fx; a.vy += fy; }
-    if (!b.pinned) { b.vx -= fx; b.vy -= fy; }
+    const fy = dy * 0.012 * alpha;
+    if (!a.pinned) a.vy += fy;
+    if (!b.pinned) b.vy -= fy;
+
+    // Horizontal spring only between nodes in the same column (e.g., system calling system)
+    if (a.col === b.col) {
+      const dx = b.x - a.x;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ideal = Math.max(a.w, b.w) + 120;
+      const f = (dist - ideal) * 0.008 * alpha;
+      if (!a.pinned) { a.vx += (dx / dist) * f; a.vy += (dy / dist) * f; }
+      if (!b.pinned) { b.vx -= (dx / dist) * f; b.vy -= (dy / dist) * f; }
+    }
   }
 
-  // 3. Gentle column gravity (left-to-right flow) & vertical centering
+  // 3. Soft column anchor (keeps Groups left, Systems center, Events right)
   for (const n of nodes) {
     if (n.pinned) { n.vx = 0; n.vy = 0; continue; }
-    n.vx += (n.targetX - n.x) * 0.025;
-    n.vy += (280 - n.y) * 0.004;
+    n.vx += (n.targetX - n.x) * 0.04 * alpha;
+    n.vy += (300 - n.y) * 0.003 * alpha;
   }
 
-  // 4. Integrate with velocity cap
+  // 4. Integrate with strict speed cap
   let kinetic = 0;
+  const maxStep = 14 * alpha + 1;
   for (const n of nodes) {
     if (n.pinned) continue;
-    n.vx = Math.max(-22, Math.min(22, n.vx * damping));
-    n.vy = Math.max(-22, Math.min(22, n.vy * damping));
+    n.vx = Math.max(-maxStep, Math.min(maxStep, n.vx * damping));
+    n.vy = Math.max(-maxStep, Math.min(maxStep, n.vy * damping));
     n.x += n.vx;
     n.y += n.vy;
     kinetic += Math.abs(n.vx) + Math.abs(n.vy);
   }
+
+  // 5. Hard position-based overlap resolution (minimum-penetration axis, zero bounce!)
+  const padX = 48, padY = 42;
+  for (let pass = 0; pass < 3; pass++) {
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i], b = nodes[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const ox = (a.w + b.w) / 2 + padX - Math.abs(dx);
+        const oy = (a.h + b.h) / 2 + padY - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          // Prefer vertical separation when nodes share a column so we never fight column X!
+          if (oy <= ox || a.col === b.col) {
+            const s = dy >= 0 ? 1 : -1;
+            const shift = oy * 0.52;
+            if (!a.pinned && !b.pinned) { a.y -= s * shift; b.y += s * shift; }
+            else if (!a.pinned) { a.y -= s * oy; }
+            else if (!b.pinned) { b.y += s * oy; }
+          } else {
+            const s = dx >= 0 ? 1 : -1;
+            const shift = ox * 0.52;
+            if (!a.pinned && !b.pinned) { a.x -= s * shift; b.x += s * shift; }
+            else if (!a.pinned) { a.x -= s * ox; }
+            else if (!b.pinned) { b.x += s * ox; }
+          }
+        }
+      }
+    }
+  }
+
+  GRAPH_SIM.alpha *= 0.93;
   return kinetic;
 }
 
@@ -849,19 +934,18 @@ function startGraphLoop() {
   if (GRAPH_SIM.raf) cancelAnimationFrame(GRAPH_SIM.raf);
   const tick = () => {
     if (VIEW_MODE !== 'graph') { GRAPH_SIM.raf = null; return; }
-    if (GRAPH_SIM.running) {
-      const k = stepGraphPhysics(0.84);
+    if (GRAPH_SIM.running && GRAPH_SIM.alpha > 0.015) {
+      stepGraphPhysics();
       drawGraphSvg();
-      if (k > 0.15) {
-        GRAPH_SIM.raf = requestAnimationFrame(tick);
-      } else {
-        GRAPH_SIM.raf = null;
-      }
+      GRAPH_SIM.raf = requestAnimationFrame(tick);
     } else {
+      GRAPH_SIM.alpha = 0;
       GRAPH_SIM.raf = null;
     }
   };
-  GRAPH_SIM.raf = requestAnimationFrame(tick);
+  if (GRAPH_SIM.running && GRAPH_SIM.alpha > 0.015) {
+    GRAPH_SIM.raf = requestAnimationFrame(tick);
+  }
 }
 
 function fitGraphCamera() {
@@ -902,22 +986,19 @@ function zoomGraph(factor, cx, cy) {
 }
 
 function relayoutGraph() {
-  for (const n of GRAPH_SIM.nodes.values()) {
-    n.x = n.targetX + (Math.random() - 0.5) * 90;
-    n.y = 260 + (Math.random() - 0.5) * 240;
-    n.vx = 0; n.vy = 0;
-  }
-  for (let i = 0; i < 120; i++) stepGraphPhysics(0.85);
+  initCleanLayout();
   fitGraphCamera();
   drawGraphSvg();
-  startGraphLoop();
 }
 
 function togglePhysics() {
   GRAPH_SIM.running = !GRAPH_SIM.running;
   const btn = document.getElementById('physBtn');
   if (btn) btn.textContent = `Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}`;
-  if (GRAPH_SIM.running) startGraphLoop();
+  if (GRAPH_SIM.running) {
+    GRAPH_SIM.alpha = 0.35;
+    startGraphLoop();
+  }
 }
 
 function wireGraphInteractions() {
@@ -956,7 +1037,10 @@ function wireGraphInteractions() {
       dragNode.node.x = dragNode.origX + dx;
       dragNode.node.y = dragNode.origY + dy;
       drawGraphSvg();
-      if (GRAPH_SIM.running && !GRAPH_SIM.raf) startGraphLoop();
+      if (GRAPH_SIM.running) {
+        GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.22);
+        if (!GRAPH_SIM.raf) startGraphLoop();
+      }
     } else if (pan) {
       const dx = ev.clientX - pan.startX;
       const dy = ev.clientY - pan.startY;
@@ -974,6 +1058,7 @@ function wireGraphInteractions() {
         SELECTED_NODE = SELECTED_NODE === dragNode.node.id ? null : dragNode.node.id;
         drawGraphSvg();
       } else if (GRAPH_SIM.running) {
+        GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.2);
         startGraphLoop();
       }
       dragNode = null;
