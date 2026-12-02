@@ -530,7 +530,7 @@ function renderSystemGraph(cur, container) {
     }
   }
 
-  // Collect ALL systems: declared `system` rows + any system referenced by action.system_name or `Sys.Action`
+  // Collect ALL systems: declared `system` rows + any system referenced by actions or events
   const systemMap = new Map();
   for (const s of (STATE.systems || []).filter(x => inChain(x.layer_id))) {
     if (!systemMap.has(s.name)) {
@@ -542,17 +542,30 @@ function renderSystemGraph(cur, container) {
       systemMap.set(a.system_name, { name: a.system_name, groups_csv: 'External' });
     }
   }
+  for (const e of events) {
+    const esys = e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
+    if (esys && !systemMap.has(esys)) {
+      systemMap.set(esys, { name: esys, groups_csv: 'External' });
+    }
+  }
   const systems = Array.from(systemMap.values());
+  const eventOwner = e => e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
+  const eventNodeId = evName => {
+    const ev = events.find(x => x.name === evName);
+    if (!ev) return null;
+    const owner = eventOwner(ev);
+    return owner ? `sys:${owner}` : `ev:${ev.name}`;
+  };
 
   const humanGroups = groups.filter(g => !systems.some(s => (s.groups_csv || '').split(',').map(x => x.trim()).includes(g.name)));
 
   // Build desired node list and preserve existing positions when possible
   const nextNodes = new Map();
-  const colTargetX = [140, 480, 860];
+  const colTargetX = [140, 520, 920];
   const upsertNode = (id, kind, title, sub, items, col, idx) => {
     const prev = GRAPH_SIM.nodes.get(id);
-    const maxItemLen = items.reduce((m, s) => Math.max(m, s.length), 0);
-    const w = Math.max(200, Math.min(290, Math.max(title.length * 9.5 + 34, sub.length * 6.8 + 28, maxItemLen * 7.0 + 36)));
+    const maxItemLen = items.reduce((m, it) => Math.max(m, it.label.length), 0);
+    const w = Math.max(210, Math.min(310, Math.max(title.length * 9.5 + 34, sub.length * 6.8 + 28, maxItemLen * 6.9 + 46)));
     const h = items.length ? (56 + items.length * 24 + 10) : 66;
     const x = prev ? prev.x : colTargetX[col] + (idx % 2) * 20;
     const y = prev ? prev.y : 100 + idx * 150;
@@ -564,12 +577,16 @@ function renderSystemGraph(cur, container) {
 
   humanGroups.forEach((g, i) => upsertNode(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', [], 0, i));
   systems.forEach((s, i) => {
-    const owned = actions.filter(a => a.system_name === s.name).map(a => a.name);
+    const ownedActs = actions.filter(a => a.system_name === s.name).map(a => ({ kind: 'action', label: a.name }));
+    const ownedEvs = events.filter(e => eventOwner(e) === s.name).map(e => ({ kind: 'event', label: e.name }));
     const isExt = !s.groups_csv || /external/i.test(s.groups_csv);
     const kind = isExt ? 'ext_system' : 'system';
-    upsertNode(`sys:${s.name}`, kind, s.name, s.groups_csv || 'External System', owned, 1, i);
+    upsertNode(`sys:${s.name}`, kind, s.name, s.groups_csv || 'External System', [...ownedActs, ...ownedEvs], 1, i);
   });
-  events.forEach((e, i) => upsertNode(`ev:${e.name}`, 'event', e.name, `${e.handlers.length} state handler(s)`, [], 2, i));
+  // Only render standalone Event nodes for events NOT owned by any system
+  events.filter(e => !eventOwner(e)).forEach((e, i) =>
+    upsertNode(`ev:${e.name}`, 'event', e.name, `${e.handlers.length} state handler(s)`, [], 2, i)
+  );
 
   // Build deduplicated directed edges
   const edges = [];
@@ -608,18 +625,23 @@ function renderSystemGraph(cur, container) {
       addEdge(`sys:${a.system_name}`, `sys:${callee.system_name}`, 'call', `calls ${calleeName}`, isUnauth || isCyc);
     }
     for (const sp of a.spawns) {
-      addEdge(`sys:${a.system_name}`, `ev:${sp.event}`, 'spawn', `${sp.via} →`, false);
+      const toId = eventNodeId(sp.event);
+      if (toId && toId !== `sys:${a.system_name}`) {
+        addEdge(`sys:${a.system_name}`, toId, 'spawn', `${a.name} (${sp.via}) → ${sp.event}`, false);
+      }
     }
   }
 
   for (const e of events) {
-    // Event header calls -> target system
+    const fromId = eventNodeId(e.name);
+    if (!fromId) continue;
+    const owner = eventOwner(e);
     if (e.calls_csv) {
       for (const calleeName of e.calls_csv.split(',').map(x => x.trim()).filter(Boolean)) {
         const callee = actionMap.get(calleeName);
-        if (callee && callee.system_name) {
-          const isUnauth = e.system_name && badCalls.has(`${e.system_name}->${calleeName}`);
-          addEdge(`ev:${e.name}`, `sys:${callee.system_name}`, 'call', `calls ${calleeName}`, !!isUnauth);
+        if (callee && callee.system_name && `sys:${callee.system_name}` !== fromId) {
+          const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
+          addEdge(fromId, `sys:${callee.system_name}`, 'call', `${e.name} calls ${calleeName}`, !!isUnauth);
         }
       }
     }
@@ -627,16 +649,19 @@ function renderSystemGraph(cur, container) {
       if (h.calls_csv) {
         for (const calleeName of h.calls_csv.split(',').map(x => x.trim()).filter(Boolean)) {
           const callee = actionMap.get(calleeName);
-          if (callee && callee.system_name) {
-            const isUnauth = e.system_name && badCalls.has(`${e.system_name}->${calleeName}`);
-            addEdge(`ev:${e.name}`, `sys:${callee.system_name}`, 'call', `on ${h.state_name} calls ${calleeName}`, !!isUnauth);
+          if (callee && callee.system_name && `sys:${callee.system_name}` !== fromId) {
+            const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
+            addEdge(fromId, `sys:${callee.system_name}`, 'call', `${e.name} (${h.state_name}) calls ${calleeName}`, !!isUnauth);
           }
         }
       }
       if (!h.spawns_csv) continue;
       for (const targetEv of h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean)) {
+        const toId = eventNodeId(targetEv);
         const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
-        addEdge(`ev:${e.name}`, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
+        if (toId && (toId !== fromId || isCyc)) {
+          addEdge(fromId, toId, 'spawn', `${e.name} (${h.state_name}) → ${targetEv}`, isCyc);
+        }
       }
     }
   }
@@ -991,10 +1016,14 @@ function drawGraphSvg() {
     const sel = SELECTED_NODE === n.id ? 'stroke-width="2.8"' : 'stroke-width="1.5"';
     const dim = SELECTED_NODE && SELECTED_NODE !== n.id && !edges.some(e => (e.from === SELECTED_NODE && e.to === n.id) || (e.to === SELECTED_NODE && e.from === n.id)) ? 'opacity="0.35"' : '';
     const x0 = n.x - n.w / 2, y0 = n.y - n.h / 2;
-    const itemsSvg = (n.items || []).map((actName, i) => {
+    const itemsSvg = (n.items || []).map((it, i) => {
       const ry = 54 + i * 24;
-      return `<rect x="10" y="${ry}" width="${n.w - 20}" height="20" rx="5" fill="#0d1117" stroke="${border}" stroke-opacity="0.4" />
-              <text x="18" y="${ry + 13.5}" fill="#c9d1d9" font-size="11" font-family="ui-monospace, monospace">${esc(actName)}</text>`;
+      const isEv = it.kind === 'event';
+      const pillBorder = isEv ? '#3fb950' : border;
+      const glyph = isEv ? 'ev' : 'act';
+      return `<rect x="10" y="${ry}" width="${n.w - 20}" height="20" rx="5" fill="#0d1117" stroke="${pillBorder}" stroke-opacity="0.5" />
+              <text x="17" y="${ry + 13.5}" fill="${pillBorder}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${glyph}</text>
+              <text x="42" y="${ry + 13.5}" fill="#c9d1d9" font-size="11" font-family="ui-monospace, monospace">${esc(it.label)}</text>`;
     }).join('');
     return `<g class="g-node" data-id="${esc(n.id)}" transform="translate(${x0.toFixed(1)},${y0.toFixed(1)})" ${dim}>
       <rect width="${n.w}" height="${n.h}" rx="9" fill="${fill}" stroke="${border}" ${sel} ${n.kind === 'ext_system' ? 'stroke-dasharray="6,3"' : ''} />
