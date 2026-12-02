@@ -131,7 +131,10 @@ impl<'a, 's> Parser<'a, 's> {
                     let name = self.expect_ident()?;
                     self.spec.subsystems.push(name);
                 }
-                TokenKind::System => self.parse_system()?,
+                TokenKind::System => {
+                    self.ensure_default_layer();
+                    self.parse_system()?;
+                }
                 TokenKind::Import => {
                     self.advance();
                     let path = self.expect_string()?;
@@ -218,6 +221,7 @@ impl<'a, 's> Parser<'a, 's> {
             self.spec.systems.push(SystemDecl {
                 name,
                 loc,
+                layer_idx: self.current_layer,
                 groups,
                 group_idxs: Vec::new(),
             });
@@ -431,7 +435,12 @@ impl<'a, 's> Parser<'a, 's> {
                 }
             }
         }
-        Ok(GroupDecl { name, loc, parents })
+        Ok(GroupDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            parents,
+        })
     }
 
     fn parse_resource(&mut self) -> Result<ResourceDecl, String> {
@@ -494,6 +503,7 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(RelationDecl {
             name,
             loc,
+            layer_idx: self.current_layer,
             left_type,
             right_type,
         })

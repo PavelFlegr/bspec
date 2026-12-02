@@ -150,8 +150,25 @@
   <div id="layerTabs" class="layer-tabs"></div>
   <button class="btn small" onclick="promptNewLayer()">+ Layer</button>
   <div class="spacer"></div>
+  <button class="btn primary" onclick="openImportModal()">Import .bspec</button>
   <button class="btn" onclick="resetDb()">Reset Banking Example</button>
 </header>
+
+<div id="importModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:50;align-items:center;justify-content:center;">
+  <div style="background:var(--panel);border:1px solid var(--border);border-radius:10px;width:min(760px,92vw);padding:16px 18px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong>Import / Replace Entire Spec in DB</strong>
+      <button class="btn small" onclick="closeImportModal()">Close</button>
+    </div>
+    <div class="muted" style="margin-bottom:8px;">Paste a full (single- or multi-layer) <code>.bspec</code> source or load a local file. Replaces all tables atomically.</div>
+    <input type="file" id="importFile" accept=".bspec,.txt" style="margin-bottom:8px;width:100%;" onchange="loadImportFile(this)" />
+    <textarea id="importText" style="min-height:280px;font-size:12px;" placeholder="layer product&#10;system Payments&#10;..."></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+      <button class="btn" onclick="closeImportModal()">Cancel</button>
+      <button class="btn primary" onclick="submitImport()">Replace DB with Spec</button>
+    </div>
+  </div>
+</div>
 
 <div class="layout">
   <main>
@@ -726,6 +743,31 @@ function renderVerifyPanel(layer) {
 function selectLayer(name) { ACTIVE_LAYER = name; render(); }
 function resetDb() { api('POST', '/api/reset'); }
 function delItem(path) { api('DELETE', path); }
+
+function openImportModal() {
+  const fullSrc = STATE ? STATE.layers.map(l => l.bspec).join('\n') : '';
+  document.getElementById('importText').value = fullSrc;
+  document.getElementById('importModal').style.display = 'flex';
+}
+function closeImportModal() {
+  document.getElementById('importModal').style.display = 'none';
+}
+function loadImportFile(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { document.getElementById('importText').value = reader.result; };
+  reader.readAsText(file);
+}
+async function submitImport() {
+  const bspec = document.getElementById('importText').value;
+  if (!bspec.trim()) return;
+  await api('POST', '/api/import', { bspec });
+  ACTIVE_LAYER = STATE?.layers?.[0]?.name || null;
+  GRAPH_POS = {};
+  closeImportModal();
+  render();
+}
 
 function promptNewLayer() {
   const name = prompt('New layer name (e.g. compliance, qa):');

@@ -17,6 +17,7 @@ use std::process;
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bspec-rs check [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs load  [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs serve [--port 8080] [--db bspec.db]");
 }
 
@@ -51,6 +52,60 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         process::exit(2);
+    }
+
+    if args[1] == "load" {
+        let mut db_path = "bspec.db".to_string();
+        let mut paths: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--db" if i + 1 < args.len() => {
+                    i += 1;
+                    db_path = args[i].clone();
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown load argument '{}'", flag);
+                    print_usage();
+                    process::exit(2);
+                }
+                p => paths.push(p.to_string()),
+            }
+            i += 1;
+        }
+        if paths.is_empty() {
+            print_usage();
+            process::exit(2);
+        }
+        let mut spec = ast::Spec::default();
+        let mut visited = HashSet::new();
+        for p in &paths {
+            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        }
+        let database = match db::Db::open(&db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        };
+        if let Err(e) = database.replace_from_spec(&spec) {
+            eprintln!("error: failed to load spec into '{}': {}", db_path, e);
+            process::exit(1);
+        }
+        println!(
+            "Loaded {} layer(s), {} system(s), {} resource(s), {} action(s), {} event(s) into {}",
+            spec.layers.len().max(1),
+            spec.systems.len(),
+            spec.resources.len(),
+            spec.actions.len(),
+            spec.events.len(),
+            db_path
+        );
+        return;
     }
 
     if args[1] == "serve" {

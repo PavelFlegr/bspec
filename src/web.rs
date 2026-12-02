@@ -112,6 +112,18 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         db.reset_to_banking_example()?;
         return Ok(("200 OK", "application/json", build_state_json(db)?));
     }
+    if method == "POST" && path == "/api/import" {
+        let bspec_src = if body.trim_start().starts_with('{') {
+            let obj = parse_json_object(body)?;
+            req_str(&obj, "bspec")?
+        } else {
+            body.to_string()
+        };
+        let mut spec = Spec::default();
+        parser::parse_into_spec("import.bspec", &bspec_src, &mut spec)?;
+        db.replace_from_spec(&spec)?;
+        return Ok(("200 OK", "application/json", build_state_json(db)?));
+    }
 
     // ---- Layers ----
     if method == "POST" && path == "/api/layers" {

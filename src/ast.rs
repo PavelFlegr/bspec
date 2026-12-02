@@ -135,6 +135,7 @@ pub enum ExprKind {
 pub struct SystemDecl {
     pub name: String,
     pub loc: SrcLoc,
+    pub layer_idx: usize,
     pub groups: Vec<String>,
     pub group_idxs: Vec<usize>,
 }
@@ -143,6 +144,7 @@ pub struct SystemDecl {
 pub struct GroupDecl {
     pub name: String,
     pub loc: SrcLoc,
+    pub layer_idx: usize,
     pub parents: Vec<String>,
 }
 
@@ -232,6 +234,7 @@ pub struct ResourceDecl {
 pub struct RelationDecl {
     pub name: String,
     pub loc: SrcLoc,
+    pub layer_idx: usize,
     pub left_type: ValueType,
     pub right_type: ValueType,
 }

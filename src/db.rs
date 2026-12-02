@@ -2,6 +2,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 
+use crate::ast::*;
+
 /* ---- Minimal FFI to system libsqlite3.so (zero external crates) ---- */
 
 enum Sqlite3 {}
@@ -501,6 +503,264 @@ impl Db {
         Ok(())
     }
 
+    /// Atomically replaces all spec data in SQLite from a parsed `Spec` AST.
+    pub fn replace_from_spec(&self, spec: &Spec) -> Result<(), String> {
+        self.exec("BEGIN TRANSACTION;")?;
+        let res = self.replace_from_spec_inner(spec);
+        if res.is_ok() {
+            self.exec("COMMIT;")?;
+        } else {
+            let _ = self.exec("ROLLBACK;");
+        }
+        res
+    }
+
+    fn replace_from_spec_inner(&self, spec: &Spec) -> Result<(), String> {
+        self.exec("DELETE FROM layers;")?;
+
+        let default_sub = spec
+            .subsystems
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("Main");
+
+        let mut layer_ids: Vec<i64> = Vec::new();
+        if spec.layers.is_empty() {
+            let lid = self.execute(
+                "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES ('default', NULL, ?, 0)",
+                &[BindVal::Text(default_sub)],
+            )?;
+            layer_ids.push(lid);
+        } else {
+            for (i, l) in spec.layers.iter().enumerate() {
+                let lid = self.execute(
+                    "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES (?, ?, ?, ?)",
+                    &[
+                        BindVal::Text(&l.name),
+                        BindVal::OptText(l.parent_name.as_deref()),
+                        BindVal::Text(default_sub),
+                        BindVal::Int(i as i64),
+                    ],
+                )?;
+                layer_ids.push(lid);
+            }
+        }
+        let lid_for = |idx: usize| -> i64 { layer_ids.get(idx).copied().unwrap_or(layer_ids[0]) };
+
+        for sys in &spec.systems {
+            let gcsv = sys.groups.join(", ");
+            self.execute(
+                "INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, ?, ?)",
+                &[BindVal::Int(lid_for(sys.layer_idx)), BindVal::Text(&sys.name), BindVal::Text(&gcsv)],
+            )?;
+        }
+
+        for g in &spec.groups {
+            let pcsv = g.parents.join(", ");
+            self.execute(
+                "INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, ?, ?)",
+                &[BindVal::Int(lid_for(g.layer_idx)), BindVal::Text(&g.name), BindVal::Text(&pcsv)],
+            )?;
+        }
+
+        for r in &spec.resources {
+            let init_st = r.initial_state.as_deref().unwrap_or("");
+            let rid = self.execute(
+                "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, ?, 0, ?)",
+                &[BindVal::Int(lid_for(r.layer_idx)), BindVal::Text(&r.name), BindVal::Text(init_st)],
+            )?;
+            for st in &r.states {
+                self.execute(
+                    "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, '')",
+                    &[BindVal::Int(rid), BindVal::Text(st)],
+                )?;
+            }
+            for f in &r.fields {
+                let fty = format_value_type(&f.ty);
+                self.execute(
+                    "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
+                    &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],
+                )?;
+            }
+        }
+
+        for rr in &spec.refine_resources {
+            let rid = self.execute(
+                "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, ?, 1, '')",
+                &[BindVal::Int(lid_for(rr.layer_idx)), BindVal::Text(&rr.name)],
+            )?;
+            for st in &rr.added_states {
+                let mapped = rr
+                    .state_maps
+                    .iter()
+                    .find(|m| &m.child_state == st)
+                    .map(|m| m.parent_state.as_str())
+                    .unwrap_or("");
+                self.execute(
+                    "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
+                    &[BindVal::Int(rid), BindVal::Text(st), BindVal::Text(mapped)],
+                )?;
+            }
+            for f in &rr.added_fields {
+                let fty = format_value_type(&f.ty);
+                self.execute(
+                    "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
+                    &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],
+                )?;
+            }
+        }
+
+        for rel in &spec.relations {
+            let lt = format_value_type(&rel.left_type);
+            let rt = format_value_type(&rel.right_type);
+            self.execute(
+                "INSERT INTO relations (layer_id, name, left_type, right_type) VALUES (?, ?, ?, ?)",
+                &[BindVal::Int(lid_for(rel.layer_idx)), BindVal::Text(&rel.name), BindVal::Text(&lt), BindVal::Text(&rt)],
+            )?;
+        }
+
+        for rule in &spec.rules {
+            let body = format_expr(&rule.body);
+            self.execute(
+                "INSERT INTO rules (layer_id, name, body) VALUES (?, ?, ?)",
+                &[BindVal::Int(lid_for(rule.layer_idx)), BindVal::Text(&rule.name), BindVal::Text(&body)],
+            )?;
+        }
+
+        for perm in &spec.permissions {
+            let pcsv = perm.param_names.join(", ");
+            let body = format_expr(&perm.body);
+            self.execute(
+                "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(perm.layer_idx)),
+                    BindVal::Text(&perm.name),
+                    BindVal::Text(&perm.action_name),
+                    BindVal::Text(&pcsv),
+                    BindVal::Text(&body),
+                ],
+            )?;
+        }
+
+        for act in &spec.actions {
+            let sys_name = act
+                .system_idx
+                .and_then(|i| spec.systems.get(i))
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
+            let params = format_params(&act.params);
+            let fcsv = act.declared_faults.join(", ");
+            let ccsv = act.calls.join(", ");
+            let aid = self.execute(
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(act.layer_idx)),
+                    BindVal::Text(sys_name),
+                    BindVal::Text(&act.name),
+                    BindVal::Text(&params),
+                    BindVal::Text(&fcsv),
+                    BindVal::Text(&ccsv),
+                ],
+            )?;
+            for (ord, br) in act.branches.iter().enumerate() {
+                let sub = br.subcode.as_deref().unwrap_or("");
+                let sp = br.spawns.join(", ");
+                self.execute(
+                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        BindVal::Int(aid),
+                        BindVal::Int(ord as i64),
+                        BindVal::Text(br.category.as_str()),
+                        BindVal::Text(sub),
+                        BindVal::Text(&sp),
+                    ],
+                )?;
+            }
+        }
+
+        for ra in &spec.refine_actions {
+            let fcsv = ra.declared_faults.join(", ");
+            let ccsv = ra.calls.join(", ");
+            let aid = self.execute(
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, '', ?, 1, '', ?, ?)",
+                &[
+                    BindVal::Int(lid_for(ra.layer_idx)),
+                    BindVal::Text(&ra.name),
+                    BindVal::Text(&fcsv),
+                    BindVal::Text(&ccsv),
+                ],
+            )?;
+            for (ord, br) in ra.branches.iter().enumerate() {
+                let sub = br.subcode.as_deref().unwrap_or("");
+                let sp = br.spawns.join(", ");
+                self.execute(
+                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        BindVal::Int(aid),
+                        BindVal::Int(ord as i64),
+                        BindVal::Text(br.category.as_str()),
+                        BindVal::Text(sub),
+                        BindVal::Text(&sp),
+                    ],
+                )?;
+            }
+        }
+
+        for ev in &spec.events {
+            let params = format_params(&ev.params);
+            let eid = self.execute(
+                "INSERT INTO events (layer_id, name, params_decl) VALUES (?, ?, ?)",
+                &[BindVal::Int(lid_for(ev.layer_idx)), BindVal::Text(&ev.name), BindVal::Text(&params)],
+            )?;
+            for (ord, h) in ev.handlers.iter().enumerate() {
+                let sp = h.spawns.join(", ");
+                self.execute(
+                    "INSERT INTO event_handlers (event_id, sort_order, state_name, spawns_csv) VALUES (?, ?, ?, ?)",
+                    &[BindVal::Int(eid), BindVal::Int(ord as i64), BindVal::Text(&h.state_name), BindVal::Text(&sp)],
+                )?;
+            }
+        }
+
+        for d in &spec.delegates {
+            let flid = lid_for(d.from_layer);
+            for item in &d.items {
+                match item {
+                    DelegateItem::ActionCategories {
+                        action_name,
+                        categories,
+                        ..
+                    } => {
+                        let cats: Vec<&str> = categories.iter().map(|c| c.as_str()).collect();
+                        let ccsv = cats.join(", ");
+                        self.execute(
+                            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, ?, 'action', ?, ?)",
+                            &[BindVal::Int(flid), BindVal::Text(&d.target_layer_name), BindVal::Text(action_name), BindVal::Text(&ccsv)],
+                        )?;
+                    }
+                    DelegateItem::Event { event_name, .. } => {
+                        self.execute(
+                            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, ?, 'event', ?, '')",
+                            &[BindVal::Int(flid), BindVal::Text(&d.target_layer_name), BindVal::Text(event_name)],
+                        )?;
+                    }
+                    DelegateItem::State {
+                        res_name,
+                        state_name,
+                        ..
+                    } => {
+                        let full = format!("{}.{}", res_name, state_name);
+                        self.execute(
+                            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, ?, 'state', ?, '')",
+                            &[BindVal::Int(flid), BindVal::Text(&d.target_layer_name), BindVal::Text(&full)],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn load_layers(&self) -> Result<Vec<LayerRow>, String> {
         self.query(
             "SELECT id, name, parent_name, subsystem, sort_order FROM layers ORDER BY sort_order, id",
@@ -767,4 +1027,77 @@ pub struct LayerRow {
     pub parent_name: Option<String>,
     pub subsystem: String,
     pub _sort_order: i64,
+}
+
+fn format_value_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::Int => "int".to_string(),
+        ValueType::Bool => "bool".to_string(),
+        ValueType::Actor => "ref Actor".to_string(),
+        ValueType::Resource { name, .. } => format!("ref {}", name),
+        _ => "int".to_string(),
+    }
+}
+
+fn format_params(params: &[ParamDecl]) -> String {
+    params
+        .iter()
+        .map(|p| {
+            let t = match &p.ty {
+                ValueType::Int => "int".to_string(),
+                ValueType::Bool => "bool".to_string(),
+                ValueType::Actor => "Actor".to_string(),
+                ValueType::Resource { name, .. } => name.clone(),
+                _ => "int".to_string(),
+            };
+            format!("{}: {}", p._name, t)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_expr(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::IntLit(n) => n.to_string(),
+        ExprKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        ExprKind::Ident { name, .. } => name.clone(),
+        ExprKind::Field { target, field, .. } => format!("{}.{}", format_expr(target), field),
+        ExprKind::RelCall { name, arg0, arg1, .. } => {
+            format!("{}({}, {})", name, format_expr(arg0), format_expr(arg1))
+        }
+        ExprKind::InGroup { actor, group_name, .. } => {
+            format!("{} in {}", format_expr(actor), group_name)
+        }
+        ExprKind::Unary { op, operand } => match op {
+            UnaryOp::Not => format!("!({})", format_expr(operand)),
+            UnaryOp::Neg => format!("-({})", format_expr(operand)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => {
+            let sym = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Eq => "==",
+                BinaryOp::Neq => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                BinaryOp::And => "and",
+                BinaryOp::Or => "or",
+                BinaryOp::Implies => "->",
+            };
+            format!("({} {} {})", format_expr(lhs), sym, format_expr(rhs))
+        }
+        ExprKind::Quant {
+            is_forall,
+            var_name,
+            res_name,
+            body,
+            ..
+        } => {
+            let kw = if *is_forall { "forall" } else { "exists" };
+            format!("{} {}: {} => {}", kw, var_name, res_name, format_expr(body))
+        }
+    }
 }
