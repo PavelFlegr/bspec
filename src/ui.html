@@ -152,6 +152,7 @@
   <div id="layerTabs" class="layer-tabs"></div>
   <button class="btn small" onclick="promptNewLayer()">+ Layer</button>
   <div class="spacer"></div>
+  <button class="btn" onclick="runOptimize()">Optimize Flows</button>
   <button class="btn primary" onclick="openImportModal()">Import .bspec</button>
   <button class="btn" onclick="resetDb()">Reset Banking Example</button>
 </header>
@@ -1984,6 +1985,19 @@ function renderVerifyPanel(layer) {
 
 function selectLayer(name) { ACTIVE_LAYER = name; render(); }
 function resetDb() { api('POST', '/api/reset'); }
+async function runOptimize() {
+  const r = await fetch('/api/optimize', { method: 'POST' });
+  const data = await r.json();
+  if (!r.ok) { alert(data.error || 'Optimize failed'); return; }
+  STATE = data;
+  render();
+  const ch = data.opt_changes || [];
+  if (!ch.length) {
+    alert('Flows are already optimal — no changes needed.');
+  } else {
+    alert(`Applied ${ch.length} optimization(s):\n` + ch.map(c => `• [${c.pass}] ${c.target}: ${c.description}`).join('\n'));
+  }
+}
 function delItem(path) { api('DELETE', path); }
 
 function openImportModal() {

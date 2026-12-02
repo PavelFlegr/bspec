@@ -278,6 +278,7 @@ impl Db {
                 is_refinement   INTEGER NOT NULL DEFAULT 0,
                 idempotent      INTEGER NOT NULL DEFAULT 0,
                 idempotency_key TEXT NOT NULL DEFAULT '',
+                timeout_ms      INTEGER NOT NULL DEFAULT 0,
                 params_decl     TEXT NOT NULL DEFAULT '',
                 return_type     TEXT NOT NULL DEFAULT '',
                 faults_csv      TEXT NOT NULL DEFAULT '',
@@ -758,14 +759,16 @@ impl Db {
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
             let ikey = act.idempotency_key.as_deref().unwrap_or("");
+            let tms = act.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&act.name),
                     BindVal::Int(if act.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
+                    BindVal::Int(tms),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
@@ -794,13 +797,15 @@ impl Db {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
             let ikey = ra.idempotency_key.as_deref().unwrap_or("");
+            let tms = ra.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
                     BindVal::Int(if ra.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
+                    BindVal::Int(tms),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],
@@ -1079,11 +1084,11 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.text(7), r.text(8), r.text(9)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.int(6), r.text(7), r.text(8), r.text(9), r.text(10)),
         )?;
-        for (aid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, idem_key, timeout_ms, params, ret_ty, faults_csv, calls_csv) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
@@ -1093,6 +1098,11 @@ impl Db {
                 } else {
                     format!(" idempotent by({})", idem_key.trim())
                 }
+            } else {
+                String::new()
+            };
+            let to_clause = if timeout_ms > 0 {
+                format!(" timeout {}ms", timeout_ms)
             } else {
                 String::new()
             };
@@ -1112,9 +1122,9 @@ impl Db {
                 format!(" calls {}", calls_csv.trim())
             };
             if is_ref {
-                out.push_str(&format!("refine action {}{}{}{} {{\n", name, idem_clause, faults_clause, calls_clause));
+                out.push_str(&format!("refine action {}{}{}{}{} {{\n", name, idem_clause, to_clause, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{}{}{} {{\n", name, params, ret_clause, idem_clause, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, to_clause, faults_clause, calls_clause));
             }
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
@@ -1279,20 +1289,22 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
     let pad = "    ".repeat(indent);
     for st in stmts {
         match &st.kind {
-            StmtKind::LetCall { var_name, callee, args } => {
+            StmtKind::LetCall { var_name, callee, args, retries } => {
+                let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
                 if args.is_empty() {
-                    lines.push(format!("{}let {} = call {}", pad, var_name, callee));
+                    lines.push(format!("{}let {} = call {}{}", pad, var_name, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
-                    lines.push(format!("{}let {} = call {}({})", pad, var_name, callee, a.join(", ")));
+                    lines.push(format!("{}let {} = call {}({}){}", pad, var_name, callee, a.join(", "), r_sfx));
                 }
             }
-            StmtKind::Call { callee, args } => {
+            StmtKind::Call { callee, args, retries } => {
+                let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
                 if args.is_empty() {
-                    lines.push(format!("{}call {}", pad, callee));
+                    lines.push(format!("{}call {}{}", pad, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
-                    lines.push(format!("{}call {}({})", pad, callee, a.join(", ")));
+                    lines.push(format!("{}call {}({}){}", pad, callee, a.join(", "), r_sfx));
                 }
             }
             StmtKind::Spawn { event_name, args } => {
@@ -1373,6 +1385,21 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                 let tb = format_stmts(body, indent + 1);
                 if !tb.is_empty() {
                     block.push_str(&tb);
+                    block.push('\n');
+                }
+                block.push_str(&format!("{}}}", pad));
+                lines.push(block);
+            }
+            StmtKind::ForQuery { var_name, res_name, filter_cols, body } => {
+                let by_cl = if filter_cols.is_empty() {
+                    String::new()
+                } else {
+                    format!(" by({})", filter_cols.join(", "))
+                };
+                let mut block = format!("{}for {} in query {}{} {{\n", pad, var_name, res_name, by_cl);
+                let fb = format_stmts(body, indent + 1);
+                if !fb.is_empty() {
+                    block.push_str(&fb);
                     block.push('\n');
                 }
                 block.push_str(&format!("{}}}", pad));

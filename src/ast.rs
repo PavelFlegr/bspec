@@ -202,6 +202,7 @@ pub struct RefineActionDecl {
     pub loc: SrcLoc,
     pub idempotent: bool,
     pub idempotency_key: Option<String>,
+    pub timeout_ms: Option<u64>,
     pub declared_faults: Vec<String>,
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
@@ -311,10 +312,12 @@ pub enum StmtKind {
         var_name: String,
         callee: String,
         args: Vec<Expr>,
+        retries: u32,
     },
     Call {
         callee: String,
         args: Vec<Expr>,
+        retries: u32,
     },
     Spawn {
         event_name: String,
@@ -360,6 +363,12 @@ pub enum StmtKind {
         locks: Vec<String>,
         body: Vec<Stmt>,
     },
+    ForQuery {
+        var_name: String,
+        res_name: String,
+        filter_cols: Vec<String>,
+        body: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +404,7 @@ pub struct ActionDecl {
     pub system_idx: Option<usize>,
     pub idempotent: bool,
     pub idempotency_key: Option<String>,
+    pub timeout_ms: Option<u64>,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<ValueType>,
     /// Infrastructure faults explicitly declared on this action (or refined onto it).

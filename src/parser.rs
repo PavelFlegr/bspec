@@ -269,6 +269,49 @@ impl<'a, 's> Parser<'a, 's> {
         }
     }
 
+    fn parse_optional_timeout_ms(&mut self) -> Result<Option<u64>, String> {
+        if !self.eat(&TokenKind::TimeoutKw) {
+            return Ok(None);
+        }
+        let loc = self.cur.loc;
+        let n = match self.cur.kind {
+            TokenKind::Int(v) if v >= 0 => {
+                self.advance();
+                v as u64
+            }
+            ref other => {
+                return Err(self.err(loc, format!("expected non-negative integer after 'timeout', got {:?}", other)));
+            }
+        };
+        // Optional unit suffix: `ms` (default) or `s`
+        let mult = match &self.cur.kind {
+            TokenKind::Ident(u) if u == "ms" => {
+                self.advance();
+                1
+            }
+            TokenKind::Ident(u) if u == "s" => {
+                self.advance();
+                1000
+            }
+            _ => 1,
+        };
+        Ok(Some(n.saturating_mul(mult)))
+    }
+
+    fn parse_optional_retries(&mut self) -> Result<u32, String> {
+        if !self.eat(&TokenKind::Retries) {
+            return Ok(0);
+        }
+        let loc = self.cur.loc;
+        match self.cur.kind {
+            TokenKind::Int(v) if v >= 0 => {
+                self.advance();
+                Ok(v as u32)
+            }
+            ref other => Err(self.err(loc, format!("expected non-negative integer after 'retries', got {:?}", other))),
+        }
+    }
+
     fn parse_optional_idem_key(&mut self) -> Result<Option<String>, String> {
         if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by" || s == "key") {
             self.advance();
@@ -384,6 +427,7 @@ impl<'a, 's> Parser<'a, 's> {
             let name = self.parse_qualified_name()?;
             let mut idempotent = false;
             let mut idempotency_key = None;
+            let mut timeout_ms = None;
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
             loop {
@@ -392,6 +436,8 @@ impl<'a, 's> Parser<'a, 's> {
                     if let Some(k) = self.parse_optional_idem_key()? {
                         idempotency_key = Some(k);
                     }
+                } else if self.cur.kind == TokenKind::TimeoutKw {
+                    timeout_ms = self.parse_optional_timeout_ms()?;
                 } else if self.cur.kind == TokenKind::Faults {
                     declared_faults.extend(self.parse_optional_faults()?);
                 } else if self.cur.kind == TokenKind::Calls {
@@ -408,6 +454,7 @@ impl<'a, 's> Parser<'a, 's> {
                 loc,
                 idempotent,
                 idempotency_key,
+                timeout_ms,
                 declared_faults,
                 calls,
                 branches,
@@ -822,11 +869,27 @@ impl<'a, 's> Parser<'a, 's> {
                     self.expect(&TokenKind::Call)?;
                     let callee = self.parse_qualified_name()?;
                     let args = self.parse_call_args()?;
+                    let retries = self.parse_optional_retries()?;
                     stmts.push(Stmt {
                         loc,
-                        kind: StmtKind::LetCall { var_name, callee, args },
+                        kind: StmtKind::LetCall { var_name, callee, args, retries },
                     });
                 }
+            } else if self.eat(&TokenKind::For) {
+                let var_name = self.expect_ident()?;
+                self.expect(&TokenKind::In)?;
+                self.expect(&TokenKind::Query)?;
+                let (res_name, filter_cols) = self.parse_query_body()?;
+                let body = self.parse_stmt_block()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::ForQuery {
+                        var_name,
+                        res_name,
+                        filter_cols,
+                        body,
+                    },
+                });
             } else if self.eat(&TokenKind::Query) {
                 let (res_name, filter_cols) = self.parse_query_body()?;
                 stmts.push(Stmt {
@@ -875,9 +938,10 @@ impl<'a, 's> Parser<'a, 's> {
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;
                 let args = self.parse_call_args()?;
+                let retries = self.parse_optional_retries()?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args },
+                    kind: StmtKind::Call { callee, args, retries },
                 });
             } else if self.eat(&TokenKind::Spawn) {
                 let event_name = self.parse_qualified_name()?;
@@ -1038,6 +1102,7 @@ impl<'a, 's> Parser<'a, 's> {
         };
         let mut idempotent = false;
         let mut idempotency_key = None;
+        let mut timeout_ms = None;
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
         loop {
@@ -1046,6 +1111,8 @@ impl<'a, 's> Parser<'a, 's> {
                 if let Some(k) = self.parse_optional_idem_key()? {
                     idempotency_key = Some(k);
                 }
+            } else if self.cur.kind == TokenKind::TimeoutKw {
+                timeout_ms = self.parse_optional_timeout_ms()?;
             } else if self.cur.kind == TokenKind::Faults {
                 declared_faults.extend(self.parse_optional_faults()?);
             } else if self.cur.kind == TokenKind::Calls {
@@ -1064,6 +1131,7 @@ impl<'a, 's> Parser<'a, 's> {
             system_idx: self.current_system,
             idempotent,
             idempotency_key,
+            timeout_ms,
             params,
             return_type,
             declared_faults: declared_faults.clone(),

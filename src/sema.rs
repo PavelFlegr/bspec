@@ -879,6 +879,7 @@ fn check_stmt_list(
                 var_name,
                 callee,
                 args,
+                ..
             } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
@@ -921,7 +922,7 @@ fn check_stmt_list(
                     sc.push(var_name, ValueType::Unknown);
                 }
             }
-            StmtKind::Call { callee, args } => {
+            StmtKind::Call { callee, args, .. } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, _)) = actions.iter().find(|(n, _, _)| n == callee) {
                     if !args.is_empty() && args.len() != param_tys.len() {
@@ -1211,6 +1212,45 @@ fn check_stmt_list(
                     filename, ctx, actions, events, expected_return, sc, body,
                     out_calls, out_spawns, errors,
                 );
+            }
+            StmtKind::ForQuery {
+                var_name,
+                res_name,
+                filter_cols,
+                body,
+            } => {
+                if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
+                    let r = &ctx.resources[ridx];
+                    for col in filter_cols.iter() {
+                        let valid = col == "state" || r.fields.iter().any(|(n, _)| n == col);
+                        if !valid {
+                            errors.push(fmt_err(
+                                filename,
+                                loc,
+                                format!("for-query on '{}' filters by unknown column '{}'", res_name, col),
+                            ));
+                        }
+                    }
+                    let saved = sc.items.len();
+                    sc.push(
+                        var_name,
+                        ValueType::Resource {
+                            name: res_name.clone(),
+                            res_idx: Some(ridx),
+                        },
+                    );
+                    check_stmt_block(
+                        filename, ctx, actions, events, expected_return, sc, body,
+                        out_calls, out_spawns, errors,
+                    );
+                    sc.items.truncate(saved);
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown resource '{}' in `for ... in query`", res_name),
+                    ));
+                }
             }
         }
     }

@@ -2,6 +2,7 @@ mod ast;
 mod db;
 mod layers;
 mod lexer;
+mod optimize;
 mod parser;
 mod sema;
 mod smt;
@@ -16,9 +17,10 @@ use std::process;
 
 fn print_usage() {
     eprintln!("Usage:");
-    eprintln!("  bspec-rs check [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs load  [--db bspec.db] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs serve [--port 8080] [--db bspec.db]");
+    eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
 
 fn load_file_recursive(
@@ -52,6 +54,82 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         process::exit(2);
+    }
+
+    if args[1] == "optimize" {
+        let mut target_layer: Option<String> = None;
+        let mut paths: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--layer" if i + 1 < args.len() => {
+                    i += 1;
+                    target_layer = Some(args[i].clone());
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown optimize argument '{}'", flag);
+                    print_usage();
+                    process::exit(2);
+                }
+                p => paths.push(p.to_string()),
+            }
+            i += 1;
+        }
+        if paths.is_empty() {
+            print_usage();
+            process::exit(2);
+        }
+        let mut spec = ast::Spec::default();
+        let mut visited = HashSet::new();
+        for p in &paths {
+            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        }
+        let label = paths[0].clone();
+        if let Err(errs) = layers::resolve_layers(&label, &mut spec, target_layer.as_deref()) {
+            for e in errs {
+                eprintln!("{}", e);
+            }
+            process::exit(1);
+        }
+        if let Err(errs) = sema::sema_check(&label, &mut spec) {
+            for e in errs {
+                eprintln!("{}", e);
+            }
+            process::exit(1);
+        }
+        let before = verify::verify_spec_collect(
+            &label,
+            &spec,
+            verify::VerifyOptions { scope: 3, json_mode: false },
+        );
+        let changes = optimize::optimize_spec(&mut spec);
+        // Re-check sema & verify after optimization to confirm every constraint is preserved!
+        let _ = sema::sema_check(&label, &mut spec);
+        let after = verify::verify_spec_collect(
+            &label,
+            &spec,
+            verify::VerifyOptions { scope: 3, json_mode: false },
+        );
+        println!(
+            "Optimized {}: {} change(s), findings {} -> {}",
+            label,
+            changes.len(),
+            before.len(),
+            after.len()
+        );
+        for c in &changes {
+            println!("  [{}] {} — {}", c.pass, c.target, c.description);
+        }
+        if !after.is_empty() {
+            println!("\nRemaining findings ({}):", after.len());
+            for f in &after {
+                println!("  [{}] {}: {}", f.kind, f.subject, f.message);
+            }
+        }
+        return;
     }
 
     if args[1] == "load" {

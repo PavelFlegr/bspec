@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::ast::Spec;
 use crate::db::{BindVal, Db};
 use crate::layers;
+use crate::optimize;
 use crate::parser;
 use crate::sema;
 use crate::verify::{self, json_escape_str, VerifyFinding, VerifyOptions};
@@ -111,6 +112,30 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
     if method == "POST" && path == "/api/reset" {
         db.reset_to_banking_example()?;
         return Ok(("200 OK", "application/json", build_state_json(db)?));
+    }
+    if method == "POST" && path == "/api/optimize" {
+        let all_src = db.render_all_bspec()?;
+        let mut spec = Spec::default();
+        parser::parse_into_spec("db.bspec", &all_src, &mut spec)?;
+        let changes = optimize::optimize_spec(&mut spec);
+        if !changes.is_empty() {
+            db.replace_from_spec(&spec)?;
+        }
+        let state_json = build_state_json(db)?;
+        // Inject `opt_changes` array into the response JSON
+        let mut ch_json = String::from(",\"opt_changes\":[");
+        for (i, c) in changes.iter().enumerate() {
+            if i > 0 { ch_json.push(','); }
+            ch_json.push_str(&format!(
+                "{{\"pass\":{},\"target\":{},\"description\":{}}}",
+                json_escape_str(&c.pass),
+                json_escape_str(&c.target),
+                json_escape_str(&c.description)
+            ));
+        }
+        ch_json.push(']');
+        let merged = format!("{}{}}}", &state_json[..state_json.len() - 1], ch_json);
+        return Ok(("200 OK", "application/json", merged));
     }
     if method == "POST" && path == "/api/import" {
         let bspec_src = if body.trim_start().starts_with('{') {

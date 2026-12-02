@@ -1,0 +1,63 @@
+// Demonstrates operational reliability checks AND the constraint-verified optimizer:
+//  1. TIMEOUT_BUDGET_EXCEEDED (Outer timeout 500ms <= 300ms + 400ms)
+//  2. RETRY_AMPLIFICATION (Outer retries 3 -> Mid retries 3 = 16x > 9x)
+//  3. N_PLUS_ONE_LOOP (call inside `for t in query Transfer by(src)`)
+//  Plus optimizable patterns: CROSS_SYSTEM_TX, DUAL_WRITE_HAZARD, LOCK_ORDER_DEADLOCK, UNINDEXED_QUERY
+
+subsystem Payments
+layer test
+
+group InternalSystem
+system Bank in InternalSystem
+system Core in InternalSystem
+
+resource Account {
+    states { Active, Frozen }
+    initial Active
+}
+
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : key
+}
+
+system Bank
+permission P_EXEC on Bank.Exec(actor) { actor == Core }
+action Bank.Exec() timeout 400ms {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system Core
+event TransferProcessed(t: Transfer) {
+    on Pending
+    on Done
+}
+
+action MidStep() timeout 300ms {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Bank.Exec retries 3
+    }
+}
+
+action OuterFlow(a: Account, t: Transfer) timeout 500ms {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call MidStep retries 3
+        for item in query Transfer by(src) {
+            call Bank.Exec
+        }
+        tx "Step1" locks(t, a) {
+            t.state = Done
+        }
+        spawn TransferProcessed(t)
+    }
+}

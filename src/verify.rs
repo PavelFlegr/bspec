@@ -286,6 +286,9 @@ impl<'a> Verifier<'a> {
         // Check 8: Production Reliability (lock-order deadlocks, dual-write outbox, dangling refs, callee faults).
         self.verify_reliability_checks();
 
+        // Check 9: Operational Reliability (timeout budgets, retry amplification, N+1 loops).
+        self.verify_operational_checks();
+
         if !self.collect_only {
             if self.opts.json_mode {
                 println!("\n],\"finding_count\":{}}}", self.finding_count);
@@ -1327,7 +1330,7 @@ impl<'a> Verifier<'a> {
                         else_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                 }
-                StmtKind::Call { callee, args } | StmtKind::LetCall { callee, args, .. } => {
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                     if let Some(target_act) = self.spec.actions.iter().find(|a| a.name == *callee) {
                         let target_sys = target_act.system_idx;
                         let target_sys_name = target_sys
@@ -1615,6 +1618,12 @@ impl<'a> Verifier<'a> {
                     if let Some(v) = var_name {
                         local_res.push((v.clone(), res_name.clone()));
                     }
+                }
+                StmtKind::ForQuery { body, .. } => {
+                    self.scan_flow_stmts(
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
+                        body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
+                    );
                 }
                 StmtKind::Assume { .. } | StmtKind::Return { .. } => {}
             }
@@ -2748,6 +2757,21 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
+                StmtKind::ForQuery {
+                    res_name,
+                    filter_cols,
+                    body,
+                    ..
+                } => {
+                    out.push((
+                        subject.to_string(),
+                        branch.to_string(),
+                        res_name.clone(),
+                        filter_cols.clone(),
+                        st.loc,
+                    ));
+                    Self::collect_queries(subject, branch, body, out);
+                }
                 StmtKind::Delete {
                     target_name,
                     by_key: Some(kexpr),
@@ -3173,6 +3197,272 @@ impl<'a> Verifier<'a> {
                 } => {
                     self.collect_deleted_res_in_block(params, local_res, then_body, out);
                     self.collect_deleted_res_in_block(params, local_res, else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /* ---- Check 9: Operational Reliability (Timeout Budgets, Retry Storms, N+1 Loops) ---- */
+
+    fn verify_operational_checks(&mut self) {
+        // 9a. Timeout budget inversion (`caller.timeout_ms <= critical_path_ms`)
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let act_loc = self.spec.actions[aidx].loc;
+            let Some(caller_to) = self.spec.actions[aidx].timeout_ms else {
+                continue;
+            };
+            let branches = self.spec.actions[aidx].branches.clone();
+            for br in &branches {
+                if br.body.is_empty() {
+                    continue;
+                }
+                let (crit_ms, chain) = self.critical_path_ms(&br.body);
+                if crit_ms > 0 && caller_to <= crit_ms {
+                    let bl = format!("on {}", br.category.as_str());
+                    self.report(
+                        "TIMEOUT_BUDGET_EXCEEDED",
+                        &act_name,
+                        Some(&bl),
+                        act_loc,
+                        &format!(
+                            "Action '{}' timeout ({}ms) is <= downstream critical-path budget ({}ms via [{}]). Increase caller timeout or reduce downstream timeouts/retries.",
+                            act_name,
+                            caller_to,
+                            crit_ms,
+                            chain.join(" + ")
+                        ),
+                        Some(format!(
+                            "{{\"caller_timeout_ms\":{},\"downstream_critical_path_ms\":{},\"chain\":[{}]}}",
+                            caller_to,
+                            crit_ms,
+                            chain.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                        )),
+                    );
+                }
+            }
+        }
+
+        // 9b. Retry amplification across transitive call chains (> 9x total fan-out)
+        let mut call_edges: Vec<(String, String, u32, SrcLoc)> = Vec::new();
+        for act in &self.spec.actions {
+            for br in &act.branches {
+                Self::collect_call_retries(&act.name, &br.body, &mut call_edges);
+            }
+        }
+        for act in &self.spec.actions {
+            let mut visited = vec![act.name.clone()];
+            self.dfs_retry_amp(&act.name, &act.name, 1, &mut visited, &call_edges, act.loc);
+        }
+
+        // 9c. N+1 query / RPC call inside `for ... in query` loops
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let branches = self.spec.actions[aidx].branches.clone();
+            for br in &branches {
+                let bl = format!("on {}", br.category.as_str());
+                self.check_n_plus_one(&act_name, &bl, &br.body, None);
+            }
+        }
+        for eidx in 0..self.spec.events.len() {
+            let ev_name = self.spec.events[eidx].name.clone();
+            let handlers = self.spec.events[eidx].handlers.clone();
+            for h in &handlers {
+                let bl = format!("on {}", h.state_name);
+                self.check_n_plus_one(&ev_name, &bl, &h.body, None);
+            }
+        }
+    }
+
+    fn critical_path_ms(&self, stmts: &[Stmt]) -> (u64, Vec<String>) {
+        let mut total = 0u64;
+        let mut chain = Vec::new();
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Call { callee, retries, .. }
+                | StmtKind::LetCall { callee, retries, .. } => {
+                    if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
+                        if let Some(tms) = target.timeout_ms {
+                            let attempts = 1 + (*retries as u64);
+                            let cost = tms.saturating_mul(attempts);
+                            total = total.saturating_add(cost);
+                            if *retries > 0 {
+                                chain.push(format!("{}({}ms x{})", callee, tms, attempts));
+                            } else {
+                                chain.push(format!("{}({}ms)", callee, tms));
+                            }
+                        }
+                    }
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    let (sub, mut sc) = self.critical_path_ms(body);
+                    total = total.saturating_add(sub);
+                    chain.append(&mut sc);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let (t_ms, t_ch) = self.critical_path_ms(then_body);
+                    let (e_ms, e_ch) = self.critical_path_ms(else_body);
+                    if t_ms >= e_ms {
+                        total = total.saturating_add(t_ms);
+                        chain.extend(t_ch);
+                    } else {
+                        total = total.saturating_add(e_ms);
+                        chain.extend(e_ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (total, chain)
+    }
+
+    fn collect_call_retries(
+        caller: &str,
+        stmts: &[Stmt],
+        out: &mut Vec<(String, String, u32, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Call { callee, retries, .. }
+                | StmtKind::LetCall { callee, retries, .. } => {
+                    out.push((caller.to_string(), callee.clone(), *retries, st.loc));
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    Self::collect_call_retries(caller, body, out);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_call_retries(caller, then_body, out);
+                    Self::collect_call_retries(caller, else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn dfs_retry_amp(
+        &mut self,
+        root: &str,
+        cur: &str,
+        amp: u64,
+        path: &mut Vec<String>,
+        edges: &[(String, String, u32, SrcLoc)],
+        root_loc: SrcLoc,
+    ) {
+        let mut extended = false;
+        for (u, v, retries, _) in edges {
+            if u == cur && !path.contains(v) {
+                extended = true;
+                let next_amp = amp.saturating_mul(1 + (*retries as u64));
+                path.push(v.clone());
+                self.dfs_retry_amp(root, v, next_amp, path, edges, root_loc);
+                path.pop();
+            }
+        }
+        if !extended && amp > 9 && path.len() >= 2 {
+            let chain_str = path.join(" -> ");
+            self.report(
+                "RETRY_AMPLIFICATION",
+                root,
+                None,
+                root_loc,
+                &format!(
+                    "Retry storm hazard: call chain ({}) amplifies traffic by {}x (> 9x). Move retries to the outermost edge only.",
+                    chain_str, amp
+                ),
+                Some(format!(
+                    "{{\"chain\":{},\"amplification_factor\":{}}}",
+                    json_escape_str(&chain_str),
+                    amp
+                )),
+            );
+        }
+    }
+
+    fn check_n_plus_one(
+        &mut self,
+        subject: &str,
+        branch: &str,
+        stmts: &[Stmt],
+        in_loop_res: Option<&str>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::ForQuery { res_name, body, .. } => {
+                    self.check_n_plus_one(subject, branch, body, Some(res_name.as_str()));
+                }
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                    if let Some(lres) = in_loop_res {
+                        self.report(
+                            "N_PLUS_ONE_LOOP",
+                            subject,
+                            Some(branch),
+                            st.loc,
+                            &format!(
+                                "N+1 RPC bottleneck: calling '{}' inside `for ... in query {}` executes one remote call per row. Batch the call outside the loop.",
+                                callee, lres
+                            ),
+                            Some(format!(
+                                "{{\"loop_resource\":{},\"inner_op\":\"call\",\"target\":{}}}",
+                                json_escape_str(lres),
+                                json_escape_str(callee)
+                            )),
+                        );
+                    }
+                }
+                StmtKind::Query { res_name, .. } => {
+                    if let Some(lres) = in_loop_res {
+                        self.report(
+                            "N_PLUS_ONE_LOOP",
+                            subject,
+                            Some(branch),
+                            st.loc,
+                            &format!(
+                                "N+1 DB query bottleneck: querying '{}' inside `for ... in query {}`. Use a batch query or join.",
+                                res_name, lres
+                            ),
+                            Some(format!(
+                                "{{\"loop_resource\":{},\"inner_op\":\"query\",\"target\":{}}}",
+                                json_escape_str(lres),
+                                json_escape_str(res_name)
+                            )),
+                        );
+                    }
+                }
+                StmtKind::Tx { body, .. } => {
+                    if let Some(lres) = in_loop_res {
+                        self.report(
+                            "N_PLUS_ONE_LOOP",
+                            subject,
+                            Some(branch),
+                            st.loc,
+                            &format!(
+                                "N+1 transaction bottleneck: opening a `tx` inside `for ... in query {}` commits one transaction per row. Batch mutations into a single `tx`.",
+                                lres
+                            ),
+                            Some(format!(
+                                "{{\"loop_resource\":{},\"inner_op\":\"tx\"}}",
+                                json_escape_str(lres)
+                            )),
+                        );
+                    }
+                    self.check_n_plus_one(subject, branch, body, in_loop_res);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.check_n_plus_one(subject, branch, then_body, in_loop_res);
+                    self.check_n_plus_one(subject, branch, else_body, in_loop_res);
                 }
                 _ => {}
             }
