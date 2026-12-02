@@ -75,6 +75,7 @@ struct Verifier<'a> {
     spec: &'a Spec,
     filename: &'a str,
     opts: VerifyOptions,
+    actor_count: usize,
     solver: Solver,
 
     pre: Vec<ResVars>,
@@ -105,20 +106,22 @@ impl<'a> Verifier<'a> {
     fn new(filename: &'a str, spec: &'a Spec, opts: VerifyOptions) -> Self {
         let mut solver = Solver::new();
         let scope = opts.scope;
+        // Slots `0..scope` are generic actors; slots `scope..scope+systems.len()` are named systems.
+        let actor_count = scope + spec.systems.len();
 
         let mut pre = Vec::with_capacity(spec.resources.len());
         for r in &spec.resources {
-            pre.push(Self::alloc_res_vars(&mut solver, r, scope));
+            pre.push(Self::alloc_res_vars(&mut solver, r, scope, actor_count));
         }
 
         let mut actor_in_group = Vec::with_capacity(spec.groups.len());
         for _ in 0..spec.groups.len() {
-            let slots: Vec<usize> = (0..scope).map(|_| solver.fresh_bool()).collect();
+            let slots: Vec<usize> = (0..actor_count).map(|_| solver.fresh_bool()).collect();
             actor_in_group.push(slots);
         }
 
-        // Assert group hierarchy transitive closure axioms.
-        for a in 0..scope {
+        // Assert group hierarchy transitive closure axioms for all actors (generic + systems).
+        for a in 0..actor_count {
             for child in 0..spec.groups.len() {
                 for anc in 0..spec.groups.len() {
                     if child != anc && spec.group_closure[child][anc] {
@@ -131,11 +134,29 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        // Pin exact group memberships for every declared `system` actor.
+        for (sidx, sys) in spec.systems.iter().enumerate() {
+            let slot = scope + sidx;
+            for g in 0..spec.groups.len() {
+                let is_member = sys
+                    .group_idxs
+                    .iter()
+                    .any(|&direct_g| spec.group_closure[direct_g][g]);
+                if is_member {
+                    solver.assert(BoolExpr::Var(actor_in_group[g][slot]));
+                } else {
+                    solver.assert(BoolExpr::not(BoolExpr::Var(actor_in_group[g][slot])));
+                }
+            }
+        }
+
         let mut rel_holds = Vec::with_capacity(spec.relations.len());
-        for _ in 0..spec.relations.len() {
-            let mut mat = Vec::with_capacity(scope);
-            for _ in 0..scope {
-                let row = (0..scope).map(|_| solver.fresh_bool()).collect();
+        for rel in &spec.relations {
+            let l_cnt = if rel.left_type == ValueType::Actor { actor_count } else { scope };
+            let r_cnt = if rel.right_type == ValueType::Actor { actor_count } else { scope };
+            let mut mat = Vec::with_capacity(l_cnt);
+            for _ in 0..l_cnt {
+                let row = (0..r_cnt).map(|_| solver.fresh_bool()).collect();
                 mat.push(row);
             }
             rel_holds.push(mat);
@@ -145,6 +166,7 @@ impl<'a> Verifier<'a> {
             spec,
             filename,
             opts,
+            actor_count,
             solver,
             pre,
             actor_in_group,
@@ -156,7 +178,12 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn alloc_res_vars(solver: &mut Solver, r: &ResourceDecl, scope: usize) -> ResVars {
+    fn alloc_res_vars(
+        solver: &mut Solver,
+        r: &ResourceDecl,
+        scope: usize,
+        actor_count: usize,
+    ) -> ResVars {
         let exists: Vec<BoolExpr> = (0..scope).map(|_| BoolExpr::Var(solver.fresh_bool())).collect();
         let state: Vec<LinExpr> = if !r.states.is_empty() {
             (0..scope)
@@ -176,7 +203,12 @@ impl<'a> Verifier<'a> {
             for _ in 0..scope {
                 match f.ty {
                     ValueType::Bool => fvars.push(Val::Bool(BoolExpr::Var(solver.fresh_bool()))),
-                    ValueType::Actor | ValueType::Resource { .. } => {
+                    ValueType::Actor => {
+                        let v = solver.fresh_int();
+                        Self::assert_domain(solver, v, actor_count);
+                        fvars.push(Val::Int(LinExpr::var(v)));
+                    }
+                    ValueType::Resource { .. } => {
                         let v = solver.fresh_int();
                         Self::assert_domain(solver, v, scope);
                         fvars.push(Val::Int(LinExpr::var(v)));
@@ -227,10 +259,11 @@ impl<'a> Verifier<'a> {
         }
         self.solver.pop();
 
-        // Check 2: Actions (required faults, Ok outcome, permission satisfiability).
+        // Check 2: Actions (required faults, Ok outcome, permission satisfiability, cross-system calls).
         for a in 0..self.spec.actions.len() {
             self.verify_action(a);
         }
+        self.verify_action_call_cycles();
 
         // Check 3: Events (state exhaustiveness + event spawn cycle detection).
         for e in 0..self.spec.events.len() {
@@ -339,10 +372,13 @@ impl<'a> Verifier<'a> {
             ExprKind::Ident {
                 name,
                 state_val_idx,
+                system_idx,
                 ..
             } => {
                 if let Some(sidx) = state_val_idx {
                     Val::Int(LinExpr::constant(*sidx as i64))
+                } else if let Some(sys_idx) = system_idx {
+                    Val::Int(LinExpr::constant((scope + *sys_idx) as i64))
                 } else {
                     env.lookup(name)
                 }
@@ -442,8 +478,8 @@ impl<'a> Verifier<'a> {
                         self.actor_in_group[gidx][a.constant as usize],
                     ));
                 }
-                let mut disj = Vec::with_capacity(scope);
-                for i in 0..scope {
+                let mut disj = Vec::with_capacity(self.actor_count);
+                for i in 0..self.actor_count {
                     disj.push(BoolExpr::and(vec![
                         BoolExpr::eq_lin(&a, &LinExpr::constant(i as i64)),
                         BoolExpr::Var(self.actor_in_group[gidx][i]),
@@ -600,37 +636,11 @@ impl<'a> Verifier<'a> {
                 );
             }
 
+            // Check that SOME actor (generic or system) can satisfy the permissions.
             self.solver.push();
-            let mut param_vals = Vec::with_capacity(act.params.len());
-            let mut res_seen = vec![0usize; self.spec.resources.len()];
-            for p in &act.params {
-                match p.ty {
-                    ValueType::Bool => param_vals.push(Val::Bool(BoolExpr::Var(self.solver.fresh_bool()))),
-                    ValueType::Actor => param_vals.push(Val::Int(LinExpr::constant(0))),
-                    ValueType::Resource { res_idx: Some(ridx), .. } => {
-                        let slot = res_seen[ridx].min(self.opts.scope - 1);
-                        res_seen[ridx] += 1;
-                        let ex = self.pre[ridx].exists[slot].clone();
-                        self.solver.assert(ex);
-                        param_vals.push(Val::Int(LinExpr::constant(slot as i64)));
-                    }
-                    _ => param_vals.push(Val::Int(LinExpr::var(self.solver.fresh_int()))),
-                }
-            }
-            let mut perm_clauses = Vec::new();
-            for perm in &self.spec.permissions {
-                if perm.action_idx != Some(action_idx) {
-                    continue;
-                }
-                let mut env = Env::new();
-                env.push(&perm.param_names[0], Val::Int(LinExpr::constant(0)));
-                for (i, val) in param_vals.iter().enumerate() {
-                    env.push(&perm.param_names[i + 1], val.clone());
-                }
-                perm_clauses.push(self.eval_expr(&mut env, &perm.body).into_bool());
-            }
-            self.solver.assert(BoolExpr::or(perm_clauses));
-            if self.solver.check_sat().is_none() {
+            let actor_v = self.solver.fresh_int();
+            Self::assert_domain(&mut self.solver, actor_v, self.actor_count);
+            if !self.check_action_permitted_for(action_idx, LinExpr::var(actor_v)) {
                 self.report(
                     "DEAD_PERMISSION",
                     &act.name,
@@ -641,6 +651,124 @@ impl<'a> Verifier<'a> {
                 );
             }
             self.solver.pop();
+        }
+
+        // 4. Cross-system call authorization: if this action belongs to a `system` and calls
+        //    another action that has permissions, prove that `actor == CallerSystem` is permitted!
+        if let Some(caller_sys_idx) = act.system_idx {
+            let caller_sys_name = self.spec.systems[caller_sys_idx].name.clone();
+            let caller_slot = (self.opts.scope + caller_sys_idx) as i64;
+            let calls = act.calls.clone();
+            let act_name = act.name.clone();
+            let act_loc = act.loc;
+            for callee_name in calls {
+                let Some(callee_idx) = self.spec.actions.iter().position(|a| a.name == callee_name) else {
+                    continue;
+                };
+                let callee_has_perms = self
+                    .spec
+                    .permissions
+                    .iter()
+                    .any(|p| p.action_idx == Some(callee_idx));
+                if !callee_has_perms {
+                    continue;
+                }
+                self.solver.push();
+                let allowed = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                self.solver.pop();
+                if !allowed {
+                    self.report(
+                        "UNAUTHORIZED_SYSTEM_CALL",
+                        &act_name,
+                        None,
+                        act_loc,
+                        &format!(
+                            "System '{}' calls '{}', but '{}' permissions never permit actor '{}'.",
+                            caller_sys_name, callee_name, callee_name, caller_sys_name
+                        ),
+                        Some(format!(
+                            "{{\"caller_system\":{},\"target_action\":{}}}",
+                            json_escape_str(&caller_sys_name),
+                            json_escape_str(&callee_name)
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> bool {
+        let act = &self.spec.actions[action_idx];
+        let mut param_vals = Vec::with_capacity(act.params.len());
+        let mut res_seen = vec![0usize; self.spec.resources.len()];
+        for p in &act.params {
+            match p.ty {
+                ValueType::Bool => param_vals.push(Val::Bool(BoolExpr::Var(self.solver.fresh_bool()))),
+                ValueType::Actor => param_vals.push(Val::Int(LinExpr::constant(0))),
+                ValueType::Resource { res_idx: Some(ridx), .. } => {
+                    let slot = res_seen[ridx].min(self.opts.scope - 1);
+                    res_seen[ridx] += 1;
+                    let ex = self.pre[ridx].exists[slot].clone();
+                    self.solver.assert(ex);
+                    param_vals.push(Val::Int(LinExpr::constant(slot as i64)));
+                }
+                _ => param_vals.push(Val::Int(LinExpr::var(self.solver.fresh_int()))),
+            }
+        }
+        let mut perm_clauses = Vec::new();
+        for perm in &self.spec.permissions {
+            if perm.action_idx != Some(action_idx) {
+                continue;
+            }
+            let mut env = Env::new();
+            env.push(&perm.param_names[0], Val::Int(actor_expr.clone()));
+            for (i, val) in param_vals.iter().enumerate() {
+                env.push(&perm.param_names[i + 1], val.clone());
+            }
+            perm_clauses.push(self.eval_expr(&mut env, &perm.body).into_bool());
+        }
+        self.solver.assert(BoolExpr::or(perm_clauses));
+        self.solver.check_sat().is_some()
+    }
+
+    fn verify_action_call_cycles(&mut self) {
+        let n = self.spec.actions.len();
+        if n == 0 {
+            return;
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, act) in self.spec.actions.iter().enumerate() {
+            for callee in &act.calls {
+                if let Some(j) = self.spec.actions.iter().position(|a| &a.name == callee) {
+                    if !adj[i].contains(&j) {
+                        adj[i].push(j);
+                    }
+                }
+            }
+        }
+        let mut color = vec![0u8; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            if let Some(cycle) = dfs_cycle(start, &adj, &mut color, &mut stack) {
+                let names: Vec<&str> = cycle
+                    .iter()
+                    .map(|&idx| self.spec.actions[idx].name.as_str())
+                    .collect();
+                let path = names.join(" -> ");
+                let act = &self.spec.actions[cycle[0]];
+                self.report(
+                    "ACTION_CALL_CYCLE",
+                    &act.name,
+                    None,
+                    act.loc,
+                    &format!("Cyclic cross-system action call detected: {}", path),
+                    Some(format!("{{\"cycle\":{}}}", json_escape_str(&path))),
+                );
+                break;
+            }
         }
     }
 

@@ -211,7 +211,27 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         }
     }
 
-    // ---- Action Faults & Branches ----
+    // ---- Systems ----
+    if method == "POST" && path == "/api/systems" {
+        let obj = parse_json_object(body)?;
+        let layer_id = req_i64(&obj, "layer_id")?;
+        let name = req_str(&obj, "name")?;
+        let groups_csv = opt_str(&obj, "groups_csv").unwrap_or_default();
+        db.execute(
+            "INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, ?, ?)",
+            &[BindVal::Int(layer_id), BindVal::Text(&name), BindVal::Text(&groups_csv)],
+        )?;
+        return Ok(("200 OK", "application/json", build_state_json(db)?));
+    }
+    if let Some(id_s) = path.strip_prefix("/api/systems/") {
+        let id: i64 = id_s.parse().map_err(|_| "invalid system id")?;
+        if method == "DELETE" {
+            db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
+            return Ok(("200 OK", "application/json", build_state_json(db)?));
+        }
+    }
+
+    // ---- Action Faults, Calls & Branches ----
     if let Some(rest) = path.strip_prefix("/api/actions/") {
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
@@ -221,6 +241,18 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 db.execute(
                     "UPDATE actions SET faults_csv = ? WHERE id = ?",
                     &[BindVal::Text(&faults_csv), BindVal::Int(id)],
+                )?;
+                return Ok(("200 OK", "application/json", build_state_json(db)?));
+            }
+        }
+        if let Some(id_s) = rest.strip_suffix("/calls") {
+            if method == "PUT" {
+                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let obj = parse_json_object(body)?;
+                let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
+                db.execute(
+                    "UPDATE actions SET calls_csv = ? WHERE id = ?",
+                    &[BindVal::Text(&calls_csv), BindVal::Int(id)],
                 )?;
                 return Ok(("200 OK", "application/json", build_state_json(db)?));
             }
@@ -425,6 +457,19 @@ fn build_state_json(db: &Db) -> Result<String, String> {
         out.push_str("]}}");
     }
 
+    // Systems
+    out.push_str("],\"systems\":[");
+    let systems = db.query("SELECT id, layer_id, name, groups_csv FROM systems ORDER BY id", &[], |r| {
+        (r.int(0), r.int(1), r.text(2), r.text(3))
+    })?;
+    for (i, (id, lid, name, grps)) in systems.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&format!(
+            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"groups_csv\":{}}}",
+            id, lid, json_escape_str(name), json_escape_str(grps)
+        ));
+    }
+
     // Groups
     out.push_str("],\"groups\":[");
     let groups = db.query("SELECT id, layer_id, name, parents_csv FROM groups ORDER BY id", &[], |r| {
@@ -525,15 +570,15 @@ fn build_state_json(db: &Db) -> Result<String, String> {
     // Actions (with branches nested)
     out.push_str("],\"actions\":[");
     let actions = db.query(
-        "SELECT id, layer_id, name, is_refinement, params_decl, faults_csv FROM actions ORDER BY id",
+        "SELECT id, layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv FROM actions ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
     )?;
-    for (i, (id, lid, name, is_ref, params, faults_csv)) in actions.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_ref, params, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"is_refinement\":{},\"params_decl\":{},\"faults_csv\":{},\"branches\":[",
-            id, lid, json_escape_str(name), is_ref, json_escape_str(params), json_escape_str(faults_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"params_decl\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, json_escape_str(params), json_escape_str(faults_csv), json_escape_str(calls_csv)
         ));
         let branches = db.query(
             "SELECT id, category, subcode, spawns_csv FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",

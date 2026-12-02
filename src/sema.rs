@@ -4,6 +4,22 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     compute_group_closure(filename, spec, &mut errors);
 
+    /* Resolve system group memberships */
+    let group_names: Vec<String> = spec.groups.iter().map(|g| g.name.clone()).collect();
+    for sys in &mut spec.systems {
+        sys.group_idxs.clear();
+        for gname in &sys.groups {
+            match group_names.iter().position(|g| g == gname) {
+                Some(gidx) => sys.group_idxs.push(gidx),
+                None => errors.push(fmt_err(
+                    filename,
+                    sys.loc,
+                    format!("system '{}' references unknown group '{}'", sys.name, gname),
+                )),
+            }
+        }
+    }
+
     /* Resolve resource initial states & field types */
     let res_names: Vec<String> = spec.resources.iter().map(|r| r.name.clone()).collect();
     for r in &mut spec.resources {
@@ -111,9 +127,22 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     }
 
     let event_names: Vec<String> = spec.events.iter().map(|e| e.name.clone()).collect();
+    let action_names: Vec<String> = spec.actions.iter().map(|a| a.name.clone()).collect();
 
     /* Check actions */
     for act in &mut spec.actions {
+        for callee in &act.calls {
+            if !action_names.contains(callee) {
+                errors.push(fmt_err(
+                    filename,
+                    act.loc,
+                    format!(
+                        "action '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
+                        act.name, callee
+                    ),
+                ));
+            }
+        }
         for br in &act.branches {
             if let Some(fname) = br.category.fault_name() {
                 if !act.required_faults.iter().any(|f| f == fname)
@@ -277,6 +306,7 @@ struct LookupRel {
 
 struct LookupCtx {
     groups: Vec<String>,
+    systems: Vec<String>,
     resources: Vec<LookupRes>,
     relations: Vec<LookupRel>,
 }
@@ -285,6 +315,7 @@ impl LookupCtx {
     fn from_spec(spec: &Spec) -> Self {
         Self {
             groups: spec.groups.iter().map(|g| g.name.clone()).collect(),
+            systems: spec.systems.iter().map(|s| s.name.clone()).collect(),
             resources: spec
                 .resources
                 .iter()
@@ -353,6 +384,7 @@ fn check_expr(
             name,
             state_res_idx,
             state_val_idx,
+            system_idx,
         } => {
             if name == "permitted" {
                 if !sc.allow_permitted {
@@ -367,6 +399,9 @@ fn check_expr(
                 }
             } else if let Some(t) = sc.lookup(name) {
                 t.clone()
+            } else if let Some(sidx) = ctx.systems.iter().position(|s| s == name) {
+                *system_idx = Some(sidx);
+                ValueType::Actor
             } else if let Some(ridx) = expected_state_res {
                 if let Some(sidx) = ctx.resources[ridx].states.iter().position(|s| s == name) {
                     *state_res_idx = Some(ridx);

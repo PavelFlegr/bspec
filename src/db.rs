@@ -202,6 +202,12 @@ impl Db {
                 subsystem   TEXT NOT NULL DEFAULT 'Payments',
                 sort_order  INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS systems (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                groups_csv  TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS groups (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
@@ -251,10 +257,12 @@ impl Db {
             CREATE TABLE IF NOT EXISTS actions (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
                 layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                system_name   TEXT NOT NULL DEFAULT '',
                 name          TEXT NOT NULL,
                 is_refinement INTEGER NOT NULL DEFAULT 0,
                 params_decl   TEXT NOT NULL DEFAULT '',
-                faults_csv    TEXT NOT NULL DEFAULT ''
+                faults_csv    TEXT NOT NULL DEFAULT '',
+                calls_csv     TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS action_branches (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,6 +315,9 @@ impl Db {
         )?;
         self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Customer', '')", &[BindVal::Int(prod)])?;
         self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Staff', '')", &[BindVal::Int(prod)])?;
+        self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'InternalSystem', '')", &[BindVal::Int(prod)])?;
+        self.execute("INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, 'Ledger', 'InternalSystem')", &[BindVal::Int(prod)])?;
+        self.execute("INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, 'Payments', 'InternalSystem')", &[BindVal::Int(prod)])?;
 
         let acc_p = self.execute(
             "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, 'Account', 0, 'Active')",
@@ -345,8 +356,28 @@ impl Db {
             &[BindVal::Int(prod)],
         )?;
 
+        self.execute(
+            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_LEDGER_POST', 'Ledger.PostTransfer', 'actor, src, dst, amount', 'actor == Payments or actor in Staff')",
+            &[BindVal::Int(prod)],
+        )?;
+        let act_ledger = self.execute(
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 'src: Account, dst: Account, amount: int', '', '')",
+            &[BindVal::Int(prod)],
+        )?;
+        for (ord, cat, sub) in [
+            (0, "Unauthorized", ""),
+            (1, "InvalidState", ""),
+            (2, "RuleViolation", "insufficient_funds"),
+            (3, "Ok", ""),
+        ] {
+            self.execute(
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
+                &[BindVal::Int(act_ledger), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub)],
+            )?;
+        }
+
         let act_p = self.execute(
-            "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', 'Ledger.PostTransfer')",
             &[BindVal::Int(prod)],
         )?;
         for (ord, cat, sub) in [
@@ -506,6 +537,19 @@ impl Db {
                 out.push_str(&format!("group {} in {}\n", name, parents));
             }
         }
+        // Systems (also usable as Actors in permissions)
+        let systems = self.query(
+            "SELECT name, groups_csv FROM systems WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1)),
+        )?;
+        for (name, grps) in systems {
+            if grps.trim().is_empty() {
+                out.push_str(&format!("system {}\n", name));
+            } else {
+                out.push_str(&format!("system {} in {}\n", name, grps));
+            }
+        }
         out.push('\n');
 
         // Delegations grouped by target_layer
@@ -612,20 +656,28 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, name, is_refinement, params_decl, faults_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.int(2) != 0, r.text(3), r.text(4)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6)),
         )?;
-        for (aid, name, is_ref, params, faults_csv) in actions {
+        for (aid, sys_name, name, is_ref, params, faults_csv, calls_csv) in actions {
+            if !sys_name.trim().is_empty() {
+                out.push_str(&format!("system {}\n", sys_name.trim()));
+            }
             let faults_clause = if faults_csv.trim().is_empty() {
                 String::new()
             } else {
                 format!(" faults {{ {} }}", faults_csv.trim())
             };
-            if is_ref {
-                out.push_str(&format!("refine action {}{} {{\n", name, faults_clause));
+            let calls_clause = if calls_csv.trim().is_empty() {
+                String::new()
             } else {
-                out.push_str(&format!("action {}({}){} {{\n", name, params, faults_clause));
+                format!(" calls {}", calls_csv.trim())
+            };
+            if is_ref {
+                out.push_str(&format!("refine action {}{}{} {{\n", name, faults_clause, calls_clause));
+            } else {
+                out.push_str(&format!("action {}({}){}{} {{\n", name, params, faults_clause, calls_clause));
             }
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",

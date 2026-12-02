@@ -92,6 +92,8 @@ pub enum ExprKind {
         name: String,
         state_res_idx: Option<usize>,
         state_val_idx: Option<usize>,
+        /// Resolved index into `spec.systems` when referencing a system as an Actor (`actor == Payments`).
+        system_idx: Option<usize>,
     },
     Field {
         target: Box<Expr>,
@@ -130,6 +132,14 @@ pub enum ExprKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct SystemDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub groups: Vec<String>,
+    pub group_idxs: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct GroupDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -165,6 +175,7 @@ pub struct RefineActionDecl {
     pub name: String,
     pub loc: SrcLoc,
     pub declared_faults: Vec<String>,
+    pub calls: Vec<String>,
     pub branches: Vec<Branch>,
     pub layer_idx: usize,
 }
@@ -272,11 +283,14 @@ pub struct ActionDecl {
     pub name: String,
     pub loc: SrcLoc,
     pub layer_idx: usize,
+    pub system_idx: Option<usize>,
     pub params: Vec<ParamDecl>,
     /// Infrastructure faults explicitly declared on this action (or refined onto it).
     pub declared_faults: Vec<String>,
     /// Active faults that must be covered when verifying the target layer.
     pub required_faults: Vec<String>,
+    /// Other actions called by this action (e.g. `Ledger.ReserveFunds` or `ReserveFunds`).
+    pub calls: Vec<String>,
     pub branches: Vec<Branch>,
 }
 
@@ -285,6 +299,7 @@ pub struct EventDecl {
     pub name: String,
     pub loc: SrcLoc,
     pub layer_idx: usize,
+    pub system_idx: Option<usize>,
     pub params: Vec<ParamDecl>,
     pub handlers: Vec<EventHandler>,
 }
@@ -292,6 +307,7 @@ pub struct EventDecl {
 #[derive(Debug, Default)]
 pub struct Spec {
     pub subsystems: Vec<String>,
+    pub systems: Vec<SystemDecl>,
     pub imports: Vec<String>,
     pub layers: Vec<LayerDecl>,
     pub refine_resources: Vec<RefineResourceDecl>,

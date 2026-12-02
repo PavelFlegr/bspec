@@ -6,6 +6,10 @@ layer product
 
 group Customer
 group Staff
+group InternalSystem
+
+system Ledger in InternalSystem
+system Payments in InternalSystem
 
 resource Account {
     states { Active, Frozen, Closed }
@@ -37,12 +41,27 @@ rule R_TRANSFER_POSITIVE {
         t.amount > 0 and t.src != t.dst
 }
 
+system Ledger
+
+permission P_LEDGER_POST on Ledger.PostTransfer(actor, src, dst, amount) {
+    actor == Payments or actor in Staff
+}
+
+action Ledger.PostTransfer(src: Account, dst: Account, amount: int) {
+    on Unauthorized
+    on InvalidState
+    on RuleViolation("insufficient_funds")
+    on Ok
+}
+
+system Payments
+
 permission P_INITIATE_TRANSFER on InitiateTransfer(actor, src, dst, amount) {
     (actor in Customer and (owner(actor, src) or signatory(actor, src)))
     or (actor in Staff)
 }
 
-action InitiateTransfer(src: Account, dst: Account, amount: int) {
+action InitiateTransfer(src: Account, dst: Account, amount: int) calls Ledger.PostTransfer {
     on Unauthorized
     on InvalidState
     on RuleViolation("bad_amount")

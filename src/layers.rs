@@ -262,6 +262,11 @@ pub fn resolve_layers(
                     spec.actions[aidx].declared_faults.push(f.clone());
                 }
             }
+            for c in &ra.calls {
+                if !spec.actions[aidx].calls.contains(c) {
+                    spec.actions[aidx].calls.push(c.clone());
+                }
+            }
             for br in &ra.branches {
                 // If an earlier branch has the exact same (category, subcode), refine/replace it in place.
                 if let Some(pos) = spec.actions[aidx]

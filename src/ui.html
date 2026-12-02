@@ -257,6 +257,20 @@ function render() {
 
   let html = '';
 
+  // 0. Systems (can act as users for other systems' actions)
+  const sysList = (STATE.systems || []).filter(s => has(s.layer_id));
+  html += `<div class="card"><div class="card-hdr"><span>Systems (Actors)</span>
+    <span class="muted">${sysList.length} system(s)</span></div><div class="card-body">`;
+  html += sysList.length
+    ? sysList.map(s => `<span class="badge ext">system ${esc(s.name)}${s.groups_csv ? ` in ${esc(s.groups_csv)}` : ''}
+        <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/systems/${s.id}');return false;">×</a></span>`).join('')
+    : `<div class="muted">No systems declared in this view.</div>`;
+  html += `<div class="inline-form">
+    <input id="newSysName" placeholder="System name (e.g. FraudEngine)" style="width:190px" />
+    <input id="newSysGroups" placeholder="groups (e.g. InternalSystem)" style="flex:1" />
+    <button class="btn primary small" onclick="addSystem(${cur.id})">+ System</button>
+  </div></div></div>`;
+
   // 1. Delegations (incoming to this layer + outgoing from this layer)
   const outgoing = STATE.delegations.filter(d => d.from_layer_id === cur.id);
   const incoming = STATE.delegations.filter(d => d.target_layer === cur.name);
@@ -368,10 +382,15 @@ function render() {
       <div class="row-top">
         <div>
           <span class="badge layer">${esc(lname)}</span>
+          ${a.system_name ? `<span class="badge ext">${esc(a.system_name)}</span>` : ''}
           <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}</b>
-          ${a.faults_csv ? `<span class="badge ext">faults { ${esc(a.faults_csv)} }</span>` : ''}
+          ${a.faults_csv ? `<span class="badge map">faults { ${esc(a.faults_csv)} }</span>` : ''}
+          ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
-        <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
+        <div>
+          <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
+          <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
+        </div>
       </div>
       <div style="margin-top:8px;">
         ${a.branches.map(b => `<span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
@@ -482,6 +501,20 @@ function addField(resId) {
   const field_type = document.getElementById(`fType_${resId}`).value.trim();
   if (!name || !field_type) return;
   api('POST', '/api/resource_fields', { resource_id: resId, name, field_type });
+}
+
+function addSystem(layerId) {
+  const name = document.getElementById('newSysName').value.trim();
+  const groups_csv = document.getElementById('newSysGroups').value.trim();
+  if (!name) return;
+  api('POST', '/api/systems', { layer_id: layerId, name, groups_csv });
+}
+
+function editActionCalls(actionId) {
+  const a = STATE.actions.find(x => x.id === actionId);
+  const calls_csv = prompt('Called actions (comma-separated, e.g. Ledger.PostTransfer):', a.calls_csv);
+  if (calls_csv === null) return;
+  api('PUT', `/api/actions/${actionId}/calls`, { calls_csv: calls_csv.trim() });
 }
 
 function editActionFaults(actionId) {

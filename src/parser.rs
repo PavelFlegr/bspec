@@ -12,6 +12,7 @@ struct Parser<'a, 's> {
     cur: Token,
     spec: &'s mut Spec,
     current_layer: usize,
+    current_system: Option<usize>,
 }
 
 impl<'a, 's> Parser<'a, 's> {
@@ -24,6 +25,7 @@ impl<'a, 's> Parser<'a, 's> {
             cur,
             spec,
             current_layer: 0,
+            current_system: None,
         }
     }
 
@@ -129,6 +131,7 @@ impl<'a, 's> Parser<'a, 's> {
                     let name = self.expect_ident()?;
                     self.spec.subsystems.push(name);
                 }
+                TokenKind::System => self.parse_system()?,
                 TokenKind::Import => {
                     self.advance();
                     let path = self.expect_string()?;
@@ -188,6 +191,62 @@ impl<'a, 's> Parser<'a, 's> {
             }
         }
         Ok(())
+    }
+
+    fn parse_system(&mut self) -> Result<(), String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::System)?;
+        let name = self.expect_ident()?;
+        let mut groups = Vec::new();
+        if self.eat(&TokenKind::In) {
+            loop {
+                groups.push(self.expect_ident()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = self.spec.systems.iter().position(|s| s.name == name) {
+            self.current_system = Some(idx);
+            for g in groups {
+                if !self.spec.systems[idx].groups.contains(&g) {
+                    self.spec.systems[idx].groups.push(g);
+                }
+            }
+        } else {
+            let idx = self.spec.systems.len();
+            self.spec.systems.push(SystemDecl {
+                name,
+                loc,
+                groups,
+                group_idxs: Vec::new(),
+            });
+            self.current_system = Some(idx);
+        }
+        Ok(())
+    }
+
+    fn parse_qualified_name(&mut self) -> Result<String, String> {
+        let first = self.expect_ident()?;
+        if self.eat(&TokenKind::Dot) {
+            let second = self.expect_ident()?;
+            Ok(format!("{}.{}", first, second))
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn parse_optional_calls(&mut self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if self.eat(&TokenKind::Calls) {
+            loop {
+                out.push(self.parse_qualified_name()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn parse_layer(&mut self) -> Result<(), String> {
@@ -269,8 +328,18 @@ impl<'a, 's> Parser<'a, 's> {
             });
             Ok(())
         } else if self.eat(&TokenKind::Action) {
-            let name = self.expect_ident()?;
-            let declared_faults = self.parse_optional_faults()?;
+            let name = self.parse_qualified_name()?;
+            let mut declared_faults = Vec::new();
+            let mut calls = Vec::new();
+            loop {
+                if self.cur.kind == TokenKind::Faults {
+                    declared_faults.extend(self.parse_optional_faults()?);
+                } else if self.cur.kind == TokenKind::Calls {
+                    calls.extend(self.parse_optional_calls()?);
+                } else {
+                    break;
+                }
+            }
             self.expect(&TokenKind::LBrace)?;
             let branches = self.parse_action_branches()?;
             self.expect(&TokenKind::RBrace)?;
@@ -278,6 +347,7 @@ impl<'a, 's> Parser<'a, 's> {
                 name,
                 loc,
                 declared_faults,
+                calls,
                 branches,
                 layer_idx: self.current_layer,
             });
@@ -300,7 +370,7 @@ impl<'a, 's> Parser<'a, 's> {
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
             let iloc = self.cur.loc;
             if self.eat(&TokenKind::Action) {
-                let action_name = self.expect_ident()?;
+                let action_name = self.parse_qualified_name()?;
                 self.expect(&TokenKind::LBrace)?;
                 let mut categories = Vec::new();
                 loop {
@@ -449,7 +519,7 @@ impl<'a, 's> Parser<'a, 's> {
         self.expect(&TokenKind::Permission)?;
         let name = self.expect_ident()?;
         self.expect(&TokenKind::On)?;
-        let action_name = self.expect_ident()?;
+        let action_name = self.parse_qualified_name()?;
         self.expect(&TokenKind::LParen)?;
         let mut param_names = Vec::new();
         if self.cur.kind != TokenKind::RParen {
@@ -561,9 +631,19 @@ impl<'a, 's> Parser<'a, 's> {
     fn parse_action(&mut self) -> Result<ActionDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Action)?;
-        let name = self.expect_ident()?;
+        let name = self.parse_qualified_name()?;
         let params = self.parse_params()?;
-        let declared_faults = self.parse_optional_faults()?;
+        let mut declared_faults = Vec::new();
+        let mut calls = Vec::new();
+        loop {
+            if self.cur.kind == TokenKind::Faults {
+                declared_faults.extend(self.parse_optional_faults()?);
+            } else if self.cur.kind == TokenKind::Calls {
+                calls.extend(self.parse_optional_calls()?);
+            } else {
+                break;
+            }
+        }
         self.expect(&TokenKind::LBrace)?;
         let branches = self.parse_action_branches()?;
         self.expect(&TokenKind::RBrace)?;
@@ -571,9 +651,11 @@ impl<'a, 's> Parser<'a, 's> {
             name,
             loc,
             layer_idx: self.current_layer,
+            system_idx: self.current_system,
             params,
             declared_faults: declared_faults.clone(),
             required_faults: declared_faults,
+            calls,
             branches,
         })
     }
@@ -581,7 +663,7 @@ impl<'a, 's> Parser<'a, 's> {
     fn parse_event(&mut self) -> Result<EventDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Event)?;
-        let name = self.expect_ident()?;
+        let name = self.parse_qualified_name()?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::LBrace)?;
         let mut handlers = Vec::new();
@@ -602,6 +684,7 @@ impl<'a, 's> Parser<'a, 's> {
             name,
             loc,
             layer_idx: self.current_layer,
+            system_idx: self.current_system,
             params,
             handlers,
         })
@@ -860,6 +943,7 @@ impl<'a, 's> Parser<'a, 's> {
                             name,
                             state_res_idx: None,
                             state_val_idx: None,
+                            system_idx: None,
                         },
                     ))
                 }
