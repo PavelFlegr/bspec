@@ -297,6 +297,7 @@ pub fn resolve_layers(
     // 7. Filter spec declarations to only those visible in `chain` (root -> target_idx).
     spec.resources.retain(|r| in_chain(r.layer_idx));
     spec.rules.retain(|r| in_chain(r.layer_idx));
+    spec.liveness.retain(|lv| in_chain(lv.layer_idx));
     spec.permissions.retain(|p| in_chain(p.layer_idx));
     spec.actions.retain(|a| in_chain(a.layer_idx));
     spec.events.retain(|e| in_chain(e.layer_idx));

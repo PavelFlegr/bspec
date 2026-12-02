@@ -28,6 +28,7 @@ pub enum TokenKind {
     Ref,
     Relation,
     Rule,
+    Liveness,
     Permission,
     On,
     Action,
@@ -64,6 +65,8 @@ pub enum TokenKind {
     Dot,
     Arrow,
     FatArrow,
+    LeadsTo,
+    Pipe,
     Eq,
     Neq,
     Le,
@@ -195,6 +198,7 @@ impl<'a> Lexer<'a> {
                 "ref" => TokenKind::Ref,
                 "relation" => TokenKind::Relation,
                 "rule" => TokenKind::Rule,
+                "liveness" => TokenKind::Liveness,
                 "permission" => TokenKind::Permission,
                 "on" => TokenKind::On,
                 "action" => TokenKind::Action,
@@ -274,6 +278,15 @@ impl<'a> Lexer<'a> {
             b'.' => TokenKind::Dot,
             b'+' => TokenKind::Plus,
             b'*' => TokenKind::Star,
+            b'|' => TokenKind::Pipe,
+            b'~' => {
+                if self.peek() == Some(b'>') {
+                    self.advance();
+                    TokenKind::LeadsTo
+                } else {
+                    TokenKind::Error("expected '>' after '~' for '~>'".to_string())
+                }
+            }
             b'-' => {
                 if self.peek() == Some(b'>') {
                     self.advance();

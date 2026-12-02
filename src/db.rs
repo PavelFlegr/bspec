@@ -248,6 +248,14 @@ impl Db {
                 name        TEXT NOT NULL,
                 body        TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS liveness_rules (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                name          TEXT NOT NULL,
+                res_name      TEXT NOT NULL,
+                from_state    TEXT NOT NULL,
+                targets_pipe  TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS permissions (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
@@ -396,7 +404,7 @@ impl Db {
             "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 1, 'req_id', 'src: Account, dst: Account, amount: int, req_id: key', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
-        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
+        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    assume src.state == Active and amount > 0 and src.balance >= amount\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
             (1, "NotFound", "", ""),
@@ -448,6 +456,10 @@ impl Db {
             "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_OVERDRAWN_NEGATIVE', 'forall a: Account => a.state == Overdrawn -> a.balance < 0')",
             &[BindVal::Int(anal)],
         )?;
+        self.execute(
+            "INSERT INTO liveness_rules (layer_id, name, res_name, from_state, targets_pipe) VALUES (?, 'L_RECONCILIATION_PROGRESS', 'Transfer', 'Reconciling', 'Settled | Failed')",
+            &[BindVal::Int(anal)],
+        )?;
 
         self.execute(
             "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_FRAUD_CHECK', 'FraudEngine.CheckRisk', 'actor, src, amount', 'actor == Payments or actor in Compliance')",
@@ -479,7 +491,7 @@ impl Db {
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
@@ -678,6 +690,20 @@ impl Db {
             self.execute(
                 "INSERT INTO rules (layer_id, name, body) VALUES (?, ?, ?)",
                 &[BindVal::Int(lid_for(rule.layer_idx)), BindVal::Text(&rule.name), BindVal::Text(&body)],
+            )?;
+        }
+
+        for lv in &spec.liveness {
+            let tp = lv.target_states.join(" | ");
+            self.execute(
+                "INSERT INTO liveness_rules (layer_id, name, res_name, from_state, targets_pipe) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(lv.layer_idx)),
+                    BindVal::Text(&lv.name),
+                    BindVal::Text(&lv.res_name),
+                    BindVal::Text(&lv.from_state),
+                    BindVal::Text(&tp),
+                ],
             )?;
         }
 
@@ -995,6 +1021,16 @@ impl Db {
             out.push_str(&format!("rule {} {{\n    {}\n}}\n\n", name, body));
         }
 
+        // Liveness rules
+        let lvs = self.query(
+            "SELECT name, res_name, from_state, targets_pipe FROM liveness_rules WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
+        )?;
+        for (name, rname, fst, tp) in lvs {
+            out.push_str(&format!("liveness {} {{\n    {}: {} ~> {}\n}}\n\n", name, rname, fst, tp));
+        }
+
         // Permissions
         let perms = self.query(
             "SELECT name, action_name, params_csv, body FROM permissions WHERE layer_id = ? ORDER BY id",
@@ -1272,6 +1308,9 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     Some(k) => lines.push(format!("{}delete {} by({})", pad, target_name, format_expr(k))),
                     None => lines.push(format!("{}delete {}", pad, target_name)),
                 }
+            }
+            StmtKind::Assume { cond } => {
+                lines.push(format!("{}assume {}", pad, format_expr(cond)));
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));

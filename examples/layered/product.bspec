@@ -77,6 +77,7 @@ action InitiateTransfer(src: Account, dst: Account, amount: int, req_id: key) id
     on Timeout
     on Ok {
         tx "DebitAccount" locks(src) {
+            assume src.state == Active and amount > 0 and src.balance >= amount
             src.balance = src.balance - amount
         }
         call Ledger.PostTransfer(src, dst, amount, req_id)

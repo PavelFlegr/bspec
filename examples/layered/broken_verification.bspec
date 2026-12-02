@@ -1,0 +1,83 @@
+// Demonstrates the 3 formal verification upgrades:
+//  1. INVARIANT_VIOLATION (unbounded ∀N inductive proof failure)
+//  2. TOCTOU_INTERLEAVING_BUG (stale state assumption across a remote call yield)
+//  3. LIVENESS_VIOLATION (TLA+-style `~>` leads-to trap state)
+
+subsystem Payments
+layer test
+
+group Customer
+group InternalSystem
+system Risk in InternalSystem
+system Core in InternalSystem
+
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+}
+
+rule R_NON_NEGATIVE {
+    forall a: Account => a.state == Active -> a.balance >= 0
+}
+
+// 3. Liveness: Queued must eventually reach Done, but Stuck has no outgoing transition!
+liveness L_JOB_FINISHES {
+    Job: Queued ~> Done
+}
+
+system Risk
+permission P_CHECK on Risk.Check(actor, a) { actor == Core }
+action Risk.Check(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system Core
+action FreezeAccount(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Freeze" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+
+action UnsafeWithdraw(a: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        // 2. Checked BEFORE remote call, never re-checked inside tx -> TOCTOU_INTERLEAVING_BUG
+        assume a.state == Active
+        call Risk.Check(a)
+        tx "Debit" locks(a) {
+            // 1. Missing `a.balance >= amount` -> unbounded INVARIANT_VIOLATION on R_NON_NEGATIVE
+            a.balance = a.balance - amount
+        }
+    }
+}
+
+action StallJob(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Stall" locks(j) {
+            j.state = Stuck
+        }
+    }
+}

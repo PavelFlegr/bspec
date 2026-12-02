@@ -638,6 +638,21 @@ fn build_state_json(db: &Db) -> Result<String, String> {
         ));
     }
 
+    // Liveness rules
+    out.push_str("],\"liveness\":[");
+    let lvs = db.query(
+        "SELECT id, layer_id, name, res_name, from_state, targets_pipe FROM liveness_rules ORDER BY id",
+        &[],
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.text(4), r.text(5)),
+    )?;
+    for (i, (id, lid, name, rname, fst, tp)) in lvs.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&format!(
+            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"res_name\":{},\"from_state\":{},\"targets_pipe\":{}}}",
+            id, lid, json_escape_str(name), json_escape_str(rname), json_escape_str(fst), json_escape_str(tp)
+        ));
+    }
+
     // Permissions
     out.push_str("],\"permissions\":[");
     let perms = db.query(

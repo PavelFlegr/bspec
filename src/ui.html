@@ -1487,6 +1487,8 @@ function parseFlowStmts(src) {
             out.push({ kind: 'call', callee: m[1], args: (m[2] || '').trim() });
           } else if ((m = line.match(/^spawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
             out.push({ kind: 'spawn', event: m[1], args: (m[2] || '').trim() });
+          } else if ((m = line.match(/^assume\s+(.+)$/))) {
+            out.push({ kind: 'assume', expr: m[1].trim() });
           } else if ((m = line.match(/^return\s+(.+)$/))) {
             out.push({ kind: 'return', expr: m[1].trim() });
           } else if ((m = line.match(/^([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*=\s*(.+)$/))) {
@@ -1545,6 +1547,7 @@ function measureFlowStmt(st) {
   else if (st.kind === 'create' || st.kind === 'upsert') textLen = st.res.length + (st.fields ? Math.min(st.fields.length, 32) + 4 : 0);
   else if (st.kind === 'delete') textLen = st.target.length + (st.byKey ? st.byKey.length + 14 : 10);
   else if (st.kind === 'assign') textLen = st.lhs.length + st.rhs.length + 3;
+  else if (st.kind === 'assume') textLen = Math.min(st.expr.length, 38) + 8;
   else if (st.kind === 'return') textLen = st.expr.length + 7;
   else textLen = (st.text || '').length;
   const w = Math.max(176, Math.min(310, textLen * 7.4 + 34));
@@ -1652,6 +1655,9 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
   } else if (st.kind === 'assign') {
     fill = '#0e2416'; stroke = '#3fb950'; tag = 'STATE / FIELD'; tagColor = '#56d364';
     mainTxt = `${st.lhs} = ${st.rhs}`;
+  } else if (st.kind === 'assume') {
+    fill = '#181d26'; stroke = '#79c0ff'; tag = 'ASSUME / GUARD'; tagColor = '#79c0ff';
+    mainTxt = st.expr.length > 38 ? st.expr.slice(0, 37) + '…' : st.expr;
   } else if (st.kind === 'return') {
     fill = '#1c132b'; stroke = '#bc8cff'; tag = 'RETURN'; tagColor = '#d2a8ff';
     mainTxt = st.expr;

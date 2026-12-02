@@ -103,6 +103,46 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         }
     }
 
+    /* Check liveness rules */
+    for lv in &mut spec.liveness {
+        if let Some(ridx) = ctx.resources.iter().position(|r| r.name == lv.res_name) {
+            lv.res_idx = Some(ridx);
+            let r = &ctx.resources[ridx];
+            if let Some(sidx) = r.states.iter().position(|s| s == &lv.from_state) {
+                lv.from_state_idx = Some(sidx);
+            } else {
+                errors.push(fmt_err(
+                    filename,
+                    lv.loc,
+                    format!(
+                        "liveness '{}': resource '{}' has no state '{}'",
+                        lv.name, lv.res_name, lv.from_state
+                    ),
+                ));
+            }
+            for ts in &lv.target_states {
+                if let Some(tidx) = r.states.iter().position(|s| s == ts) {
+                    lv.target_state_idxs.push(tidx);
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        lv.loc,
+                        format!(
+                            "liveness '{}': resource '{}' has no target state '{}'",
+                            lv.name, lv.res_name, ts
+                        ),
+                    ));
+                }
+            }
+        } else {
+            errors.push(fmt_err(
+                filename,
+                lv.loc,
+                format!("liveness '{}': unknown resource '{}'", lv.name, lv.res_name),
+            ));
+        }
+    }
+
     /* Check permissions */
     let action_sigs: Vec<(String, Vec<ValueType>)> = spec
         .actions
@@ -1040,6 +1080,16 @@ fn check_stmt_list(
                         filename,
                         loc,
                         format!("delete target '{}' is not a resource variable in scope", target_name),
+                    ));
+                }
+            }
+            StmtKind::Assume { cond } => {
+                let ct = check_expr(filename, ctx, sc, cond, None, errors);
+                if ct != ValueType::Unknown && ct != ValueType::Bool {
+                    errors.push(fmt_err(
+                        filename,
+                        cond.loc,
+                        "`assume` condition must evaluate to bool".to_string(),
                     ));
                 }
             }

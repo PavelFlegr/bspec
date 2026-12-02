@@ -172,6 +172,11 @@ impl<'a, 's> Parser<'a, 's> {
                     let r = self.parse_rule()?;
                     self.spec.rules.push(r);
                 }
+                TokenKind::Liveness => {
+                    self.ensure_default_layer();
+                    let lv = self.parse_liveness()?;
+                    self.spec.liveness.push(lv);
+                }
                 TokenKind::Permission => {
                     self.ensure_default_layer();
                     let p = self.parse_permission()?;
@@ -573,6 +578,36 @@ impl<'a, 's> Parser<'a, 's> {
         })
     }
 
+    fn parse_liveness(&mut self) -> Result<LivenessDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Liveness)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let res_name = self.expect_ident()?;
+        self.expect(&TokenKind::Colon)?;
+        let from_state = self.expect_ident()?;
+        self.expect(&TokenKind::LeadsTo)?;
+        let mut target_states = Vec::new();
+        loop {
+            target_states.push(self.expect_ident()?);
+            if !self.eat(&TokenKind::Pipe) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(LivenessDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            res_name,
+            res_idx: None,
+            from_state,
+            from_state_idx: None,
+            target_states,
+            target_state_idxs: Vec::new(),
+        })
+    }
+
     fn parse_permission(&mut self) -> Result<PermissionDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Permission)?;
@@ -783,6 +818,12 @@ impl<'a, 's> Parser<'a, 's> {
                 stmts.push(Stmt {
                     loc,
                     kind: StmtKind::Return { value },
+                });
+            } else if self.eat(&TokenKind::Assume) {
+                let cond = self.parse_expr()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Assume { cond },
                 });
             } else if self.eat(&TokenKind::Tx) {
                 let label = match &self.cur.kind {

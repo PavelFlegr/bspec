@@ -266,6 +266,19 @@ pub struct RuleDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct LivenessDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub res_name: String,
+    pub res_idx: Option<usize>,
+    pub from_state: String,
+    pub from_state_idx: Option<usize>,
+    pub target_states: Vec<String>,
+    pub target_state_idxs: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ParamDecl {
     pub _name: String,
     pub loc: SrcLoc,
@@ -319,6 +332,9 @@ pub enum StmtKind {
     },
     Return {
         value: Expr,
+    },
+    Assume {
+        cond: Expr,
     },
     If {
         cond: Expr,
@@ -404,6 +420,7 @@ pub struct Spec {
     pub resources: Vec<ResourceDecl>,
     pub relations: Vec<RelationDecl>,
     pub rules: Vec<RuleDecl>,
+    pub liveness: Vec<LivenessDecl>,
     pub permissions: Vec<PermissionDecl>,
     pub actions: Vec<ActionDecl>,
     pub events: Vec<EventDecl>,

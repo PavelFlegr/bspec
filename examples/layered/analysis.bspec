@@ -36,6 +36,10 @@ rule R_OVERDRAWN_NEGATIVE {
         a.state == Overdrawn -> a.balance < 0
 }
 
+liveness L_RECONCILIATION_PROGRESS {
+    Transfer: Reconciling ~> Settled | Failed
+}
+
 system FraudEngine
 
 permission P_FRAUD_CHECK on FraudEngine.CheckRisk(actor, src, amount) {
@@ -67,6 +71,7 @@ refine action InitiateTransfer {
             }
         } else {
             tx "ReserveFunds" locks(src) {
+                assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance
                 src.reserved = src.reserved + amount
                 let t = create Transfer { src: src, dst: dst, amount: amount }
             }
