@@ -603,6 +603,71 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        // 1b. Conditionally universal error states based on action signature & flow:
+        //     - `NotFound` when the action takes any resource parameter
+        //     - `ConcurrencyConflict` when the action uses `tx ... locks(...)`
+        //     - `DuplicateRequest` when the action uses `idempotent by(<key>)`
+        let has_res_param = act
+            .params
+            .iter()
+            .any(|p| matches!(p.ty, ValueType::Resource { .. }));
+        if has_res_param && !act.branches.iter().any(|b| b.category == ErrorCategory::NotFound) {
+            self.report(
+                "UNHANDLED_EDGE_CASE",
+                &act.name,
+                None,
+                act.loc,
+                &format!(
+                    "Action '{}' takes resource parameter(s) but does not handle `on NotFound`.",
+                    act.name
+                ),
+                Some("{\"missing\":\"NotFound\",\"reason\":\"action has resource parameter(s)\"}".to_string()),
+            );
+        }
+
+        let uses_tx_locks = act.branches.iter().any(|b| Self::stmts_use_tx_locks(&b.body));
+        if uses_tx_locks
+            && !act
+                .branches
+                .iter()
+                .any(|b| b.category == ErrorCategory::ConcurrencyConflict)
+        {
+            self.report(
+                "UNHANDLED_EDGE_CASE",
+                &act.name,
+                None,
+                act.loc,
+                &format!(
+                    "Action '{}' uses `tx locks(...)` but does not handle `on ConcurrencyConflict`.",
+                    act.name
+                ),
+                Some("{\"missing\":\"ConcurrencyConflict\",\"reason\":\"action uses tx locks(...)\"}".to_string()),
+            );
+        }
+
+        if let Some(ref ikey) = act.idempotency_key {
+            if !act
+                .branches
+                .iter()
+                .any(|b| b.category == ErrorCategory::DuplicateRequest)
+            {
+                self.report(
+                    "UNHANDLED_EDGE_CASE",
+                    &act.name,
+                    None,
+                    act.loc,
+                    &format!(
+                        "Action '{}' declares `idempotent by({})` but does not handle `on DuplicateRequest`.",
+                        act.name, ikey
+                    ),
+                    Some(format!(
+                        "{{\"missing\":\"DuplicateRequest\",\"idempotency_key\":{}}}",
+                        json_escape_str(ikey)
+                    )),
+                );
+            }
+        }
+
         // 2. Every required infrastructure fault must be handled.
         for fname in &act.required_faults {
             if !act
@@ -1424,6 +1489,29 @@ impl<'a> Verifier<'a> {
                 StmtKind::Return { .. } => {}
             }
         }
+    }
+
+    fn stmts_use_tx_locks(stmts: &[Stmt]) -> bool {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Tx { locks, body, .. } => {
+                    if !locks.is_empty() || Self::stmts_use_tx_locks(body) {
+                        return true;
+                    }
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if Self::stmts_use_tx_locks(then_body) || Self::stmts_use_tx_locks(else_body) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn expr_mentions_ident(e: &Expr, target: &str) -> bool {

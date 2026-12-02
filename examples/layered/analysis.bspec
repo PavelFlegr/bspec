@@ -11,7 +11,7 @@ group Compliance in Staff
 system FraudEngine in InternalSystem
 
 delegate to product {
-    action InitiateTransfer { Unauthorized, InvalidState, RuleViolation, ResourceUnavailable, Timeout, Ok }
+    action InitiateTransfer { Unauthorized, NotFound, InvalidState, RuleViolation, ConcurrencyConflict, DuplicateRequest, ResourceUnavailable, Timeout, Ok }
 }
 
 refine resource Account {
@@ -44,6 +44,7 @@ permission P_FRAUD_CHECK on FraudEngine.CheckRisk(actor, src, amount) {
 
 action FraudEngine.CheckRisk(src: Account, amount: int) -> int idempotent {
     on Unauthorized
+    on NotFound
     on ResourceUnavailable
     on Timeout
     on Ok {

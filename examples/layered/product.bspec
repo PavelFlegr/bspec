@@ -49,8 +49,10 @@ permission P_LEDGER_POST on Ledger.PostTransfer(actor, src, dst, amount, req_id)
 
 action Ledger.PostTransfer(src: Account, dst: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
+    on NotFound
     on InvalidState
     on RuleViolation("insufficient_funds")
+    on DuplicateRequest
     on ResourceUnavailable
     on Timeout
     on Ok
@@ -65,9 +67,12 @@ permission P_INITIATE_TRANSFER on InitiateTransfer(actor, src, dst, amount, req_
 
 action InitiateTransfer(src: Account, dst: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
+    on NotFound
     on InvalidState
     on RuleViolation("bad_amount")
     on RuleViolation("insufficient_funds")
+    on ConcurrencyConflict
+    on DuplicateRequest
     on ResourceUnavailable
     on Timeout
     on Ok {

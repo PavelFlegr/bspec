@@ -24,6 +24,9 @@ pub enum ErrorCategory {
     RuleViolation,
     ResourceUnavailable,
     Timeout,
+    NotFound,
+    ConcurrencyConflict,
+    DuplicateRequest,
     Fault(String),
 }
 
@@ -36,6 +39,9 @@ impl ErrorCategory {
             ErrorCategory::RuleViolation => "RuleViolation",
             ErrorCategory::ResourceUnavailable => "ResourceUnavailable",
             ErrorCategory::Timeout => "Timeout",
+            ErrorCategory::NotFound => "NotFound",
+            ErrorCategory::ConcurrencyConflict => "ConcurrencyConflict",
+            ErrorCategory::DuplicateRequest => "DuplicateRequest",
             ErrorCategory::Fault(name) => name.as_str(),
         }
     }
@@ -48,6 +54,9 @@ impl ErrorCategory {
             "RuleViolation" => Self::RuleViolation,
             "ResourceUnavailable" => Self::ResourceUnavailable,
             "Timeout" => Self::Timeout,
+            "NotFound" => Self::NotFound,
+            "ConcurrencyConflict" => Self::ConcurrencyConflict,
+            "DuplicateRequest" => Self::DuplicateRequest,
             other => Self::Fault(other.to_string()),
         }
     }

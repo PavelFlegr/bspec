@@ -378,11 +378,13 @@ impl Db {
         )?;
         for (ord, cat, sub) in [
             (0, "Unauthorized", ""),
-            (1, "InvalidState", ""),
-            (2, "RuleViolation", "insufficient_funds"),
-            (3, "ResourceUnavailable", ""),
-            (4, "Timeout", ""),
-            (5, "Ok", ""),
+            (1, "NotFound", ""),
+            (2, "InvalidState", ""),
+            (3, "RuleViolation", "insufficient_funds"),
+            (4, "DuplicateRequest", ""),
+            (5, "ResourceUnavailable", ""),
+            (6, "Timeout", ""),
+            (7, "Ok", ""),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
@@ -397,12 +399,15 @@ impl Db {
         let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
-            (1, "InvalidState", "", ""),
-            (2, "RuleViolation", "bad_amount", ""),
-            (3, "RuleViolation", "insufficient_funds", ""),
-            (4, "ResourceUnavailable", "", ""),
-            (5, "Timeout", "", ""),
-            (6, "Ok", "", prod_ok_flow),
+            (1, "NotFound", "", ""),
+            (2, "InvalidState", "", ""),
+            (3, "RuleViolation", "bad_amount", ""),
+            (4, "RuleViolation", "insufficient_funds", ""),
+            (5, "ConcurrencyConflict", "", ""),
+            (6, "DuplicateRequest", "", ""),
+            (7, "ResourceUnavailable", "", ""),
+            (8, "Timeout", "", ""),
+            (9, "Ok", "", prod_ok_flow),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, ?, ?)",
@@ -418,7 +423,7 @@ impl Db {
         self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Compliance', 'Staff')", &[BindVal::Int(anal)])?;
         self.execute("INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, 'FraudEngine', 'InternalSystem')", &[BindVal::Int(anal)])?;
         self.execute(
-            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, InvalidState, RuleViolation, ResourceUnavailable, Timeout, Ok')",
+            "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, NotFound, InvalidState, RuleViolation, ConcurrencyConflict, DuplicateRequest, ResourceUnavailable, Timeout, Ok')",
             &[BindVal::Int(anal)],
         )?;
 
@@ -454,9 +459,10 @@ impl Db {
         )?;
         for (ord, cat, body) in [
             (0, "Unauthorized", ""),
-            (1, "ResourceUnavailable", ""),
-            (2, "Timeout", ""),
-            (3, "Ok", "return 0"),
+            (1, "NotFound", ""),
+            (2, "ResourceUnavailable", ""),
+            (3, "Timeout", ""),
+            (4, "Ok", "return 0"),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, '', ?)",

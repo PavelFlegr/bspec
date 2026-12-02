@@ -26,6 +26,8 @@ permission P_POST on Ledger.Post(actor, acc, amount, req_id) {
 
 action Ledger.Post(acc: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
+    on NotFound
+    on DuplicateRequest
     on ResourceUnavailable
     on Timeout
     on Ok
@@ -39,6 +41,7 @@ permission P_DEBIT on BadDebit(actor, acc, amount, req_id, other_id) {
 
 action BadDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent {
     on Unauthorized
+    on NotFound
     on ResourceUnavailable
     on Timeout
     on Ok {
@@ -60,6 +63,9 @@ permission P_SPLIT on SplitKeyedDebit(actor, acc, amount, req_id, other_id) {
 
 action SplitKeyedDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent by(req_id) {
     on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on DuplicateRequest
     on ResourceUnavailable
     on Timeout
     on Ok {
