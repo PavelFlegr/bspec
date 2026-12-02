@@ -1464,7 +1464,7 @@ impl<'a> Verifier<'a> {
                         .unwrap_or_else(|| target_name.clone());
                     let is_rmw = Self::expr_reads_field(value, target_name, field_name);
                     let in_tx = active_tx.is_some();
-                    let locked = in_tx && active_locks.iter().any(|l| l == target_name);
+                    let locked = in_tx && active_locks.iter().any(|l| l == target_name || l == &res_name);
                     if !in_tx {
                         self.report(
                             "UNPROTECTED_MUTATION",
@@ -1572,7 +1572,7 @@ impl<'a> Verifier<'a> {
                             .unwrap_or_else(|| target_name.clone())
                     };
                     let in_tx = active_tx.is_some();
-                    let locked = in_tx && (by_key.is_some() || active_locks.iter().any(|l| l == target_name));
+                    let locked = in_tx && active_locks.iter().any(|l| l == target_name || l == &res_name);
                     if !in_tx {
                         self.report(
                             "UNPROTECTED_MUTATION",

@@ -1086,13 +1086,17 @@ fn check_stmt_list(
             }
             StmtKind::Tx { locks, body, .. } => {
                 for lvar in locks.iter() {
-                    match sc.lookup(lvar) {
-                        Some(ValueType::Resource { .. }) => {}
-                        _ => errors.push(fmt_err(
+                    let is_res_var = matches!(sc.lookup(lvar), Some(ValueType::Resource { .. }));
+                    let is_res_type = ctx.resources.iter().any(|r| &r.name == lvar);
+                    if !is_res_var && !is_res_type {
+                        errors.push(fmt_err(
                             filename,
                             loc,
-                            format!("tx lock target '{}' is not a resource parameter in scope", lvar),
-                        )),
+                            format!(
+                                "tx lock target '{}' is neither a resource variable in scope nor a declared resource",
+                                lvar
+                            ),
+                        ));
                     }
                 }
                 // `tx` is a transactional boundary, not a lexical scope curtain:
