@@ -267,6 +267,9 @@ pub fn resolve_layers(
             if let Some(ref k) = ra.idempotency_key {
                 spec.actions[aidx].idempotency_key = Some(k.clone());
             }
+            if let Some(ref dl) = ra.distributed_lock {
+                spec.actions[aidx].distributed_lock = Some(dl.clone());
+            }
             if let Some(t) = ra.timeout_ms {
                 spec.actions[aidx].timeout_ms = Some(t);
             }

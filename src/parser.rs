@@ -312,6 +312,35 @@ impl<'a, 's> Parser<'a, 's> {
         }
     }
 
+    fn parse_optional_distributed_lock(&mut self, default_name: &str) -> Result<Option<String>, String> {
+        if !self.eat(&TokenKind::Serialized) {
+            return Ok(None);
+        }
+        // Optional `by("lock_name")` or `("lock_name")` or `(lock_name)`
+        if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by") {
+            self.advance();
+        }
+        if self.eat(&TokenKind::LParen) {
+            let lname = match self.cur.kind.clone() {
+                TokenKind::Str(s) => {
+                    self.advance();
+                    s
+                }
+                TokenKind::Ident(s) => {
+                    self.advance();
+                    s
+                }
+                other => {
+                    return Err(self.err(self.cur.loc, format!("expected lock name string or identifier, got {:?}", other)));
+                }
+            };
+            self.expect(&TokenKind::RParen)?;
+            Ok(Some(lname))
+        } else {
+            Ok(Some(format!("self:{}", default_name)))
+        }
+    }
+
     fn parse_optional_idem_key(&mut self) -> Result<Option<String>, String> {
         if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by" || s == "key") {
             self.advance();
@@ -427,6 +456,7 @@ impl<'a, 's> Parser<'a, 's> {
             let name = self.parse_qualified_name()?;
             let mut idempotent = false;
             let mut idempotency_key = None;
+            let mut distributed_lock = None;
             let mut timeout_ms = None;
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
@@ -436,6 +466,8 @@ impl<'a, 's> Parser<'a, 's> {
                     if let Some(k) = self.parse_optional_idem_key()? {
                         idempotency_key = Some(k);
                     }
+                } else if self.cur.kind == TokenKind::Serialized {
+                    distributed_lock = self.parse_optional_distributed_lock(&name)?;
                 } else if self.cur.kind == TokenKind::TimeoutKw {
                     timeout_ms = self.parse_optional_timeout_ms()?;
                 } else if self.cur.kind == TokenKind::Faults {
@@ -454,6 +486,7 @@ impl<'a, 's> Parser<'a, 's> {
                 loc,
                 idempotent,
                 idempotency_key,
+                distributed_lock,
                 timeout_ms,
                 declared_faults,
                 calls,
@@ -1102,6 +1135,7 @@ impl<'a, 's> Parser<'a, 's> {
         };
         let mut idempotent = false;
         let mut idempotency_key = None;
+        let mut distributed_lock = None;
         let mut timeout_ms = None;
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
@@ -1111,6 +1145,8 @@ impl<'a, 's> Parser<'a, 's> {
                 if let Some(k) = self.parse_optional_idem_key()? {
                     idempotency_key = Some(k);
                 }
+            } else if self.cur.kind == TokenKind::Serialized {
+                distributed_lock = self.parse_optional_distributed_lock(&name)?;
             } else if self.cur.kind == TokenKind::TimeoutKw {
                 timeout_ms = self.parse_optional_timeout_ms()?;
             } else if self.cur.kind == TokenKind::Faults {
@@ -1131,6 +1167,7 @@ impl<'a, 's> Parser<'a, 's> {
             system_idx: self.current_system,
             idempotent,
             idempotency_key,
+            distributed_lock,
             timeout_ms,
             params,
             return_type,
@@ -1148,6 +1185,7 @@ impl<'a, 's> Parser<'a, 's> {
         let params = self.parse_params()?;
         let mut idempotent = false;
         let mut idempotency_key = None;
+        let mut distributed_lock = None;
         let mut calls = Vec::new();
         loop {
             if self.eat(&TokenKind::Idempotent) {
@@ -1155,6 +1193,8 @@ impl<'a, 's> Parser<'a, 's> {
                 if let Some(k) = self.parse_optional_idem_key()? {
                     idempotency_key = Some(k);
                 }
+            } else if self.cur.kind == TokenKind::Serialized {
+                distributed_lock = self.parse_optional_distributed_lock(&name)?;
             } else if self.cur.kind == TokenKind::Calls {
                 calls.extend(self.parse_optional_calls()?);
             } else {
@@ -1200,6 +1240,7 @@ impl<'a, 's> Parser<'a, 's> {
             system_idx: self.current_system,
             idempotent,
             idempotency_key,
+            distributed_lock,
             params,
             calls,
             handlers,

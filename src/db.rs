@@ -271,18 +271,19 @@ impl Db {
                 body        TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS actions (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id        INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                system_name     TEXT NOT NULL DEFAULT '',
-                name            TEXT NOT NULL,
-                is_refinement   INTEGER NOT NULL DEFAULT 0,
-                idempotent      INTEGER NOT NULL DEFAULT 0,
-                idempotency_key TEXT NOT NULL DEFAULT '',
-                timeout_ms      INTEGER NOT NULL DEFAULT 0,
-                params_decl     TEXT NOT NULL DEFAULT '',
-                return_type     TEXT NOT NULL DEFAULT '',
-                faults_csv      TEXT NOT NULL DEFAULT '',
-                calls_csv       TEXT NOT NULL DEFAULT ''
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id         INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                system_name      TEXT NOT NULL DEFAULT '',
+                name             TEXT NOT NULL,
+                is_refinement    INTEGER NOT NULL DEFAULT 0,
+                idempotent       INTEGER NOT NULL DEFAULT 0,
+                idempotency_key  TEXT NOT NULL DEFAULT '',
+                distributed_lock TEXT NOT NULL DEFAULT '',
+                timeout_ms       INTEGER NOT NULL DEFAULT 0,
+                params_decl      TEXT NOT NULL DEFAULT '',
+                return_type      TEXT NOT NULL DEFAULT '',
+                faults_csv       TEXT NOT NULL DEFAULT '',
+                calls_csv        TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS action_branches (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -759,15 +760,17 @@ impl Db {
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
             let ikey = act.idempotency_key.as_deref().unwrap_or("");
+            let dlock = act.distributed_lock.as_deref().unwrap_or("");
             let tms = act.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&act.name),
                     BindVal::Int(if act.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
+                    BindVal::Text(dlock),
                     BindVal::Int(tms),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
@@ -797,14 +800,16 @@ impl Db {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
             let ikey = ra.idempotency_key.as_deref().unwrap_or("");
+            let dlock = ra.distributed_lock.as_deref().unwrap_or("");
             let tms = ra.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
                     BindVal::Int(if ra.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
+                    BindVal::Text(dlock),
                     BindVal::Int(tms),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
@@ -1084,11 +1089,11 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, timeout_ms, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.int(6), r.text(7), r.text(8), r.text(9), r.text(10)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.int(7), r.text(8), r.text(9), r.text(10), r.text(11)),
         )?;
-        for (aid, sys_name, name, is_ref, is_idem, idem_key, timeout_ms, params, ret_ty, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
@@ -1100,6 +1105,13 @@ impl Db {
                 }
             } else {
                 String::new()
+            };
+            let ser_clause = if dlock.trim().is_empty() {
+                String::new()
+            } else if dlock.starts_with("self:") {
+                " serialized".to_string()
+            } else {
+                format!(" serialized(\"{}\")", dlock.trim())
             };
             let to_clause = if timeout_ms > 0 {
                 format!(" timeout {}ms", timeout_ms)
@@ -1122,9 +1134,9 @@ impl Db {
                 format!(" calls {}", calls_csv.trim())
             };
             if is_ref {
-                out.push_str(&format!("refine action {}{}{}{}{} {{\n", name, idem_clause, to_clause, faults_clause, calls_clause));
+                out.push_str(&format!("refine action {}{}{}{}{}{} {{\n", name, idem_clause, ser_clause, to_clause, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, to_clause, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, to_clause, faults_clause, calls_clause));
             }
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",

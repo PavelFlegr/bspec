@@ -1008,6 +1008,7 @@ impl<'a> Verifier<'a> {
             field_name: String,
             is_rmw: bool,
             locked: bool,
+            distributed_lock: Option<String>,
             loc: SrcLoc,
         }
 
@@ -1024,6 +1025,7 @@ impl<'a> Verifier<'a> {
             let act_name = act.name.clone();
             let is_idem = act.idempotent;
             let idem_key = act.idempotency_key.clone();
+            let dist_lock = act.distributed_lock.clone();
             let params = act.params.clone();
             let branches = act.branches.clone();
 
@@ -1063,6 +1065,7 @@ impl<'a> Verifier<'a> {
                         field_name,
                         is_rmw,
                         locked,
+                        distributed_lock: dist_lock.clone(),
                         loc,
                     });
                 }
@@ -1114,6 +1117,7 @@ impl<'a> Verifier<'a> {
             let ev_name = ev.name.clone();
             let is_idem = ev.idempotent;
             let idem_key = ev.idempotency_key.clone();
+            let dist_lock = ev.distributed_lock.clone();
             let params = ev.params.clone();
             let handlers = ev.handlers.clone();
             let primary_var = params.first().map(|p| p._name.clone()).unwrap_or_default();
@@ -1151,6 +1155,7 @@ impl<'a> Verifier<'a> {
                         field_name,
                         is_rmw,
                         locked,
+                        distributed_lock: dist_lock.clone(),
                         loc,
                     });
                 }
@@ -1204,8 +1209,9 @@ impl<'a> Verifier<'a> {
         }
 
         // Self-concurrent read-modify-write lost-update race check
+        // (Skipped when the flow is `serialized` / `singleton` across pods, e.g. ShedLock!)
         for w in &all_writes {
-            if w.is_rmw && !w.locked {
+            if w.is_rmw && !w.locked && w.distributed_lock.is_none() {
                 self.report(
                     "CONCURRENT_WRITE_RACE",
                     &w.subject,
@@ -1236,6 +1242,10 @@ impl<'a> Verifier<'a> {
                 let a = &all_writes[i];
                 let b = &all_writes[j];
                 if a.flow_label == b.flow_label {
+                    continue;
+                }
+                // Mutually exclusive if both flows hold the same named distributed lock (e.g. ShedLock)
+                if a.distributed_lock.is_some() && a.distributed_lock == b.distributed_lock {
                     continue;
                 }
                 if a.res_name == b.res_name && a.field_name == b.field_name && (!a.locked || !b.locked) {
