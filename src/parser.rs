@@ -751,9 +751,18 @@ impl<'a, 's> Parser<'a, 's> {
                 });
             } else if self.eat(&TokenKind::Delete) {
                 let target_name = self.expect_ident()?;
+                let by_key = if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by") {
+                    self.advance();
+                    self.expect(&TokenKind::LParen)?;
+                    let k = self.parse_expr()?;
+                    self.expect(&TokenKind::RParen)?;
+                    Some(k)
+                } else {
+                    None
+                };
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Delete { target_name },
+                    kind: StmtKind::Delete { target_name, by_key },
                 });
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;

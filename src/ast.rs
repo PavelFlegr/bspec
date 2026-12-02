@@ -315,6 +315,7 @@ pub enum StmtKind {
     },
     Delete {
         target_name: String,
+        by_key: Option<Expr>,
     },
     Return {
         value: Expr,

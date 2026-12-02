@@ -1267,8 +1267,11 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     lines.push(format!("{} {{ {} }}", prefix, fstr.join(", ")));
                 }
             }
-            StmtKind::Delete { target_name } => {
-                lines.push(format!("{}delete {}", pad, target_name));
+            StmtKind::Delete { target_name, by_key } => {
+                match by_key {
+                    Some(k) => lines.push(format!("{}delete {} by({})", pad, target_name, format_expr(k))),
+                    None => lines.push(format!("{}delete {}", pad, target_name)),
+                }
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));

@@ -793,6 +793,26 @@ fn check_stmt_block(
     errors: &mut Vec<String>,
 ) {
     let saved = sc.items.len();
+    check_stmt_list(
+        filename, ctx, actions, events, expected_return, sc, stmts,
+        out_calls, out_spawns, errors,
+    );
+    sc.items.truncate(saved);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stmt_list(
+    filename: &str,
+    ctx: &LookupCtx,
+    actions: &[(String, Vec<ValueType>, Option<ValueType>)],
+    events: &[(String, Vec<ValueType>)],
+    expected_return: Option<&ValueType>,
+    sc: &mut Scope,
+    stmts: &mut [Stmt],
+    out_calls: &mut Vec<String>,
+    out_spawns: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     for st in stmts {
         let loc = st.loc;
         match &mut st.kind {
@@ -1005,8 +1025,17 @@ fn check_stmt_block(
                     }
                 }
             }
-            StmtKind::Delete { target_name } => {
-                if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
+            StmtKind::Delete { target_name, by_key } => {
+                if let Some(ref mut kexpr) = by_key {
+                    if !ctx.resources.iter().any(|r| r.name == *target_name) {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("unknown resource '{}' in `delete ... by(...)`", target_name),
+                        ));
+                    }
+                    check_expr(filename, ctx, sc, kexpr, None, errors);
+                } else if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
                     errors.push(fmt_err(
                         filename,
                         loc,
@@ -1066,12 +1095,13 @@ fn check_stmt_block(
                         )),
                     }
                 }
-                check_stmt_block(
+                // `tx` is a transactional boundary, not a lexical scope curtain:
+                // `let` bindings created inside `tx` remain visible in subsequent statements and later `tx` blocks.
+                check_stmt_list(
                     filename, ctx, actions, events, expected_return, sc, body,
                     out_calls, out_spawns, errors,
                 );
             }
         }
     }
-    sc.items.truncate(saved);
 }

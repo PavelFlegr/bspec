@@ -1479,8 +1479,8 @@ function parseFlowStmts(src) {
             out.push({ kind: m[2], varName: m[1], res: m[3], fields: (m[4] || '').trim() });
           } else if ((m = line.match(/^(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
             out.push({ kind: m[1], varName: '', res: m[2], fields: (m[3] || '').trim() });
-          } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)$/))) {
-            out.push({ kind: 'delete', target: m[1] });
+          } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)(?:\s+by\((.+)\))?$/))) {
+            out.push({ kind: 'delete', target: m[1], byKey: (m[2] || '').trim() });
           } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
             out.push({ kind: 'let_call', varName: m[1], callee: m[2], args: (m[3] || '').trim() });
           } else if ((m = line.match(/^call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
@@ -1543,7 +1543,7 @@ function measureFlowStmt(st) {
   else if (st.kind === 'call') textLen = st.callee.length + (st.args ? st.args.length + 2 : 0);
   else if (st.kind === 'spawn') textLen = st.event.length + (st.args ? st.args.length + 2 : 0);
   else if (st.kind === 'create' || st.kind === 'upsert') textLen = st.res.length + (st.fields ? Math.min(st.fields.length, 32) + 4 : 0);
-  else if (st.kind === 'delete') textLen = st.target.length + 10;
+  else if (st.kind === 'delete') textLen = st.target.length + (st.byKey ? st.byKey.length + 14 : 10);
   else if (st.kind === 'assign') textLen = st.lhs.length + st.rhs.length + 3;
   else if (st.kind === 'return') textLen = st.expr.length + 7;
   else textLen = (st.text || '').length;
@@ -1648,7 +1648,7 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     mainTxt = st.fields ? `${st.res} { ${st.fields.length > 28 ? st.fields.slice(0, 27) + '…' : st.fields} }` : st.res;
   } else if (st.kind === 'delete') {
     fill = '#2b1416'; stroke = '#f85149'; tag = 'DELETE'; tagColor = '#ff7b72';
-    mainTxt = `delete ${st.target}`;
+    mainTxt = st.byKey ? `delete ${st.target} by(${st.byKey})` : `delete ${st.target}`;
   } else if (st.kind === 'assign') {
     fill = '#0e2416'; stroke = '#3fb950'; tag = 'STATE / FIELD'; tagColor = '#56d364';
     mainTxt = `${st.lhs} = ${st.rhs}`;

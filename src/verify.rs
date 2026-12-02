@@ -1022,6 +1022,7 @@ impl<'a> Verifier<'a> {
                 };
                 let flow_label = format!("{} :: {}", act_name, br_label);
                 let mut local_writes = Vec::new();
+                let mut local_res = Vec::new();
                 self.scan_flow_stmts(
                     &act_name,
                     Some(&br_label),
@@ -1029,6 +1030,7 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
+                    &mut local_res,
                     &br.body,
                     None,
                     &[],
@@ -1108,6 +1110,7 @@ impl<'a> Verifier<'a> {
                 let h_label = format!("on {}", h.state_name);
                 let flow_label = format!("{} :: {}", ev_name, h_label);
                 let mut local_writes = Vec::new();
+                let mut local_res = Vec::new();
                 self.scan_flow_stmts(
                     &ev_name,
                     Some(&h_label),
@@ -1115,6 +1118,7 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
+                    &mut local_res,
                     &h.body,
                     None,
                     &[],
@@ -1263,6 +1267,7 @@ impl<'a> Verifier<'a> {
         owner_sys: Option<usize>,
         owner_sys_name: &str,
         params: &[ParamDecl],
+        local_res: &mut Vec<(String, String)>,
         stmts: &[Stmt],
         active_tx: Option<&str>,
         active_locks: &[String],
@@ -1287,6 +1292,7 @@ impl<'a> Verifier<'a> {
                         owner_sys,
                         owner_sys_name,
                         params,
+                        local_res,
                         body,
                         Some(tx_name),
                         &next_locks,
@@ -1301,11 +1307,11 @@ impl<'a> Verifier<'a> {
                     ..
                 } => {
                     self.scan_flow_stmts(
-                        subject, branch, flow_label, owner_sys, owner_sys_name, params,
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
                         then_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                     self.scan_flow_stmts(
-                        subject, branch, flow_label, owner_sys, owner_sys_name, params,
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
                         else_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                 }
@@ -1486,7 +1492,10 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
-                StmtKind::Create { res_name, .. } => {
+                StmtKind::Create { var_name, res_name, .. } => {
+                    if let Some(v) = var_name {
+                        local_res.push((v.clone(), res_name.clone()));
+                    }
                     let in_tx = active_tx.is_some();
                     if !in_tx {
                         self.report(
@@ -1521,7 +1530,10 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
-                StmtKind::Upsert { res_name, .. } => {
+                StmtKind::Upsert { var_name, res_name, .. } => {
+                    if let Some(v) = var_name {
+                        local_res.push((v.clone(), res_name.clone()));
+                    }
                     if active_tx.is_none() {
                         self.report(
                             "UNPROTECTED_MUTATION",
@@ -1539,17 +1551,28 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
-                StmtKind::Delete { target_name } => {
-                    let res_name = params
-                        .iter()
-                        .find(|p| p._name == *target_name)
-                        .and_then(|p| match &p.ty {
-                            ValueType::Resource { name, .. } => Some(name.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| target_name.clone());
+                StmtKind::Delete { target_name, by_key } => {
+                    let res_name = if by_key.is_some() {
+                        target_name.clone()
+                    } else {
+                        local_res
+                            .iter()
+                            .rev()
+                            .find(|(v, _)| v == target_name)
+                            .map(|(_, r)| r.clone())
+                            .or_else(|| {
+                                params
+                                    .iter()
+                                    .find(|p| p._name == *target_name)
+                                    .and_then(|p| match &p.ty {
+                                        ValueType::Resource { name, .. } => Some(name.clone()),
+                                        _ => None,
+                                    })
+                            })
+                            .unwrap_or_else(|| target_name.clone())
+                    };
                     let in_tx = active_tx.is_some();
-                    let locked = in_tx && active_locks.iter().any(|l| l == target_name);
+                    let locked = in_tx && (by_key.is_some() || active_locks.iter().any(|l| l == target_name));
                     if !in_tx {
                         self.report(
                             "UNPROTECTED_MUTATION",
