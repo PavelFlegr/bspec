@@ -882,6 +882,48 @@ function clipToBox(cx, cy, w, h, tx, ty) {
   return { x: cx + dx * t, y: cy + dy * t };
 }
 
+function chooseClearControlPoint(a, b, baseOffset, nodes) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const nx = -dy / dist, ny = dx / dist;
+  const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+
+  const obstacles = nodes.filter(n => n.id !== a.id && n.id !== b.id);
+  const pad = 16;
+
+  // Candidate offsets: prefer baseOffset, then try wider arcs on both sides until clear.
+  const deltas = [0, 80, -80, 160, -160, 250, -250, 350, -350, 460, -460];
+  let best = null;
+
+  for (const d of deltas) {
+    const off = baseOffset + d;
+    const cpx = midX + nx * off;
+    const cpy = midY + ny * off;
+    const start = clipToBox(a.x, a.y, a.w, a.h, cpx, cpy);
+    const end = clipToBox(b.x, b.y, b.w, b.h, cpx, cpy);
+
+    let hits = 0;
+    for (let s = 1; s <= 11; s++) {
+      const t = s / 12;
+      const omt = 1 - t;
+      const px = omt * omt * start.x + 2 * omt * t * cpx + t * t * end.x;
+      const py = omt * omt * start.y + 2 * omt * t * cpy + t * t * end.y;
+      for (const o of obstacles) {
+        if (Math.abs(px - o.x) < o.w / 2 + pad && Math.abs(py - o.y) < o.h / 2 + pad) {
+          hits++;
+          break;
+        }
+      }
+    }
+    const score = hits * 10000 + Math.abs(d);
+    if (!best || score < best.score) {
+      best = { cpx, cpy, start, end, hits, score };
+    }
+    if (hits === 0) break;
+  }
+  return best;
+}
+
 function drawGraphSvg() {
   const vp = document.getElementById('graphViewport');
   if (!vp) return;
@@ -890,7 +932,7 @@ function drawGraphSvg() {
   const nodes = Array.from(GRAPH_SIM.nodes.values());
   const edges = GRAPH_SIM.edges;
 
-  // Group edges between same unordered pair so parallel/bidirectional arrows fan out cleanly
+  // Group edges between same unordered pair so bidirectional arrows fan out cleanly
   const pairGroups = new Map();
   edges.forEach((e, idx) => {
     const key = e.from < e.to ? `${e.from}::${e.to}` : `${e.to}::${e.from}`;
@@ -907,19 +949,10 @@ function drawGraphSvg() {
     const rank = siblings.indexOf(idx);
     const spread = (rank - (siblings.length - 1) / 2) * 54;
     const dirSign = e.from < e.to ? 1 : -1;
+    const baseOffset = spread * dirSign;
 
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const nx = -dy / dist, ny = dx / dist;
-    const offset = spread * dirSign;
-
-    // Control point for smooth quadratic curve
-    const cpx = (a.x + b.x) / 2 + nx * offset;
-    const cpy = (a.y + b.y) / 2 + ny * offset;
-
-    // Clip endpoints accurately to node borders along control-point tangent
-    const start = clipToBox(a.x, a.y, a.w, a.h, cpx, cpy);
-    const end = clipToBox(b.x, b.y, b.w, b.h, cpx, cpy);
+    // Route quadratic Bezier around any intermediate boxes in the way
+    const { cpx, cpy, start, end } = chooseClearControlPoint(a, b, baseOffset, nodes);
 
     // Midpoint on quadratic Bezier at t=0.5
     const lx = 0.25 * start.x + 0.5 * cpx + 0.25 * end.x;
