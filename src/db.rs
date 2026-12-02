@@ -479,7 +479,7 @@ impl Db {
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
@@ -1236,6 +1236,39 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
             }
             StmtKind::Assign { target_name, field_name, value } => {
                 lines.push(format!("{}{}.{} = {}", pad, target_name, field_name, format_expr(value)));
+            }
+            StmtKind::Create { var_name, res_name, fields } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = create {}", pad, v, res_name),
+                    None => format!("{}create {}", pad, res_name),
+                };
+                if fields.is_empty() {
+                    lines.push(prefix);
+                } else {
+                    let fstr: Vec<String> = fields
+                        .iter()
+                        .map(|(k, v)| format!("{}: {}", k, format_expr(v)))
+                        .collect();
+                    lines.push(format!("{} {{ {} }}", prefix, fstr.join(", ")));
+                }
+            }
+            StmtKind::Upsert { var_name, res_name, fields } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = upsert {}", pad, v, res_name),
+                    None => format!("{}upsert {}", pad, res_name),
+                };
+                if fields.is_empty() {
+                    lines.push(prefix);
+                } else {
+                    let fstr: Vec<String> = fields
+                        .iter()
+                        .map(|(k, v)| format!("{}: {}", k, format_expr(v)))
+                        .collect();
+                    lines.push(format!("{} {{ {} }}", prefix, fstr.join(", ")));
+                }
+            }
+            StmtKind::Delete { target_name } => {
+                lines.push(format!("{}delete {}", pad, target_name));
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));

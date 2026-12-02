@@ -68,6 +68,7 @@ refine action InitiateTransfer {
         } else {
             tx "ReserveFunds" locks(src) {
                 src.reserved = src.reserved + amount
+                let t = create Transfer { src: src, dst: dst, amount: amount }
             }
             call Ledger.PostTransfer(src, dst, amount, req_id)
         }

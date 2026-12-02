@@ -1486,6 +1486,96 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
+                StmtKind::Create { res_name, .. } => {
+                    let in_tx = active_tx.is_some();
+                    if !in_tx {
+                        self.report(
+                            "UNPROTECTED_MUTATION",
+                            subject,
+                            branch,
+                            st.loc,
+                            &format!(
+                                "Creating '{}' in '{}' occurs outside any `tx {{ ... }}` transactional boundary.",
+                                res_name, flow_label
+                            ),
+                            Some(format!(
+                                "{{\"op\":\"create\",\"resource\":{}}}",
+                                json_escape_str(res_name)
+                            )),
+                        );
+                    }
+                    if is_idem && caller_idem_key.is_none() {
+                        self.report(
+                            "NON_IDEMPOTENT_MUTATION",
+                            subject,
+                            branch,
+                            st.loc,
+                            &format!(
+                                "Declared `idempotent` without an idempotency key, but `create {}` allocates a duplicate resource on retry. Use `upsert {}` or `idempotent by(<key>)`.",
+                                res_name, res_name
+                            ),
+                            Some(format!(
+                                "{{\"op\":\"create\",\"resource\":{},\"issue\":\"duplicate resource on retry\"}}",
+                                json_escape_str(res_name)
+                            )),
+                        );
+                    }
+                }
+                StmtKind::Upsert { res_name, .. } => {
+                    if active_tx.is_none() {
+                        self.report(
+                            "UNPROTECTED_MUTATION",
+                            subject,
+                            branch,
+                            st.loc,
+                            &format!(
+                                "Upserting '{}' in '{}' occurs outside any `tx {{ ... }}` transactional boundary.",
+                                res_name, flow_label
+                            ),
+                            Some(format!(
+                                "{{\"op\":\"upsert\",\"resource\":{}}}",
+                                json_escape_str(res_name)
+                            )),
+                        );
+                    }
+                }
+                StmtKind::Delete { target_name } => {
+                    let res_name = params
+                        .iter()
+                        .find(|p| p._name == *target_name)
+                        .and_then(|p| match &p.ty {
+                            ValueType::Resource { name, .. } => Some(name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| target_name.clone());
+                    let in_tx = active_tx.is_some();
+                    let locked = in_tx && active_locks.iter().any(|l| l == target_name);
+                    if !in_tx {
+                        self.report(
+                            "UNPROTECTED_MUTATION",
+                            subject,
+                            branch,
+                            st.loc,
+                            &format!(
+                                "Deleting '{}' ({}) in '{}' occurs outside any `tx {{ ... }}` transactional boundary.",
+                                target_name, res_name, flow_label
+                            ),
+                            Some(format!(
+                                "{{\"op\":\"delete\",\"resource\":{},\"target\":{}}}",
+                                json_escape_str(&res_name),
+                                json_escape_str(target_name)
+                            )),
+                        );
+                    }
+                    writes_out.push((
+                        res_name,
+                        target_name.clone(),
+                        "state".to_string(),
+                        false,
+                        locked,
+                        st.loc,
+                    ));
+                }
                 StmtKind::Return { .. } => {}
             }
         }

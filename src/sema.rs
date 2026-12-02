@@ -946,6 +946,74 @@ fn check_stmt_block(
                     ));
                 }
             }
+            StmtKind::Create {
+                var_name,
+                res_name,
+                fields,
+            }
+            | StmtKind::Upsert {
+                var_name,
+                res_name,
+                fields,
+            } => {
+                if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
+                    let r = &ctx.resources[ridx];
+                    for (fname, val) in fields.iter_mut() {
+                        if fname == "state" {
+                            let vt = check_expr(filename, ctx, sc, val, Some(ridx), errors);
+                            if vt != ValueType::Unknown && vt != (ValueType::State { res_idx: ridx }) {
+                                errors.push(fmt_err(
+                                    filename,
+                                    val.loc,
+                                    format!("invalid state in create '{}' initializer", res_name),
+                                ));
+                            }
+                        } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == fname) {
+                            let vt = check_expr(filename, ctx, sc, val, None, errors);
+                            if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
+                                errors.push(fmt_err(
+                                    filename,
+                                    val.loc,
+                                    format!("type mismatch for field '{}' in create '{}'", fname, res_name),
+                                ));
+                            }
+                        } else {
+                            errors.push(fmt_err(
+                                filename,
+                                val.loc,
+                                format!("resource '{}' has no field '{}'", res_name, fname),
+                            ));
+                        }
+                    }
+                    if let Some(v) = var_name {
+                        sc.push(
+                            v,
+                            ValueType::Resource {
+                                name: res_name.clone(),
+                                res_idx: Some(ridx),
+                            },
+                        );
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown resource '{}' in create statement", res_name),
+                    ));
+                    if let Some(v) = var_name {
+                        sc.push(v, ValueType::Unknown);
+                    }
+                }
+            }
+            StmtKind::Delete { target_name } => {
+                if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("delete target '{}' is not a resource variable in scope", target_name),
+                    ));
+                }
+            }
             StmtKind::Return { value } => {
                 let vt = check_expr(filename, ctx, sc, value, None, errors);
                 match expected_return {

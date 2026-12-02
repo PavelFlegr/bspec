@@ -180,7 +180,8 @@
     </div>
     <p class="muted" style="margin:0 0 8px 0;">
       Statements: <code>let x = call Target(args)</code>, <code>call Target(args)</code>, <code>spawn Event(args)</code>,
-      <code>if cond { ... } else { ... }</code>, <code>tx "Label" locks(src) { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
+      <code>let t = create|upsert Res { f: v }</code>, <code>delete t</code>, <code>if cond { ... } else { ... }</code>,
+      <code>tx "Label" locks(src) { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
     </p>
     <textarea id="flowText" rows="10" placeholder="let risk = call FraudEngine.CheckRisk(src, amount)&#10;if risk > 80 {&#10;    tx &quot;FlagHighRisk&quot; {&#10;        src.state = Frozen&#10;        spawn CollectionsAlert(src)&#10;    }&#10;} else {&#10;    tx &quot;ReserveFunds&quot; {&#10;        src.reserved = src.reserved + amount&#10;    }&#10;    call Ledger.PostTransfer(src, dst, amount)&#10;}"></textarea>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
@@ -1398,14 +1399,16 @@ function parseFlowStmts(src) {
   };
   const readUntil = stopFn => {
     const start = i;
-    let depth = 0, inStr = false;
+    let depth = 0, bdepth = 0, inStr = false;
     while (i < n) {
       const ch = s[i];
       if (ch === '"' && s[i - 1] !== '\\') { inStr = !inStr; i++; continue; }
       if (!inStr) {
         if (ch === '(') depth++;
         else if (ch === ')') depth = Math.max(0, depth - 1);
-        else if (depth === 0 && stopFn(ch)) break;
+        else if (ch === '{' && !stopFn(ch)) bdepth++;
+        else if (ch === '}' && bdepth > 0) { bdepth--; i++; continue; }
+        else if (depth === 0 && bdepth === 0 && stopFn(ch)) break;
       }
       i++;
     }
@@ -1468,11 +1471,17 @@ function parseFlowStmts(src) {
         }
         out.push({ kind: 'if', cond, thenBody, elseBody });
       } else {
-        const line = readUntil(ch => ch === '\n' || ch === '}' || ch === ';');
+        const line = readUntil(ch => ch === '\n' || ch === ';' || ch === '}');
         if (s[i] === ';') i++;
         if (line) {
           let m;
-          if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
+          if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
+            out.push({ kind: m[2], varName: m[1], res: m[3], fields: (m[4] || '').trim() });
+          } else if ((m = line.match(/^(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
+            out.push({ kind: m[1], varName: '', res: m[2], fields: (m[3] || '').trim() });
+          } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)$/))) {
+            out.push({ kind: 'delete', target: m[1] });
+          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
             out.push({ kind: 'let_call', varName: m[1], callee: m[2], args: (m[3] || '').trim() });
           } else if ((m = line.match(/^call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
             out.push({ kind: 'call', callee: m[1], args: (m[2] || '').trim() });
@@ -1533,6 +1542,8 @@ function measureFlowStmt(st) {
   if (st.kind === 'let_call') textLen = Math.max(st.callee.length + (st.args ? st.args.length + 2 : 0), st.varName.length + 12);
   else if (st.kind === 'call') textLen = st.callee.length + (st.args ? st.args.length + 2 : 0);
   else if (st.kind === 'spawn') textLen = st.event.length + (st.args ? st.args.length + 2 : 0);
+  else if (st.kind === 'create' || st.kind === 'upsert') textLen = st.res.length + (st.fields ? Math.min(st.fields.length, 32) + 4 : 0);
+  else if (st.kind === 'delete') textLen = st.target.length + 10;
   else if (st.kind === 'assign') textLen = st.lhs.length + st.rhs.length + 3;
   else if (st.kind === 'return') textLen = st.expr.length + 7;
   else textLen = (st.text || '').length;
@@ -1628,6 +1639,16 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
   } else if (st.kind === 'spawn') {
     fill = '#261d0e'; stroke = '#d29922'; tag = 'SPAWN EVENT'; tagColor = '#e3b341';
     mainTxt = st.args ? `${st.event}(${st.args})` : st.event;
+  } else if (st.kind === 'create' || st.kind === 'upsert') {
+    const kw = st.kind.toUpperCase();
+    fill = st.kind === 'upsert' ? '#0d2326' : '#0d261e';
+    stroke = st.kind === 'upsert' ? '#39d3c3' : '#2ea043';
+    tag = st.varName ? `${st.varName} ← ${kw}` : kw;
+    tagColor = st.kind === 'upsert' ? '#56e5d5' : '#3fb950';
+    mainTxt = st.fields ? `${st.res} { ${st.fields.length > 28 ? st.fields.slice(0, 27) + '…' : st.fields} }` : st.res;
+  } else if (st.kind === 'delete') {
+    fill = '#2b1416'; stroke = '#f85149'; tag = 'DELETE'; tagColor = '#ff7b72';
+    mainTxt = `delete ${st.target}`;
   } else if (st.kind === 'assign') {
     fill = '#0e2416'; stroke = '#3fb950'; tag = 'STATE / FIELD'; tagColor = '#56d364';
     mainTxt = `${st.lhs} = ${st.rhs}`;

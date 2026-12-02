@@ -653,6 +653,29 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
+    fn parse_create_body(&mut self) -> Result<(String, Vec<(String, Expr)>), String> {
+        let res_name = self.expect_ident()?;
+        let mut fields = Vec::new();
+        if self.eat(&TokenKind::LBrace) {
+            if self.cur.kind != TokenKind::RBrace {
+                loop {
+                    let fname = self.expect_field_name()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let val = self.parse_expr()?;
+                    fields.push((fname, val));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.cur.kind == TokenKind::RBrace {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        }
+        Ok((res_name, fields))
+    }
+
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
         let mut args = Vec::new();
         if self.eat(&TokenKind::LParen) {
@@ -677,12 +700,60 @@ impl<'a, 's> Parser<'a, 's> {
             if self.eat(&TokenKind::Let) {
                 let var_name = self.expect_ident()?;
                 self.expect(&TokenKind::Assign)?;
-                self.expect(&TokenKind::Call)?;
-                let callee = self.parse_qualified_name()?;
-                let args = self.parse_call_args()?;
+                if self.eat(&TokenKind::Create) {
+                    let (res_name, fields) = self.parse_create_body()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::Create {
+                            var_name: Some(var_name),
+                            res_name,
+                            fields,
+                        },
+                    });
+                } else if self.eat(&TokenKind::Upsert) {
+                    let (res_name, fields) = self.parse_create_body()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::Upsert {
+                            var_name: Some(var_name),
+                            res_name,
+                            fields,
+                        },
+                    });
+                } else {
+                    self.expect(&TokenKind::Call)?;
+                    let callee = self.parse_qualified_name()?;
+                    let args = self.parse_call_args()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::LetCall { var_name, callee, args },
+                    });
+                }
+            } else if self.eat(&TokenKind::Create) {
+                let (res_name, fields) = self.parse_create_body()?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::LetCall { var_name, callee, args },
+                    kind: StmtKind::Create {
+                        var_name: None,
+                        res_name,
+                        fields,
+                    },
+                });
+            } else if self.eat(&TokenKind::Upsert) {
+                let (res_name, fields) = self.parse_create_body()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Upsert {
+                        var_name: None,
+                        res_name,
+                        fields,
+                    },
+                });
+            } else if self.eat(&TokenKind::Delete) {
+                let target_name = self.expect_ident()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Delete { target_name },
                 });
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;

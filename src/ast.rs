@@ -303,6 +303,19 @@ pub enum StmtKind {
         field_name: String,
         value: Expr,
     },
+    Create {
+        var_name: Option<String>,
+        res_name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    Upsert {
+        var_name: Option<String>,
+        res_name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    Delete {
+        target_name: String,
+    },
     Return {
         value: Expr,
     },
