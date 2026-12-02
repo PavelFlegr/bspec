@@ -1469,12 +1469,19 @@ impl<'a> Verifier<'a> {
                     field_name,
                     value,
                 } => {
-                    let res_name = params
+                    let res_name = local_res
                         .iter()
-                        .find(|p| p._name == *target_name)
-                        .and_then(|p| match &p.ty {
-                            ValueType::Resource { name, .. } => Some(name.clone()),
-                            _ => None,
+                        .rev()
+                        .find(|(v, _)| v == target_name)
+                        .map(|(_, r)| r.clone())
+                        .or_else(|| {
+                            params
+                                .iter()
+                                .find(|p| p._name == *target_name)
+                                .and_then(|p| match &p.ty {
+                                    ValueType::Resource { name, .. } => Some(name.clone()),
+                                    _ => None,
+                                })
                         })
                         .unwrap_or_else(|| target_name.clone());
                     let is_rmw = Self::expr_reads_field(value, target_name, field_name);
@@ -1932,26 +1939,35 @@ impl<'a> Verifier<'a> {
         }
 
         for (subject, branch_label, params, init_st, stmts) in flows {
-            // Enumerate all symbolic execution paths through `if`/`else`
-            let mut paths: Vec<(Vec<(Expr, bool)>, Vec<(String, String, Expr, SrcLoc)>)> = Vec::new();
-            Self::collect_exec_paths(&stmts, Vec::new(), Vec::new(), &mut paths);
+            // Enumerate all symbolic execution paths through `if`/`else`,
+            // tracking both parameter resources and locally bound (`query`/`create`/`upsert`/`for`) resources!
+            let mut init_res_vars: Vec<(String, usize)> = Vec::new();
+            for p in &params {
+                if let ValueType::Resource {
+                    res_idx: Some(ridx),
+                    ..
+                } = p.ty
+                {
+                    init_res_vars.push((p._name.clone(), ridx));
+                }
+            }
+            let mut paths: Vec<(
+                Vec<(Expr, bool)>,
+                Vec<(String, String, Expr, SrcLoc)>,
+                Vec<(String, usize)>,
+            )> = Vec::new();
+            self.collect_exec_paths(&stmts, Vec::new(), Vec::new(), init_res_vars, &mut paths);
 
-            for (path_conds, assigns) in paths {
+            for (path_conds, assigns, res_vars) in paths {
                 if assigns.is_empty() {
                     continue;
                 }
-                // Group assignments by mutated resource parameter
+                // Group assignments by mutated resource variable (params OR locally queried/created/upserted rows!)
                 let mut mutated_params: Vec<(String, usize)> = Vec::new();
                 for (tname, _, _, _) in &assigns {
-                    if let Some(p) = params.iter().find(|p| &p._name == tname) {
-                        if let ValueType::Resource {
-                            res_idx: Some(ridx),
-                            ..
-                        } = p.ty
-                        {
-                            if !mutated_params.iter().any(|(n, _)| n == tname) {
-                                mutated_params.push((tname.clone(), ridx));
-                            }
+                    if let Some((_, ridx)) = res_vars.iter().rev().find(|(n, _)| n == tname) {
+                        if !mutated_params.iter().any(|(n, _)| n == tname) {
+                            mutated_params.push((tname.clone(), *ridx));
                         }
                     }
                 }
@@ -2132,10 +2148,16 @@ impl<'a> Verifier<'a> {
     }
 
     fn collect_exec_paths(
+        &self,
         stmts: &[Stmt],
         mut conds: Vec<(Expr, bool)>,
         mut assigns: Vec<(String, String, Expr, SrcLoc)>,
-        out: &mut Vec<(Vec<(Expr, bool)>, Vec<(String, String, Expr, SrcLoc)>)>,
+        mut res_vars: Vec<(String, usize)>,
+        out: &mut Vec<(
+            Vec<(Expr, bool)>,
+            Vec<(String, String, Expr, SrcLoc)>,
+            Vec<(String, usize)>,
+        )>,
     ) {
         if out.len() >= 32 {
             return;
@@ -2148,11 +2170,45 @@ impl<'a> Verifier<'a> {
                     field_name,
                     value,
                 } => assigns.push((target_name.clone(), field_name.clone(), value.clone(), st.loc)),
+                StmtKind::Query {
+                    var_name: Some(v),
+                    res_name,
+                    ..
+                }
+                | StmtKind::Create {
+                    var_name: Some(v),
+                    res_name,
+                    ..
+                }
+                | StmtKind::Upsert {
+                    var_name: Some(v),
+                    res_name,
+                    ..
+                } => {
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        res_vars.push((v.clone(), ridx));
+                    }
+                }
+                StmtKind::ForQuery {
+                    var_name,
+                    res_name,
+                    body,
+                    ..
+                } => {
+                    let mut rv = res_vars.clone();
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        rv.push((var_name.clone(), ridx));
+                    }
+                    let mut rest = body.clone();
+                    rest.extend_from_slice(&stmts[idx + 1..]);
+                    self.collect_exec_paths(&rest, conds, assigns, rv, out);
+                    return;
+                }
                 StmtKind::Tx { body, .. } => {
                     // Flatten tx into the current path (tx is atomic, not a branch)
                     let mut rest = body.clone();
                     rest.extend_from_slice(&stmts[idx + 1..]);
-                    Self::collect_exec_paths(&rest, conds, assigns, out);
+                    self.collect_exec_paths(&rest, conds, assigns, res_vars, out);
                     return;
                 }
                 StmtKind::If {
@@ -2165,19 +2221,19 @@ impl<'a> Verifier<'a> {
                     c1.push((cond.clone(), true));
                     let mut s1 = then_body.clone();
                     s1.extend_from_slice(tail);
-                    Self::collect_exec_paths(&s1, c1, assigns.clone(), out);
+                    self.collect_exec_paths(&s1, c1, assigns.clone(), res_vars.clone(), out);
 
                     let mut c2 = conds;
                     c2.push((cond.clone(), false));
                     let mut s2 = else_body.clone();
                     s2.extend_from_slice(tail);
-                    Self::collect_exec_paths(&s2, c2, assigns, out);
+                    self.collect_exec_paths(&s2, c2, assigns, res_vars, out);
                     return;
                 }
                 _ => {}
             }
         }
-        out.push((conds, assigns));
+        out.push((conds, assigns, res_vars));
     }
 
     fn eval_skolem_expr(

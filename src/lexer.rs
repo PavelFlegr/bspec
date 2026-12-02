@@ -224,7 +224,7 @@ impl<'a> Lexer<'a> {
                 "else" => TokenKind::Else,
                 "for" => TokenKind::For,
                 "return" => TokenKind::Return,
-                "tx" | "transaction" => TokenKind::Tx,
+                "tx" => TokenKind::Tx,
                 "locks" => TokenKind::Locks,
                 "idempotent" => TokenKind::Idempotent,
                 "timeout" => TokenKind::TimeoutKw,

@@ -774,7 +774,7 @@ impl<'a, 's> Parser<'a, 's> {
             if self.cur.kind != TokenKind::RParen {
                 loop {
                     let col = self.expect_field_name()?;
-                    if self.eat(&TokenKind::Eq) {
+                    if self.eat(&TokenKind::Eq) || self.eat(&TokenKind::Assign) {
                         let _ = self.parse_expr()?;
                     }
                     filter_cols.push(col);
