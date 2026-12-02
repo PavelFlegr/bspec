@@ -937,6 +937,7 @@ impl<'a> Verifier<'a> {
                 .unwrap_or_default();
             let act_name = act.name.clone();
             let is_idem = act.idempotent;
+            let idem_key = act.idempotency_key.clone();
             let params = act.params.clone();
             let branches = act.branches.clone();
 
@@ -961,6 +962,7 @@ impl<'a> Verifier<'a> {
                     None,
                     &[],
                     is_idem,
+                    idem_key.as_deref(),
                     &mut local_writes,
                 );
                 for (res_name, target_var, field_name, is_rmw, locked, loc) in local_writes {
@@ -977,12 +979,38 @@ impl<'a> Verifier<'a> {
                     });
                 }
                 if is_idem {
-                    self.check_block_idempotency_smt(
-                        &act_name,
-                        &br_label,
-                        &params,
-                        &br.body,
-                    );
+                    if let Some(ref k) = idem_key {
+                        // Key-based idempotency: verify no split-tx hazard along any single execution path
+                        let tx_seq = Self::max_sequential_txs(&br.body);
+                        if tx_seq.len() > 1 {
+                            self.report(
+                                "SPLIT_TX_IDEMPOTENCY_HAZARD",
+                                &act_name,
+                                Some(&br_label),
+                                br.loc,
+                                &format!(
+                                    "Action '{}' uses idempotency key '{}' but executes {} sequential transactions ({}) on one path. A crash between transactions can break key-based deduplication.",
+                                    act_name,
+                                    k,
+                                    tx_seq.len(),
+                                    tx_seq.join(" -> ")
+                                ),
+                                Some(format!(
+                                    "{{\"idempotency_key\":{},\"sequential_txs\":[{}]}}",
+                                    json_escape_str(k),
+                                    tx_seq.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                                )),
+                            );
+                        }
+                    } else {
+                        // Natural idempotency (no key): prove f(f(x)) == f(x) via SMT
+                        self.check_block_idempotency_smt(
+                            &act_name,
+                            &br_label,
+                            &params,
+                            &br.body,
+                        );
+                    }
                 }
             }
         }
@@ -997,6 +1025,7 @@ impl<'a> Verifier<'a> {
                 .unwrap_or_default();
             let ev_name = ev.name.clone();
             let is_idem = ev.idempotent;
+            let idem_key = ev.idempotency_key.clone();
             let params = ev.params.clone();
             let handlers = ev.handlers.clone();
             let primary_var = params.first().map(|p| p._name.clone()).unwrap_or_default();
@@ -1019,6 +1048,7 @@ impl<'a> Verifier<'a> {
                     None,
                     &[],
                     is_idem,
+                    idem_key.as_deref(),
                     &mut local_writes,
                 );
                 for (res_name, target_var, field_name, is_rmw, locked, loc) in local_writes {
@@ -1035,25 +1065,49 @@ impl<'a> Verifier<'a> {
                     });
                 }
                 if is_idem {
-                    // If this event handler transitions the primary resource to another state whose handler is a no-op,
-                    // then duplicate delivery of the same event hits the new state and does nothing -> provably idempotent!
-                    let transitions_to_noop =
-                        Self::find_state_transition(&h.body, &primary_var).is_some_and(|next_st| {
-                            next_st != h.state_name
-                                && handlers.iter().any(|oh| {
-                                    oh.state_name == next_st
-                                        && oh.body.is_empty()
-                                        && oh.calls.is_empty()
-                                        && oh.spawns.is_empty()
-                                })
-                        });
-                    if !transitions_to_noop {
-                        self.check_block_idempotency_smt(
-                            &ev_name,
-                            &h_label,
-                            &params,
-                            &h.body,
-                        );
+                    if let Some(ref k) = idem_key {
+                        let tx_seq = Self::max_sequential_txs(&h.body);
+                        if tx_seq.len() > 1 {
+                            self.report(
+                                "SPLIT_TX_IDEMPOTENCY_HAZARD",
+                                &ev_name,
+                                Some(&h_label),
+                                h.loc,
+                                &format!(
+                                    "Event '{}' uses idempotency key '{}' but executes {} sequential transactions ({}) on one path. A crash between transactions can break key-based deduplication.",
+                                    ev_name,
+                                    k,
+                                    tx_seq.len(),
+                                    tx_seq.join(" -> ")
+                                ),
+                                Some(format!(
+                                    "{{\"idempotency_key\":{},\"sequential_txs\":[{}]}}",
+                                    json_escape_str(k),
+                                    tx_seq.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                                )),
+                            );
+                        }
+                    } else {
+                        // If this event handler transitions the primary resource to another state whose handler is a no-op,
+                        // then duplicate delivery of the same event hits the new state and does nothing -> provably idempotent!
+                        let transitions_to_noop =
+                            Self::find_state_transition(&h.body, &primary_var).is_some_and(|next_st| {
+                                next_st != h.state_name
+                                    && handlers.iter().any(|oh| {
+                                        oh.state_name == next_st
+                                            && oh.body.is_empty()
+                                            && oh.calls.is_empty()
+                                            && oh.spawns.is_empty()
+                                    })
+                            });
+                        if !transitions_to_noop {
+                            self.check_block_idempotency_smt(
+                                &ev_name,
+                                &h_label,
+                                &params,
+                                &h.body,
+                            );
+                        }
                     }
                 }
             }
@@ -1142,6 +1196,7 @@ impl<'a> Verifier<'a> {
         active_tx: Option<&str>,
         active_locks: &[String],
         is_idem: bool,
+        caller_idem_key: Option<&str>,
         writes_out: &mut Vec<(String, String, String, bool, bool, SrcLoc)>,
     ) {
         for st in stmts {
@@ -1165,6 +1220,7 @@ impl<'a> Verifier<'a> {
                         Some(tx_name),
                         &next_locks,
                         is_idem,
+                        caller_idem_key,
                         writes_out,
                     );
                 }
@@ -1175,14 +1231,14 @@ impl<'a> Verifier<'a> {
                 } => {
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params,
-                        then_body, active_tx, active_locks, is_idem, writes_out,
+                        then_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params,
-                        else_body, active_tx, active_locks, is_idem, writes_out,
+                        else_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                 }
-                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                StmtKind::Call { callee, args } | StmtKind::LetCall { callee, args, .. } => {
                     if let Some(target_act) = self.spec.actions.iter().find(|a| a.name == *callee) {
                         let target_sys = target_act.system_idx;
                         let target_sys_name = target_sys
@@ -1190,6 +1246,10 @@ impl<'a> Verifier<'a> {
                             .map(|s| s.name.clone())
                             .unwrap_or_default();
                         let target_is_idem = target_act.idempotent;
+                        let target_idem_key = target_act.idempotency_key.clone();
+                        let target_key_idx = target_idem_key
+                            .as_ref()
+                            .and_then(|k| target_act.params.iter().position(|p| &p._name == k));
                         let target_has_effects = target_act.branches.iter().any(|b| !b.body.is_empty());
 
                         if let Some(tx_name) = active_tx {
@@ -1230,28 +1290,84 @@ impl<'a> Verifier<'a> {
                                 )),
                             );
                         }
+                        // Check idempotency key propagation into downstream keyed action
+                        if let (Some(ckey), Some(tkey), Some(tidx)) =
+                            (caller_idem_key, target_idem_key.as_deref(), target_key_idx)
+                        {
+                            if !args.is_empty() {
+                                let propagated = args.get(tidx).is_some_and(|a| Self::expr_mentions_ident(a, ckey));
+                                if !propagated {
+                                    self.report(
+                                        "MISSING_IDEMPOTENCY_KEY_PROPAGATION",
+                                        subject,
+                                        branch,
+                                        st.loc,
+                                        &format!(
+                                            "Call to keyed idempotent action '{}' does not propagate caller idempotency key '{}' into parameter '{}'.",
+                                            callee, ckey, tkey
+                                        ),
+                                        Some(format!(
+                                            "{{\"caller\":{},\"caller_key\":{},\"callee\":{},\"callee_key_param\":{}}}",
+                                            json_escape_str(subject),
+                                            json_escape_str(ckey),
+                                            json_escape_str(callee),
+                                            json_escape_str(tkey)
+                                        )),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
-                StmtKind::Spawn { event_name, .. } => {
-                    if is_idem {
-                        if let Some(ev) = self.spec.events.iter().find(|e| e.name == *event_name) {
-                            let ev_has_effects = ev.handlers.iter().any(|h| !h.body.is_empty());
-                            if !ev.idempotent && ev_has_effects {
-                                self.report(
-                                    "NON_IDEMPOTENT_DEPENDENCY",
-                                    subject,
-                                    branch,
-                                    st.loc,
-                                    &format!(
-                                        "Idempotent '{}' spawns non-idempotent event '{}'. Duplicate execution may trigger duplicate downstream effects.",
-                                        subject, event_name
-                                    ),
-                                    Some(format!(
-                                        "{{\"caller\":{},\"spawned_event\":{}}}",
-                                        json_escape_str(subject),
-                                        json_escape_str(event_name)
-                                    )),
-                                );
+                StmtKind::Spawn { event_name, args } => {
+                    if let Some(ev) = self.spec.events.iter().find(|e| e.name == *event_name) {
+                        let ev_has_effects = ev.handlers.iter().any(|h| !h.body.is_empty());
+                        let ev_is_idem = ev.idempotent;
+                        let ev_idem_key = ev.idempotency_key.clone();
+                        let ev_key_idx = ev_idem_key
+                            .as_ref()
+                            .and_then(|k| ev.params.iter().position(|p| &p._name == k));
+                        if is_idem && !ev_is_idem && ev_has_effects {
+                            self.report(
+                                "NON_IDEMPOTENT_DEPENDENCY",
+                                subject,
+                                branch,
+                                st.loc,
+                                &format!(
+                                    "Idempotent '{}' spawns non-idempotent event '{}'. Duplicate execution may trigger duplicate downstream effects.",
+                                    subject, event_name
+                                ),
+                                Some(format!(
+                                    "{{\"caller\":{},\"spawned_event\":{}}}",
+                                    json_escape_str(subject),
+                                    json_escape_str(event_name)
+                                )),
+                            );
+                        }
+                        if let (Some(ckey), Some(ekey), Some(eidx)) =
+                            (caller_idem_key, ev_idem_key.as_deref(), ev_key_idx)
+                        {
+                            if !args.is_empty() {
+                                let propagated = args.get(eidx).is_some_and(|a| Self::expr_mentions_ident(a, ckey));
+                                if !propagated {
+                                    self.report(
+                                        "MISSING_IDEMPOTENCY_KEY_PROPAGATION",
+                                        subject,
+                                        branch,
+                                        st.loc,
+                                        &format!(
+                                            "Spawn of keyed idempotent event '{}' does not propagate caller idempotency key '{}' into parameter '{}'.",
+                                            event_name, ckey, ekey
+                                        ),
+                                        Some(format!(
+                                            "{{\"caller\":{},\"caller_key\":{},\"spawned_event\":{},\"event_key_param\":{}}}",
+                                            json_escape_str(subject),
+                                            json_escape_str(ckey),
+                                            json_escape_str(event_name),
+                                            json_escape_str(ekey)
+                                        )),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1302,6 +1418,47 @@ impl<'a> Verifier<'a> {
                 StmtKind::Return { .. } => {}
             }
         }
+    }
+
+    fn expr_mentions_ident(e: &Expr, target: &str) -> bool {
+        match &e.kind {
+            ExprKind::Ident { name, .. } => name == target,
+            ExprKind::Field { target: t, .. } => Self::expr_mentions_ident(t, target),
+            ExprKind::Unary { operand, .. } => Self::expr_mentions_ident(operand, target),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::expr_mentions_ident(lhs, target) || Self::expr_mentions_ident(rhs, target)
+            }
+            ExprKind::RelCall { arg0, arg1, .. } => {
+                Self::expr_mentions_ident(arg0, target) || Self::expr_mentions_ident(arg1, target)
+            }
+            _ => false,
+        }
+    }
+
+    fn max_sequential_txs(stmts: &[Stmt]) -> Vec<String> {
+        let mut seq = Vec::new();
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Tx { label, .. } => {
+                    seq.push(label.clone().unwrap_or_else(|| "tx".to_string()));
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let t = Self::max_sequential_txs(then_body);
+                    let e = Self::max_sequential_txs(else_body);
+                    if t.len() >= e.len() {
+                        seq.extend(t);
+                    } else {
+                        seq.extend(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        seq
     }
 
     fn expr_reads_field(e: &Expr, target: &str, field: &str) -> bool {

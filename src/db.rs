@@ -257,16 +257,17 @@ impl Db {
                 body        TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS actions (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                system_name   TEXT NOT NULL DEFAULT '',
-                name          TEXT NOT NULL,
-                is_refinement INTEGER NOT NULL DEFAULT 0,
-                idempotent    INTEGER NOT NULL DEFAULT 0,
-                params_decl   TEXT NOT NULL DEFAULT '',
-                return_type   TEXT NOT NULL DEFAULT '',
-                faults_csv    TEXT NOT NULL DEFAULT '',
-                calls_csv     TEXT NOT NULL DEFAULT ''
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id        INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                system_name     TEXT NOT NULL DEFAULT '',
+                name            TEXT NOT NULL,
+                is_refinement   INTEGER NOT NULL DEFAULT 0,
+                idempotent      INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT NOT NULL DEFAULT '',
+                params_decl     TEXT NOT NULL DEFAULT '',
+                return_type     TEXT NOT NULL DEFAULT '',
+                faults_csv      TEXT NOT NULL DEFAULT '',
+                calls_csv       TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS action_branches (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -278,13 +279,14 @@ impl Db {
                 body_txt    TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS events (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                system_name TEXT NOT NULL DEFAULT '',
-                name        TEXT NOT NULL,
-                idempotent  INTEGER NOT NULL DEFAULT 0,
-                params_decl TEXT NOT NULL,
-                calls_csv   TEXT NOT NULL DEFAULT ''
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                layer_id        INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
+                system_name     TEXT NOT NULL DEFAULT '',
+                name            TEXT NOT NULL,
+                idempotent      INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT NOT NULL DEFAULT '',
+                params_decl     TEXT NOT NULL,
+                calls_csv       TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS event_handlers (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -362,16 +364,16 @@ impl Db {
         )?;
 
         self.execute(
-            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_INITIATE_TRANSFER', 'InitiateTransfer', 'actor, src, dst, amount', '(actor in Customer and (owner(actor, src) or signatory(actor, src))) or (actor in Staff)')",
+            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_INITIATE_TRANSFER', 'InitiateTransfer', 'actor, src, dst, amount, req_id', '(actor in Customer and (owner(actor, src) or signatory(actor, src))) or (actor in Staff)')",
             &[BindVal::Int(prod)],
         )?;
 
         self.execute(
-            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_LEDGER_POST', 'Ledger.PostTransfer', 'actor, src, dst, amount', 'actor == Payments or actor in Staff')",
+            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_LEDGER_POST', 'Ledger.PostTransfer', 'actor, src, dst, amount, req_id', 'actor == Payments or actor in Staff')",
             &[BindVal::Int(prod)],
         )?;
         let act_ledger = self.execute(
-            "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 1, 'src: Account, dst: Account, amount: int', '', '')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 1, 'req_id', 'src: Account, dst: Account, amount: int, req_id: key', '', '')",
             &[BindVal::Int(prod)],
         )?;
         for (ord, cat, sub) in [
@@ -387,10 +389,10 @@ impl Db {
         }
 
         let act_p = self.execute(
-            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', '', '')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 1, 'req_id', 'src: Account, dst: Account, amount: int, req_id: key', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
-        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount)";
+        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
             (1, "InvalidState", "", ""),
@@ -443,7 +445,7 @@ impl Db {
             &[BindVal::Int(anal)],
         )?;
         let act_fraud = self.execute(
-            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'FraudEngine', 'FraudEngine.CheckRisk', 0, 'src: Account, amount: int', 'int', '', '')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'FraudEngine', 'FraudEngine.CheckRisk', 0, 1, 'src: Account, amount: int', 'int', '', '')",
             &[BindVal::Int(anal)],
         )?;
         for (ord, cat, body) in [
@@ -465,7 +467,7 @@ impl Db {
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
@@ -696,13 +698,15 @@ impl Db {
                 .unwrap_or_default();
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
+            let ikey = act.idempotency_key.as_deref().unwrap_or("");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&act.name),
                     BindVal::Int(if act.idempotent { 1 } else { 0 }),
+                    BindVal::Text(ikey),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
@@ -730,12 +734,14 @@ impl Db {
         for ra in &spec.refine_actions {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
+            let ikey = ra.idempotency_key.as_deref().unwrap_or("");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
                     BindVal::Int(if ra.idempotent { 1 } else { 0 }),
+                    BindVal::Text(ikey),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],
@@ -766,13 +772,15 @@ impl Db {
                 .unwrap_or("");
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
+            let ikey = ev.idempotency_key.as_deref().unwrap_or("");
             let eid = self.execute(
-                "INSERT INTO events (layer_id, system_name, name, idempotent, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO events (layer_id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(ev.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&ev.name),
                     BindVal::Int(if ev.idempotent { 1 } else { 0 }),
+                    BindVal::Text(ikey),
                     BindVal::Text(&params),
                     BindVal::Text(&ccsv),
                 ],
@@ -990,15 +998,23 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.text(7), r.text(8)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.text(7), r.text(8), r.text(9)),
         )?;
-        for (aid, sys_name, name, is_ref, is_idem, params, ret_ty, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
-            let idem_clause = if is_idem { " idempotent" } else { "" };
+            let idem_clause = if is_idem {
+                if idem_key.trim().is_empty() {
+                    " idempotent".to_string()
+                } else {
+                    format!(" idempotent by({})", idem_key.trim())
+                }
+            } else {
+                String::new()
+            };
             let ret_clause = if ret_ty.trim().is_empty() {
                 String::new()
             } else {
@@ -1048,15 +1064,23 @@ impl Db {
 
         // Events
         let events = self.query(
-            "SELECT id, system_name, name, idempotent, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6)),
         )?;
-        for (eid, sys_name, name, is_idem, params, calls_csv) in events {
+        for (eid, sys_name, name, is_idem, idem_key, params, calls_csv) in events {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
-            let idem_clause = if is_idem { " idempotent" } else { "" };
+            let idem_clause = if is_idem {
+                if idem_key.trim().is_empty() {
+                    " idempotent".to_string()
+                } else {
+                    format!(" idempotent by({})", idem_key.trim())
+                }
+            } else {
+                String::new()
+            };
             let calls_clause = if calls_csv.trim().is_empty() {
                 String::new()
             } else {
@@ -1143,6 +1167,7 @@ fn format_value_type(ty: &ValueType) -> String {
     match ty {
         ValueType::Int => "int".to_string(),
         ValueType::Bool => "bool".to_string(),
+        ValueType::Key => "key".to_string(),
         ValueType::Actor => "ref Actor".to_string(),
         ValueType::Resource { name, .. } => format!("ref {}", name),
         _ => "int".to_string(),
@@ -1153,6 +1178,7 @@ fn format_param_type(ty: &ValueType) -> String {
     match ty {
         ValueType::Int => "int".to_string(),
         ValueType::Bool => "bool".to_string(),
+        ValueType::Key => "key".to_string(),
         ValueType::Actor => "Actor".to_string(),
         ValueType::Resource { name, .. } => name.clone(),
         _ => "int".to_string(),

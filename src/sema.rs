@@ -48,7 +48,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         resolve_type(filename, rel.loc, &mut rel.right_type, &res_names, &mut errors);
     }
 
-    /* Resolve action & event parameter types + action return types */
+    /* Resolve action & event parameter types + action return types + idempotency keys */
     for act in &mut spec.actions {
         for p in &mut act.params {
             resolve_type(filename, p.loc, &mut p.ty, &res_names, &mut errors);
@@ -56,10 +56,34 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         if let Some(ref mut rt) = act.return_type {
             resolve_type(filename, act.loc, rt, &res_names, &mut errors);
         }
+        if let Some(ref k) = act.idempotency_key {
+            if !act.params.iter().any(|p| &p._name == k) {
+                errors.push(fmt_err(
+                    filename,
+                    act.loc,
+                    format!(
+                        "idempotency key '{}' on action '{}' is not a declared parameter",
+                        k, act.name
+                    ),
+                ));
+            }
+        }
     }
     for ev in &mut spec.events {
         for p in &mut ev.params {
             resolve_type(filename, p.loc, &mut p.ty, &res_names, &mut errors);
+        }
+        if let Some(ref k) = ev.idempotency_key {
+            if !ev.params.iter().any(|p| &p._name == k) {
+                errors.push(fmt_err(
+                    filename,
+                    ev.loc,
+                    format!(
+                        "idempotency key '{}' on event '{}' is not a declared parameter",
+                        k, ev.name
+                    ),
+                ));
+            }
         }
     }
 

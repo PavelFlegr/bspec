@@ -113,6 +113,8 @@ impl<'a, 's> Parser<'a, 's> {
             Ok(ValueType::Int)
         } else if !is_ref && name == "bool" {
             Ok(ValueType::Bool)
+        } else if !is_ref && (name == "key" || name == "string") {
+            Ok(ValueType::Key)
         } else if name == "Actor" {
             Ok(ValueType::Actor)
         } else {
@@ -178,13 +180,20 @@ impl<'a, 's> Parser<'a, 's> {
                 TokenKind::Idempotent => {
                     self.ensure_default_layer();
                     self.advance();
+                    let ikey = self.parse_optional_idem_key()?;
                     if self.cur.kind == TokenKind::Action {
                         let mut a = self.parse_action()?;
                         a.idempotent = true;
+                        if a.idempotency_key.is_none() {
+                            a.idempotency_key = ikey;
+                        }
                         self.spec.actions.push(a);
                     } else if self.cur.kind == TokenKind::Event {
                         let mut e = self.parse_event()?;
                         e.idempotent = true;
+                        if e.idempotency_key.is_none() {
+                            e.idempotency_key = ikey;
+                        }
                         self.spec.events.push(e);
                     } else {
                         return Err(self.err(self.cur.loc, "expected 'action' or 'event' after 'idempotent'"));
@@ -252,6 +261,22 @@ impl<'a, 's> Parser<'a, 's> {
             Ok(format!("{}.{}", first, second))
         } else {
             Ok(first)
+        }
+    }
+
+    fn parse_optional_idem_key(&mut self) -> Result<Option<String>, String> {
+        if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by" || s == "key") {
+            self.advance();
+            self.expect(&TokenKind::LParen)?;
+            let k = self.expect_ident()?;
+            self.expect(&TokenKind::RParen)?;
+            Ok(Some(k))
+        } else if self.eat(&TokenKind::LParen) {
+            let k = self.expect_ident()?;
+            self.expect(&TokenKind::RParen)?;
+            Ok(Some(k))
+        } else {
+            Ok(None)
         }
     }
 
@@ -349,11 +374,15 @@ impl<'a, 's> Parser<'a, 's> {
         } else if self.eat(&TokenKind::Action) {
             let name = self.parse_qualified_name()?;
             let mut idempotent = false;
+            let mut idempotency_key = None;
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
             loop {
                 if self.eat(&TokenKind::Idempotent) {
                     idempotent = true;
+                    if let Some(k) = self.parse_optional_idem_key()? {
+                        idempotency_key = Some(k);
+                    }
                 } else if self.cur.kind == TokenKind::Faults {
                     declared_faults.extend(self.parse_optional_faults()?);
                 } else if self.cur.kind == TokenKind::Calls {
@@ -369,6 +398,7 @@ impl<'a, 's> Parser<'a, 's> {
                 name,
                 loc,
                 idempotent,
+                idempotency_key,
                 declared_faults,
                 calls,
                 branches,
@@ -813,11 +843,15 @@ impl<'a, 's> Parser<'a, 's> {
             None
         };
         let mut idempotent = false;
+        let mut idempotency_key = None;
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
         loop {
             if self.eat(&TokenKind::Idempotent) {
                 idempotent = true;
+                if let Some(k) = self.parse_optional_idem_key()? {
+                    idempotency_key = Some(k);
+                }
             } else if self.cur.kind == TokenKind::Faults {
                 declared_faults.extend(self.parse_optional_faults()?);
             } else if self.cur.kind == TokenKind::Calls {
@@ -835,6 +869,7 @@ impl<'a, 's> Parser<'a, 's> {
             layer_idx: self.current_layer,
             system_idx: self.current_system,
             idempotent,
+            idempotency_key,
             params,
             return_type,
             declared_faults: declared_faults.clone(),
@@ -850,10 +885,14 @@ impl<'a, 's> Parser<'a, 's> {
         let name = self.parse_qualified_name()?;
         let params = self.parse_params()?;
         let mut idempotent = false;
+        let mut idempotency_key = None;
         let mut calls = Vec::new();
         loop {
             if self.eat(&TokenKind::Idempotent) {
                 idempotent = true;
+                if let Some(k) = self.parse_optional_idem_key()? {
+                    idempotency_key = Some(k);
+                }
             } else if self.cur.kind == TokenKind::Calls {
                 calls.extend(self.parse_optional_calls()?);
             } else {
@@ -898,6 +937,7 @@ impl<'a, 's> Parser<'a, 's> {
             layer_idx: self.current_layer,
             system_idx: self.current_system,
             idempotent,
+            idempotency_key,
             params,
             calls,
             handlers,

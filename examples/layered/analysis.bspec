@@ -42,7 +42,7 @@ permission P_FRAUD_CHECK on FraudEngine.CheckRisk(actor, src, amount) {
     actor == Payments or actor in Compliance
 }
 
-action FraudEngine.CheckRisk(src: Account, amount: int) -> int {
+action FraudEngine.CheckRisk(src: Account, amount: int) -> int idempotent {
     on Unauthorized
     on Ok {
         return 0
@@ -66,7 +66,7 @@ refine action InitiateTransfer {
             tx "ReserveFunds" locks(src) {
                 src.reserved = src.reserved + amount
             }
-            call Ledger.PostTransfer(src, dst, amount)
+            call Ledger.PostTransfer(src, dst, amount, req_id)
         }
     }
 }

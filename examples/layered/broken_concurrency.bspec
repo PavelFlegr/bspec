@@ -20,32 +20,51 @@ resource Account {
 
 system Ledger
 
-permission P_POST on Ledger.Post(actor, acc, amount) {
+permission P_POST on Ledger.Post(actor, acc, amount, req_id) {
     actor == Payments
 }
 
-action Ledger.Post(acc: Account, amount: int) {
+action Ledger.Post(acc: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
     on Ok
 }
 
 system Payments
 
-permission P_DEBIT on BadDebit(actor, acc, amount) {
+permission P_DEBIT on BadDebit(actor, acc, amount, req_id, other_id) {
     actor in Customer
 }
 
-action BadDebit(acc: Account, amount: int) idempotent {
+action BadDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent {
     on Unauthorized
     on Ok {
         // 1. Mutation outside tx -> UNPROTECTED_MUTATION
         // 2. Read-modify-write without tx locks(acc) -> CONCURRENT_WRITE_RACE
-        // 3. Marked idempotent, but balance - amount changes on 2nd run -> NON_IDEMPOTENT_MUTATION
+        // 3. Marked idempotent (no key), balance - amount changes on 2nd run -> NON_IDEMPOTENT_MUTATION
         acc.balance = acc.balance - amount
 
         // 4. Cross-system call inside local tx -> CROSS_SYSTEM_TX
         tx "BadDistributedTx" {
-            call Ledger.Post(acc, amount)
+            call Ledger.Post(acc, amount, req_id)
+        }
+    }
+}
+
+permission P_SPLIT on SplitKeyedDebit(actor, acc, amount, req_id, other_id) {
+    actor in Customer
+}
+
+action SplitKeyedDebit(acc: Account, amount: int, req_id: key, other_id: key) idempotent by(req_id) {
+    on Unauthorized
+    on Ok {
+        // 5. Split sequential tx under idempotent by(req_id) -> SPLIT_TX_IDEMPOTENCY_HAZARD
+        tx "Step1" locks(acc) {
+            acc.balance = acc.balance - amount
+        }
+        // 6. Passes other_id instead of req_id -> MISSING_IDEMPOTENCY_KEY_PROPAGATION
+        call Ledger.Post(acc, amount, other_id)
+        tx "Step2" locks(acc) {
+            acc.state = Frozen
         }
     }
 }

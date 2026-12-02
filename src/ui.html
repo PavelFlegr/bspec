@@ -455,13 +455,13 @@ function render() {
           <span class="badge layer">${esc(lname)}</span>
           ${a.system_name ? `<span class="badge ext">${esc(a.system_name)}</span>` : ''}
           <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}${a.return_type ? ` → ${esc(a.return_type)}` : ''}</b>
-          ${a.idempotent ? `<span class="badge ok">idempotent</span>` : ''}
+          ${a.idempotent ? `<span class="badge ok">idempotent${a.idempotency_key ? ` by(${esc(a.idempotency_key)})` : ''}</span>` : ''}
           ${a.faults_csv ? `<span class="badge map">faults { ${esc(a.faults_csv)} }</span>` : ''}
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
           <button class="btn small" onclick="openFlowDiagramFor('act:${esc(a.name)}')">Flow Diagram</button>
-          <button class="btn small" onclick="toggleIdempotent('actions', ${a.id}, ${!a.idempotent})">${a.idempotent ? 'Unmark Idempotent' : 'Mark Idempotent'}</button>
+          <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
@@ -500,12 +500,12 @@ function render() {
         <div><span class="badge layer">${esc(lname)}</span>
           ${e.system_name ? `<span class="badge ext">${esc(e.system_name)}</span>` : ''}
           <b>event ${esc(e.name)}(${esc(e.params_decl)})</b>
-          ${e.idempotent ? `<span class="badge ok">idempotent</span>` : ''}
+          ${e.idempotent ? `<span class="badge ok">idempotent${e.idempotency_key ? ` by(${esc(e.idempotency_key)})` : ''}</span>` : ''}
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
           <button class="btn small" onclick="openFlowDiagramFor('ev:${esc(e.name)}')">Flow Diagram</button>
-          <button class="btn small" onclick="toggleIdempotent('events', ${e.id}, ${!e.idempotent})">${e.idempotent ? 'Unmark Idempotent' : 'Mark Idempotent'}</button>
+          <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -1659,12 +1659,15 @@ function renderFlowDiagram(cur, container) {
           key: `act:${a.name}`, kind: 'action', name: a.name,
           system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
           params_decl: a.params_decl || '', return_type: a.return_type || '',
+          idempotent: !!a.idempotent, idempotency_key: a.idempotency_key || '',
           branches: [],
         });
       }
       const entry = actMap.get(a.name);
       if (!entry.params_decl && a.params_decl) entry.params_decl = a.params_decl;
       if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
+      if (a.idempotent) entry.idempotent = true;
+      if (a.idempotency_key) entry.idempotency_key = a.idempotency_key;
       for (const b of a.branches || []) {
         const bObj = {
           id: b.id, layer: lname,
@@ -1689,6 +1692,7 @@ function renderFlowDiagram(cur, container) {
       evList.push({
         key: `ev:${e.name}`, kind: 'event', name: e.name,
         system_name: e.system_name || '', params_decl: e.params_decl || '', return_type: '',
+        idempotent: !!e.idempotent, idempotency_key: e.idempotency_key || '',
         branches: (e.handlers || []).map(h => {
           let synth = h.body_txt || '';
           if (!synth) {
@@ -1754,13 +1758,17 @@ function renderFlowDiagram(cur, container) {
   const maxColH = cols.length ? Math.max(...cols.map(c => c.h)) : 60;
   const canvasH = colsTopY + maxColH + 60;
 
+  const entrySub = [
+    selected.system_name || '',
+    selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
+  ].filter(Boolean).join(' · ');
   // Entry pill
   svgParts.push(`
     <g>
       <rect x="${entryCx - entryW / 2}" y="${entryY}" width="${entryW}" height="50" rx="25"
             fill="#161b22" stroke="${selected.kind === 'action' ? '#58a6ff' : '#d29922'}" stroke-width="2"/>
-      ${selected.system_name ? `<text x="${entryCx}" y="${entryY + 17}" text-anchor="middle" fill="#8b949e" font-size="10" font-weight="600">${esc(selected.system_name)}</text>` : ''}
-      <text x="${entryCx}" y="${entryY + (selected.system_name ? 35 : 29)}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="700" font-family="ui-monospace, monospace">${esc(entryTitle)}</text>
+      ${entrySub ? `<text x="${entryCx}" y="${entryY + 17}" text-anchor="middle" fill="${selected.idempotent ? '#56d364' : '#8b949e'}" font-size="10" font-weight="600">${esc(entrySub)}</text>` : ''}
+      <text x="${entryCx}" y="${entryY + (entrySub ? 35 : 29)}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="700" font-family="ui-monospace, monospace">${esc(entryTitle)}</text>
     </g>`);
 
   if (cols.length) {
@@ -2007,8 +2015,23 @@ function addSystem(layerId) {
   api('POST', '/api/systems', { layer_id: layerId, name, groups_csv });
 }
 
-function toggleIdempotent(kind, id, val) {
-  api('PUT', `/api/${kind}/${id}/idempotent`, { idempotent: val });
+function editIdempotency(kind, id) {
+  const list = kind === 'actions' ? STATE.actions : STATE.events;
+  const item = list.find(x => x.id === id);
+  const curVal = item.idempotent ? (item.idempotency_key || 'natural') : 'off';
+  const res = prompt(
+    'Idempotency mode:\n- Enter a key parameter name (e.g. req_id) for key-based deduplication\n- Enter "natural" for intrinsic SMT idempotency\n- Leave blank or "off" to disable',
+    curVal
+  );
+  if (res === null) return;
+  const v = res.trim();
+  if (!v || v.toLowerCase() === 'off' || v.toLowerCase() === 'false') {
+    api('PUT', `/api/${kind}/${id}/idempotent`, { idempotent: false, idempotency_key: '' });
+  } else if (v.toLowerCase() === 'natural' || v.toLowerCase() === 'true') {
+    api('PUT', `/api/${kind}/${id}/idempotent`, { idempotent: true, idempotency_key: '' });
+  } else {
+    api('PUT', `/api/${kind}/${id}/idempotent`, { idempotent: true, idempotency_key: v });
+  }
 }
 
 function editActionReturnType(actionId) {

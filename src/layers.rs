@@ -260,6 +260,9 @@ pub fn resolve_layers(
             if ra.idempotent {
                 spec.actions[aidx].idempotent = true;
             }
+            if let Some(ref k) = ra.idempotency_key {
+                spec.actions[aidx].idempotency_key = Some(k.clone());
+            }
             for f in &ra.declared_faults {
                 if !spec.actions[aidx].declared_faults.contains(f) {
                     spec.actions[aidx].declared_faults.push(f.clone());

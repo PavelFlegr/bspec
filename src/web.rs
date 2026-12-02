@@ -290,9 +290,10 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
                     _ => 0,
                 };
+                let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
                 db.execute(
-                    "UPDATE actions SET idempotent = ? WHERE id = ?",
-                    &[BindVal::Int(val), BindVal::Int(id)],
+                    "UPDATE actions SET idempotent = ?, idempotency_key = ? WHERE id = ?",
+                    &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
                 )?;
                 return Ok(("200 OK", "application/json", build_state_json(db)?));
             }
@@ -351,9 +352,10 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
                     _ => 0,
                 };
+                let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
                 db.execute(
-                    "UPDATE events SET idempotent = ? WHERE id = ?",
-                    &[BindVal::Int(val), BindVal::Int(id)],
+                    "UPDATE events SET idempotent = ?, idempotency_key = ? WHERE id = ?",
+                    &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
                 )?;
                 return Ok(("200 OK", "application/json", build_state_json(db)?));
             }
@@ -654,15 +656,15 @@ fn build_state_json(db: &Db) -> Result<String, String> {
     // Actions (with branches nested)
     out.push_str("],\"actions\":[");
     let actions = db.query(
-        "SELECT id, layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv FROM actions ORDER BY id",
+        "SELECT id, layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv FROM actions ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.int(5) != 0, r.text(6), r.text(7), r.text(8), r.text(9)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.int(5) != 0, r.text(6), r.text(7), r.text(8), r.text(9), r.text(10)),
     )?;
-    for (i, (id, lid, sys_name, name, is_ref, is_idem, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
         ));
         let branches = db.query(
             "SELECT id, category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
@@ -682,15 +684,15 @@ fn build_state_json(db: &Db) -> Result<String, String> {
     // Events (with state handlers nested)
     out.push_str("],\"events\":[");
     let events = db.query(
-        "SELECT id, layer_id, system_name, name, idempotent, params_decl, calls_csv FROM events ORDER BY id",
+        "SELECT id, layer_id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv FROM events ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
     )?;
-    for (i, (id, lid, sys_name, name, is_idem, params, calls_csv)) in events.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_idem, idem_key, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(params), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv)
         ));
         let handlers = db.query(
             "SELECT id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",

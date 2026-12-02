@@ -43,11 +43,11 @@ rule R_TRANSFER_POSITIVE {
 
 system Ledger
 
-permission P_LEDGER_POST on Ledger.PostTransfer(actor, src, dst, amount) {
+permission P_LEDGER_POST on Ledger.PostTransfer(actor, src, dst, amount, req_id) {
     actor == Payments or actor in Staff
 }
 
-action Ledger.PostTransfer(src: Account, dst: Account, amount: int) idempotent {
+action Ledger.PostTransfer(src: Account, dst: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
     on InvalidState
     on RuleViolation("insufficient_funds")
@@ -56,12 +56,12 @@ action Ledger.PostTransfer(src: Account, dst: Account, amount: int) idempotent {
 
 system Payments
 
-permission P_INITIATE_TRANSFER on InitiateTransfer(actor, src, dst, amount) {
+permission P_INITIATE_TRANSFER on InitiateTransfer(actor, src, dst, amount, req_id) {
     (actor in Customer and (owner(actor, src) or signatory(actor, src)))
     or (actor in Staff)
 }
 
-action InitiateTransfer(src: Account, dst: Account, amount: int) {
+action InitiateTransfer(src: Account, dst: Account, amount: int, req_id: key) idempotent by(req_id) {
     on Unauthorized
     on InvalidState
     on RuleViolation("bad_amount")
@@ -70,6 +70,6 @@ action InitiateTransfer(src: Account, dst: Account, amount: int) {
         tx "DebitAccount" locks(src) {
             src.balance = src.balance - amount
         }
-        call Ledger.PostTransfer(src, dst, amount)
+        call Ledger.PostTransfer(src, dst, amount, req_id)
     }
 }
