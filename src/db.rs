@@ -388,12 +388,13 @@ impl Db {
             "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
+        let prod_ok_flow = "tx \"DebitAccount\" {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount)";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
             (1, "InvalidState", "", ""),
             (2, "RuleViolation", "bad_amount", ""),
             (3, "RuleViolation", "insufficient_funds", ""),
-            (4, "Ok", "", "call Ledger.PostTransfer(src, dst, amount)"),
+            (4, "Ok", "", prod_ok_flow),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, ?, ?)",
@@ -457,11 +458,12 @@ impl Db {
             "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
             &[BindVal::Int(anal)],
         )?;
+        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    spawn ReconciliationRequired\n}";
         self.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', 'spawn ReconciliationRequired')",
-            &[BindVal::Int(act_a)],
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
+            &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    spawn CollectionsAlert(src)\n} else {\n    call Ledger.PostTransfer(src, dst, amount)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
@@ -471,9 +473,10 @@ impl Db {
             "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
+        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" {\n    t.state = Settled\n}";
         for (ord, st, body) in [
             (0, "Pending", ""),
-            (1, "Reconciling", "call Ledger.PostTransfer"),
+            (1, "Reconciling", rec_flow),
             (2, "Settled", ""),
             (3, "Failed", ""),
         ] {
@@ -1191,6 +1194,20 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));
+            }
+            StmtKind::Tx { label, body } => {
+                let hdr = match label {
+                    Some(lbl) => format!("{}tx \"{}\" {{\n", pad, lbl),
+                    None => format!("{}tx {{\n", pad),
+                };
+                let mut block = hdr;
+                let tb = format_stmts(body, indent + 1);
+                if !tb.is_empty() {
+                    block.push_str(&tb);
+                    block.push('\n');
+                }
+                block.push_str(&format!("{}}}", pad));
+                lines.push(block);
             }
             StmtKind::If { cond, then_body, else_body } => {
                 let mut block = format!("{}if {} {{\n", pad, format_expr(cond));

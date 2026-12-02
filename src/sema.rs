@@ -963,6 +963,12 @@ fn check_stmt_block(
                     out_calls, out_spawns, errors,
                 );
             }
+            StmtKind::Tx { body, .. } => {
+                check_stmt_block(
+                    filename, ctx, actions, events, expected_return, sc, body,
+                    out_calls, out_spawns, errors,
+                );
+            }
         }
     }
     sc.items.truncate(saved);

@@ -655,6 +655,25 @@ impl<'a, 's> Parser<'a, 's> {
                     loc,
                     kind: StmtKind::Return { value },
                 });
+            } else if self.eat(&TokenKind::Tx) {
+                let label = match &self.cur.kind {
+                    TokenKind::Str(s) => {
+                        let s = s.clone();
+                        self.advance();
+                        Some(s)
+                    }
+                    TokenKind::Ident(s) => {
+                        let s = s.clone();
+                        self.advance();
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                let body = self.parse_stmt_block()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Tx { label, body },
+                });
             } else if self.eat(&TokenKind::If) {
                 let cond = self.parse_expr()?;
                 let then_body = self.parse_stmt_block()?;

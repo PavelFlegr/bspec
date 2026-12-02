@@ -51,13 +51,21 @@ action FraudEngine.CheckRisk(src: Account, amount: int) -> int {
 
 refine action InitiateTransfer {
     on PaymentRailTimeout {
-        spawn ReconciliationRequired
+        tx "ScheduleReconciliation" {
+            spawn ReconciliationRequired
+        }
     }
     on Ok {
         let risk = call FraudEngine.CheckRisk(src, amount)
         if risk > 80 {
-            spawn CollectionsAlert(src)
+            tx "FlagHighRisk" {
+                src.state = Frozen
+                spawn CollectionsAlert(src)
+            }
         } else {
+            tx "ReserveFunds" {
+                src.reserved = src.reserved + amount
+            }
             call Ledger.PostTransfer(src, dst, amount)
         }
     }
@@ -69,6 +77,9 @@ event ReconciliationRequired(t: Transfer) {
     on Pending
     on Reconciling {
         call Ledger.PostTransfer
+        tx "MarkSettled" {
+            t.state = Settled
+        }
     }
     on Settled
     on Failed
