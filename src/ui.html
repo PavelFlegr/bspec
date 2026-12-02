@@ -139,9 +139,11 @@
   }
   .leg-item { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .leg-swatch { width: 12px; height: 3px; display: inline-block; border-radius: 2px; }
-  svg.sysgraph { width: 100%; height: 520px; display: block; user-select: none; }
+  svg.sysgraph { width: 100%; height: 600px; display: block; user-select: none; cursor: grab; background: radial-gradient(#21262d 1px, transparent 1px) 0 0 / 24px 24px #0b0f14; }
+  svg.sysgraph:active { cursor: grabbing; }
   .g-node { cursor: grab; }
   .g-node:active { cursor: grabbing; }
+  .graph-controls { display: inline-flex; gap: 5px; align-items: center; }
 </style>
 </head>
 <body>
@@ -200,7 +202,8 @@
 let STATE = null;
 let ACTIVE_LAYER = null;
 let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'source'
-let GRAPH_POS = {};      // nodeId -> {x, y} preserved across drags
+let GRAPH_SIM = { nodes: new Map(), edges: [], raf: null, running: true, layerKey: '' };
+let GRAPH_CAM = { x: 0, y: 0, k: 1 };
 let SELECTED_NODE = null;
 
 async function api(method, path, body) {
@@ -490,16 +493,13 @@ function renderSystemGraph(cur, container) {
     if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
   }
 
-  // Merge base + refined actions by name
   const actionMap = new Map();
   for (const a of (STATE.actions || []).filter(x => inChain(x.layer_id))) {
     if (!actionMap.has(a.name)) {
       actionMap.set(a.name, {
         name: a.name,
         system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
-        calls: [],
-        faults: [],
-        spawns: [],
+        calls: [], faults: [], spawns: [],
       });
     }
     const entry = actionMap.get(a.name);
@@ -520,7 +520,6 @@ function renderSystemGraph(cur, container) {
   const events = (STATE.events || []).filter(x => inChain(x.layer_id));
   const perms = (STATE.permissions || []).filter(x => inChain(x.layer_id));
 
-  // Findings for red error highlighting
   const findings = cur.verify?.findings || [];
   const badCalls = new Set();
   const badCycles = new Set();
@@ -533,49 +532,57 @@ function renderSystemGraph(cur, container) {
     }
   }
 
-  // Build graph nodes in 3 columns: [Actor Groups] -> [Systems] -> [Events]
-  const nodes = [];
-  const addNode = (id, kind, title, sub, col, row) => {
-    const defX = col === 0 ? 40 : col === 1 ? 310 : 620;
-    const defY = 45 + row * 115;
-    if (!GRAPH_POS[id]) GRAPH_POS[id] = { x: defX, y: defY };
-    nodes.push({ id, kind, title, sub, x: GRAPH_POS[id].x, y: GRAPH_POS[id].y, w: 200, h: 68 });
+  const humanGroups = groups.filter(g => !systems.some(s => (s.groups_csv || '').split(',').map(x => x.trim()).includes(g.name)));
+
+  // Build desired node list and preserve existing positions when possible
+  const nextNodes = new Map();
+  const colTargetX = [140, 480, 840];
+  const upsertNode = (id, kind, title, sub, col, idx) => {
+    const prev = GRAPH_SIM.nodes.get(id);
+    const w = Math.max(190, Math.min(270, Math.max(title.length * 9 + 34, sub.length * 6.8 + 28)));
+    const h = 66;
+    const x = prev ? prev.x : colTargetX[col] + (idx % 2) * 18;
+    const y = prev ? prev.y : 100 + idx * 140;
+    nextNodes.set(id, {
+      id, kind, title, sub, col, targetX: colTargetX[col],
+      x, y, vx: prev ? prev.vx : 0, vy: prev ? prev.vy : 0, w, h, pinned: false
+    });
   };
 
-  // Show non-InternalSystem human groups in col 0
-  const humanGroups = groups.filter(g => !systems.some(s => (s.groups_csv || '').split(',').map(x => x.trim()).includes(g.name)));
-  humanGroups.forEach((g, i) => addNode(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', 0, i));
-
+  humanGroups.forEach((g, i) => upsertNode(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', 0, i));
   systems.forEach((s, i) => {
     const owned = actions.filter(a => a.system_name === s.name).map(a => a.name);
-    addNode(`sys:${s.name}`, 'system', s.name, owned.length ? owned.join(', ') : (s.groups_csv || 'System'), 1, i);
+    upsertNode(`sys:${s.name}`, 'system', s.name, owned.length ? owned.join(', ') : (s.groups_csv || 'System'), 1, i);
   });
+  events.forEach((e, i) => upsertNode(`ev:${e.name}`, 'event', e.name, `${e.handlers.length} state handler(s)`, 2, i));
 
-  events.forEach((e, i) => {
-    addNode(`ev:${e.name}`, 'event', e.name, `${e.handlers.length} state handler(s)`, 2, i);
-  });
-
-  // Build directed edges
+  // Build deduplicated directed edges
   const edges = [];
+  const edgeSet = new Set();
+  const addEdge = (from, to, kind, label, error) => {
+    if (!nextNodes.has(from) || !nextNodes.has(to)) return;
+    const key = `${from}|${to}|${kind}|${label}`;
+    if (edgeSet.has(key)) return;
+    edgeSet.add(key);
+    edges.push({ from, to, kind, label, error });
+  };
 
-  // 1. Group/System -> System permissions (who can invoke actions on a system)
   for (const p of perms) {
     const act = actionMap.get(p.action_name);
     if (!act || !act.system_name) continue;
     const toId = `sys:${act.system_name}`;
     for (const g of humanGroups) {
       if (new RegExp(`\\b${g.name}\\b`).test(p.body)) {
-        edges.push({ from: `grp:${g.name}`, to: toId, kind: 'perm', label: `uses ${act.name}`, error: false });
+        addEdge(`grp:${g.name}`, toId, 'perm', `permitted: ${act.name}`, false);
       }
     }
     for (const s of systems) {
       if (s.name !== act.system_name && new RegExp(`\\b${s.name}\\b`).test(p.body)) {
-        edges.push({ from: `sys:${s.name}`, to: toId, kind: 'perm', label: `permitted on ${act.name}`, error: false });
+        addEdge(`sys:${s.name}`, toId, 'perm', `permitted: ${act.name}`, false);
       }
     }
   }
 
-  // 2. Cross-system action calls
   for (const a of actions) {
     if (!a.system_name) continue;
     for (const calleeName of a.calls) {
@@ -583,69 +590,199 @@ function renderSystemGraph(cur, container) {
       if (!callee || !callee.system_name) continue;
       const isUnauth = badCalls.has(`${a.system_name}->${calleeName}`);
       const isCyc = Array.from(badCycles).some(c => c.includes(a.name) && c.includes(calleeName));
-      edges.push({
-        from: `sys:${a.system_name}`,
-        to: `sys:${callee.system_name}`,
-        kind: 'call',
-        label: `${a.name} calls ${calleeName}`,
-        error: isUnauth || isCyc,
-      });
+      addEdge(`sys:${a.system_name}`, `sys:${callee.system_name}`, 'call', `calls ${calleeName}`, isUnauth || isCyc);
     }
-    // 3. Action -> Event spawns
     for (const sp of a.spawns) {
-      if (events.some(e => e.name === sp.event)) {
-        edges.push({
-          from: `sys:${a.system_name}`,
-          to: `ev:${sp.event}`,
-          kind: 'spawn',
-          label: `${sp.via} spawns`,
-          error: false,
-        });
-      }
+      addEdge(`sys:${a.system_name}`, `ev:${sp.event}`, 'spawn', `${sp.via} →`, false);
     }
   }
 
-  // 4. Event -> Event spawns
   for (const e of events) {
     for (const h of e.handlers) {
       if (!h.spawns_csv) continue;
       for (const targetEv of h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean)) {
-        if (events.some(ev => ev.name === targetEv)) {
-          const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
-          edges.push({
-            from: `ev:${e.name}`,
-            to: `ev:${targetEv}`,
-            kind: 'spawn',
-            label: `on ${h.state_name} spawns`,
-            error: isCyc,
-          });
-        }
+        const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
+        addEdge(`ev:${e.name}`, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
     }
   }
 
-  const nodeMap = new Map(nodes.map(n => [n.id, n]));
-  const maxY = Math.max(460, ...nodes.map(n => n.y + 110));
+  const topologyChanged = GRAPH_SIM.layerKey !== `${cur.name}:${nextNodes.size}:${edges.length}`;
+  GRAPH_SIM.nodes = nextNodes;
+  GRAPH_SIM.edges = edges;
+  GRAPH_SIM.layerKey = `${cur.name}:${nextNodes.size}:${edges.length}`;
+
+  if (topologyChanged) {
+    for (let i = 0; i < 140; i++) stepGraphPhysics(0.85);
+    fitGraphCamera();
+  }
+
+  container.innerHTML = `
+    <div class="graph-wrap">
+      <div class="graph-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Call</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Permitted</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawns</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Violation</span>
+        <span class="spacer"></span>
+        <div class="graph-controls">
+          <button class="btn small" onclick="zoomGraph(1.2)">+</button>
+          <button class="btn small" onclick="zoomGraph(1/1.2)">−</button>
+          <button class="btn small" onclick="fitGraphCamera(); drawGraphSvg();">Fit</button>
+          <button class="btn small" onclick="relayoutGraph()">Re-layout</button>
+          <button class="btn small" id="physBtn" onclick="togglePhysics()">Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}</button>
+        </div>
+      </div>
+      <svg id="sysGraphSvg" class="sysgraph">
+        <defs>
+          <marker id="arr-call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/></marker>
+          <marker id="arr-perm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/></marker>
+          <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/></marker>
+          <marker id="arr-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/></marker>
+        </defs>
+        <g id="graphViewport"></g>
+      </svg>
+    </div>`;
+
+  wireGraphInteractions();
+  drawGraphSvg();
+  startGraphLoop();
+}
+
+function stepGraphPhysics(damping = 0.82) {
+  const nodes = Array.from(GRAPH_SIM.nodes.values());
+  const edges = GRAPH_SIM.edges;
+  if (!nodes.length) return 0;
+
+  // 1. Repulsion (box-aware so cards never overlap)
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i], b = nodes[j];
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      if (Math.abs(dx) < 0.1 && Math.abs(dy) < 0.1) { dx = 1; dy = 1; }
+      const minDx = (a.w + b.w) / 2 + 70;
+      const minDy = (a.h + b.h) / 2 + 58;
+      const dist = Math.hypot(dx, dy) || 1;
+
+      // Strong box-overlap separation + inverse-square repulsion
+      let fx = 0, fy = 0;
+      if (Math.abs(dx) < minDx && Math.abs(dy) < minDy) {
+        const pushX = (minDx - Math.abs(dx)) * 0.25 * (dx >= 0 ? 1 : -1);
+        const pushY = (minDy - Math.abs(dy)) * 0.35 * (dy >= 0 ? 1 : -1);
+        fx += pushX; fy += pushY;
+      }
+      const rep = 42000 / (dist * dist + 400);
+      fx += (dx / dist) * rep;
+      fy += (dy / dist) * rep;
+
+      if (!a.pinned) { a.vx -= fx; a.vy -= fy; }
+      if (!b.pinned) { b.vx += fx; b.vy += fy; }
+    }
+  }
+
+  // 2. Edge springs (pull connected nodes to ~310px spacing)
+  for (const e of edges) {
+    const a = GRAPH_SIM.nodes.get(e.from);
+    const b = GRAPH_SIM.nodes.get(e.to);
+    if (!a || !b || a === b) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ideal = e.kind === 'call' ? 300 : 330;
+    const force = (dist - ideal) * 0.018;
+    const fx = (dx / dist) * force;
+    const fy = (dy / dist) * force;
+    if (!a.pinned) { a.vx += fx; a.vy += fy; }
+    if (!b.pinned) { b.vx -= fx; b.vy -= fy; }
+  }
+
+  // 3. Gentle column gravity (left-to-right flow) & vertical centering
+  for (const n of nodes) {
+    if (n.pinned) { n.vx = 0; n.vy = 0; continue; }
+    n.vx += (n.targetX - n.x) * 0.025;
+    n.vy += (280 - n.y) * 0.004;
+  }
+
+  // 4. Integrate with velocity cap
+  let kinetic = 0;
+  for (const n of nodes) {
+    if (n.pinned) continue;
+    n.vx = Math.max(-22, Math.min(22, n.vx * damping));
+    n.vy = Math.max(-22, Math.min(22, n.vy * damping));
+    n.x += n.vx;
+    n.y += n.vy;
+    kinetic += Math.abs(n.vx) + Math.abs(n.vy);
+  }
+  return kinetic;
+}
+
+function clipToBox(cx, cy, w, h, tx, ty) {
+  const dx = tx - cx, dy = ty - cy;
+  if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return { x: cx, y: cy };
+  const hw = w / 2 + 4, hh = h / 2 + 4;
+  const sx = Math.abs(dx) > 0.001 ? hw / Math.abs(dx) : Infinity;
+  const sy = Math.abs(dy) > 0.001 ? hh / Math.abs(dy) : Infinity;
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+function drawGraphSvg() {
+  const vp = document.getElementById('graphViewport');
+  if (!vp) return;
+  vp.setAttribute('transform', `translate(${GRAPH_CAM.x.toFixed(1)},${GRAPH_CAM.y.toFixed(1)}) scale(${GRAPH_CAM.k.toFixed(3)})`);
+
+  const nodes = Array.from(GRAPH_SIM.nodes.values());
+  const edges = GRAPH_SIM.edges;
+
+  // Group edges between same unordered pair so parallel/bidirectional arrows fan out cleanly
+  const pairGroups = new Map();
+  edges.forEach((e, idx) => {
+    const key = e.from < e.to ? `${e.from}::${e.to}` : `${e.to}::${e.from}`;
+    if (!pairGroups.has(key)) pairGroups.set(key, []);
+    pairGroups.get(key).push(idx);
+  });
 
   const edgeSvg = edges.map((e, idx) => {
-    const a = nodeMap.get(e.from);
-    const b = nodeMap.get(e.to);
+    const a = GRAPH_SIM.nodes.get(e.from);
+    const b = GRAPH_SIM.nodes.get(e.to);
     if (!a || !b) return '';
-    const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
-    const bx = b.x + b.w / 2, by = b.y + b.h / 2;
-    const dx = bx - ax, dy = by - ay;
-    // Slight curve offset so parallel/bidirectional edges don't overlap
-    const curve = (e.kind === 'perm' ? -28 : 26) + (idx % 3) * 8;
-    const mx = (ax + bx) / 2 - (dy / (Math.hypot(dx, dy) || 1)) * curve;
-    const my = (ay + by) / 2 + (dx / (Math.hypot(dx, dy) || 1)) * curve;
+    const key = e.from < e.to ? `${e.from}::${e.to}` : `${e.to}::${e.from}`;
+    const siblings = pairGroups.get(key);
+    const rank = siblings.indexOf(idx);
+    const spread = (rank - (siblings.length - 1) / 2) * 54;
+    const dirSign = e.from < e.to ? 1 : -1;
+
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const nx = -dy / dist, ny = dx / dist;
+    const offset = spread * dirSign;
+
+    // Control point for smooth quadratic curve
+    const cpx = (a.x + b.x) / 2 + nx * offset;
+    const cpy = (a.y + b.y) / 2 + ny * offset;
+
+    // Clip endpoints accurately to node borders along control-point tangent
+    const start = clipToBox(a.x, a.y, a.w, a.h, cpx, cpy);
+    const end = clipToBox(b.x, b.y, b.w, b.h, cpx, cpy);
+
+    // Midpoint on quadratic Bezier at t=0.5
+    const lx = 0.25 * start.x + 0.5 * cpx + 0.25 * end.x;
+    const ly = 0.25 * start.y + 0.5 * cpy + 0.25 * end.y;
+
     const stroke = e.error ? '#f85149' : e.kind === 'call' ? '#58a6ff' : e.kind === 'spawn' ? '#d29922' : '#bc8cff';
     const dash = e.kind === 'perm' ? '5,4' : '';
     const marker = e.error ? 'url(#arr-err)' : e.kind === 'call' ? 'url(#arr-call)' : e.kind === 'spawn' ? 'url(#arr-spawn)' : 'url(#arr-perm)';
-    const dim = SELECTED_NODE && SELECTED_NODE !== e.from && SELECTED_NODE !== e.to ? 'opacity="0.2"' : '';
+    const dim = SELECTED_NODE && SELECTED_NODE !== e.from && SELECTED_NODE !== e.to ? 'opacity="0.16"' : '';
+    const labelTxt = e.label.length > 26 ? e.label.slice(0, 25) + '…' : e.label;
+    const lw = Math.max(58, labelTxt.length * 6.4 + 14);
+
     return `<g ${dim}>
-      <path d="M ${ax} ${ay} Q ${mx} ${my} ${bx} ${by}" fill="none" stroke="${stroke}" stroke-width="${e.error ? 2.5 : 1.8}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
-      <rect x="${mx - 62}" y="${my - 10}" width="124" height="18" rx="4" fill="#0d1117" stroke="${stroke}" stroke-opacity="0.45" />
-      <text x="${mx}" y="${my + 3}" text-anchor="middle" fill="${stroke}" font-size="10" font-family="ui-monospace, monospace">${esc(e.label.slice(0, 24))}</text>
+      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
+            fill="none" stroke="${stroke}" stroke-width="${e.error ? 2.6 : 1.9}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
+      <rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="4"
+            fill="#0d1117" stroke="${stroke}" stroke-opacity="0.55" stroke-width="1" />
+      <text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="10.5" font-family="ui-monospace, monospace">${esc(labelTxt)}</text>
     </g>`;
   }).join('');
 
@@ -653,65 +790,160 @@ function renderSystemGraph(cur, container) {
     const border = n.kind === 'system' ? '#58a6ff' : n.kind === 'group' ? '#bc8cff' : '#3fb950';
     const fill = n.kind === 'system' ? '#132236' : n.kind === 'group' ? '#201830' : '#11261a';
     const tag = n.kind === 'system' ? 'SYSTEM' : n.kind === 'group' ? 'ACTOR GROUP' : 'EVENT';
-    const sel = SELECTED_NODE === n.id ? 'stroke-width="2.6"' : 'stroke-width="1.5"';
-    return `<g class="g-node" data-id="${esc(n.id)}" transform="translate(${n.x},${n.y})">
-      <rect width="${n.w}" height="${n.h}" rx="8" fill="${fill}" stroke="${border}" ${sel} />
+    const sel = SELECTED_NODE === n.id ? 'stroke-width="2.8"' : 'stroke-width="1.5"';
+    const dim = SELECTED_NODE && SELECTED_NODE !== n.id && !edges.some(e => (e.from === SELECTED_NODE && e.to === n.id) || (e.to === SELECTED_NODE && e.from === n.id)) ? 'opacity="0.35"' : '';
+    const x0 = n.x - n.w / 2, y0 = n.y - n.h / 2;
+    return `<g class="g-node" data-id="${esc(n.id)}" transform="translate(${x0.toFixed(1)},${y0.toFixed(1)})" ${dim}>
+      <rect width="${n.w}" height="${n.h}" rx="9" fill="${fill}" stroke="${border}" ${sel} />
       <text x="12" y="18" fill="${border}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${tag}</text>
-      <text x="12" y="39" fill="#e6edf3" font-size="14" font-weight="700">${esc(n.title)}</text>
-      <text x="12" y="56" fill="#8b949e" font-size="11" font-family="ui-monospace, monospace">${esc(n.sub.slice(0, 27))}</text>
+      <text x="12" y="38" fill="#e6edf3" font-size="14" font-weight="700">${esc(n.title)}</text>
+      <text x="12" y="55" fill="#8b949e" font-size="11" font-family="ui-monospace, monospace">${esc(n.sub.slice(0, 34))}</text>
     </g>`;
   }).join('');
 
-  container.innerHTML = `
-    <div class="graph-wrap">
-      <div class="graph-legend">
-        <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Cross-system call</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Permitted actor</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawns event</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Violation / Cycle</span>
-        <span class="spacer"></span>
-        <span class="muted">Drag nodes to arrange • Click node to focus</span>
-      </div>
-      <svg id="sysGraphSvg" class="sysgraph" viewBox="0 0 880 ${maxY}">
-        <defs>
-          <marker id="arr-call" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/></marker>
-          <marker id="arr-perm" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/></marker>
-          <marker id="arr-spawn" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/></marker>
-          <marker id="arr-err" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/></marker>
-        </defs>
-        ${edgeSvg}
-        ${nodeSvg}
-      </svg>
-    </div>`;
+  vp.innerHTML = edgeSvg + nodeSvg;
+}
 
-  // Wire node dragging & click-to-focus
-  const svg = document.getElementById('sysGraphSvg');
-  let drag = null;
-  svg.querySelectorAll('.g-node').forEach(el => {
-    el.addEventListener('mousedown', ev => {
-      const id = el.getAttribute('data-id');
-      const pt = svg.createSVGPoint();
-      pt.x = ev.clientX; pt.y = ev.clientY;
-      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-      drag = { id, startX: p.x, startY: p.y, origX: GRAPH_POS[id].x, origY: GRAPH_POS[id].y, moved: false };
-    });
-  });
-  window.onmousemove = ev => {
-    if (!drag) return;
-    const pt = svg.createSVGPoint();
-    pt.x = ev.clientX; pt.y = ev.clientY;
-    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-    const dx = p.x - drag.startX, dy = p.y - drag.startY;
-    if (Math.hypot(dx, dy) > 3) drag.moved = true;
-    GRAPH_POS[drag.id] = { x: Math.max(10, drag.origX + dx), y: Math.max(10, drag.origY + dy) };
-    render();
-  };
-  window.onmouseup = () => {
-    if (drag && !drag.moved) {
-      SELECTED_NODE = SELECTED_NODE === drag.id ? null : drag.id;
-      render();
+function startGraphLoop() {
+  if (GRAPH_SIM.raf) cancelAnimationFrame(GRAPH_SIM.raf);
+  const tick = () => {
+    if (VIEW_MODE !== 'graph') { GRAPH_SIM.raf = null; return; }
+    if (GRAPH_SIM.running) {
+      const k = stepGraphPhysics(0.84);
+      drawGraphSvg();
+      if (k > 0.15) {
+        GRAPH_SIM.raf = requestAnimationFrame(tick);
+      } else {
+        GRAPH_SIM.raf = null;
+      }
+    } else {
+      GRAPH_SIM.raf = null;
     }
-    drag = null;
+  };
+  GRAPH_SIM.raf = requestAnimationFrame(tick);
+}
+
+function fitGraphCamera() {
+  const nodes = Array.from(GRAPH_SIM.nodes.values());
+  const svg = document.getElementById('sysGraphSvg');
+  const vw = svg ? svg.clientWidth || 900 : 900;
+  const vh = svg ? svg.clientHeight || 600 : 600;
+  if (!nodes.length) { GRAPH_CAM = { x: 0, y: 0, k: 1 }; return; }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x - n.w / 2);
+    maxX = Math.max(maxX, n.x + n.w / 2);
+    minY = Math.min(minY, n.y - n.h / 2);
+    maxY = Math.max(maxY, n.y + n.h / 2);
+  }
+  const pad = 60;
+  const bw = (maxX - minX) + pad * 2;
+  const bh = (maxY - minY) + pad * 2;
+  const k = Math.max(0.35, Math.min(1.25, Math.min(vw / bw, vh / bh)));
+  GRAPH_CAM = {
+    k,
+    x: (vw - (minX + maxX) * k) / 2,
+    y: (vh - (minY + maxY) * k) / 2,
+  };
+}
+
+function zoomGraph(factor, cx, cy) {
+  const svg = document.getElementById('sysGraphSvg');
+  const rect = svg ? svg.getBoundingClientRect() : { width: 900, height: 600 };
+  const px = cx ?? rect.width / 2;
+  const py = cy ?? rect.height / 2;
+  const newK = Math.max(0.25, Math.min(3.0, GRAPH_CAM.k * factor));
+  const ratio = newK / GRAPH_CAM.k;
+  GRAPH_CAM.x = px - (px - GRAPH_CAM.x) * ratio;
+  GRAPH_CAM.y = py - (py - GRAPH_CAM.y) * ratio;
+  GRAPH_CAM.k = newK;
+  drawGraphSvg();
+}
+
+function relayoutGraph() {
+  for (const n of GRAPH_SIM.nodes.values()) {
+    n.x = n.targetX + (Math.random() - 0.5) * 90;
+    n.y = 260 + (Math.random() - 0.5) * 240;
+    n.vx = 0; n.vy = 0;
+  }
+  for (let i = 0; i < 120; i++) stepGraphPhysics(0.85);
+  fitGraphCamera();
+  drawGraphSvg();
+  startGraphLoop();
+}
+
+function togglePhysics() {
+  GRAPH_SIM.running = !GRAPH_SIM.running;
+  const btn = document.getElementById('physBtn');
+  if (btn) btn.textContent = `Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}`;
+  if (GRAPH_SIM.running) startGraphLoop();
+}
+
+function wireGraphInteractions() {
+  const svg = document.getElementById('sysGraphSvg');
+  if (!svg) return;
+  let dragNode = null;
+  let pan = null;
+  let moved = false;
+
+  svg.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const rect = svg.getBoundingClientRect();
+    const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoomGraph(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+  }, { passive: false });
+
+  svg.addEventListener('mousedown', ev => {
+    const nodeEl = ev.target.closest('.g-node');
+    moved = false;
+    if (nodeEl) {
+      const id = nodeEl.getAttribute('data-id');
+      const n = GRAPH_SIM.nodes.get(id);
+      if (!n) return;
+      n.pinned = true;
+      dragNode = { node: n, startX: ev.clientX, startY: ev.clientY, origX: n.x, origY: n.y };
+    } else {
+      pan = { startX: ev.clientX, startY: ev.clientY, origX: GRAPH_CAM.x, origY: GRAPH_CAM.y };
+    }
+  });
+
+  window.onmousemove = ev => {
+    if (dragNode) {
+      const dx = (ev.clientX - dragNode.startX) / GRAPH_CAM.k;
+      const dy = (ev.clientY - dragNode.startY) / GRAPH_CAM.k;
+      if (Math.hypot(dx, dy) > 3) moved = true;
+      dragNode.node.x = dragNode.origX + dx;
+      dragNode.node.y = dragNode.origY + dy;
+      drawGraphSvg();
+      if (GRAPH_SIM.running && !GRAPH_SIM.raf) startGraphLoop();
+    } else if (pan) {
+      const dx = ev.clientX - pan.startX;
+      const dy = ev.clientY - pan.startY;
+      if (Math.hypot(dx, dy) > 3) moved = true;
+      GRAPH_CAM.x = pan.origX + dx;
+      GRAPH_CAM.y = pan.origY + dy;
+      drawGraphSvg();
+    }
+  };
+
+  window.onmouseup = () => {
+    if (dragNode) {
+      dragNode.node.pinned = false;
+      if (!moved) {
+        SELECTED_NODE = SELECTED_NODE === dragNode.node.id ? null : dragNode.node.id;
+        drawGraphSvg();
+      } else if (GRAPH_SIM.running) {
+        startGraphLoop();
+      }
+      dragNode = null;
+    }
+    if (pan) {
+      if (!moved && SELECTED_NODE) {
+        SELECTED_NODE = null;
+        drawGraphSvg();
+      }
+      pan = null;
+    }
   };
 }
 
@@ -764,7 +996,8 @@ async function submitImport() {
   if (!bspec.trim()) return;
   await api('POST', '/api/import', { bspec });
   ACTIVE_LAYER = STATE?.layers?.[0]?.name || null;
-  GRAPH_POS = {};
+  GRAPH_SIM.nodes = new Map();
+  GRAPH_SIM.layerKey = '';
   closeImportModal();
   render();
 }
