@@ -333,6 +333,7 @@ impl<'a, 's> Parser<'a, 's> {
             let mut added_states = Vec::new();
             let mut state_maps = Vec::new();
             let mut added_fields = Vec::new();
+            let mut added_indexes = Vec::new();
             while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
                 if self.eat(&TokenKind::States) {
                     self.expect(&TokenKind::LBrace)?;
@@ -354,6 +355,8 @@ impl<'a, 's> Parser<'a, 's> {
                         parent_state,
                         loc: mloc,
                     });
+                } else if self.cur.kind == TokenKind::Index || self.cur.kind == TokenKind::Unique {
+                    added_indexes.push(self.parse_index_decl()?);
                 } else {
                     let floc = self.cur.loc;
                     let fname = self.expect_ident()?;
@@ -373,6 +376,7 @@ impl<'a, 's> Parser<'a, 's> {
                 added_states,
                 state_maps,
                 added_fields,
+                added_indexes,
                 layer_idx: self.current_layer,
             });
             Ok(())
@@ -497,6 +501,28 @@ impl<'a, 's> Parser<'a, 's> {
         })
     }
 
+    fn parse_index_decl(&mut self) -> Result<IndexDecl, String> {
+        let loc = self.cur.loc;
+        let is_unique = self.eat(&TokenKind::Unique);
+        self.expect(&TokenKind::Index)?;
+        self.expect(&TokenKind::LParen)?;
+        let mut columns = Vec::new();
+        if self.cur.kind != TokenKind::RParen {
+            loop {
+                columns.push(self.expect_field_name()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(IndexDecl {
+            is_unique,
+            columns,
+            loc,
+        })
+    }
+
     fn parse_resource(&mut self) -> Result<ResourceDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Resource)?;
@@ -505,6 +531,7 @@ impl<'a, 's> Parser<'a, 's> {
         let mut states = Vec::new();
         let mut initial_state = None;
         let mut fields = Vec::new();
+        let mut indexes = Vec::new();
 
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
             if self.eat(&TokenKind::States) {
@@ -518,6 +545,8 @@ impl<'a, 's> Parser<'a, 's> {
                 self.expect(&TokenKind::RBrace)?;
             } else if self.eat(&TokenKind::Initial) {
                 initial_state = Some(self.expect_ident()?);
+            } else if self.cur.kind == TokenKind::Index || self.cur.kind == TokenKind::Unique {
+                indexes.push(self.parse_index_decl()?);
             } else {
                 let floc = self.cur.loc;
                 let fname = self.expect_ident()?;
@@ -542,6 +571,7 @@ impl<'a, 's> Parser<'a, 's> {
             initial_state,
             initial_state_idx: None,
             fields,
+            indexes,
         })
     }
 
@@ -688,6 +718,29 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
+    fn parse_query_body(&mut self) -> Result<(String, Vec<String>), String> {
+        let res_name = self.expect_ident()?;
+        let mut filter_cols = Vec::new();
+        if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by" || s == "where") {
+            self.advance();
+            self.expect(&TokenKind::LParen)?;
+            if self.cur.kind != TokenKind::RParen {
+                loop {
+                    let col = self.expect_field_name()?;
+                    if self.eat(&TokenKind::Eq) {
+                        let _ = self.parse_expr()?;
+                    }
+                    filter_cols.push(col);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        Ok((res_name, filter_cols))
+    }
+
     fn parse_create_body(&mut self) -> Result<(String, Vec<(String, Expr)>), String> {
         let res_name = self.expect_ident()?;
         let mut fields = Vec::new();
@@ -755,6 +808,16 @@ impl<'a, 's> Parser<'a, 's> {
                             fields,
                         },
                     });
+                } else if self.eat(&TokenKind::Query) {
+                    let (res_name, filter_cols) = self.parse_query_body()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::Query {
+                            var_name: Some(var_name),
+                            res_name,
+                            filter_cols,
+                        },
+                    });
                 } else {
                     self.expect(&TokenKind::Call)?;
                     let callee = self.parse_qualified_name()?;
@@ -764,6 +827,16 @@ impl<'a, 's> Parser<'a, 's> {
                         kind: StmtKind::LetCall { var_name, callee, args },
                     });
                 }
+            } else if self.eat(&TokenKind::Query) {
+                let (res_name, filter_cols) = self.parse_query_body()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Query {
+                        var_name: None,
+                        res_name,
+                        filter_cols,
+                    },
+                });
             } else if self.eat(&TokenKind::Create) {
                 let (res_name, fields) = self.parse_create_body()?;
                 stmts.push(Stmt {

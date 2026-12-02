@@ -243,6 +243,10 @@ pub fn resolve_layers(
                     spec.resources[ridx].fields.push(f.clone());
                 }
             }
+            // Add new indexes
+            for ix in &rr.added_indexes {
+                spec.resources[ridx].indexes.push(ix.clone());
+            }
         }
     }
 

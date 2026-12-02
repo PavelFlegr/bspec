@@ -235,6 +235,12 @@ impl Db {
                 name        TEXT NOT NULL,
                 field_type  TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS resource_indexes (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                is_unique   INTEGER NOT NULL DEFAULT 0,
+                columns_csv TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS relations (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
@@ -447,6 +453,7 @@ impl Db {
             &[BindVal::Int(anal)],
         )?;
         self.execute("INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, 'Reconciling', 'Pending')", &[BindVal::Int(tr_a)])?;
+        self.execute("INSERT INTO resource_indexes (resource_id, is_unique, columns_csv) VALUES (?, 0, 'src, state')", &[BindVal::Int(tr_a)])?;
 
         self.execute(
             "INSERT INTO rules (layer_id, name, body) VALUES (?, 'R_RESERVED_BOUNDS', 'forall a: Account => a.state == Active -> (a.reserved >= 0 and a.reserved <= a.balance)')",
@@ -648,6 +655,13 @@ impl Db {
                     &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],
                 )?;
             }
+            for ix in &r.indexes {
+                let cols = ix.columns.join(", ");
+                self.execute(
+                    "INSERT INTO resource_indexes (resource_id, is_unique, columns_csv) VALUES (?, ?, ?)",
+                    &[BindVal::Int(rid), BindVal::Int(if ix.is_unique { 1 } else { 0 }), BindVal::Text(&cols)],
+                )?;
+            }
         }
 
         for rr in &spec.refine_resources {
@@ -672,6 +686,13 @@ impl Db {
                 self.execute(
                     "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
                     &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],
+                )?;
+            }
+            for ix in &rr.added_indexes {
+                let cols = ix.columns.join(", ");
+                self.execute(
+                    "INSERT INTO resource_indexes (resource_id, is_unique, columns_csv) VALUES (?, ?, ?)",
+                    &[BindVal::Int(rid), BindVal::Int(if ix.is_unique { 1 } else { 0 }), BindVal::Text(&cols)],
                 )?;
             }
         }
@@ -995,6 +1016,18 @@ impl Db {
             for (fnm, fty) in fields {
                 out.push_str(&format!("    {} : {}\n", fnm, fty));
             }
+            let indexes = self.query(
+                "SELECT is_unique, columns_csv FROM resource_indexes WHERE resource_id = ? ORDER BY id",
+                &[BindVal::Int(rid)],
+                |r| (r.int(0) != 0, r.text(1)),
+            )?;
+            for (is_u, cols) in indexes {
+                if is_u {
+                    out.push_str(&format!("    unique index ({})\n", cols));
+                } else {
+                    out.push_str(&format!("    index ({})\n", cols));
+                }
+            }
             out.push_str("}\n\n");
         }
 
@@ -1307,6 +1340,17 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                 match by_key {
                     Some(k) => lines.push(format!("{}delete {} by({})", pad, target_name, format_expr(k))),
                     None => lines.push(format!("{}delete {}", pad, target_name)),
+                }
+            }
+            StmtKind::Query { var_name, res_name, filter_cols } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = query {}", pad, v, res_name),
+                    None => format!("{}query {}", pad, res_name),
+                };
+                if filter_cols.is_empty() {
+                    lines.push(prefix);
+                } else {
+                    lines.push(format!("{} by({})", prefix, filter_cols.join(", ")));
                 }
             }
             StmtKind::Assume { cond } => {

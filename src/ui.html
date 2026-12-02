@@ -409,13 +409,20 @@ function render() {
         ${r.fields.map(f => `<span class="badge">${esc(f.name)}: ${esc(f.field_type)}
           <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/resource_fields/${f.id}');return false;">×</a></span>`).join('')}
       </div>
+      <div style="margin-top:6px;">
+        <span class="muted">Indexes: </span>
+        ${(r.indexes || []).length ? (r.indexes || []).map(ix => `<span class="badge ok">${ix.is_unique ? 'unique ' : ''}index(${esc(ix.columns_csv)})
+          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/resource_indexes/${ix.id}');return false;">×</a></span>`).join('') : '<span class="muted">none</span>'}
+      </div>
       <div class="inline-form">
-        <input id="stName_${r.id}" placeholder="NewState" style="width:120px" />
-        <input id="stMap_${r.id}" placeholder="map -> ParentState" style="width:150px" />
+        <input id="stName_${r.id}" placeholder="NewState" style="width:110px" />
+        <input id="stMap_${r.id}" placeholder="map -> ParentState" style="width:130px" />
         <button class="btn small" onclick="addState(${r.id})">+ State</button>
-        <input id="fName_${r.id}" placeholder="field" style="width:100px;margin-left:8px" />
-        <input id="fType_${r.id}" placeholder="int / bool / ref X" style="width:120px" />
+        <input id="fName_${r.id}" placeholder="field" style="width:90px;margin-left:6px" />
+        <input id="fType_${r.id}" placeholder="int / key / ref X" style="width:110px" />
         <button class="btn small" onclick="addField(${r.id})">+ Field</button>
+        <input id="ixCols_${r.id}" placeholder="col1, col2" style="width:120px;margin-left:6px" />
+        <button class="btn small" onclick="addIndex(${r.id})">+ Index</button>
       </div>
     </div>`;
   }
@@ -1479,6 +1486,10 @@ function parseFlowStmts(src) {
             out.push({ kind: m[2], varName: m[1], res: m[3], fields: (m[4] || '').trim() });
           } else if ((m = line.match(/^(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
             out.push({ kind: m[1], varName: '', res: m[2], fields: (m[3] || '').trim() });
+          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/))) {
+            out.push({ kind: 'query', varName: m[1], res: m[2], cols: (m[3] || '').trim() });
+          } else if ((m = line.match(/^(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/))) {
+            out.push({ kind: 'query', varName: '', res: m[1], cols: (m[2] || '').trim() });
           } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)(?:\s+by\((.+)\))?$/))) {
             out.push({ kind: 'delete', target: m[1], byKey: (m[2] || '').trim() });
           } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
@@ -1545,6 +1556,7 @@ function measureFlowStmt(st) {
   else if (st.kind === 'call') textLen = st.callee.length + (st.args ? st.args.length + 2 : 0);
   else if (st.kind === 'spawn') textLen = st.event.length + (st.args ? st.args.length + 2 : 0);
   else if (st.kind === 'create' || st.kind === 'upsert') textLen = st.res.length + (st.fields ? Math.min(st.fields.length, 32) + 4 : 0);
+  else if (st.kind === 'query') textLen = st.res.length + (st.cols ? st.cols.length + 10 : 6);
   else if (st.kind === 'delete') textLen = st.target.length + (st.byKey ? st.byKey.length + 14 : 10);
   else if (st.kind === 'assign') textLen = st.lhs.length + st.rhs.length + 3;
   else if (st.kind === 'assume') textLen = Math.min(st.expr.length, 38) + 8;
@@ -1649,6 +1661,9 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     tag = st.varName ? `${st.varName} ← ${kw}` : kw;
     tagColor = st.kind === 'upsert' ? '#56e5d5' : '#3fb950';
     mainTxt = st.fields ? `${st.res} { ${st.fields.length > 28 ? st.fields.slice(0, 27) + '…' : st.fields} }` : st.res;
+  } else if (st.kind === 'query') {
+    fill = '#111b2e'; stroke = '#79c0ff'; tag = st.varName ? `${st.varName} ← QUERY` : 'QUERY'; tagColor = '#79c0ff';
+    mainTxt = st.cols ? `${st.res} by(${st.cols})` : `${st.res} (full scan)`;
   } else if (st.kind === 'delete') {
     fill = '#2b1416'; stroke = '#f85149'; tag = 'DELETE'; tagColor = '#ff7b72';
     mainTxt = st.byKey ? `delete ${st.target} by(${st.byKey})` : `delete ${st.target}`;
@@ -2033,6 +2048,12 @@ function addField(resId) {
   const field_type = document.getElementById(`fType_${resId}`).value.trim();
   if (!name || !field_type) return;
   api('POST', '/api/resource_fields', { resource_id: resId, name, field_type });
+}
+
+function addIndex(resId) {
+  const columns_csv = document.getElementById(`ixCols_${resId}`).value.trim();
+  if (!columns_csv) return;
+  api('POST', '/api/resource_indexes', { resource_id: resId, columns_csv, is_unique: false });
 }
 
 function addSystem(layerId) {

@@ -1,0 +1,34 @@
+// Demonstrates B-tree leftmost-prefix index verification & slow-read detection:
+//  1. Fast read (covered by leftmost prefix of `index (src, state)`) -> OK
+//  2. UNINDEXED_QUERY (leftmost-prefix miss: querying `state` alone with `index (src, state)`)
+//  3. PARTIAL_INDEX_SCAN (querying `src, state, amount` only matches 2/3 columns of `index (src, state)`)
+
+subsystem Payments
+layer test
+
+resource Transfer {
+    states { Pending, Settled }
+    initial Pending
+
+    src    : key
+    dst    : key
+    amount : int
+
+    index (src, state)
+}
+
+action ReadTransfers() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        // Covered cleanly by `index (src, state)` (order-independent equality prefix)
+        let ok1 = query Transfer by(src)
+        let ok2 = query Transfer by(state, src)
+
+        // Full table scan: `state` is NOT the leftmost column of `index (src, state)` -> UNINDEXED_QUERY
+        let slow1 = query Transfer by(state)
+
+        // Partial index scan: `amount` is not in `index (src, state)` -> PARTIAL_INDEX_SCAN
+        let slow2 = query Transfer by(src, state, amount)
+    }
+}

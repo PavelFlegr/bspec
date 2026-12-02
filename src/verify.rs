@@ -280,6 +280,9 @@ impl<'a> Verifier<'a> {
         // Check 6: Multi-Step Concurrent Interleavings (TOCTOU) & TLA+-style Liveness (~>).
         self.verify_interleavings_and_liveness();
 
+        // Check 7: Column Indexing & Slow-Read Detection (B-tree leftmost-prefix matching).
+        self.verify_indexes_and_reads();
+
         if !self.collect_only {
             if self.opts.json_mode {
                 println!("\n],\"finding_count\":{}}}", self.finding_count);
@@ -1605,6 +1608,11 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
+                StmtKind::Query { var_name, res_name, .. } => {
+                    if let Some(v) = var_name {
+                        local_res.push((v.clone(), res_name.clone()));
+                    }
+                }
                 StmtKind::Assume { .. } | StmtKind::Return { .. } => {}
             }
         }
@@ -2572,6 +2580,172 @@ impl<'a> Verifier<'a> {
                 } => {
                     Self::collect_state_effects(params, then_body, out);
                     Self::collect_state_effects(params, else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /* ---- Check 7: Column Indexing & Slow-Read Detection (B-tree leftmost-prefix matching) ---- */
+
+    fn verify_indexes_and_reads(&mut self) {
+        let mut queries: Vec<(String, String, String, Vec<String>, SrcLoc)> = Vec::new();
+        for act in &self.spec.actions {
+            for br in &act.branches {
+                if br.body.is_empty() {
+                    continue;
+                }
+                let bl = format!("on {}", br.category.as_str());
+                Self::collect_queries(&act.name, &bl, &br.body, &mut queries);
+            }
+        }
+        for ev in &self.spec.events {
+            for h in &ev.handlers {
+                if h.body.is_empty() {
+                    continue;
+                }
+                let bl = format!("on {}", h.state_name);
+                Self::collect_queries(&ev.name, &bl, &h.body, &mut queries);
+            }
+        }
+
+        for (subject, branch_label, res_name, filter_cols, loc) in queries {
+            let Some(res) = self.spec.resources.iter().find(|r| r.name == res_name) else {
+                continue;
+            };
+            // Deduplicate filter columns preserving order
+            let mut uniq_cols: Vec<String> = Vec::new();
+            for c in &filter_cols {
+                if !uniq_cols.contains(c) {
+                    uniq_cols.push(c.clone());
+                }
+            }
+            if uniq_cols.is_empty() {
+                self.report(
+                    "UNINDEXED_QUERY",
+                    &subject,
+                    Some(&branch_label),
+                    loc,
+                    &format!(
+                        "Unfiltered `query {}` in '{} :: {}' performs a full table scan.",
+                        res_name, subject, branch_label
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"filter_columns\":[],\"scan_type\":\"full_table_scan\"}}",
+                        json_escape_str(&res_name)
+                    )),
+                );
+                continue;
+            }
+
+            // Compute best B-tree leftmost-prefix coverage across all declared indexes on `res`.
+            // For equality predicates on `uniq_cols`, an index `(c0, c1, c2)` matches prefix length `k`
+            // where `c0..ck` are all in `uniq_cols` (order-independent for equality filters).
+            let mut best_matched = 0usize;
+            let mut best_idx_cols: Option<Vec<String>> = None;
+            for ix in &res.indexes {
+                let mut matched = 0usize;
+                for col in &ix.columns {
+                    if uniq_cols.contains(col) {
+                        matched += 1;
+                    } else {
+                        break; // B-tree leftmost-prefix stops at the first unqueried leading column!
+                    }
+                }
+                if matched > best_matched {
+                    best_matched = matched;
+                    best_idx_cols = Some(ix.columns.clone());
+                }
+            }
+
+            let existing_str: Vec<String> = res
+                .indexes
+                .iter()
+                .map(|ix| format!("({})", ix.columns.join(", ")))
+                .collect();
+            let suggested = format!("index ({})", uniq_cols.join(", "));
+
+            if best_matched == 0 {
+                self.report(
+                    "UNINDEXED_QUERY",
+                    &subject,
+                    Some(&branch_label),
+                    loc,
+                    &format!(
+                        "Potentially slow read: `query {} by({})` has no matching leftmost-prefix index (full table scan). Add `{}` to `resource {}`.",
+                        res_name,
+                        uniq_cols.join(", "),
+                        suggested,
+                        res_name
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"query_columns\":[{}],\"existing_indexes\":[{}],\"suggested\":{},\"scan_type\":\"full_table_scan\"}}",
+                        json_escape_str(&res_name),
+                        uniq_cols.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(","),
+                        existing_str.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(","),
+                        json_escape_str(&suggested)
+                    )),
+                );
+            } else if best_matched < uniq_cols.len() {
+                let best_desc = best_idx_cols
+                    .map(|c| format!("({})", c.join(", ")))
+                    .unwrap_or_default();
+                self.report(
+                    "PARTIAL_INDEX_SCAN",
+                    &subject,
+                    Some(&branch_label),
+                    loc,
+                    &format!(
+                        "Partially indexed read: `query {} by({})` only matches {}/{} column(s) via index {}. Consider adding `{}`.",
+                        res_name,
+                        uniq_cols.join(", "),
+                        best_matched,
+                        uniq_cols.len(),
+                        best_desc,
+                        suggested
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"query_columns\":[{}],\"best_index\":{},\"matched_prefix\":{},\"suggested\":{}}}",
+                        json_escape_str(&res_name),
+                        uniq_cols.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(","),
+                        json_escape_str(&best_desc),
+                        best_matched,
+                        json_escape_str(&suggested)
+                    )),
+                );
+            }
+        }
+    }
+
+    fn collect_queries(
+        subject: &str,
+        branch: &str,
+        stmts: &[Stmt],
+        out: &mut Vec<(String, String, String, Vec<String>, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Query {
+                    res_name,
+                    filter_cols,
+                    ..
+                } => {
+                    out.push((
+                        subject.to_string(),
+                        branch.to_string(),
+                        res_name.clone(),
+                        filter_cols.clone(),
+                        st.loc,
+                    ));
+                }
+                StmtKind::Tx { body, .. } => Self::collect_queries(subject, branch, body, out),
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_queries(subject, branch, then_body, out);
+                    Self::collect_queries(subject, branch, else_body, out);
                 }
                 _ => {}
             }

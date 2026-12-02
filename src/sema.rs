@@ -40,6 +40,25 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         for f in &mut r.fields {
             resolve_type(filename, f.loc, &mut f.ty, &res_names, &mut errors);
         }
+        for ix in &r.indexes {
+            if ix.columns.is_empty() {
+                errors.push(fmt_err(
+                    filename,
+                    ix.loc,
+                    format!("index on resource '{}' must list at least one column", r.name),
+                ));
+            }
+            for col in &ix.columns {
+                let valid = col == "state" || r.fields.iter().any(|f| &f.name == col);
+                if !valid {
+                    errors.push(fmt_err(
+                        filename,
+                        ix.loc,
+                        format!("index on resource '{}' references unknown column '{}'", r.name, col),
+                    ));
+                }
+            }
+        }
     }
 
     /* Resolve relation types */
@@ -1081,6 +1100,43 @@ fn check_stmt_list(
                         loc,
                         format!("delete target '{}' is not a resource variable in scope", target_name),
                     ));
+                }
+            }
+            StmtKind::Query {
+                var_name,
+                res_name,
+                filter_cols,
+            } => {
+                if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
+                    let r = &ctx.resources[ridx];
+                    for col in filter_cols.iter() {
+                        let valid = col == "state" || r.fields.iter().any(|(n, _)| n == col);
+                        if !valid {
+                            errors.push(fmt_err(
+                                filename,
+                                loc,
+                                format!("query on '{}' filters by unknown column '{}'", res_name, col),
+                            ));
+                        }
+                    }
+                    if let Some(v) = var_name {
+                        sc.push(
+                            v,
+                            ValueType::Resource {
+                                name: res_name.clone(),
+                                res_idx: Some(ridx),
+                            },
+                        );
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown resource '{}' in query statement", res_name),
+                    ));
+                    if let Some(v) = var_name {
+                        sc.push(v, ValueType::Unknown);
+                    }
                 }
             }
             StmtKind::Assume { cond } => {

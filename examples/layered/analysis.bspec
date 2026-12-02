@@ -24,6 +24,7 @@ refine resource Account {
 refine resource Transfer {
     states { Reconciling }
     map Reconciling -> Pending
+    index (src, state)
 }
 
 rule R_RESERVED_BOUNDS {

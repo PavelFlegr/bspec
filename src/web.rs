@@ -223,6 +223,29 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         }
     }
 
+    if method == "POST" && path == "/api/resource_indexes" {
+        let obj = parse_json_object(body)?;
+        let res_id = req_i64(&obj, "resource_id")?;
+        let columns_csv = req_str(&obj, "columns_csv")?;
+        let is_unique = match obj.get("is_unique") {
+            Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
+            Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
+            _ => 0,
+        };
+        db.execute(
+            "INSERT INTO resource_indexes (resource_id, is_unique, columns_csv) VALUES (?, ?, ?)",
+            &[BindVal::Int(res_id), BindVal::Int(is_unique), BindVal::Text(&columns_csv)],
+        )?;
+        return Ok(("200 OK", "application/json", build_state_json(db)?));
+    }
+    if let Some(id_s) = path.strip_prefix("/api/resource_indexes/") {
+        let id: i64 = id_s.parse().map_err(|_| "invalid index id")?;
+        if method == "DELETE" {
+            db.execute("DELETE FROM resource_indexes WHERE id = ?", &[BindVal::Int(id)])?;
+            return Ok(("200 OK", "application/json", build_state_json(db)?));
+        }
+    }
+
     // ---- Systems ----
     if method == "POST" && path == "/api/systems" {
         let obj = parse_json_object(body)?;
@@ -605,6 +628,19 @@ fn build_state_json(db: &Db) -> Result<String, String> {
             out.push_str(&format!(
                 "{{\"id\":{},\"name\":{},\"field_type\":{}}}",
                 fid, json_escape_str(fnm), json_escape_str(fty)
+            ));
+        }
+        out.push_str("],\"indexes\":[");
+        let indexes = db.query(
+            "SELECT id, is_unique, columns_csv FROM resource_indexes WHERE resource_id = ? ORDER BY id",
+            &[BindVal::Int(*id)],
+            |r| (r.int(0), r.int(1) != 0, r.text(2)),
+        )?;
+        for (ii, (iid, isu, cols)) in indexes.iter().enumerate() {
+            if ii > 0 { out.push(','); }
+            out.push_str(&format!(
+                "{{\"id\":{},\"is_unique\":{},\"columns_csv\":{}}}",
+                iid, isu, json_escape_str(cols)
             ));
         }
         out.push_str("]}");

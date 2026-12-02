@@ -179,12 +179,20 @@ pub struct StateMapEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexDecl {
+    pub is_unique: bool,
+    pub columns: Vec<String>,
+    pub loc: SrcLoc,
+}
+
+#[derive(Debug, Clone)]
 pub struct RefineResourceDecl {
     pub name: String,
     pub loc: SrcLoc,
     pub added_states: Vec<String>,
     pub state_maps: Vec<StateMapEntry>,
     pub added_fields: Vec<FieldDecl>,
+    pub added_indexes: Vec<IndexDecl>,
     pub layer_idx: usize,
 }
 
@@ -246,6 +254,7 @@ pub struct ResourceDecl {
     pub initial_state: Option<String>,
     pub initial_state_idx: Option<usize>,
     pub fields: Vec<FieldDecl>,
+    pub indexes: Vec<IndexDecl>,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +338,11 @@ pub enum StmtKind {
     Delete {
         target_name: String,
         by_key: Option<Expr>,
+    },
+    Query {
+        var_name: Option<String>,
+        res_name: String,
+        filter_cols: Vec<String>,
     },
     Return {
         value: Expr,
