@@ -3357,16 +3357,58 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // 9b. Retry amplification across transitive call chains (> 9x total fan-out)
+        // 9b. Retry amplification across transitive call chains (actions AND events!)
+        // Only flags genuine multiplicative retry storms (`retrying_hops >= 2` and `amp > 9`),
+        // reporting once per `(root, deepest_retrying_callee)` so single-layer retries don't spam every leaf.
         let mut call_edges: Vec<(String, String, u32, SrcLoc)> = Vec::new();
         for act in &self.spec.actions {
             for br in &act.branches {
                 Self::collect_call_retries(&act.name, &br.body, &mut call_edges);
             }
         }
+        for ev in &self.spec.events {
+            for h in &ev.handlers {
+                Self::collect_call_retries(&ev.name, &h.body, &mut call_edges);
+            }
+        }
+        // Deduplicate edges keeping max retries per (caller, callee)
+        let mut dedup_edges: Vec<(String, String, u32, SrcLoc)> = Vec::new();
+        for (u, v, r, loc) in call_edges {
+            if let Some(existing) = dedup_edges.iter_mut().find(|(eu, ev, _, _)| *eu == u && *ev == v) {
+                if r > existing.2 {
+                    existing.2 = r;
+                    existing.3 = loc;
+                }
+            } else {
+                dedup_edges.push((u, v, r, loc));
+            }
+        }
+        let mut reported_storms: Vec<(String, String)> = Vec::new();
         for act in &self.spec.actions {
             let mut visited = vec![act.name.clone()];
-            self.dfs_retry_amp(&act.name, &act.name, 1, &mut visited, &call_edges, act.loc);
+            self.dfs_retry_amp(
+                &act.name,
+                &act.name,
+                1,
+                0,
+                &mut visited,
+                &dedup_edges,
+                act.loc,
+                &mut reported_storms,
+            );
+        }
+        for ev in &self.spec.events {
+            let mut visited = vec![ev.name.clone()];
+            self.dfs_retry_amp(
+                &ev.name,
+                &ev.name,
+                1,
+                0,
+                &mut visited,
+                &dedup_edges,
+                ev.loc,
+                &mut reported_storms,
+            );
         }
 
         // 9c. N+1 query / RPC call inside `for ... in query` loops
@@ -3461,42 +3503,76 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dfs_retry_amp(
         &mut self,
         root: &str,
         cur: &str,
         amp: u64,
+        retrying_hops: u32,
         path: &mut Vec<String>,
         edges: &[(String, String, u32, SrcLoc)],
         root_loc: SrcLoc,
+        reported: &mut Vec<(String, String)>,
     ) {
-        let mut extended = false;
+        let mut has_further_retrying = false;
         for (u, v, retries, _) in edges {
             if u == cur && !path.contains(v) {
-                extended = true;
                 let next_amp = amp.saturating_mul(1 + (*retries as u64));
+                let next_hops = retrying_hops + if *retries > 0 { 1 } else { 0 };
+                if *retries > 0 {
+                    has_further_retrying = true;
+                }
                 path.push(v.clone());
-                self.dfs_retry_amp(root, v, next_amp, path, edges, root_loc);
+                self.dfs_retry_amp(
+                    root,
+                    v,
+                    next_amp,
+                    next_hops,
+                    path,
+                    edges,
+                    root_loc,
+                    reported,
+                );
                 path.pop();
             }
         }
-        if !extended && amp > 9 && path.len() >= 2 {
-            let chain_str = path.join(" -> ");
-            self.report(
-                "RETRY_AMPLIFICATION",
-                root,
-                None,
-                root_loc,
-                &format!(
-                    "Retry storm hazard: call chain ({}) amplifies traffic by {}x (> 9x). Move retries to the outermost edge only.",
-                    chain_str, amp
-                ),
-                Some(format!(
-                    "{{\"chain\":{},\"amplification_factor\":{}}}",
-                    json_escape_str(&chain_str),
-                    amp
-                )),
-            );
+        // Only report at a node where a multiplicative retry storm (>= 2 retrying hops, > 9x)
+        // has just been reached and no further retrying hop extends from here.
+        if retrying_hops >= 2 && amp > 9 && !has_further_retrying && path.len() >= 2 {
+            // Trim any trailing non-retrying hops so we report at the deepest retrying callee
+            let mut last_retrying_idx = path.len() - 1;
+            while last_retrying_idx >= 1 {
+                let u = &path[last_retrying_idx - 1];
+                let v = &path[last_retrying_idx];
+                if edges.iter().any(|(eu, ev, r, _)| eu == u && ev == v && *r > 0) {
+                    break;
+                }
+                last_retrying_idx -= 1;
+            }
+            let trimmed = &path[..=last_retrying_idx];
+            let target = trimmed[last_retrying_idx].clone();
+            let key = (root.to_string(), target);
+            if !reported.contains(&key) {
+                reported.push(key);
+                let chain_str = trimmed.join(" -> ");
+                self.report(
+                    "RETRY_AMPLIFICATION",
+                    root,
+                    None,
+                    root_loc,
+                    &format!(
+                        "Retry storm hazard: nested retries along ({}) amplify traffic by {}x ({} retrying layers, > 9x). Keep retries at a single outer boundary.",
+                        chain_str, amp, retrying_hops
+                    ),
+                    Some(format!(
+                        "{{\"chain\":{},\"amplification_factor\":{},\"retrying_layers\":{}}}",
+                        json_escape_str(&chain_str),
+                        amp,
+                        retrying_hops
+                    )),
+                );
+            }
         }
     }
 
