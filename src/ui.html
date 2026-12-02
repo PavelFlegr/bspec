@@ -202,10 +202,11 @@
 let STATE = null;
 let ACTIVE_LAYER = null;
 let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'source'
-let GRAPH_SIM = { nodes: new Map(), systems: [], edges: [], raf: null, running: true, alpha: 0, layerKey: '', showLabels: true };
+let GRAPH_SIM = { nodes: new Map(), systems: [], edges: [], raf: null, running: true, alpha: 0, layerKey: '', showLabels: false };
 let GRAPH_CAM = { x: 0, y: 0, k: 1 };
 let SELECTED_NODE = null;
 let SELECTED_EDGE = null;
+let HOVERED_EDGE = null;
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
@@ -710,7 +711,7 @@ function renderSystemGraph(cur, container) {
           <button class="btn small" onclick="zoomGraph(1/1.2)">−</button>
           <button class="btn small" onclick="fitGraphCamera(); drawGraphSvg();">Fit</button>
           <button class="btn small" onclick="relayoutGraph()">Re-layout</button>
-          <button class="btn small" id="lblBtn" onclick="toggleGraphLabels()">Labels: ${GRAPH_SIM.showLabels ? 'On' : 'Off'}</button>
+          <button class="btn small" id="lblBtn" onclick="toggleGraphLabels()">Labels: ${GRAPH_SIM.showLabels ? 'All' : 'Hover'}</button>
           <button class="btn small" id="physBtn" onclick="togglePhysics()">Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}</button>
         </div>
       </div>
@@ -895,46 +896,85 @@ function clipToBox(cx, cy, w, h, tx, ty) {
   return { x: cx + dx * t, y: cy + dy * t };
 }
 
-function chooseClearControlPoint(a, b, baseOffset, nodes) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  const nx = -dy / dist, ny = dx / dist;
-  const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
-
+// Orthogonal (Manhattan) rounded-corner path builder with obstacle-aware gutter lane selection.
+function buildOrthogonalPath(a, b, laneIdx, totalLanes, nodes) {
+  const sameCol = Math.abs(a.x - b.x) < (a.w + b.w) * 0.45;
+  const goingRight = b.x >= a.x;
+  const laneGap = 14;
+  const laneShift = (laneIdx - (totalLanes - 1) / 2) * laneGap;
   const obstacles = nodes.filter(n => n.id !== a.id && n.id !== b.id);
-  const pad = 16;
+  const pad = 12;
 
-  // Candidate offsets: prefer baseOffset, then try wider arcs on both sides until clear.
-  const deltas = [0, 80, -80, 160, -160, 250, -250, 350, -350, 460, -460];
-  let best = null;
+  const hitsBoxOnSegment = (x1, y1, x2, y2) => {
+    const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+    for (const o of obstacles) {
+      const ox1 = o.x - o.w / 2 - pad, ox2 = o.x + o.w / 2 + pad;
+      const oy1 = o.y - o.h / 2 - pad, oy2 = o.y + o.h / 2 + pad;
+      if (maxX >= ox1 && minX <= ox2 && maxY >= oy1 && minY <= oy2) return true;
+    }
+    return false;
+  };
 
-  for (const d of deltas) {
-    const off = baseOffset + d;
-    const cpx = midX + nx * off;
-    const cpy = midY + ny * off;
-    const start = clipToBox(a.x, a.y, a.w, a.h, cpx, cpy);
-    const end = clipToBox(b.x, b.y, b.w, b.h, cpx, cpy);
+  let pts;
+  if (sameCol) {
+    // Route cleanly around the left or right gutter of the column
+    const rightSide = Math.max(a.x + a.w / 2, b.x + b.w / 2) + 34 + Math.abs(laneShift);
+    const leftSide = Math.min(a.x - a.w / 2, b.x - b.w / 2) - 34 - Math.abs(laneShift);
+    const useRight = !hitsBoxOnSegment(rightSide, a.y, rightSide, b.y) || hitsBoxOnSegment(leftSide, a.y, leftSide, b.y);
+    const gx = useRight ? rightSide : leftSide;
+    const sx = useRight ? a.x + a.w / 2 + 2 : a.x - a.w / 2 - 2;
+    const ex = useRight ? b.x + b.w / 2 + 4 : b.x - b.w / 2 - 4;
+    const sy = a.y + (laneIdx % 3 - 1) * 7;
+    const ey = b.y + (laneIdx % 3 - 1) * 7;
+    pts = [{ x: sx, y: sy }, { x: gx, y: sy }, { x: gx, y: ey }, { x: ex, y: ey }];
+  } else {
+    const sx = goingRight ? a.x + a.w / 2 + 2 : a.x - a.w / 2 - 2;
+    const ex = goingRight ? b.x - b.w / 2 - 4 : b.x + b.w / 2 + 4;
+    const sy = a.y + (laneIdx % 3 - 1) * 8;
+    const ey = b.y + (laneIdx % 3 - 1) * 8;
 
-    let hits = 0;
-    for (let s = 1; s <= 11; s++) {
-      const t = s / 12;
-      const omt = 1 - t;
-      const px = omt * omt * start.x + 2 * omt * t * cpx + t * t * end.x;
-      const py = omt * omt * start.y + 2 * omt * t * cpy + t * t * end.y;
-      for (const o of obstacles) {
-        if (Math.abs(px - o.x) < o.w / 2 + pad && Math.abs(py - o.y) < o.h / 2 + pad) {
-          hits++;
-          break;
-        }
+    // Pick a vertical gutter X between sx and ex that avoids obstacle boxes
+    const baseMid = (sx + ex) / 2 + laneShift;
+    const candidates = [baseMid, baseMid - 36, baseMid + 36, baseMid - 80, baseMid + 80, sx + (goingRight ? 28 : -28), ex + (goingRight ? -28 : 28)];
+    let bestMx = baseMid;
+    for (const mx of candidates) {
+      if (!hitsBoxOnSegment(sx, sy, mx, sy) &&
+          !hitsBoxOnSegment(mx, sy, mx, ey) &&
+          !hitsBoxOnSegment(mx, ey, ex, ey)) {
+        bestMx = mx;
+        break;
       }
     }
-    const score = hits * 10000 + Math.abs(d);
-    if (!best || score < best.score) {
-      best = { cpx, cpy, start, end, hits, score };
+    if (Math.abs(sy - ey) < 4) {
+      pts = [{ x: sx, y: sy }, { x: ex, y: ey }];
+    } else {
+      pts = [{ x: sx, y: sy }, { x: bestMx, y: sy }, { x: bestMx, y: ey }, { x: ex, y: ey }];
     }
-    if (hits === 0) break;
   }
-  return best;
+
+  // Convert polyline to smooth rounded-corner SVG path (r = 10px)
+  const r = 10;
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1], p1 = pts[i], p2 = pts[i + 1];
+    const d1 = Math.hypot(p1.x - p0.x, p1.y - p0.y) || 1;
+    const d2 = Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1;
+    const cr = Math.min(r, d1 / 2, d2 / 2);
+    const bx = p1.x - ((p1.x - p0.x) / d1) * cr;
+    const by = p1.y - ((p1.y - p0.y) / d1) * cr;
+    const ax = p1.x + ((p2.x - p1.x) / d2) * cr;
+    const ay = p1.y + ((p2.y - p1.y) / d2) * cr;
+    d += ` L ${bx.toFixed(1)} ${by.toFixed(1)} Q ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} ${ax.toFixed(1)} ${ay.toFixed(1)}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+
+  // Label anchor at midpoint of the middle segment
+  const mIdx = Math.floor(pts.length / 2) - 1;
+  const lx = (pts[mIdx].x + pts[mIdx + 1].x) / 2;
+  const ly = (pts[mIdx].y + pts[mIdx + 1].y) / 2;
+  return { d, lx, ly };
 }
 
 function drawGraphSvg() {
@@ -945,53 +985,33 @@ function drawGraphSvg() {
   const nodes = Array.from(GRAPH_SIM.nodes.values());
   const edges = GRAPH_SIM.edges;
 
-  // Group edges between same unordered pair so bidirectional arrows fan out cleanly
-  const pairGroups = new Map();
-  edges.forEach((e, idx) => {
-    const key = e.from < e.to ? `${e.from}::${e.to}` : `${e.to}::${e.from}`;
-    if (!pairGroups.has(key)) pairGroups.set(key, []);
-    pairGroups.get(key).push(idx);
-  });
-
   const edgeSvg = edges.map((e, idx) => {
     const a = GRAPH_SIM.nodes.get(e.from);
     const b = GRAPH_SIM.nodes.get(e.to);
     if (!a || !b) return '';
-    const key = e.from < e.to ? `${e.from}::${e.to}` : `${e.to}::${e.from}`;
-    const siblings = pairGroups.get(key);
-    const rank = siblings.indexOf(idx);
-    const spread = (rank - (siblings.length - 1) / 2) * 54;
-    const dirSign = e.from < e.to ? 1 : -1;
-    const baseOffset = spread * dirSign;
 
-    // Route quadratic Bezier around any intermediate boxes in the way
-    const { cpx, cpy, start, end } = chooseClearControlPoint(a, b, baseOffset, nodes);
-
-    // Midpoint on quadratic Bezier at t=0.5
-    const lx = 0.25 * start.x + 0.5 * cpx + 0.25 * end.x;
-    const ly = 0.25 * start.y + 0.5 * cpy + 0.25 * end.y;
+    const { d, lx, ly } = buildOrthogonalPath(a, b, idx, edges.length, nodes);
 
     const stroke = e.error ? '#f85149' : e.kind === 'call' ? '#58a6ff' : e.kind === 'spawn' ? '#d29922' : '#bc8cff';
-    const dash = e.kind === 'perm' ? '5,4' : '';
+    const dash = e.kind === 'perm' ? '4,4' : '';
     const marker = e.error ? 'url(#arr-err)' : e.kind === 'call' ? 'url(#arr-call)' : e.kind === 'spawn' ? 'url(#arr-spawn)' : 'url(#arr-perm)';
-    const isFocused = (SELECTED_EDGE === e.id) || (SELECTED_NODE && (SELECTED_NODE === e.from || SELECTED_NODE === e.to));
-    const dim = (SELECTED_NODE || SELECTED_EDGE) && !isFocused ? 'opacity="0.14"' : '';
+    const isFocused = (SELECTED_EDGE === e.id) || (HOVERED_EDGE === e.id) || (SELECTED_NODE && (SELECTED_NODE === e.from || SELECTED_NODE === e.to));
+    const anyFocus = SELECTED_NODE || SELECTED_EDGE || HOVERED_EDGE;
+    const dim = anyFocus && !isFocused ? 'opacity="0.14"' : (e.kind === 'perm' && !isFocused ? 'opacity="0.55"' : '');
     const showLbl = GRAPH_SIM.showLabels || isFocused || e.error;
     const labelTxt = e.label.length > 26 ? e.label.slice(0, 25) + '…' : e.label;
     const lw = Math.max(54, labelTxt.length * 6.4 + 14);
-    const width = e.error ? 2.8 : isFocused ? 2.6 : Math.min(3.2, 1.7 + (e.items.length - 1) * 0.35);
+    const width = e.error ? 2.6 : isFocused ? 2.5 : Math.min(2.8, 1.5 + (e.items.length - 1) * 0.3);
 
     const lblSvg = showLbl ? `
       <rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="4"
-            fill="#0d1117" stroke="${stroke}" stroke-opacity="0.65" stroke-width="1" />
+            fill="#0d1117" stroke="${stroke}" stroke-opacity="0.7" stroke-width="1" />
       <text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="10.5" font-family="ui-monospace, monospace">${esc(labelTxt)}</text>` : '';
 
     return `<g class="g-edge" data-edge="${esc(e.id)}" style="cursor:pointer;" ${dim}>
       <title>${esc(e.items.map(x => x.label).join('\n'))}</title>
-      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
-            fill="none" stroke="transparent" stroke-width="14" />
-      <path d="M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
-            fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
+      <path d="${d}" fill="none" stroke="transparent" stroke-width="14" />
+      <path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
       ${lblSvg}
     </g>`;
   }).join('');
@@ -1044,8 +1064,9 @@ function drawGraphSvg() {
 function updateGraphInspector() {
   const el = document.getElementById('graphInspector');
   if (!el) return;
-  if (SELECTED_EDGE) {
-    const e = GRAPH_SIM.edges.find(x => x.id === SELECTED_EDGE);
+  const activeEdge = SELECTED_EDGE || HOVERED_EDGE;
+  if (activeEdge) {
+    const e = GRAPH_SIM.edges.find(x => x.id === activeEdge);
     if (e) {
       const a = GRAPH_SIM.nodes.get(e.from)?.title || e.from;
       const b = GRAPH_SIM.nodes.get(e.to)?.title || e.to;
@@ -1073,7 +1094,7 @@ function updateGraphInspector() {
 function toggleGraphLabels() {
   GRAPH_SIM.showLabels = !GRAPH_SIM.showLabels;
   const btn = document.getElementById('lblBtn');
-  if (btn) btn.textContent = `Labels: ${GRAPH_SIM.showLabels ? 'On' : 'Off'}`;
+  if (btn) btn.textContent = `Labels: ${GRAPH_SIM.showLabels ? 'All' : 'Hover'}`;
   drawGraphSvg();
 }
 
@@ -1155,6 +1176,20 @@ function wireGraphInteractions() {
   let dragSys = null;
   let pan = null;
   let moved = false;
+
+  svg.addEventListener('mousemove', ev => {
+    if (dragNode || dragSys || pan) return;
+    const edgeEl = ev.target.closest('.g-edge');
+    const eid = edgeEl ? edgeEl.getAttribute('data-edge') : null;
+    if (eid !== HOVERED_EDGE) {
+      HOVERED_EDGE = eid;
+      drawGraphSvg();
+    }
+  });
+
+  svg.addEventListener('mouseleave', () => {
+    if (HOVERED_EDGE) { HOVERED_EDGE = null; drawGraphSvg(); }
+  });
 
   svg.addEventListener('wheel', ev => {
     ev.preventDefault();
