@@ -74,7 +74,12 @@ action InitiateTransfer(src: Account, dst: Account, amount: int, req_id: key) id
     on ConcurrencyConflict
     on DuplicateRequest
     on ResourceUnavailable
-    on Timeout
+    on Timeout {
+        tx "RefundOnTimeout" locks(src) {
+            assume src.state == Active and amount >= 0
+            src.balance = src.balance + amount
+        }
+    }
     on Ok {
         tx "DebitAccount" locks(src) {
             assume src.state == Active and amount > 0 and src.balance >= amount

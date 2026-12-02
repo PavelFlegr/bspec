@@ -1,0 +1,65 @@
+// Demonstrates:
+//  1. UNCOMPENSATED_PARTIAL_FAILURE (commits local tx before calling external system, no Timeout compensation)
+//  2. DEAD_BRANCH (SMT proves `if acc.balance < 0` is unreachable when `Active` + `R_NON_NEG`)
+//  3. CONFUSED_DEPUTY (Customer without `owner(actor, acc)` can invoke action mutating `acc`)
+//  4. PII_EGRESS (passes `acc.iban` marked `pii` to an external system)
+
+subsystem Payments
+layer test
+
+group Customer
+group Staff
+group InternalSystem
+group External
+
+system Analytics in External
+system Core in InternalSystem
+
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    iban    : pii key
+}
+
+relation owner(Actor, Account)
+
+rule R_NON_NEG {
+    forall a: Account => a.state == Active -> a.balance >= 0
+}
+
+system Analytics
+permission P_TRACK on Analytics.Track(actor, iban) { actor == Core }
+action Analytics.Track(iban: key) {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system Core
+// 3. Forgets `owner(actor, acc)` -> CONFUSED_DEPUTY
+permission P_BAD on LeakyTransfer(actor, acc, amount) {
+    actor in Customer
+}
+
+action LeakyTransfer(acc: Account, amount: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    // 1. Empty Timeout after local tx + external call -> UNCOMPENSATED_PARTIAL_FAILURE
+    on Timeout
+    on Ok {
+        tx "Reserve" locks(acc) {
+            assume acc.state == Active and amount > 0 and acc.balance >= amount
+            // 2. Always false under R_NON_NEG + Active -> DEAD_BRANCH
+            if acc.balance < 0 {
+                acc.state = Frozen
+            }
+            acc.balance = acc.balance - amount
+        }
+        // 4. Passes pii field `acc.iban` to External system -> PII_EGRESS
+        call Analytics.Track(acc.iban)
+    }
+}

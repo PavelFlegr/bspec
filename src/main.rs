@@ -1,5 +1,6 @@
 mod ast;
 mod db;
+mod diff;
 mod layers;
 mod lexer;
 mod optimize;
@@ -19,6 +20,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
     eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
@@ -54,6 +56,42 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         process::exit(2);
+    }
+
+    if args[1] == "diff" {
+        if args.len() != 4 {
+            print_usage();
+            process::exit(2);
+        }
+        let load_resolved = |path: &str| -> ast::Spec {
+            let mut spec = ast::Spec::default();
+            let mut visited = HashSet::new();
+            if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+            if let Err(errs) = layers::resolve_layers(path, &mut spec, None) {
+                for e in errs { eprintln!("{}", e); }
+                process::exit(1);
+            }
+            if let Err(errs) = sema::sema_check(path, &mut spec) {
+                for e in errs { eprintln!("{}", e); }
+                process::exit(1);
+            }
+            spec
+        };
+        let old_spec = load_resolved(&args[2]);
+        let new_spec = load_resolved(&args[3]);
+        let changes = diff::diff_specs(&old_spec, &new_spec);
+        if changes.is_empty() {
+            println!("OK: no breaking changes between '{}' and '{}'", args[2], args[3]);
+            return;
+        }
+        for c in &changes {
+            println!("[{}] ({}) {}", c.kind, c.subject, c.message);
+        }
+        println!("\nBREAKING: {} breaking change(s) detected.", changes.len());
+        process::exit(1);
     }
 
     if args[1] == "optimize" {

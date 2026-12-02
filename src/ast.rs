@@ -169,6 +169,7 @@ pub struct FieldDecl {
     pub name: String,
     pub loc: SrcLoc,
     pub ty: ValueType,
+    pub is_pii: bool,
 }
 
 #[derive(Debug, Clone)]

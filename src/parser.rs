@@ -433,11 +433,13 @@ impl<'a, 's> Parser<'a, 's> {
                     let floc = self.cur.loc;
                     let fname = self.expect_ident()?;
                     self.expect(&TokenKind::Colon)?;
+                    let is_pii = self.eat(&TokenKind::Pii);
                     let ty = self.expect_type()?;
                     added_fields.push(FieldDecl {
                         name: fname,
                         loc: floc,
                         ty,
+                        is_pii,
                     });
                 }
             }
@@ -631,11 +633,13 @@ impl<'a, 's> Parser<'a, 's> {
                 let floc = self.cur.loc;
                 let fname = self.expect_ident()?;
                 self.expect(&TokenKind::Colon)?;
+                let is_pii = self.eat(&TokenKind::Pii);
                 let ty = self.expect_type()?;
                 fields.push(FieldDecl {
                     name: fname,
                     loc: floc,
                     ty,
+                    is_pii,
                 });
             }
         }

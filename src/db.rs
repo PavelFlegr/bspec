@@ -413,6 +413,7 @@ impl Db {
             &[BindVal::Int(prod)],
         )?;
         let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    assume src.state == Active and amount > 0 and src.balance >= amount\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
+        let prod_timeout_flow = "tx \"RefundOnTimeout\" locks(src) {\n    assume src.state == Active and amount >= 0\n    src.balance = src.balance + amount\n}";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
             (1, "NotFound", "", ""),
@@ -422,7 +423,7 @@ impl Db {
             (5, "ConcurrencyConflict", "", ""),
             (6, "DuplicateRequest", "", ""),
             (7, "ResourceUnavailable", "", ""),
-            (8, "Timeout", "", ""),
+            (8, "Timeout", "", prod_timeout_flow),
             (9, "Ok", "", prod_ok_flow),
         ] {
             self.execute(
@@ -651,7 +652,11 @@ impl Db {
                 )?;
             }
             for f in &r.fields {
-                let fty = format_value_type(&f.ty);
+                let fty = if f.is_pii {
+                    format!("pii {}", format_value_type(&f.ty))
+                } else {
+                    format_value_type(&f.ty)
+                };
                 self.execute(
                     "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
                     &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],
@@ -684,7 +689,11 @@ impl Db {
                 )?;
             }
             for f in &rr.added_fields {
-                let fty = format_value_type(&f.ty);
+                let fty = if f.is_pii {
+                    format!("pii {}", format_value_type(&f.ty))
+                } else {
+                    format_value_type(&f.ty)
+                };
                 self.execute(
                     "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
                     &[BindVal::Int(rid), BindVal::Text(&f.name), BindVal::Text(&fty)],

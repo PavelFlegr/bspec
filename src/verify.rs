@@ -289,6 +289,9 @@ impl<'a> Verifier<'a> {
         // Check 9: Operational Reliability (timeout budgets, retry amplification, N+1 loops).
         self.verify_operational_checks();
 
+        // Check 10: Security, Saga Compensation, Dead Branches & PII Egress.
+        self.verify_advanced_checks();
+
         if !self.collect_only {
             if self.opts.json_mode {
                 println!("\n],\"finding_count\":{}}}", self.finding_count);
@@ -3532,6 +3535,466 @@ impl<'a> Verifier<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /* ---- Check 10: Saga Compensation, SMT Dead Branches, Confused Deputy & PII Egress ---- */
+
+    fn verify_advanced_checks(&mut self) {
+        // 10a. Saga / Partial-Failure Compensation (`UNCOMPENSATED_PARTIAL_FAILURE`)
+        // If an action's `on Ok` commits a local `tx` mutation BEFORE a cross-system `call`,
+        // at least one timeout or fault branch must have a compensating body (rollback, state update, or recovery spawn).
+        for aidx in 0..self.spec.actions.len() {
+            let act = &self.spec.actions[aidx];
+            let owner_sys = act.system_idx;
+            let Some(ok_br) = act.branches.iter().find(|b| b.category == ErrorCategory::Ok) else {
+                continue;
+            };
+            if let Some(remote_callee) = self.find_cross_call_after_tx_write(&ok_br.body, owner_sys) {
+                let has_compensation = act.branches.iter().any(|b| {
+                    matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
+                        && (!b.body.is_empty() || !b.spawns.is_empty())
+                });
+                if !has_compensation {
+                    let act_name = act.name.clone();
+                    let act_loc = act.loc;
+                    self.report(
+                        "UNCOMPENSATED_PARTIAL_FAILURE",
+                        &act_name,
+                        Some("on Timeout"),
+                        act_loc,
+                        &format!(
+                            "Saga hazard: '{}' commits a local `tx` mutation before calling external '{}', but neither `on Timeout` nor any fault branch defines a compensation or recovery `spawn`.",
+                            act_name, remote_callee
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"downstream_call\":{},\"missing\":\"compensation or recovery spawn on Timeout / fault branch\"}}",
+                            json_escape_str(&act_name),
+                            json_escape_str(&remote_callee)
+                        )),
+                    );
+                }
+            }
+        }
+
+        // 10b. SMT Dead-Branch Detection (`DEAD_BRANCH`)
+        // Check every `if cond` branch under pre-state global rules + prior `assume` guards.
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let params = self.spec.actions[aidx].params.clone();
+            let branches = self.spec.actions[aidx].branches.clone();
+            for br in &branches {
+                if br.body.is_empty() {
+                    continue;
+                }
+                let bl = format!("on {}", br.category.as_str());
+                self.check_dead_if_branches(&act_name, &bl, &params, &br.body, &[]);
+            }
+        }
+        for eidx in 0..self.spec.events.len() {
+            let ev_name = self.spec.events[eidx].name.clone();
+            let params = self.spec.events[eidx].params.clone();
+            let handlers = self.spec.events[eidx].handlers.clone();
+            for h in &handlers {
+                if h.body.is_empty() {
+                    continue;
+                }
+                let bl = format!("on {}", h.state_name);
+                self.check_dead_if_branches(&ev_name, &bl, &params, &h.body, &[]);
+            }
+        }
+
+        // 10c. Confused-Deputy / Privilege Escalation (`CONFUSED_DEPUTY`)
+        // If `spec.relations` declares an `Actor -> R` ownership relation, and an action with a permission
+        // mutates `p: R` (or calls a privileged system action with `p`) while allowing a non-Staff/non-InternalSystem
+        // actor who holds NO `Actor -> R` relation to pass the permission -> CONFUSED_DEPUTY!
+        let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
+        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let act_loc = self.spec.actions[aidx].loc;
+            let params = self.spec.actions[aidx].params.clone();
+            let branches = self.spec.actions[aidx].branches.clone();
+            let perms_for_act: Vec<usize> = self
+                .spec
+                .permissions
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.action_idx == Some(aidx))
+                .map(|(i, _)| i)
+                .collect();
+            if perms_for_act.is_empty() {
+                continue;
+            }
+            let has_effects = branches.iter().any(|b| !b.body.is_empty());
+            if !has_effects {
+                continue;
+            }
+
+            for (pidx, p) in params.iter().enumerate() {
+                let ValueType::Resource {
+                    name: ref rname,
+                    res_idx: Some(ridx),
+                } = p.ty
+                else {
+                    continue;
+                };
+                // Find all `Actor -> R` relations in spec
+                let rels_for_r: Vec<usize> = self
+                    .spec
+                    .relations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rel)| {
+                        rel.left_type == ValueType::Actor
+                            && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if rels_for_r.is_empty() {
+                    continue;
+                }
+                // Check via SMT if actor=0 (generic non-staff, non-internal actor) with NO relation to slot 0 of R
+                // can still satisfy the action's permission!
+                self.solver.push();
+                if let Some(sg) = staff_gidx {
+                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[sg][0])));
+                }
+                if let Some(ig) = internal_gidx {
+                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
+                }
+                for &rel_i in &rels_for_r {
+                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.rel_holds[rel_i][0][0])));
+                }
+                // Evaluate permission(actor=0, param[pidx]=0, other params = fresh/0)
+                let mut perm_disj = Vec::new();
+                for &pi in &perms_for_act {
+                    let perm = &self.spec.permissions[pi];
+                    let mut env = Env::new();
+                    env.push(&perm.param_names[0], Val::Int(LinExpr::constant(0)));
+                    for (k, ap) in params.iter().enumerate() {
+                        let pname = &perm.param_names[k + 1];
+                        let val = match ap.ty {
+                            ValueType::Bool => Val::Bool(BoolExpr::Var(self.solver.fresh_bool())),
+                            ValueType::Resource { .. } => {
+                                if k == pidx {
+                                    Val::Int(LinExpr::constant(0))
+                                } else {
+                                    Val::Int(LinExpr::constant((k % self.opts.scope) as i64))
+                                }
+                            }
+                            _ => Val::Int(LinExpr::var(self.solver.fresh_int())),
+                        };
+                        env.push(pname, val);
+                    }
+                    let b = self.eval_expr(&mut env, &perm.body).into_bool();
+                    perm_disj.push(b);
+                }
+                self.solver.assert(BoolExpr::or(perm_disj));
+                if self.solver.check_sat().is_some() {
+                    self.report(
+                        "CONFUSED_DEPUTY",
+                        &act_name,
+                        None,
+                        act_loc,
+                        &format!(
+                            "Confused-deputy risk: a non-staff actor with no ownership/authorization relation to '{}' ({}) can invoke '{}' and mutate/access it.",
+                            p._name, rname, act_name
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"param\":{},\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
+                            json_escape_str(&act_name),
+                            json_escape_str(&p._name),
+                            json_escape_str(rname)
+                        )),
+                    );
+                }
+                self.solver.pop();
+            }
+        }
+
+        // 10d. PII / Sensitive Data Egress (`PII_EGRESS`)
+        // Flag any call to an external system (not in `InternalSystem`) that passes a `pii`/`secret` field!
+        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let params = self.spec.actions[aidx].params.clone();
+            let branches = self.spec.actions[aidx].branches.clone();
+            for br in &branches {
+                let bl = format!("on {}", br.category.as_str());
+                self.check_pii_egress(&act_name, &bl, &params, &br.body, internal_gidx);
+            }
+        }
+        for eidx in 0..self.spec.events.len() {
+            let ev_name = self.spec.events[eidx].name.clone();
+            let params = self.spec.events[eidx].params.clone();
+            let handlers = self.spec.events[eidx].handlers.clone();
+            for h in &handlers {
+                let bl = format!("on {}", h.state_name);
+                self.check_pii_egress(&ev_name, &bl, &params, &h.body, internal_gidx);
+            }
+        }
+    }
+
+    fn find_cross_call_after_tx_write(
+        &self,
+        stmts: &[Stmt],
+        owner_sys: Option<usize>,
+    ) -> Option<String> {
+        let mut seen_tx_write = false;
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Tx { body, .. } => {
+                    if Self::stmts_have_tx_write(&[st.clone()]) {
+                        seen_tx_write = true;
+                    }
+                    let _ = body;
+                }
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                    if seen_tx_write {
+                        if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
+                            if owner_sys.is_some()
+                                && target.system_idx.is_some()
+                                && owner_sys != target.system_idx
+                            {
+                                return Some(callee.clone());
+                            }
+                        }
+                    }
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if let Some(c) = self.find_cross_call_after_tx_write(then_body, owner_sys) {
+                        return Some(c);
+                    }
+                    if let Some(c) = self.find_cross_call_after_tx_write(else_body, owner_sys) {
+                        return Some(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn check_dead_if_branches(
+        &mut self,
+        subject: &str,
+        branch: &str,
+        params: &[ParamDecl],
+        stmts: &[Stmt],
+        prior_assumes: &[Expr],
+    ) {
+        let mut assumes = prior_assumes.to_vec();
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assume { cond } => assumes.push(cond.clone()),
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    self.check_dead_if_branches(subject, branch, params, body, &assumes);
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    // Check satisfiability of `then` (assumes ∧ cond) and `else` (assumes ∧ ¬cond)
+                    // on any resource param referenced by `cond`.
+                    let mut checked_res = None;
+                    for p in params {
+                        if let ValueType::Resource { res_idx: Some(ridx), .. } = p.ty {
+                            if Self::expr_mentions_ident(cond, &p._name) {
+                                checked_res = Some((p._name.clone(), ridx));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((pname, ridx)) = checked_res {
+                        let res = &self.spec.resources[ridx];
+                        let test_sat = |expect_true: bool| -> Option<bool> {
+                            let mut s = Solver::new();
+                            let pre_state = if !res.states.is_empty() {
+                                let v = s.fresh_int();
+                                Self::assert_domain(&mut s, v, res.states.len());
+                                Some(LinExpr::var(v))
+                            } else {
+                                None
+                            };
+                            let mut pre_fields = Vec::new();
+                            for f in &res.fields {
+                                let val = match f.ty {
+                                    ValueType::Bool => Val::Bool(BoolExpr::Var(s.fresh_bool())),
+                                    _ => Val::Int(LinExpr::var(s.fresh_int())),
+                                };
+                                pre_fields.push((f.name.clone(), val));
+                            }
+                            let mut scalars = Vec::new();
+                            for p in params {
+                                match p.ty {
+                                    ValueType::Int | ValueType::Key => {
+                                        scalars.push((p._name.clone(), Val::Int(LinExpr::var(s.fresh_int()))));
+                                    }
+                                    ValueType::Bool => {
+                                        scalars.push((p._name.clone(), Val::Bool(BoolExpr::Var(s.fresh_bool()))));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            // Assert single-resource rules on R
+                            for rule in &self.spec.rules {
+                                if let ExprKind::Quant {
+                                    is_forall: true,
+                                    var_name,
+                                    res_idx: Some(rr),
+                                    body,
+                                    ..
+                                } = &rule.body.kind
+                                {
+                                    if *rr == ridx && Self::is_pure_single_res_expr(body, var_name) {
+                                        if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
+                                            body, var_name, ridx, &pre_state, &pre_fields, &scalars,
+                                        ) {
+                                            s.assert(b);
+                                        }
+                                    }
+                                }
+                            }
+                            for a in &assumes {
+                                if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
+                                    a, &pname, ridx, &pre_state, &pre_fields, &scalars,
+                                ) {
+                                    s.assert(b);
+                                }
+                            }
+                            let Val::Bool(cb) = Self::eval_skolem_expr(
+                                cond, &pname, ridx, &pre_state, &pre_fields, &scalars,
+                            )? else {
+                                return None;
+                            };
+                            s.assert(if expect_true { cb } else { BoolExpr::not(cb) });
+                            Some(s.check_sat().is_some())
+                        };
+
+                        if !then_body.is_empty() && test_sat(true) == Some(false) {
+                            self.report(
+                                "DEAD_BRANCH",
+                                subject,
+                                Some(branch),
+                                cond.loc,
+                                "Unreachable `if` branch: condition is always `false` under global rules and prior `assume` guards.",
+                                Some("{\"branch\":\"then\",\"reason\":\"condition unsatisfiable\"}".to_string()),
+                            );
+                        }
+                        if !else_body.is_empty() && test_sat(false) == Some(false) {
+                            self.report(
+                                "DEAD_BRANCH",
+                                subject,
+                                Some(branch),
+                                cond.loc,
+                                "Unreachable `else` branch: `if` condition is always `true` under global rules and prior `assume` guards.",
+                                Some("{\"branch\":\"else\",\"reason\":\"negated condition unsatisfiable\"}".to_string()),
+                            );
+                        }
+                    }
+                    let mut t_ass = assumes.clone();
+                    t_ass.push(cond.clone());
+                    self.check_dead_if_branches(subject, branch, params, then_body, &t_ass);
+                    self.check_dead_if_branches(subject, branch, params, else_body, &assumes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_pii_egress(
+        &mut self,
+        subject: &str,
+        branch: &str,
+        params: &[ParamDecl],
+        stmts: &[Stmt],
+        internal_gidx: Option<usize>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                    let is_external = self
+                        .spec
+                        .actions
+                        .iter()
+                        .find(|a| a.name == *callee)
+                        .and_then(|a| a.system_idx)
+                        .is_some_and(|sidx| {
+                            let sys = &self.spec.systems[sidx];
+                            match internal_gidx {
+                                Some(ig) => !sys
+                                    .group_idxs
+                                    .iter()
+                                    .any(|&g| self.spec.group_closure[g][ig]),
+                                None => true,
+                            }
+                        });
+                    if is_external {
+                        for arg in args {
+                            if let Some((rname, fname)) = self.find_pii_in_expr(arg, params) {
+                                self.report(
+                                    "PII_EGRESS",
+                                    subject,
+                                    Some(branch),
+                                    arg.loc,
+                                    &format!(
+                                        "PII egress violation: sensitive field '{}.{}' is passed to external system action '{}'.",
+                                        rname, fname, callee
+                                    ),
+                                    Some(format!(
+                                        "{{\"resource\":{},\"pii_field\":{},\"external_callee\":{}}}",
+                                        json_escape_str(&rname),
+                                        json_escape_str(&fname),
+                                        json_escape_str(callee)
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    self.check_pii_egress(subject, branch, params, body, internal_gidx);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.check_pii_egress(subject, branch, params, then_body, internal_gidx);
+                    self.check_pii_egress(subject, branch, params, else_body, internal_gidx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn find_pii_in_expr(&self, e: &Expr, params: &[ParamDecl]) -> Option<(String, String)> {
+        match &e.kind {
+            ExprKind::Field {
+                target,
+                field,
+                res_idx,
+                ..
+            } => {
+                if let Some(ridx) = res_idx {
+                    let r = &self.spec.resources[*ridx];
+                    if r.fields.iter().any(|f| &f.name == field && f.is_pii) {
+                        return Some((r.name.clone(), field.clone()));
+                    }
+                }
+                self.find_pii_in_expr(target, params)
+            }
+            ExprKind::Unary { operand, .. } => self.find_pii_in_expr(operand, params),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.find_pii_in_expr(lhs, params).or_else(|| self.find_pii_in_expr(rhs, params))
+            }
+            _ => None,
         }
     }
 
