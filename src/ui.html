@@ -129,6 +129,19 @@
     color: #c9d1d9; margin: 0;
   }
   .muted { color: var(--muted); font-size: 12px; }
+  .graph-wrap {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    overflow: hidden; position: relative;
+  }
+  .graph-legend {
+    display: flex; gap: 14px; flex-wrap: wrap; padding: 9px 14px;
+    background: var(--panel2); border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .leg-swatch { width: 12px; height: 3px; display: inline-block; border-radius: 2px; }
+  svg.sysgraph { width: 100%; height: 520px; display: block; user-select: none; }
+  .g-node { cursor: grab; }
+  .g-node:active { cursor: grabbing; }
 </style>
 </head>
 <body>
@@ -150,6 +163,7 @@
       <div class="seg">
         <button id="viewOwned" class="active" onclick="setViewMode('owned')">This Layer Only</button>
         <button id="viewEffective" onclick="setViewMode('effective')">Effective (Inherited)</button>
+        <button id="viewGraph" onclick="setViewMode('graph')">System Graph</button>
         <button id="viewSource" onclick="setViewMode('source')">Generated .bspec</button>
       </div>
     </div>
@@ -168,7 +182,9 @@
 <script>
 let STATE = null;
 let ACTIVE_LAYER = null;
-let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'source'
+let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'source'
+let GRAPH_POS = {};      // nodeId -> {x, y} preserved across drags
+let SELECTED_NODE = null;
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
@@ -191,10 +207,10 @@ async function api(method, path, body) {
 
 function setViewMode(m) {
   VIEW_MODE = m;
-  ['viewOwned', 'viewEffective', 'viewSource'].forEach(id =>
+  ['viewOwned', 'viewEffective', 'viewGraph', 'viewSource'].forEach(id =>
     document.getElementById(id).classList.remove('active'));
   document.getElementById(
-    m === 'owned' ? 'viewOwned' : m === 'effective' ? 'viewEffective' : 'viewSource'
+    m === 'owned' ? 'viewOwned' : m === 'effective' ? 'viewEffective' : m === 'graph' ? 'viewGraph' : 'viewSource'
   ).classList.add('active');
   render();
 }
@@ -249,6 +265,10 @@ function render() {
   if (VIEW_MODE === 'source') {
     content.innerHTML = `<div class="card"><div class="card-hdr">Synthesized .bspec for layer "${esc(cur.name)}"</div>
       <div class="card-body"><pre class="bspec">${esc(cur.bspec)}</pre></div></div>`;
+    return;
+  }
+  if (VIEW_MODE === 'graph') {
+    renderSystemGraph(cur, content);
     return;
   }
 
@@ -434,6 +454,248 @@ function render() {
   html += `</div></div>`;
 
   content.innerHTML = html;
+}
+
+function renderSystemGraph(cur, container) {
+  const chainIds = getChainIds(cur.name);
+  const inChain = id => chainIds.includes(id);
+
+  // Deduplicate systems, groups, actions (merge refinements), events in active layer chain
+  const systems = [];
+  const sysSeen = new Set();
+  for (const s of (STATE.systems || []).filter(x => inChain(x.layer_id))) {
+    if (!sysSeen.has(s.name)) { sysSeen.add(s.name); systems.push(s); }
+  }
+
+  const groups = [];
+  const grpSeen = new Set();
+  for (const g of (STATE.groups || []).filter(x => inChain(x.layer_id))) {
+    if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
+  }
+
+  // Merge base + refined actions by name
+  const actionMap = new Map();
+  for (const a of (STATE.actions || []).filter(x => inChain(x.layer_id))) {
+    if (!actionMap.has(a.name)) {
+      actionMap.set(a.name, {
+        name: a.name,
+        system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+        calls: [],
+        faults: [],
+        spawns: [],
+      });
+    }
+    const entry = actionMap.get(a.name);
+    if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
+    if (a.calls_csv) a.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => {
+      if (!entry.calls.includes(c)) entry.calls.push(c);
+    });
+    if (a.faults_csv) a.faults_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(f => {
+      if (!entry.faults.includes(f)) entry.faults.push(f);
+    });
+    for (const b of a.branches || []) {
+      if (b.spawns_csv) b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(sp => {
+        entry.spawns.push({ via: b.category, event: sp });
+      });
+    }
+  }
+  const actions = Array.from(actionMap.values());
+  const events = (STATE.events || []).filter(x => inChain(x.layer_id));
+  const perms = (STATE.permissions || []).filter(x => inChain(x.layer_id));
+
+  // Findings for red error highlighting
+  const findings = cur.verify?.findings || [];
+  const badCalls = new Set();
+  const badCycles = new Set();
+  for (const f of findings) {
+    if (f.kind === 'UNAUTHORIZED_SYSTEM_CALL' && f.counterexample) {
+      badCalls.add(`${f.counterexample.caller_system}->${f.counterexample.target_action}`);
+    }
+    if ((f.kind === 'ACTION_CALL_CYCLE' || f.kind === 'EVENT_SPAWN_CYCLE') && f.counterexample?.cycle) {
+      badCycles.add(f.counterexample.cycle);
+    }
+  }
+
+  // Build graph nodes in 3 columns: [Actor Groups] -> [Systems] -> [Events]
+  const nodes = [];
+  const addNode = (id, kind, title, sub, col, row) => {
+    const defX = col === 0 ? 40 : col === 1 ? 310 : 620;
+    const defY = 45 + row * 115;
+    if (!GRAPH_POS[id]) GRAPH_POS[id] = { x: defX, y: defY };
+    nodes.push({ id, kind, title, sub, x: GRAPH_POS[id].x, y: GRAPH_POS[id].y, w: 200, h: 68 });
+  };
+
+  // Show non-InternalSystem human groups in col 0
+  const humanGroups = groups.filter(g => !systems.some(s => (s.groups_csv || '').split(',').map(x => x.trim()).includes(g.name)));
+  humanGroups.forEach((g, i) => addNode(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', 0, i));
+
+  systems.forEach((s, i) => {
+    const owned = actions.filter(a => a.system_name === s.name).map(a => a.name);
+    addNode(`sys:${s.name}`, 'system', s.name, owned.length ? owned.join(', ') : (s.groups_csv || 'System'), 1, i);
+  });
+
+  events.forEach((e, i) => {
+    addNode(`ev:${e.name}`, 'event', e.name, `${e.handlers.length} state handler(s)`, 2, i);
+  });
+
+  // Build directed edges
+  const edges = [];
+
+  // 1. Group/System -> System permissions (who can invoke actions on a system)
+  for (const p of perms) {
+    const act = actionMap.get(p.action_name);
+    if (!act || !act.system_name) continue;
+    const toId = `sys:${act.system_name}`;
+    for (const g of humanGroups) {
+      if (new RegExp(`\\b${g.name}\\b`).test(p.body)) {
+        edges.push({ from: `grp:${g.name}`, to: toId, kind: 'perm', label: `uses ${act.name}`, error: false });
+      }
+    }
+    for (const s of systems) {
+      if (s.name !== act.system_name && new RegExp(`\\b${s.name}\\b`).test(p.body)) {
+        edges.push({ from: `sys:${s.name}`, to: toId, kind: 'perm', label: `permitted on ${act.name}`, error: false });
+      }
+    }
+  }
+
+  // 2. Cross-system action calls
+  for (const a of actions) {
+    if (!a.system_name) continue;
+    for (const calleeName of a.calls) {
+      const callee = actionMap.get(calleeName);
+      if (!callee || !callee.system_name) continue;
+      const isUnauth = badCalls.has(`${a.system_name}->${calleeName}`);
+      const isCyc = Array.from(badCycles).some(c => c.includes(a.name) && c.includes(calleeName));
+      edges.push({
+        from: `sys:${a.system_name}`,
+        to: `sys:${callee.system_name}`,
+        kind: 'call',
+        label: `${a.name} calls ${calleeName}`,
+        error: isUnauth || isCyc,
+      });
+    }
+    // 3. Action -> Event spawns
+    for (const sp of a.spawns) {
+      if (events.some(e => e.name === sp.event)) {
+        edges.push({
+          from: `sys:${a.system_name}`,
+          to: `ev:${sp.event}`,
+          kind: 'spawn',
+          label: `${sp.via} spawns`,
+          error: false,
+        });
+      }
+    }
+  }
+
+  // 4. Event -> Event spawns
+  for (const e of events) {
+    for (const h of e.handlers) {
+      if (!h.spawns_csv) continue;
+      for (const targetEv of h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean)) {
+        if (events.some(ev => ev.name === targetEv)) {
+          const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
+          edges.push({
+            from: `ev:${e.name}`,
+            to: `ev:${targetEv}`,
+            kind: 'spawn',
+            label: `on ${h.state_name} spawns`,
+            error: isCyc,
+          });
+        }
+      }
+    }
+  }
+
+  const nodeMap = new Map(nodes.map(n => [n.id, n]));
+  const maxY = Math.max(460, ...nodes.map(n => n.y + 110));
+
+  const edgeSvg = edges.map((e, idx) => {
+    const a = nodeMap.get(e.from);
+    const b = nodeMap.get(e.to);
+    if (!a || !b) return '';
+    const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+    const bx = b.x + b.w / 2, by = b.y + b.h / 2;
+    const dx = bx - ax, dy = by - ay;
+    // Slight curve offset so parallel/bidirectional edges don't overlap
+    const curve = (e.kind === 'perm' ? -28 : 26) + (idx % 3) * 8;
+    const mx = (ax + bx) / 2 - (dy / (Math.hypot(dx, dy) || 1)) * curve;
+    const my = (ay + by) / 2 + (dx / (Math.hypot(dx, dy) || 1)) * curve;
+    const stroke = e.error ? '#f85149' : e.kind === 'call' ? '#58a6ff' : e.kind === 'spawn' ? '#d29922' : '#bc8cff';
+    const dash = e.kind === 'perm' ? '5,4' : '';
+    const marker = e.error ? 'url(#arr-err)' : e.kind === 'call' ? 'url(#arr-call)' : e.kind === 'spawn' ? 'url(#arr-spawn)' : 'url(#arr-perm)';
+    const dim = SELECTED_NODE && SELECTED_NODE !== e.from && SELECTED_NODE !== e.to ? 'opacity="0.2"' : '';
+    return `<g ${dim}>
+      <path d="M ${ax} ${ay} Q ${mx} ${my} ${bx} ${by}" fill="none" stroke="${stroke}" stroke-width="${e.error ? 2.5 : 1.8}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" />
+      <rect x="${mx - 62}" y="${my - 10}" width="124" height="18" rx="4" fill="#0d1117" stroke="${stroke}" stroke-opacity="0.45" />
+      <text x="${mx}" y="${my + 3}" text-anchor="middle" fill="${stroke}" font-size="10" font-family="ui-monospace, monospace">${esc(e.label.slice(0, 24))}</text>
+    </g>`;
+  }).join('');
+
+  const nodeSvg = nodes.map(n => {
+    const border = n.kind === 'system' ? '#58a6ff' : n.kind === 'group' ? '#bc8cff' : '#3fb950';
+    const fill = n.kind === 'system' ? '#132236' : n.kind === 'group' ? '#201830' : '#11261a';
+    const tag = n.kind === 'system' ? 'SYSTEM' : n.kind === 'group' ? 'ACTOR GROUP' : 'EVENT';
+    const sel = SELECTED_NODE === n.id ? 'stroke-width="2.6"' : 'stroke-width="1.5"';
+    return `<g class="g-node" data-id="${esc(n.id)}" transform="translate(${n.x},${n.y})">
+      <rect width="${n.w}" height="${n.h}" rx="8" fill="${fill}" stroke="${border}" ${sel} />
+      <text x="12" y="18" fill="${border}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${tag}</text>
+      <text x="12" y="39" fill="#e6edf3" font-size="14" font-weight="700">${esc(n.title)}</text>
+      <text x="12" y="56" fill="#8b949e" font-size="11" font-family="ui-monospace, monospace">${esc(n.sub.slice(0, 27))}</text>
+    </g>`;
+  }).join('');
+
+  container.innerHTML = `
+    <div class="graph-wrap">
+      <div class="graph-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Cross-system call</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Permitted actor</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawns event</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Violation / Cycle</span>
+        <span class="spacer"></span>
+        <span class="muted">Drag nodes to arrange • Click node to focus</span>
+      </div>
+      <svg id="sysGraphSvg" class="sysgraph" viewBox="0 0 880 ${maxY}">
+        <defs>
+          <marker id="arr-call" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/></marker>
+          <marker id="arr-perm" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/></marker>
+          <marker id="arr-spawn" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/></marker>
+          <marker id="arr-err" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/></marker>
+        </defs>
+        ${edgeSvg}
+        ${nodeSvg}
+      </svg>
+    </div>`;
+
+  // Wire node dragging & click-to-focus
+  const svg = document.getElementById('sysGraphSvg');
+  let drag = null;
+  svg.querySelectorAll('.g-node').forEach(el => {
+    el.addEventListener('mousedown', ev => {
+      const id = el.getAttribute('data-id');
+      const pt = svg.createSVGPoint();
+      pt.x = ev.clientX; pt.y = ev.clientY;
+      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+      drag = { id, startX: p.x, startY: p.y, origX: GRAPH_POS[id].x, origY: GRAPH_POS[id].y, moved: false };
+    });
+  });
+  window.onmousemove = ev => {
+    if (!drag) return;
+    const pt = svg.createSVGPoint();
+    pt.x = ev.clientX; pt.y = ev.clientY;
+    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+    const dx = p.x - drag.startX, dy = p.y - drag.startY;
+    if (Math.hypot(dx, dy) > 3) drag.moved = true;
+    GRAPH_POS[drag.id] = { x: Math.max(10, drag.origX + dx), y: Math.max(10, drag.origY + dy) };
+    render();
+  };
+  window.onmouseup = () => {
+    if (drag && !drag.moved) {
+      SELECTED_NODE = SELECTED_NODE === drag.id ? null : drag.id;
+      render();
+    }
+    drag = null;
+  };
 }
 
 function renderVerifyPanel(layer) {
