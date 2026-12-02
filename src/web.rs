@@ -269,6 +269,18 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 return Ok(("200 OK", "application/json", build_state_json(db)?));
             }
         }
+        if let Some(id_s) = rest.strip_suffix("/return_type") {
+            if method == "PUT" {
+                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let obj = parse_json_object(body)?;
+                let return_type = opt_str(&obj, "return_type").unwrap_or_default();
+                db.execute(
+                    "UPDATE actions SET return_type = ? WHERE id = ?",
+                    &[BindVal::Text(&return_type), BindVal::Int(id)],
+                )?;
+                return Ok(("200 OK", "application/json", build_state_json(db)?));
+            }
+        }
     }
     if method == "POST" && path == "/api/action_branches" {
         let obj = parse_json_object(body)?;
@@ -276,25 +288,36 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let category = req_str(&obj, "category")?;
         let subcode = opt_str(&obj, "subcode").unwrap_or_default();
         let spawns_csv = opt_str(&obj, "spawns_csv").unwrap_or_default();
+        let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM action_branches WHERE action_id = ?",
             &[BindVal::Int(action_id)],
             |r| r.int(0),
         )?[0];
         db.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, ?, ?, ?, ?, ?)",
             &[
                 BindVal::Int(action_id),
                 BindVal::Int(max_ord + 1),
                 BindVal::Text(&category),
                 BindVal::Text(&subcode),
                 BindVal::Text(&spawns_csv),
+                BindVal::Text(&body_txt),
             ],
         )?;
         return Ok(("200 OK", "application/json", build_state_json(db)?));
     }
     if let Some(id_s) = path.strip_prefix("/api/action_branches/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid branch id")?;
+        if method == "PUT" {
+            let obj = parse_json_object(body)?;
+            let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+            db.execute(
+                "UPDATE action_branches SET body_txt = ? WHERE id = ?",
+                &[BindVal::Text(&body_txt), BindVal::Int(id)],
+            )?;
+            return Ok(("200 OK", "application/json", build_state_json(db)?));
+        }
         if method == "DELETE" {
             db.execute("DELETE FROM action_branches WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(("200 OK", "application/json", build_state_json(db)?));
@@ -308,25 +331,36 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let state_name = req_str(&obj, "state_name")?;
         let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
         let spawns_csv = opt_str(&obj, "spawns_csv").unwrap_or_default();
+        let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM event_handlers WHERE event_id = ?",
             &[BindVal::Int(event_id)],
             |r| r.int(0),
         )?[0];
         db.execute(
-            "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv, body_txt) VALUES (?, ?, ?, ?, ?, ?)",
             &[
                 BindVal::Int(event_id),
                 BindVal::Int(max_ord + 1),
                 BindVal::Text(&state_name),
                 BindVal::Text(&calls_csv),
                 BindVal::Text(&spawns_csv),
+                BindVal::Text(&body_txt),
             ],
         )?;
         return Ok(("200 OK", "application/json", build_state_json(db)?));
     }
     if let Some(id_s) = path.strip_prefix("/api/event_handlers/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid event handler id")?;
+        if method == "PUT" {
+            let obj = parse_json_object(body)?;
+            let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+            db.execute(
+                "UPDATE event_handlers SET body_txt = ? WHERE id = ?",
+                &[BindVal::Text(&body_txt), BindVal::Int(id)],
+            )?;
+            return Ok(("200 OK", "application/json", build_state_json(db)?));
+        }
         if method == "DELETE" {
             db.execute("DELETE FROM event_handlers WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(("200 OK", "application/json", build_state_json(db)?));
@@ -584,26 +618,26 @@ fn build_state_json(db: &Db) -> Result<String, String> {
     // Actions (with branches nested)
     out.push_str("],\"actions\":[");
     let actions = db.query(
-        "SELECT id, layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv FROM actions ORDER BY id",
+        "SELECT id, layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv FROM actions ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7), r.text(8)),
     )?;
-    for (i, (id, lid, sys_name, name, is_ref, params, faults_csv, calls_csv)) in actions.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_ref, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"params_decl\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, json_escape_str(params), json_escape_str(faults_csv), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
         ));
         let branches = db.query(
-            "SELECT id, category, subcode, spawns_csv FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
+            "SELECT id, category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
             &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3)),
+            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
         )?;
-        for (bi, (bid, cat, sub, sp)) in branches.iter().enumerate() {
+        for (bi, (bid, cat, sub, sp, body_txt)) in branches.iter().enumerate() {
             if bi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{}}}",
-                bid, json_escape_str(cat), json_escape_str(sub), json_escape_str(sp)
+                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
+                bid, json_escape_str(cat), json_escape_str(sub), json_escape_str(sp), json_escape_str(body_txt)
             ));
         }
         out.push_str("]}");
@@ -623,15 +657,15 @@ fn build_state_json(db: &Db) -> Result<String, String> {
             id, lid, json_escape_str(sys_name), json_escape_str(name), json_escape_str(params), json_escape_str(calls_csv)
         ));
         let handlers = db.query(
-            "SELECT id, state_name, calls_csv, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
+            "SELECT id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
             &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3)),
+            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
         )?;
-        for (hi, (hid, st, cl, sp)) in handlers.iter().enumerate() {
+        for (hi, (hid, st, cl, sp, body_txt)) in handlers.iter().enumerate() {
             if hi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{}}}",
-                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp)
+                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
+                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp), json_escape_str(body_txt)
             ));
         }
         out.push_str("]}");
@@ -658,10 +692,11 @@ fn build_state_json(db: &Db) -> Result<String, String> {
 
 /* ---- Minimal flat JSON object parser (zero external crates) ---- */
 
+#[allow(dead_code)]
 enum JsonVal {
     Str(String),
     Num(i64),
-    _Bool(bool),
+    Bool(bool),
     Null,
 }
 
@@ -729,11 +764,11 @@ fn parse_json_object(s: &str) -> Result<HashMap<String, JsonVal>, String> {
             b'"' => JsonVal::Str(parse_str(&mut pos)?),
             b't' => {
                 pos += 4;
-                JsonVal::_Bool(true)
+                JsonVal::Bool(true)
             }
             b'f' => {
                 pos += 5;
-                JsonVal::_Bool(false)
+                JsonVal::Bool(false)
             }
             b'n' => {
                 pos += 4;

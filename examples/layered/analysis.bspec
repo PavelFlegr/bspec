@@ -8,6 +8,7 @@ subsystem Payments
 layer analysis refines product
 
 group Compliance in Staff
+system FraudEngine in InternalSystem
 
 delegate to product {
     action InitiateTransfer { Unauthorized, InvalidState, RuleViolation, Ok }
@@ -35,15 +36,40 @@ rule R_OVERDRAWN_NEGATIVE {
         a.state == Overdrawn -> a.balance < 0
 }
 
+system FraudEngine
+
+permission P_FRAUD_CHECK on FraudEngine.CheckRisk(actor, src, amount) {
+    actor == Payments or actor in Compliance
+}
+
+action FraudEngine.CheckRisk(src: Account, amount: int) -> int {
+    on Unauthorized
+    on Ok {
+        return 0
+    }
+}
+
 refine action InitiateTransfer {
-    on PaymentRailTimeout spawns ReconciliationRequired
+    on PaymentRailTimeout {
+        spawn ReconciliationRequired
+    }
+    on Ok {
+        let risk = call FraudEngine.CheckRisk(src, amount)
+        if risk > 80 {
+            spawn CollectionsAlert(src)
+        } else {
+            call Ledger.PostTransfer(src, dst, amount)
+        }
+    }
 }
 
 system Payments
 
 event ReconciliationRequired(t: Transfer) {
     on Pending
-    on Reconciling calls Ledger.PostTransfer
+    on Reconciling {
+        call Ledger.PostTransfer
+    }
     on Settled
     on Failed
 }
@@ -57,7 +83,11 @@ event CollectionsAlert(acc: Account) {
 
 event ChargebackReceived(acc: Account, amount: int) {
     on Active
-    on Overdrawn spawns CollectionsAlert
+    on Overdrawn {
+        spawn CollectionsAlert(acc)
+    }
     on Frozen
-    on Closed    spawns CollectionsAlert
+    on Closed {
+        spawn CollectionsAlert(acc)
+    }
 }

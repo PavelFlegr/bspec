@@ -604,6 +604,113 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.eat(&TokenKind::LParen) {
+            if self.cur.kind != TokenKind::RParen {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        Ok(args)
+    }
+
+    fn parse_stmt_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut stmts = Vec::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let loc = self.cur.loc;
+            if self.eat(&TokenKind::Let) {
+                let var_name = self.expect_ident()?;
+                self.expect(&TokenKind::Assign)?;
+                self.expect(&TokenKind::Call)?;
+                let callee = self.parse_qualified_name()?;
+                let args = self.parse_call_args()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::LetCall { var_name, callee, args },
+                });
+            } else if self.eat(&TokenKind::Call) {
+                let callee = self.parse_qualified_name()?;
+                let args = self.parse_call_args()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Call { callee, args },
+                });
+            } else if self.eat(&TokenKind::Spawn) {
+                let event_name = self.parse_qualified_name()?;
+                let args = self.parse_call_args()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Spawn { event_name, args },
+                });
+            } else if self.eat(&TokenKind::Return) {
+                let value = self.parse_expr()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Return { value },
+                });
+            } else if self.eat(&TokenKind::If) {
+                let cond = self.parse_expr()?;
+                let then_body = self.parse_stmt_block()?;
+                let else_body = if self.eat(&TokenKind::Else) {
+                    if self.cur.kind == TokenKind::If {
+                        let eloc = self.cur.loc;
+                        self.advance();
+                        let econd = self.parse_expr()?;
+                        let ethen = self.parse_stmt_block()?;
+                        let eelse = if self.eat(&TokenKind::Else) {
+                            self.parse_stmt_block()?
+                        } else {
+                            Vec::new()
+                        };
+                        vec![Stmt {
+                            loc: eloc,
+                            kind: StmtKind::If {
+                                cond: econd,
+                                then_body: ethen,
+                                else_body: eelse,
+                            },
+                        }]
+                    } else {
+                        self.parse_stmt_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    },
+                });
+            } else {
+                let target_name = self.expect_ident()?;
+                self.expect(&TokenKind::Dot)?;
+                let field_name = self.expect_field_name()?;
+                self.expect(&TokenKind::Assign)?;
+                let value = self.parse_expr()?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: StmtKind::Assign {
+                        target_name,
+                        field_name,
+                        value,
+                    },
+                });
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(stmts)
+    }
+
     fn parse_action_branches(&mut self) -> Result<Vec<Branch>, String> {
         let mut branches = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
@@ -628,11 +735,17 @@ impl<'a, 's> Parser<'a, 's> {
                 None
             };
             let spawns = self.parse_optional_spawns()?;
+            let body = if self.cur.kind == TokenKind::LBrace {
+                self.parse_stmt_block()?
+            } else {
+                Vec::new()
+            };
             branches.push(Branch {
                 loc: bloc,
                 category,
                 subcode,
                 spawns,
+                body,
             });
         }
         Ok(branches)
@@ -643,6 +756,11 @@ impl<'a, 's> Parser<'a, 's> {
         self.expect(&TokenKind::Action)?;
         let name = self.parse_qualified_name()?;
         let params = self.parse_params()?;
+        let return_type = if self.eat(&TokenKind::Arrow) {
+            Some(self.expect_type()?)
+        } else {
+            None
+        };
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
         loop {
@@ -663,6 +781,7 @@ impl<'a, 's> Parser<'a, 's> {
             layer_idx: self.current_layer,
             system_idx: self.current_system,
             params,
+            return_type,
             declared_faults: declared_faults.clone(),
             required_faults: declared_faults,
             calls,
@@ -693,12 +812,18 @@ impl<'a, 's> Parser<'a, 's> {
                     break;
                 }
             }
+            let body = if self.cur.kind == TokenKind::LBrace {
+                self.parse_stmt_block()?
+            } else {
+                Vec::new()
+            };
             handlers.push(EventHandler {
                 loc: hloc,
                 state_name,
                 state_idx: None,
                 calls: h_calls,
                 spawns,
+                body,
             });
         }
         self.expect(&TokenKind::RBrace)?;

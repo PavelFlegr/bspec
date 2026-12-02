@@ -172,6 +172,24 @@
   </div>
 </div>
 
+<div id="flowModal" class="modal-bg" style="display:none;" onclick="if(event.target===this)closeFlowModal()">
+  <div class="modal-box" style="max-width:620px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong id="flowModalTitle">Edit Flow Statements</strong>
+      <button class="btn small" onclick="closeFlowModal()">✕</button>
+    </div>
+    <p class="muted" style="margin:0 0 8px 0;">
+      Statements: <code>let x = call Target(args)</code>, <code>call Target(args)</code>, <code>spawn Event(args)</code>,
+      <code>if cond { ... } else { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
+    </p>
+    <textarea id="flowText" rows="10" placeholder="let risk = call FraudEngine.CheckRisk(src, amount)&#10;if risk > 80 {&#10;    spawn CollectionsAlert(src)&#10;} else {&#10;    call Ledger.PostTransfer(src, dst, amount)&#10;}"></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+      <button class="btn" onclick="closeFlowModal()">Cancel</button>
+      <button class="btn primary" onclick="saveFlowModal()">Save Flow</button>
+    </div>
+  </div>
+</div>
+
 <div class="layout">
   <main>
     <div class="toolbar">
@@ -425,23 +443,30 @@ function render() {
         <div>
           <span class="badge layer">${esc(lname)}</span>
           ${a.system_name ? `<span class="badge ext">${esc(a.system_name)}</span>` : ''}
-          <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}</b>
+          <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}${a.return_type ? ` → ${esc(a.return_type)}` : ''}</b>
           ${a.faults_csv ? `<span class="badge map">faults { ${esc(a.faults_csv)} }</span>` : ''}
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
+          ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
         </div>
       </div>
-      <div style="margin-top:8px;">
-        ${a.branches.map(b => `<span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
-          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>`).join('')}
+      <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+        ${a.branches.map(b => `<div style="display:flex;flex-direction:column;gap:3px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
+              <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>
+            <button class="btn small" style="padding:1px 7px;font-size:11px;" onclick="openFlowModal('branch', ${b.id}, '${esc(a.name)} :: on ${esc(b.category)}')">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
+          </div>
+          ${b.body_txt ? `<pre class="code" style="margin:0 0 0 10px;white-space:pre-wrap;">${esc(b.body_txt)}</pre>` : ''}
+        </div>`).join('')}
       </div>
       <div class="inline-form">
         <input id="abCat_${a.id}" placeholder="Ok / RuleViolation / CustomFault" style="flex:1" />
-        <input id="abSub_${a.id}" placeholder="subcode" style="width:110px" />
-        <input id="abSpawns_${a.id}" placeholder="spawns EventA, EventB (optional)" style="flex:1" />
+        <input id="abSub_${a.id}" placeholder="subcode" style="width:100px" />
+        <input id="abBody_${a.id}" placeholder="statement (e.g. call X / spawn Y)" style="flex:1.4" />
         <button class="btn primary small" onclick="addActionBranch(${a.id})">+ Outcome</button>
       </div></div>`;
   }
@@ -464,15 +489,19 @@ function render() {
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
       </div>
-      <div style="margin-top:8px;">
-        <span class="muted">Handled states: </span>
-        ${e.handlers.map(h => `<span class="badge ok">on ${esc(h.state_name)}${h.calls_csv ? ` ⇢ ${esc(h.calls_csv)}` : ''}${h.spawns_csv ? ` ⟶ ${esc(h.spawns_csv)}` : ''}
-          <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/event_handlers/${h.id}');return false;">×</a></span>`).join('')}
+      <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+        ${e.handlers.map(h => `<div style="display:flex;flex-direction:column;gap:3px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="badge ok">on ${esc(h.state_name)}${h.calls_csv ? ` ⇢ ${esc(h.calls_csv)}` : ''}${h.spawns_csv ? ` ⟶ ${esc(h.spawns_csv)}` : ''}
+              <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/event_handlers/${h.id}');return false;">×</a></span>
+            <button class="btn small" style="padding:1px 7px;font-size:11px;" onclick="openFlowModal('handler', ${h.id}, '${esc(e.name)} :: on ${esc(h.state_name)}')">${h.body_txt ? 'Edit Flow' : '+ Flow'}</button>
+          </div>
+          ${h.body_txt ? `<pre class="code" style="margin:0 0 0 10px;white-space:pre-wrap;">${esc(h.body_txt)}</pre>` : ''}
+        </div>`).join('')}
       </div>
       <div class="inline-form">
-        <input id="ehState_${e.id}" placeholder="State (e.g. Active)" style="width:140px" />
-        <input id="ehCalls_${e.id}" placeholder="calls Action (optional)" style="flex:1" />
-        <input id="ehSpawns_${e.id}" placeholder="spawns Event (optional)" style="flex:1" />
+        <input id="ehState_${e.id}" placeholder="State (e.g. Active)" style="width:130px" />
+        <input id="ehBody_${e.id}" placeholder="statement (e.g. call X / spawn Y)" style="flex:1.5" />
         <button class="btn primary small" onclick="addEventHandler(${e.id})">+ State Handler</button>
       </div></div>`;
   }
@@ -492,17 +521,32 @@ function renderSystemGraph(cur, container) {
     if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
   }
 
+  const extractBodyCalls = txt => {
+    const out = [];
+    if (!txt) return out;
+    for (const m of txt.matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
+    return out;
+  };
+  const extractBodySpawns = txt => {
+    const out = [];
+    if (!txt) return out;
+    for (const m of txt.matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
+    return out;
+  };
+
   const actionMap = new Map();
   for (const a of (STATE.actions || []).filter(x => inChain(x.layer_id))) {
     if (!actionMap.has(a.name)) {
       actionMap.set(a.name, {
         name: a.name,
         system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+        return_type: a.return_type || '',
         calls: [], faults: [], spawns: [],
       });
     }
     const entry = actionMap.get(a.name);
     if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
+    if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
     if (a.calls_csv) a.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => {
       if (!entry.calls.includes(c)) entry.calls.push(c);
     });
@@ -513,6 +557,12 @@ function renderSystemGraph(cur, container) {
       if (b.spawns_csv) b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(sp => {
         entry.spawns.push({ via: b.category, event: sp });
       });
+      for (const c of extractBodyCalls(b.body_txt)) {
+        if (!entry.calls.includes(c)) entry.calls.push(c);
+      }
+      for (const sp of extractBodySpawns(b.body_txt)) {
+        entry.spawns.push({ via: b.category, event: sp });
+      }
     }
   }
   const actions = Array.from(actionMap.values());
@@ -578,7 +628,10 @@ function renderSystemGraph(cur, container) {
 
   humanGroups.forEach((g, i) => upsertLeaf(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', null, 0, i));
   actions.forEach((a, i) => {
-    const sub = a.faults.length ? `faults: ${a.faults.length}` : 'Action';
+    const parts = [];
+    if (a.return_type) parts.push(`→ ${a.return_type}`);
+    if (a.faults.length) parts.push(`faults: ${a.faults.length}`);
+    const sub = parts.length ? parts.join(' · ') : 'Action';
     upsertLeaf(`act:${a.name}`, 'action', a.name, sub, a.system_name, 1, i);
   });
   events.forEach((e, i) => {
@@ -641,14 +694,19 @@ function renderSystemGraph(cur, container) {
       }
     }
     for (const h of e.handlers) {
-      if (h.calls_csv) {
-        for (const calleeName of h.calls_csv.split(',').map(x => x.trim()).filter(Boolean)) {
-          const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
-          addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
-        }
+      const hCalls = [
+        ...(h.calls_csv ? h.calls_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
+        ...extractBodyCalls(h.body_txt),
+      ];
+      for (const calleeName of hCalls) {
+        const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
+        addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
       }
-      if (!h.spawns_csv) continue;
-      for (const targetEv of h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean)) {
+      const hSpawns = [
+        ...(h.spawns_csv ? h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
+        ...extractBodySpawns(h.body_txt),
+      ];
+      for (const targetEv of hSpawns) {
         const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
         addEdge(fromId, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
@@ -1390,6 +1448,13 @@ function addSystem(layerId) {
   api('POST', '/api/systems', { layer_id: layerId, name, groups_csv });
 }
 
+function editActionReturnType(actionId) {
+  const a = STATE.actions.find(x => x.id === actionId);
+  const return_type = prompt('Return type (e.g. int, bool, Account, or blank for void):', a.return_type || '');
+  if (return_type === null) return;
+  api('PUT', `/api/actions/${actionId}/return_type`, { return_type: return_type.trim() });
+}
+
 function editActionCalls(actionId) {
   const a = STATE.actions.find(x => x.id === actionId);
   const calls_csv = prompt('Called actions (comma-separated, e.g. Ledger.PostTransfer):', a.calls_csv);
@@ -1404,6 +1469,39 @@ function editActionFaults(actionId) {
   api('PUT', `/api/actions/${actionId}/faults`, { faults_csv: faults_csv.trim() });
 }
 
+let FLOW_EDIT = null;
+function openFlowModal(kind, id, title) {
+  let curBody = '';
+  if (kind === 'branch') {
+    for (const a of STATE.actions) {
+      const b = (a.branches || []).find(x => x.id === id);
+      if (b) { curBody = b.body_txt || ''; break; }
+    }
+  } else {
+    for (const e of STATE.events) {
+      const h = (e.handlers || []).find(x => x.id === id);
+      if (h) { curBody = h.body_txt || ''; break; }
+    }
+  }
+  FLOW_EDIT = { kind, id };
+  document.getElementById('flowModalTitle').textContent = `Flow: ${title}`;
+  document.getElementById('flowText').value = curBody;
+  document.getElementById('flowModal').style.display = 'flex';
+}
+function closeFlowModal() {
+  document.getElementById('flowModal').style.display = 'none';
+  FLOW_EDIT = null;
+}
+async function saveFlowModal() {
+  if (!FLOW_EDIT) return;
+  const body_txt = document.getElementById('flowText').value;
+  const path = FLOW_EDIT.kind === 'branch'
+    ? `/api/action_branches/${FLOW_EDIT.id}`
+    : `/api/event_handlers/${FLOW_EDIT.id}`;
+  closeFlowModal();
+  await api('PUT', path, { body_txt });
+}
+
 function addActionBranch(actionId) {
   const category = document.getElementById(`abCat_${actionId}`).value.trim();
   if (!category) return;
@@ -1411,7 +1509,7 @@ function addActionBranch(actionId) {
     action_id: actionId,
     category,
     subcode: document.getElementById(`abSub_${actionId}`).value.trim(),
-    spawns_csv: document.getElementById(`abSpawns_${actionId}`).value.trim(),
+    body_txt: document.getElementById(`abBody_${actionId}`).value.trim(),
   });
 }
 
@@ -1421,8 +1519,7 @@ function addEventHandler(eventId) {
   api('POST', '/api/event_handlers', {
     event_id: eventId,
     state_name,
-    calls_csv: document.getElementById(`ehCalls_${eventId}`).value.trim(),
-    spawns_csv: document.getElementById(`ehSpawns_${eventId}`).value.trim(),
+    body_txt: document.getElementById(`ehBody_${eventId}`).value.trim(),
   });
 }
 

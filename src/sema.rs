@@ -48,10 +48,13 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         resolve_type(filename, rel.loc, &mut rel.right_type, &res_names, &mut errors);
     }
 
-    /* Resolve action & event parameter types */
+    /* Resolve action & event parameter types + action return types */
     for act in &mut spec.actions {
         for p in &mut act.params {
             resolve_type(filename, p.loc, &mut p.ty, &res_names, &mut errors);
+        }
+        if let Some(ref mut rt) = act.return_type {
+            resolve_type(filename, act.loc, rt, &res_names, &mut errors);
         }
     }
     for ev in &mut spec.events {
@@ -126,13 +129,27 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         }
     }
 
-    let event_names: Vec<String> = spec.events.iter().map(|e| e.name.clone()).collect();
-    let action_names: Vec<String> = spec.actions.iter().map(|a| a.name.clone()).collect();
+    let event_sigs: Vec<(String, Vec<ValueType>)> = spec
+        .events
+        .iter()
+        .map(|e| (e.name.clone(), e.params.iter().map(|p| p.ty.clone()).collect()))
+        .collect();
+    let action_full_sigs: Vec<(String, Vec<ValueType>, Option<ValueType>)> = spec
+        .actions
+        .iter()
+        .map(|a| {
+            (
+                a.name.clone(),
+                a.params.iter().map(|p| p.ty.clone()).collect(),
+                a.return_type.clone(),
+            )
+        })
+        .collect();
 
     /* Check actions */
     for act in &mut spec.actions {
         for callee in &act.calls {
-            if !action_names.contains(callee) {
+            if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                 errors.push(fmt_err(
                     filename,
                     act.loc,
@@ -143,7 +160,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 ));
             }
         }
-        for br in &act.branches {
+        let ret_ty = act.return_type.clone();
+        for br in &mut act.branches {
             if let Some(fname) = br.category.fault_name() {
                 if !act.required_faults.iter().any(|f| f == fname)
                     && !act.declared_faults.iter().any(|f| f == fname)
@@ -159,7 +177,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             for sp in &br.spawns {
-                if !event_names.contains(sp) {
+                if !event_sigs.iter().any(|(n, _)| n == sp) {
                     errors.push(fmt_err(
                         filename,
                         br.loc,
@@ -170,13 +188,44 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                     ));
                 }
             }
+            if !br.body.is_empty() {
+                let mut sc = Scope::new(false);
+                sc.push("actor", ValueType::Actor);
+                for p in &act.params {
+                    sc.push(&p._name, p.ty.clone());
+                }
+                let mut extracted_calls = Vec::new();
+                let mut extracted_spawns = Vec::new();
+                check_stmt_block(
+                    filename,
+                    &ctx,
+                    &action_full_sigs,
+                    &event_sigs,
+                    ret_ty.as_ref(),
+                    &mut sc,
+                    &mut br.body,
+                    &mut extracted_calls,
+                    &mut extracted_spawns,
+                    &mut errors,
+                );
+                for c in extracted_calls {
+                    if !act.calls.contains(&c) {
+                        act.calls.push(c);
+                    }
+                }
+                for s in extracted_spawns {
+                    if !br.spawns.contains(&s) {
+                        br.spawns.push(s);
+                    }
+                }
+            }
         }
     }
 
-    /* Check events: resolve each `on <State>`, called actions, and spawned events */
+    /* Check events: resolve each `on <State>`, called actions, spawned events, and flow bodies */
     for ev in &mut spec.events {
         for callee in &ev.calls {
-            if !action_names.contains(callee) {
+            if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                 errors.push(fmt_err(
                     filename,
                     ev.loc,
@@ -212,7 +261,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 ));
             }
             for callee in &h.calls {
-                if !action_names.contains(callee) {
+                if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                     errors.push(fmt_err(
                         filename,
                         h.loc,
@@ -224,7 +273,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             for sp in &h.spawns {
-                if !event_names.contains(sp) {
+                if !event_sigs.iter().any(|(n, _)| n == sp) {
                     errors.push(fmt_err(
                         filename,
                         h.loc,
@@ -233,6 +282,36 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                             ev.name, sp
                         ),
                     ));
+                }
+            }
+            if !h.body.is_empty() {
+                let mut sc = Scope::new(false);
+                for p in &ev.params {
+                    sc.push(&p._name, p.ty.clone());
+                }
+                let mut extracted_calls = Vec::new();
+                let mut extracted_spawns = Vec::new();
+                check_stmt_block(
+                    filename,
+                    &ctx,
+                    &action_full_sigs,
+                    &event_sigs,
+                    None,
+                    &mut sc,
+                    &mut h.body,
+                    &mut extracted_calls,
+                    &mut extracted_spawns,
+                    &mut errors,
+                );
+                for c in extracted_calls {
+                    if !h.calls.contains(&c) {
+                        h.calls.push(c);
+                    }
+                }
+                for s in extracted_spawns {
+                    if !h.spawns.contains(&s) {
+                        h.spawns.push(s);
+                    }
                 }
             }
         }
@@ -674,4 +753,217 @@ fn check_expr(
     };
     expr.ty = ty.clone();
     ty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stmt_block(
+    filename: &str,
+    ctx: &LookupCtx,
+    actions: &[(String, Vec<ValueType>, Option<ValueType>)],
+    events: &[(String, Vec<ValueType>)],
+    expected_return: Option<&ValueType>,
+    sc: &mut Scope,
+    stmts: &mut [Stmt],
+    out_calls: &mut Vec<String>,
+    out_spawns: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let saved = sc.items.len();
+    for st in stmts {
+        let loc = st.loc;
+        match &mut st.kind {
+            StmtKind::LetCall {
+                var_name,
+                callee,
+                args,
+            } => {
+                out_calls.push(callee.clone());
+                if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
+                    if !args.is_empty() && args.len() != param_tys.len() {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("call '{}' expects {} arg(s), got {}", callee, param_tys.len(), args.len()),
+                        ));
+                    }
+                    for (i, arg) in args.iter_mut().enumerate() {
+                        let at = check_expr(filename, ctx, sc, arg, None, errors);
+                        if let Some(pt) = param_tys.get(i) {
+                            if at != ValueType::Unknown && &at != pt {
+                                errors.push(fmt_err(
+                                    filename,
+                                    arg.loc,
+                                    format!("argument {} to '{}' has wrong type", i + 1, callee),
+                                ));
+                            }
+                        }
+                    }
+                    match ret_ty {
+                        Some(rt) => sc.push(var_name, rt.clone()),
+                        None => {
+                            errors.push(fmt_err(
+                                filename,
+                                loc,
+                                format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
+                            ));
+                            sc.push(var_name, ValueType::Unknown);
+                        }
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown action '{}' in call", callee),
+                    ));
+                    sc.push(var_name, ValueType::Unknown);
+                }
+            }
+            StmtKind::Call { callee, args } => {
+                out_calls.push(callee.clone());
+                if let Some((_, param_tys, _)) = actions.iter().find(|(n, _, _)| n == callee) {
+                    if !args.is_empty() && args.len() != param_tys.len() {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("call '{}' expects {} arg(s), got {}", callee, param_tys.len(), args.len()),
+                        ));
+                    }
+                    for (i, arg) in args.iter_mut().enumerate() {
+                        let at = check_expr(filename, ctx, sc, arg, None, errors);
+                        if let Some(pt) = param_tys.get(i) {
+                            if at != ValueType::Unknown && &at != pt {
+                                errors.push(fmt_err(
+                                    filename,
+                                    arg.loc,
+                                    format!("argument {} to '{}' has wrong type", i + 1, callee),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown action '{}' in call", callee),
+                    ));
+                }
+            }
+            StmtKind::Spawn { event_name, args } => {
+                out_spawns.push(event_name.clone());
+                if let Some((_, param_tys)) = events.iter().find(|(n, _)| n == event_name) {
+                    if !args.is_empty() && args.len() != param_tys.len() {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("spawn '{}' expects {} arg(s), got {}", event_name, param_tys.len(), args.len()),
+                        ));
+                    }
+                    for (i, arg) in args.iter_mut().enumerate() {
+                        let at = check_expr(filename, ctx, sc, arg, None, errors);
+                        if let Some(pt) = param_tys.get(i) {
+                            if at != ValueType::Unknown && &at != pt {
+                                errors.push(fmt_err(
+                                    filename,
+                                    arg.loc,
+                                    format!("argument {} to spawn '{}' has wrong type", i + 1, event_name),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("unknown event '{}' in spawn", event_name),
+                    ));
+                }
+            }
+            StmtKind::Assign {
+                target_name,
+                field_name,
+                value,
+            } => {
+                let Some(ValueType::Resource {
+                    res_idx: Some(ridx),
+                    ..
+                }) = sc.lookup(target_name).cloned()
+                else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("assignment target '{}' is not a resource variable", target_name),
+                    ));
+                    continue;
+                };
+                let r = &ctx.resources[ridx];
+                if field_name == "state" {
+                    let vt = check_expr(filename, ctx, sc, value, Some(ridx), errors);
+                    if vt != ValueType::Unknown && vt != (ValueType::State { res_idx: ridx }) {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("invalid state assigned to '{}.state'", target_name),
+                        ));
+                    }
+                } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field_name) {
+                    let vt = check_expr(filename, ctx, sc, value, None, errors);
+                    if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
+                        errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("type mismatch assigning to '{}.{}'", target_name, field_name),
+                        ));
+                    }
+                } else {
+                    errors.push(fmt_err(
+                        filename,
+                        loc,
+                        format!("resource '{}' has no field '{}'", r.name, field_name),
+                    ));
+                }
+            }
+            StmtKind::Return { value } => {
+                let vt = check_expr(filename, ctx, sc, value, None, errors);
+                match expected_return {
+                    Some(exp) => {
+                        if vt != ValueType::Unknown && &vt != exp {
+                            errors.push(fmt_err(
+                                filename,
+                                loc,
+                                "return expression does not match action return type".to_string(),
+                            ));
+                        }
+                    }
+                    None => errors.push(fmt_err(
+                        filename,
+                        loc,
+                        "`return` used in an action/event with no declared return type".to_string(),
+                    )),
+                }
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let ct = check_expr(filename, ctx, sc, cond, None, errors);
+                if ct != ValueType::Unknown && ct != ValueType::Bool {
+                    errors.push(fmt_err(
+                        filename,
+                        cond.loc,
+                        "`if` condition must evaluate to bool".to_string(),
+                    ));
+                }
+                check_stmt_block(
+                    filename, ctx, actions, events, expected_return, sc, then_body,
+                    out_calls, out_spawns, errors,
+                );
+                check_stmt_block(
+                    filename, ctx, actions, events, expected_return, sc, else_body,
+                    out_calls, out_spawns, errors,
+                );
+            }
+        }
+    }
+    sc.items.truncate(saved);
 }

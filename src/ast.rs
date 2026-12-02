@@ -266,11 +266,48 @@ pub struct PermissionDecl {
 }
 
 #[derive(Debug, Clone)]
+pub enum StmtKind {
+    LetCall {
+        var_name: String,
+        callee: String,
+        args: Vec<Expr>,
+    },
+    Call {
+        callee: String,
+        args: Vec<Expr>,
+    },
+    Spawn {
+        event_name: String,
+        args: Vec<Expr>,
+    },
+    Assign {
+        target_name: String,
+        field_name: String,
+        value: Expr,
+    },
+    Return {
+        value: Expr,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub loc: SrcLoc,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone)]
 pub struct Branch {
     pub loc: SrcLoc,
     pub category: ErrorCategory,
     pub subcode: Option<String>,
     pub spawns: Vec<String>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +317,7 @@ pub struct EventHandler {
     pub state_idx: Option<usize>,
     pub calls: Vec<String>,
     pub spawns: Vec<String>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,11 +327,12 @@ pub struct ActionDecl {
     pub layer_idx: usize,
     pub system_idx: Option<usize>,
     pub params: Vec<ParamDecl>,
+    pub return_type: Option<ValueType>,
     /// Infrastructure faults explicitly declared on this action (or refined onto it).
     pub declared_faults: Vec<String>,
     /// Active faults that must be covered when verifying the target layer.
     pub required_faults: Vec<String>,
-    /// Other actions called by this action (e.g. `Ledger.ReserveFunds` or `ReserveFunds`).
+    /// Other actions called by this action (from header `calls` or `body` statements).
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
 }

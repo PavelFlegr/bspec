@@ -263,6 +263,7 @@ impl Db {
                 name          TEXT NOT NULL,
                 is_refinement INTEGER NOT NULL DEFAULT 0,
                 params_decl   TEXT NOT NULL DEFAULT '',
+                return_type   TEXT NOT NULL DEFAULT '',
                 faults_csv    TEXT NOT NULL DEFAULT '',
                 calls_csv     TEXT NOT NULL DEFAULT ''
             );
@@ -272,7 +273,8 @@ impl Db {
                 sort_order  INTEGER NOT NULL DEFAULT 0,
                 category    TEXT NOT NULL,
                 subcode     TEXT NOT NULL DEFAULT '',
-                spawns_csv  TEXT NOT NULL DEFAULT ''
+                spawns_csv  TEXT NOT NULL DEFAULT '',
+                body_txt    TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS events (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -288,7 +290,8 @@ impl Db {
                 sort_order  INTEGER NOT NULL DEFAULT 0,
                 state_name  TEXT NOT NULL,
                 calls_csv   TEXT NOT NULL DEFAULT '',
-                spawns_csv  TEXT NOT NULL DEFAULT ''
+                spawns_csv  TEXT NOT NULL DEFAULT '',
+                body_txt    TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS delegations (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -382,19 +385,19 @@ impl Db {
         }
 
         let act_p = self.execute(
-            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', 'Ledger.PostTransfer')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
-        for (ord, cat, sub) in [
-            (0, "Unauthorized", ""),
-            (1, "InvalidState", ""),
-            (2, "RuleViolation", "bad_amount"),
-            (3, "RuleViolation", "insufficient_funds"),
-            (4, "Ok", ""),
+        for (ord, cat, sub, body) in [
+            (0, "Unauthorized", "", ""),
+            (1, "InvalidState", "", ""),
+            (2, "RuleViolation", "bad_amount", ""),
+            (3, "RuleViolation", "insufficient_funds", ""),
+            (4, "Ok", "", "call Ledger.PostTransfer(src, dst, amount)"),
         ] {
             self.execute(
-                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
-                &[BindVal::Int(act_p), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub)],
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, ?, ?)",
+                &[BindVal::Int(act_p), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub), BindVal::Text(body)],
             )?;
         }
 
@@ -404,6 +407,7 @@ impl Db {
             &[],
         )?;
         self.execute("INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, 'Compliance', 'Staff')", &[BindVal::Int(anal)])?;
+        self.execute("INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, 'FraudEngine', 'InternalSystem')", &[BindVal::Int(anal)])?;
         self.execute(
             "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, 'product', 'action', 'InitiateTransfer', 'Unauthorized, InvalidState, RuleViolation, Ok')",
             &[BindVal::Int(anal)],
@@ -431,28 +435,51 @@ impl Db {
             &[BindVal::Int(anal)],
         )?;
 
+        self.execute(
+            "INSERT INTO permissions (layer_id, name, action_name, params_csv, body) VALUES (?, 'P_FRAUD_CHECK', 'FraudEngine.CheckRisk', 'actor, src, amount', 'actor == Payments or actor in Compliance')",
+            &[BindVal::Int(anal)],
+        )?;
+        let act_fraud = self.execute(
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'FraudEngine', 'FraudEngine.CheckRisk', 0, 'src: Account, amount: int', 'int', '', '')",
+            &[BindVal::Int(anal)],
+        )?;
+        for (ord, cat, body) in [
+            (0, "Unauthorized", ""),
+            (1, "Ok", "return 0"),
+        ] {
+            self.execute(
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, '', ?)",
+                &[BindVal::Int(act_fraud), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(body)],
+            )?;
+        }
+
         let act_a = self.execute(
             "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
             &[BindVal::Int(anal)],
         )?;
         self.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, 0, 'PaymentRailTimeout', '', 'ReconciliationRequired')",
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', 'spawn ReconciliationRequired')",
             &[BindVal::Int(act_a)],
+        )?;
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    spawn CollectionsAlert(src)\n} else {\n    call Ledger.PostTransfer(src, dst, amount)\n}";
+        self.execute(
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
+            &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
         )?;
 
         let ev_rec = self.execute(
             "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
-        for (ord, st, cl) in [
+        for (ord, st, body) in [
             (0, "Pending", ""),
-            (1, "Reconciling", "Ledger.PostTransfer"),
+            (1, "Reconciling", "call Ledger.PostTransfer"),
             (2, "Settled", ""),
             (3, "Failed", ""),
         ] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, '')",
-                &[BindVal::Int(ev_rec), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(cl)],
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv, body_txt) VALUES (?, ?, ?, '', '', ?)",
+                &[BindVal::Int(ev_rec), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(body)],
             )?;
         }
 
@@ -462,7 +489,7 @@ impl Db {
         )?;
         for (ord, st) in [(0, "Active"), (1, "Overdrawn"), (2, "Frozen"), (3, "Closed")] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, '', '')",
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv, body_txt) VALUES (?, ?, ?, '', '', '')",
                 &[BindVal::Int(ev_col), BindVal::Int(ord), BindVal::Text(st)],
             )?;
         }
@@ -471,15 +498,15 @@ impl Db {
             "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ChargebackReceived', 'acc: Account, amount: int', '')",
             &[BindVal::Int(anal)],
         )?;
-        for (ord, st, sp) in [
+        for (ord, st, body) in [
             (0, "Active", ""),
-            (1, "Overdrawn", "CollectionsAlert"),
+            (1, "Overdrawn", "spawn CollectionsAlert(acc)"),
             (2, "Frozen", ""),
-            (3, "Closed", "CollectionsAlert"),
+            (3, "Closed", "spawn CollectionsAlert(acc)"),
         ] {
             self.execute(
-                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, '', ?)",
-                &[BindVal::Int(ev_a), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(sp)],
+                "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv, body_txt) VALUES (?, ?, ?, '', '', ?)",
+                &[BindVal::Int(ev_a), BindVal::Int(ord), BindVal::Text(st), BindVal::Text(body)],
             )?;
         }
 
@@ -657,15 +684,21 @@ impl Db {
                 .map(|s| s.name.as_str())
                 .unwrap_or("");
             let params = format_params(&act.params);
+            let ret_ty = act
+                .return_type
+                .as_ref()
+                .map(format_param_type)
+                .unwrap_or_default();
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&act.name),
                     BindVal::Text(&params),
+                    BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],
@@ -673,14 +706,16 @@ impl Db {
             for (ord, br) in act.branches.iter().enumerate() {
                 let sub = br.subcode.as_deref().unwrap_or("");
                 let sp = br.spawns.join(", ");
+                let body = format_stmts(&br.body, 0);
                 self.execute(
-                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, ?, ?, ?, ?, ?)",
                     &[
                         BindVal::Int(aid),
                         BindVal::Int(ord as i64),
                         BindVal::Text(br.category.as_str()),
                         BindVal::Text(sub),
                         BindVal::Text(&sp),
+                        BindVal::Text(&body),
                     ],
                 )?;
             }
@@ -690,7 +725,7 @@ impl Db {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, '', ?, 1, '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
@@ -701,14 +736,16 @@ impl Db {
             for (ord, br) in ra.branches.iter().enumerate() {
                 let sub = br.subcode.as_deref().unwrap_or("");
                 let sp = br.spawns.join(", ");
+                let body = format_stmts(&br.body, 0);
                 self.execute(
-                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, ?, ?, ?, ?, ?)",
                     &[
                         BindVal::Int(aid),
                         BindVal::Int(ord as i64),
                         BindVal::Text(br.category.as_str()),
                         BindVal::Text(sub),
                         BindVal::Text(&sp),
+                        BindVal::Text(&body),
                     ],
                 )?;
             }
@@ -735,14 +772,16 @@ impl Db {
             for (ord, h) in ev.handlers.iter().enumerate() {
                 let hc = h.calls.join(", ");
                 let sp = h.spawns.join(", ");
+                let body = format_stmts(&h.body, 0);
                 self.execute(
-                    "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO event_handlers (event_id, sort_order, state_name, calls_csv, spawns_csv, body_txt) VALUES (?, ?, ?, ?, ?, ?)",
                     &[
                         BindVal::Int(eid),
                         BindVal::Int(ord as i64),
                         BindVal::Text(&h.state_name),
                         BindVal::Text(&hc),
                         BindVal::Text(&sp),
+                        BindVal::Text(&body),
                     ],
                 )?;
             }
@@ -943,14 +982,19 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.text(7)),
         )?;
-        for (aid, sys_name, name, is_ref, params, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, params, ret_ty, faults_csv, calls_csv) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
+            let ret_clause = if ret_ty.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" -> {}", ret_ty.trim())
+            };
             let faults_clause = if faults_csv.trim().is_empty() {
                 String::new()
             } else {
@@ -964,20 +1008,29 @@ impl Db {
             if is_ref {
                 out.push_str(&format!("refine action {}{}{} {{\n", name, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{} {{\n", name, params, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{} {{\n", name, params, ret_clause, faults_clause, calls_clause));
             }
             let branches = self.query(
-                "SELECT category, subcode, spawns_csv FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
+                "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(aid)],
-                |r| (r.text(0), r.text(1), r.text(2)),
+                |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
             )?;
-            for (cat, sub, sp) in branches {
+            for (cat, sub, sp, body_txt) in branches {
                 out.push_str(&format!("    on {}", cat));
                 if !sub.trim().is_empty() {
                     out.push_str(&format!("(\"{}\")", sub));
                 }
                 if !sp.trim().is_empty() {
                     out.push_str(&format!(" spawns {}", sp.trim()));
+                }
+                if !body_txt.trim().is_empty() {
+                    out.push_str(" {\n");
+                    for line in body_txt.lines() {
+                        if !line.trim().is_empty() {
+                            out.push_str(&format!("        {}\n", line));
+                        }
+                    }
+                    out.push_str("    }");
                 }
                 out.push('\n');
             }
@@ -1001,17 +1054,26 @@ impl Db {
             };
             out.push_str(&format!("event {}({}){} {{\n", name, params, calls_clause));
             let handlers = self.query(
-                "SELECT state_name, calls_csv, spawns_csv FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
+                "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(eid)],
-                |r| (r.text(0), r.text(1), r.text(2)),
+                |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
             )?;
-            for (st, cl, sp) in handlers {
+            for (st, cl, sp, body_txt) in handlers {
                 out.push_str(&format!("    on {}", st));
                 if !cl.trim().is_empty() {
                     out.push_str(&format!(" calls {}", cl.trim()));
                 }
                 if !sp.trim().is_empty() {
                     out.push_str(&format!(" spawns {}", sp.trim()));
+                }
+                if !body_txt.trim().is_empty() {
+                    out.push_str(" {\n");
+                    for line in body_txt.lines() {
+                        if !line.trim().is_empty() {
+                            out.push_str(&format!("        {}\n", line));
+                        }
+                    }
+                    out.push_str("    }");
                 }
                 out.push('\n');
             }
@@ -1077,21 +1139,82 @@ fn format_value_type(ty: &ValueType) -> String {
     }
 }
 
+fn format_param_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::Int => "int".to_string(),
+        ValueType::Bool => "bool".to_string(),
+        ValueType::Actor => "Actor".to_string(),
+        ValueType::Resource { name, .. } => name.clone(),
+        _ => "int".to_string(),
+    }
+}
+
 fn format_params(params: &[ParamDecl]) -> String {
     params
         .iter()
-        .map(|p| {
-            let t = match &p.ty {
-                ValueType::Int => "int".to_string(),
-                ValueType::Bool => "bool".to_string(),
-                ValueType::Actor => "Actor".to_string(),
-                ValueType::Resource { name, .. } => name.clone(),
-                _ => "int".to_string(),
-            };
-            format!("{}: {}", p._name, t)
-        })
+        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
+    let mut lines = Vec::new();
+    let pad = "    ".repeat(indent);
+    for st in stmts {
+        match &st.kind {
+            StmtKind::LetCall { var_name, callee, args } => {
+                if args.is_empty() {
+                    lines.push(format!("{}let {} = call {}", pad, var_name, callee));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}let {} = call {}({})", pad, var_name, callee, a.join(", ")));
+                }
+            }
+            StmtKind::Call { callee, args } => {
+                if args.is_empty() {
+                    lines.push(format!("{}call {}", pad, callee));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}call {}({})", pad, callee, a.join(", ")));
+                }
+            }
+            StmtKind::Spawn { event_name, args } => {
+                if args.is_empty() {
+                    lines.push(format!("{}spawn {}", pad, event_name));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}spawn {}({})", pad, event_name, a.join(", ")));
+                }
+            }
+            StmtKind::Assign { target_name, field_name, value } => {
+                lines.push(format!("{}{}.{} = {}", pad, target_name, field_name, format_expr(value)));
+            }
+            StmtKind::Return { value } => {
+                lines.push(format!("{}return {}", pad, format_expr(value)));
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                let mut block = format!("{}if {} {{\n", pad, format_expr(cond));
+                let tb = format_stmts(then_body, indent + 1);
+                if !tb.is_empty() {
+                    block.push_str(&tb);
+                    block.push('\n');
+                }
+                if else_body.is_empty() {
+                    block.push_str(&format!("{}}}", pad));
+                } else {
+                    block.push_str(&format!("{}}} else {{\n", pad));
+                    let eb = format_stmts(else_body, indent + 1);
+                    if !eb.is_empty() {
+                        block.push_str(&eb);
+                        block.push('\n');
+                    }
+                    block.push_str(&format!("{}}}", pad));
+                }
+                lines.push(block);
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_expr(e: &Expr) -> String {
