@@ -1,0 +1,83 @@
+// Demonstrates the 4 production reliability checks:
+//  1. LOCK_ORDER_DEADLOCK (Flow A locks Account->Transfer, Flow B locks Transfer->Account)
+//  2. DUAL_WRITE_HAZARD (DB mutation in tx + spawn Event outside tx)
+//  3. DANGLING_REFERENCE (deleting Account while Transfer holds ref Account)
+//  4. UNHANDLED_CALLEE_FAULT (caller invokes callee with custom fault `GatewayDown` without handling it)
+
+subsystem Payments
+layer test
+
+group InternalSystem
+system Gateway in InternalSystem
+system Core in InternalSystem
+
+resource Account {
+    states { Active, Closed }
+    initial Active
+}
+
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+}
+
+system Gateway
+permission P_SEND on Gateway.Send(actor) { actor == Core }
+action Gateway.Send() faults { GatewayDown } {
+    on Unauthorized
+    on GatewayDown
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system Core
+
+event AccountClosed(a: Account) {
+    on Active
+    on Closed
+}
+
+// 1a. Locks Account -> Transfer
+action LockAB(a: Account, t: Transfer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "AB" locks(a, t) {
+            t.state = Done
+        }
+    }
+}
+
+// 1b. Locks Transfer -> Account (DEADLOCK cycle with LockAB!)
+// 4. Calls Gateway.Send() without handling `on GatewayDown` -> UNHANDLED_CALLEE_FAULT
+action LockBA(a: Account, t: Transfer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Gateway.Send
+        tx "BA" locks(t, a) {
+            a.state = Closed
+        }
+    }
+}
+
+// 2. Mutates DB inside tx, then spawns AccountClosed OUTSIDE tx -> DUAL_WRITE_HAZARD
+// 3. Deletes Account while Transfer.src holds `ref Account` -> DANGLING_REFERENCE
+action CloseAndDelete(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "RemoveAccount" locks(a) {
+            delete a
+        }
+        spawn AccountClosed(a)
+    }
+}

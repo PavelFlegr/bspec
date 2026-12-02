@@ -283,6 +283,9 @@ impl<'a> Verifier<'a> {
         // Check 7: Column Indexing & Slow-Read Detection (B-tree leftmost-prefix matching).
         self.verify_indexes_and_reads();
 
+        // Check 8: Production Reliability (lock-order deadlocks, dual-write outbox, dangling refs, callee faults).
+        self.verify_reliability_checks();
+
         if !self.collect_only {
             if self.opts.json_mode {
                 println!("\n],\"finding_count\":{}}}", self.finding_count);
@@ -2613,6 +2616,13 @@ impl<'a> Verifier<'a> {
             let Some(res) = self.spec.resources.iter().find(|r| r.name == res_name) else {
                 continue;
             };
+            // Skip synthetic `delete Res by(param)` when `param` is an opaque PK not declared as a field on `res`
+            if filter_cols.len() == 1
+                && filter_cols[0] != "state"
+                && !res.fields.iter().any(|f| f.name == filter_cols[0])
+            {
+                continue;
+            }
             // Deduplicate filter columns preserving order
             let mut uniq_cols: Vec<String> = Vec::new();
             for c in &filter_cols {
@@ -2738,6 +2748,20 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
+                StmtKind::Delete {
+                    target_name,
+                    by_key: Some(kexpr),
+                } => {
+                    if let ExprKind::Ident { name, .. } = &kexpr.kind {
+                        out.push((
+                            subject.to_string(),
+                            branch.to_string(),
+                            target_name.clone(),
+                            vec![name.clone()],
+                            st.loc,
+                        ));
+                    }
+                }
                 StmtKind::Tx { body, .. } => Self::collect_queries(subject, branch, body, out),
                 StmtKind::If {
                     then_body,
@@ -2746,6 +2770,409 @@ impl<'a> Verifier<'a> {
                 } => {
                     Self::collect_queries(subject, branch, then_body, out);
                     Self::collect_queries(subject, branch, else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /* ---- Check 8: Production Reliability (Lock-Order Deadlocks, Dual-Write, Dangling Refs, Callee Faults) ---- */
+
+    fn verify_reliability_checks(&mut self) {
+        let n_res = self.spec.resources.len();
+        let mut lock_adj: Vec<Vec<usize>> = vec![Vec::new(); n_res];
+        let mut lock_edge_flows: Vec<(usize, usize, String, SrcLoc)> = Vec::new();
+
+        // Collect all flows (actions + events)
+        let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
+        for act in &self.spec.actions {
+            for br in &act.branches {
+                if br.body.is_empty() {
+                    continue;
+                }
+                let bl = format!("on {}", br.category.as_str());
+                all_flows.push((act.name.clone(), bl, act.params.clone(), br.body.clone()));
+            }
+        }
+        for ev in &self.spec.events {
+            for h in &ev.handlers {
+                if h.body.is_empty() {
+                    continue;
+                }
+                all_flows.push((
+                    ev.name.clone(),
+                    format!("on {}", h.state_name),
+                    ev.params.clone(),
+                    h.body.clone(),
+                ));
+            }
+        }
+
+        for (subject, branch_label, params, body) in &all_flows {
+            let flow_label = format!("{} :: {}", subject, branch_label);
+
+            // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
+            let mut local_res: Vec<(String, usize)> = Vec::new();
+            self.collect_lock_edges(
+                &flow_label,
+                params,
+                &mut local_res,
+                body,
+                &[],
+                &mut lock_adj,
+                &mut lock_edge_flows,
+            );
+
+            // 8b. Dual-write / missing transactional outbox check
+            let has_tx_write = Self::stmts_have_tx_write(body);
+            if has_tx_write {
+                let mut outside_spawns: Vec<(String, SrcLoc)> = Vec::new();
+                Self::collect_spawns_outside_tx(body, false, &mut outside_spawns);
+                for (ev_name, sloc) in outside_spawns {
+                    self.report(
+                        "DUAL_WRITE_HAZARD",
+                        subject,
+                        Some(branch_label),
+                        sloc,
+                        &format!(
+                            "Dual-write hazard: '{}' is spawned outside the transaction that mutates DB state. A crash between DB commit and broker publish will drop the event; move `spawn {}` inside `tx` (transactional outbox).",
+                            ev_name, ev_name
+                        ),
+                        Some(format!(
+                            "{{\"flow\":{},\"event\":{},\"fix\":\"move spawn inside tx (transactional outbox)\"}}",
+                            json_escape_str(&flow_label),
+                            json_escape_str(&ev_name)
+                        )),
+                    );
+                }
+            }
+
+            // 8c. Dangling foreign-key reference check on `delete`
+            let mut local_res2: Vec<(String, usize)> = Vec::new();
+            self.check_dangling_deletes(subject, branch_label, params, &mut local_res2, body);
+        }
+
+        // Detect cycles in the global lock-acquisition graph
+        let mut color = vec![0u8; n_res];
+        let mut stack = Vec::new();
+        for start in 0..n_res {
+            if color[start] != 0 {
+                continue;
+            }
+            if let Some(cyc) = dfs_cycle(start, &lock_adj, &mut color, &mut stack) {
+                let names: Vec<&str> = cyc
+                    .iter()
+                    .map(|&i| self.spec.resources[i].name.as_str())
+                    .collect();
+                let path = names.join(" -> ");
+                let mut flows_involved: Vec<String> = Vec::new();
+                let mut rep_loc = self.spec.resources[cyc[0]].loc;
+                for w in cyc.windows(2) {
+                    if let Some((_, _, fl, loc)) =
+                        lock_edge_flows.iter().find(|(u, v, _, _)| *u == w[0] && *v == w[1])
+                    {
+                        rep_loc = *loc;
+                        if !flows_involved.contains(fl) {
+                            flows_involved.push(fl.clone());
+                        }
+                    }
+                }
+                self.report(
+                    "LOCK_ORDER_DEADLOCK",
+                    "Transactions",
+                    None,
+                    rep_loc,
+                    &format!(
+                        "Potential deadlock: inconsistent lock-acquisition order cycle ({}) across flows [{}]. Acquire resource locks in a consistent global order.",
+                        path,
+                        flows_involved.join(", ")
+                    ),
+                    Some(format!(
+                        "{{\"cycle\":{},\"flows\":[{}]}}",
+                        json_escape_str(&path),
+                        flows_involved.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                    )),
+                );
+                break;
+            }
+        }
+
+        // 8d. Unhandled callee custom fault propagation
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let act_loc = self.spec.actions[aidx].loc;
+            let act_calls = self.spec.actions[aidx].calls.clone();
+            let act_handled_faults: Vec<String> = self.spec.actions[aidx]
+                .branches
+                .iter()
+                .filter_map(|b| b.category.fault_name().map(|s| s.to_string()))
+                .collect();
+
+            for callee_name in &act_calls {
+                let Some(callee) = self.spec.actions.iter().find(|a| a.name == *callee_name) else {
+                    continue;
+                };
+                let callee_faults = callee.required_faults.clone();
+                for f in callee_faults {
+                    if !act_handled_faults.contains(&f) {
+                        self.report(
+                            "UNHANDLED_CALLEE_FAULT",
+                            &act_name,
+                            None,
+                            act_loc,
+                            &format!(
+                                "Action '{}' calls '{}' which can fail with fault '{}', but '{}' does not handle `on {}`.",
+                                act_name, callee_name, f, act_name, f
+                            ),
+                            Some(format!(
+                                "{{\"caller\":{},\"callee\":{},\"unhandled_fault\":{}}}",
+                                json_escape_str(&act_name),
+                                json_escape_str(callee_name),
+                                json_escape_str(&f)
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_lock_res_idx(
+        &self,
+        lock_name: &str,
+        params: &[ParamDecl],
+        local_res: &[(String, usize)],
+    ) -> Option<usize> {
+        if let Some((_, ridx)) = local_res.iter().rev().find(|(v, _)| v == lock_name) {
+            return Some(*ridx);
+        }
+        if let Some(p) = params.iter().find(|p| p._name == lock_name) {
+            if let ValueType::Resource {
+                res_idx: Some(ridx),
+                ..
+            } = p.ty
+            {
+                return Some(ridx);
+            }
+        }
+        self.spec.resources.iter().position(|r| r.name == lock_name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_lock_edges(
+        &self,
+        flow_label: &str,
+        params: &[ParamDecl],
+        local_res: &mut Vec<(String, usize)>,
+        stmts: &[Stmt],
+        outer_locks: &[usize],
+        adj: &mut [Vec<usize>],
+        edge_flows: &mut Vec<(usize, usize, String, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Create { var_name: Some(v), res_name, .. }
+                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((v.clone(), ridx));
+                    }
+                }
+                StmtKind::Tx { locks, body, .. } => {
+                    let mut cur_held = outer_locks.to_vec();
+                    for l in locks {
+                        if let Some(ridx) = self.resolve_lock_res_idx(l, params, local_res) {
+                            for &prev in &cur_held {
+                                if prev != ridx && !adj[prev].contains(&ridx) {
+                                    adj[prev].push(ridx);
+                                    edge_flows.push((prev, ridx, flow_label.to_string(), st.loc));
+                                }
+                            }
+                            if !cur_held.contains(&ridx) {
+                                cur_held.push(ridx);
+                            }
+                        }
+                    }
+                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, adj, edge_flows);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, adj, edge_flows);
+                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, adj, edge_flows);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn stmts_have_tx_write(stmts: &[Stmt]) -> bool {
+        fn has_write(stmts: &[Stmt], in_tx: bool) -> bool {
+            for st in stmts {
+                match &st.kind {
+                    StmtKind::Assign { .. }
+                    | StmtKind::Create { .. }
+                    | StmtKind::Upsert { .. }
+                    | StmtKind::Delete { .. } => {
+                        if in_tx {
+                            return true;
+                        }
+                    }
+                    StmtKind::Tx { body, .. } => {
+                        if has_write(body, true) {
+                            return true;
+                        }
+                    }
+                    StmtKind::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        if has_write(then_body, in_tx) || has_write(else_body, in_tx) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        has_write(stmts, false)
+    }
+
+    fn collect_spawns_outside_tx(
+        stmts: &[Stmt],
+        in_tx: bool,
+        out: &mut Vec<(String, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Spawn { event_name, .. } if !in_tx => {
+                    out.push((event_name.clone(), st.loc));
+                }
+                StmtKind::Tx { body, .. } => Self::collect_spawns_outside_tx(body, true, out),
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_spawns_outside_tx(then_body, in_tx, out);
+                    Self::collect_spawns_outside_tx(else_body, in_tx, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_dangling_deletes(
+        &mut self,
+        subject: &str,
+        branch: &str,
+        params: &[ParamDecl],
+        local_res: &mut Vec<(String, usize)>,
+        stmts: &[Stmt],
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Create { var_name: Some(v), res_name, .. }
+                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((v.clone(), ridx));
+                    }
+                }
+                StmtKind::Tx { body, .. } => {
+                    // Collect all deleted resource indices inside this tx
+                    let mut deleted_in_tx: Vec<(usize, SrcLoc)> = Vec::new();
+                    self.collect_deleted_res_in_block(params, local_res, body, &mut deleted_in_tx);
+                    for &(del_ridx, dloc) in &deleted_in_tx {
+                        let del_name = self.spec.resources[del_ridx].name.clone();
+                        // Check if any OTHER resource holds a `ref <del_name>` field and is not also deleted in this tx
+                        let mut dangling: Vec<(String, String)> = Vec::new();
+                        for (other_idx, other_r) in self.spec.resources.iter().enumerate() {
+                            if other_idx == del_ridx {
+                                continue;
+                            }
+                            if deleted_in_tx.iter().any(|(d, _)| *d == other_idx) {
+                                continue;
+                            }
+                            for f in &other_r.fields {
+                                if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == del_ridx) {
+                                    dangling.push((other_r.name.clone(), f.name.clone()));
+                                }
+                            }
+                        }
+                        for (other_name, fname) in dangling {
+                            self.report(
+                                "DANGLING_REFERENCE",
+                                subject,
+                                Some(branch),
+                                dloc,
+                                &format!(
+                                    "Deleting '{}' can leave dangling reference '{}.{}'. Also delete or detach '{}' in the same `tx`.",
+                                    del_name, other_name, fname, other_name
+                                ),
+                                Some(format!(
+                                    "{{\"deleted\":{},\"referencing_resource\":{},\"referencing_field\":{}}}",
+                                    json_escape_str(&del_name),
+                                    json_escape_str(&other_name),
+                                    json_escape_str(&fname)
+                                )),
+                            );
+                        }
+                    }
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.check_dangling_deletes(subject, branch, params, local_res, then_body);
+                    self.check_dangling_deletes(subject, branch, params, local_res, else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_deleted_res_in_block(
+        &self,
+        params: &[ParamDecl],
+        local_res: &mut Vec<(String, usize)>,
+        stmts: &[Stmt],
+        out: &mut Vec<(usize, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Create { var_name: Some(v), res_name, .. }
+                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((v.clone(), ridx));
+                    }
+                }
+                StmtKind::Delete { target_name, by_key } => {
+                    let ridx = if by_key.is_some() {
+                        self.spec.resources.iter().position(|r| r.name == *target_name)
+                    } else {
+                        self.resolve_lock_res_idx(target_name, params, local_res)
+                    };
+                    if let Some(ri) = ridx {
+                        out.push((ri, st.loc));
+                    }
+                }
+                StmtKind::Tx { body, .. } => {
+                    self.collect_deleted_res_in_block(params, local_res, body, out);
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.collect_deleted_res_in_block(params, local_res, then_body, out);
+                    self.collect_deleted_res_in_block(params, local_res, else_body, out);
                 }
                 _ => {}
             }
