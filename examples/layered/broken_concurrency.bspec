@@ -1,0 +1,51 @@
+// Intentionally broken concurrency & idempotency spec demonstrating:
+//  1. NON_IDEMPOTENT_MUTATION (SMT proves f(f(x)) != f(x))
+//  2. CROSS_SYSTEM_TX (remote call held inside local tx)
+//  3. UNPROTECTED_MUTATION (mutation outside tx)
+//  4. CONCURRENT_WRITE_RACE (read-modify-write without tx locks(...))
+
+subsystem Payments
+layer test
+
+group Customer
+group InternalSystem
+system Ledger in InternalSystem
+system Payments in InternalSystem
+
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+
+system Ledger
+
+permission P_POST on Ledger.Post(actor, acc, amount) {
+    actor == Payments
+}
+
+action Ledger.Post(acc: Account, amount: int) {
+    on Unauthorized
+    on Ok
+}
+
+system Payments
+
+permission P_DEBIT on BadDebit(actor, acc, amount) {
+    actor in Customer
+}
+
+action BadDebit(acc: Account, amount: int) idempotent {
+    on Unauthorized
+    on Ok {
+        // 1. Mutation outside tx -> UNPROTECTED_MUTATION
+        // 2. Read-modify-write without tx locks(acc) -> CONCURRENT_WRITE_RACE
+        // 3. Marked idempotent, but balance - amount changes on 2nd run -> NON_IDEMPOTENT_MUTATION
+        acc.balance = acc.balance - amount
+
+        // 4. Cross-system call inside local tx -> CROSS_SYSTEM_TX
+        tx "BadDistributedTx" {
+            call Ledger.Post(acc, amount)
+        }
+    }
+}

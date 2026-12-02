@@ -963,7 +963,17 @@ fn check_stmt_block(
                     out_calls, out_spawns, errors,
                 );
             }
-            StmtKind::Tx { body, .. } => {
+            StmtKind::Tx { locks, body, .. } => {
+                for lvar in locks.iter() {
+                    match sc.lookup(lvar) {
+                        Some(ValueType::Resource { .. }) => {}
+                        _ => errors.push(fmt_err(
+                            filename,
+                            loc,
+                            format!("tx lock target '{}' is not a resource parameter in scope", lvar),
+                        )),
+                    }
+                }
                 check_stmt_block(
                     filename, ctx, actions, events, expected_return, sc, body,
                     out_calls, out_spawns, errors,

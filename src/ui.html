@@ -180,7 +180,7 @@
     </div>
     <p class="muted" style="margin:0 0 8px 0;">
       Statements: <code>let x = call Target(args)</code>, <code>call Target(args)</code>, <code>spawn Event(args)</code>,
-      <code>if cond { ... } else { ... }</code>, <code>tx "Label" { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
+      <code>if cond { ... } else { ... }</code>, <code>tx "Label" locks(src) { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
     </p>
     <textarea id="flowText" rows="10" placeholder="let risk = call FraudEngine.CheckRisk(src, amount)&#10;if risk > 80 {&#10;    tx &quot;FlagHighRisk&quot; {&#10;        src.state = Frozen&#10;        spawn CollectionsAlert(src)&#10;    }&#10;} else {&#10;    tx &quot;ReserveFunds&quot; {&#10;        src.reserved = src.reserved + amount&#10;    }&#10;    call Ledger.PostTransfer(src, dst, amount)&#10;}"></textarea>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
@@ -455,11 +455,13 @@ function render() {
           <span class="badge layer">${esc(lname)}</span>
           ${a.system_name ? `<span class="badge ext">${esc(a.system_name)}</span>` : ''}
           <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}${a.return_type ? ` → ${esc(a.return_type)}` : ''}</b>
+          ${a.idempotent ? `<span class="badge ok">idempotent</span>` : ''}
           ${a.faults_csv ? `<span class="badge map">faults { ${esc(a.faults_csv)} }</span>` : ''}
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
           <button class="btn small" onclick="openFlowDiagramFor('act:${esc(a.name)}')">Flow Diagram</button>
+          <button class="btn small" onclick="toggleIdempotent('actions', ${a.id}, ${!a.idempotent})">${a.idempotent ? 'Unmark Idempotent' : 'Mark Idempotent'}</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
@@ -498,10 +500,12 @@ function render() {
         <div><span class="badge layer">${esc(lname)}</span>
           ${e.system_name ? `<span class="badge ext">${esc(e.system_name)}</span>` : ''}
           <b>event ${esc(e.name)}(${esc(e.params_decl)})</b>
+          ${e.idempotent ? `<span class="badge ok">idempotent</span>` : ''}
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
           <button class="btn small" onclick="openFlowDiagramFor('ev:${esc(e.name)}')">Flow Diagram</button>
+          <button class="btn small" onclick="toggleIdempotent('events', ${e.id}, ${!e.idempotent})">${e.idempotent ? 'Unmark Idempotent' : 'Mark Idempotent'}</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -1433,11 +1437,22 @@ function parseFlowStmts(src) {
           while (i < n && s[i] !== '"') i++;
           label = s.slice(st, i);
           if (s[i] === '"') i++;
-        } else if (s[i] !== '{' && i < n) {
+        } else if (s[i] !== '{' && i < n && peekWord() !== 'locks') {
           label = readWord();
         }
+        let locks = [];
+        if (peekWord() === 'locks') {
+          readWord();
+          skipWs();
+          if (s[i] === '(') {
+            i++;
+            const raw = readUntil(ch => ch === ')');
+            if (s[i] === ')') i++;
+            locks = raw.split(',').map(x => x.trim()).filter(Boolean);
+          }
+        }
         const body = parseBlock();
-        out.push({ kind: 'tx', label, body });
+        out.push({ kind: 'tx', label, locks, body });
       } else if (w === 'if') {
         readWord();
         const cond = readUntil(ch => ch === '{');
@@ -1499,8 +1514,9 @@ function parseFlowStmts(src) {
 function measureFlowStmt(st) {
   if (st.kind === 'tx') {
     const inner = measureFlowSeq(st.body);
-    const titleW = ((st.label ? `TX · ${st.label}` : 'TX · Transaction').length * 7.6) + 70;
-    const w = Math.max(inner.w + 48, titleW, 210);
+    const lockTxt = st.locks && st.locks.length ? ` · locks(${st.locks.join(', ')})` : '';
+    const titleW = ((st.label ? `TX · ${st.label}` : 'TX · Transaction').length + lockTxt.length) * 7.6 + 80;
+    const w = Math.max(inner.w + 48, titleW, 220);
     const h = Math.max(inner.h, 36) + 58;
     return { w, h, inner };
   }
@@ -1555,12 +1571,13 @@ function drawFlowSeq(seq, cx, topY, svgParts) {
 function drawFlowStmt(st, m, cx, topY, svgParts) {
   const x = cx - m.w / 2;
   if (st.kind === 'tx') {
-    const lbl = st.label ? `TX · ${st.label}` : 'TX · Transaction';
+    const lockTxt = st.locks && st.locks.length ? ` · 🔒 ${st.locks.join(', ')}` : '';
+    const lbl = (st.label ? `TX · ${st.label}` : 'TX · Transaction') + lockTxt;
     svgParts.push(`
       <g class="flow-tx">
         <rect x="${x}" y="${topY}" width="${m.w}" height="${m.h}" rx="12"
               fill="rgba(57, 211, 195, 0.065)" stroke="#39d3c3" stroke-width="2" stroke-dasharray="7 4"/>
-        <rect x="${x + 10}" y="${topY + 8}" width="${Math.min(m.w - 20, lbl.length * 7.6 + 22)}" height="20" rx="10"
+        <rect x="${x + 10}" y="${topY + 8}" width="${Math.min(m.w - 72, lbl.length * 7.4 + 24)}" height="20" rx="10"
               fill="rgba(57, 211, 195, 0.16)" stroke="rgba(57, 211, 195, 0.55)" stroke-width="1"/>
         <text x="${x + 21}" y="${topY + 21}" fill="#56e5d5" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">${esc(lbl)}</text>
         <text x="${x + m.w - 12}" y="${topY + 21}" text-anchor="end" fill="#39d3c3" font-size="9.5" opacity="0.8">ATOMIC</text>
@@ -1988,6 +2005,10 @@ function addSystem(layerId) {
   const groups_csv = document.getElementById('newSysGroups').value.trim();
   if (!name) return;
   api('POST', '/api/systems', { layer_id: layerId, name, groups_csv });
+}
+
+function toggleIdempotent(kind, id, val) {
+  api('PUT', `/api/${kind}/${id}/idempotent`, { idempotent: val });
 }
 
 function editActionReturnType(actionId) {

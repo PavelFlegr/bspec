@@ -271,6 +271,9 @@ impl<'a> Verifier<'a> {
         }
         self.verify_event_spawn_cycles();
 
+        // Check 4: Idempotency & Race Conditions (tx boundaries, locks, SMT double-execution).
+        self.verify_idempotency_and_races();
+
         if !self.collect_only {
             if self.opts.json_mode {
                 println!("\n],\"finding_count\":{}}}", self.finding_count);
@@ -903,6 +906,577 @@ impl<'a> Verifier<'a> {
                 );
                 break;
             }
+        }
+    }
+
+    /* ---- Check 4: Idempotency & Race Condition Verification ---- */
+
+    fn verify_idempotency_and_races(&mut self) {
+        #[derive(Clone)]
+        struct FlowWrite {
+            flow_label: String,
+            subject: String,
+            branch: Option<String>,
+            res_name: String,
+            target_var: String,
+            field_name: String,
+            is_rmw: bool,
+            locked: bool,
+            loc: SrcLoc,
+        }
+
+        let mut all_writes: Vec<FlowWrite> = Vec::new();
+
+        // Analyze every action branch
+        for aidx in 0..self.spec.actions.len() {
+            let act = &self.spec.actions[aidx];
+            let owner_sys = act.system_idx;
+            let owner_sys_name = owner_sys
+                .and_then(|i| self.spec.systems.get(i))
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let act_name = act.name.clone();
+            let is_idem = act.idempotent;
+            let params = act.params.clone();
+            let branches = act.branches.clone();
+
+            for br in &branches {
+                if br.body.is_empty() {
+                    continue;
+                }
+                let br_label = match &br.subcode {
+                    Some(sc) => format!("on {}(\"{}\")", br.category.as_str(), sc),
+                    None => format!("on {}", br.category.as_str()),
+                };
+                let flow_label = format!("{} :: {}", act_name, br_label);
+                let mut local_writes = Vec::new();
+                self.scan_flow_stmts(
+                    &act_name,
+                    Some(&br_label),
+                    &flow_label,
+                    owner_sys,
+                    &owner_sys_name,
+                    &params,
+                    &br.body,
+                    None,
+                    &[],
+                    is_idem,
+                    &mut local_writes,
+                );
+                for (res_name, target_var, field_name, is_rmw, locked, loc) in local_writes {
+                    all_writes.push(FlowWrite {
+                        flow_label: flow_label.clone(),
+                        subject: act_name.clone(),
+                        branch: Some(br_label.clone()),
+                        res_name,
+                        target_var,
+                        field_name,
+                        is_rmw,
+                        locked,
+                        loc,
+                    });
+                }
+                if is_idem {
+                    self.check_block_idempotency_smt(
+                        &act_name,
+                        &br_label,
+                        &params,
+                        &br.body,
+                    );
+                }
+            }
+        }
+
+        // Analyze every event handler
+        for eidx in 0..self.spec.events.len() {
+            let ev = &self.spec.events[eidx];
+            let owner_sys = ev.system_idx;
+            let owner_sys_name = owner_sys
+                .and_then(|i| self.spec.systems.get(i))
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let ev_name = ev.name.clone();
+            let is_idem = ev.idempotent;
+            let params = ev.params.clone();
+            let handlers = ev.handlers.clone();
+            let primary_var = params.first().map(|p| p._name.clone()).unwrap_or_default();
+
+            for h in &handlers {
+                if h.body.is_empty() {
+                    continue;
+                }
+                let h_label = format!("on {}", h.state_name);
+                let flow_label = format!("{} :: {}", ev_name, h_label);
+                let mut local_writes = Vec::new();
+                self.scan_flow_stmts(
+                    &ev_name,
+                    Some(&h_label),
+                    &flow_label,
+                    owner_sys,
+                    &owner_sys_name,
+                    &params,
+                    &h.body,
+                    None,
+                    &[],
+                    is_idem,
+                    &mut local_writes,
+                );
+                for (res_name, target_var, field_name, is_rmw, locked, loc) in local_writes {
+                    all_writes.push(FlowWrite {
+                        flow_label: flow_label.clone(),
+                        subject: ev_name.clone(),
+                        branch: Some(h_label.clone()),
+                        res_name,
+                        target_var,
+                        field_name,
+                        is_rmw,
+                        locked,
+                        loc,
+                    });
+                }
+                if is_idem {
+                    // If this event handler transitions the primary resource to another state whose handler is a no-op,
+                    // then duplicate delivery of the same event hits the new state and does nothing -> provably idempotent!
+                    let transitions_to_noop =
+                        Self::find_state_transition(&h.body, &primary_var).is_some_and(|next_st| {
+                            next_st != h.state_name
+                                && handlers.iter().any(|oh| {
+                                    oh.state_name == next_st
+                                        && oh.body.is_empty()
+                                        && oh.calls.is_empty()
+                                        && oh.spawns.is_empty()
+                                })
+                        });
+                    if !transitions_to_noop {
+                        self.check_block_idempotency_smt(
+                            &ev_name,
+                            &h_label,
+                            &params,
+                            &h.body,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Self-concurrent read-modify-write lost-update race check
+        for w in &all_writes {
+            if w.is_rmw && !w.locked {
+                self.report(
+                    "CONCURRENT_WRITE_RACE",
+                    &w.subject,
+                    w.branch.as_deref(),
+                    w.loc,
+                    &format!(
+                        "Read-modify-write on '{}.{}' ({}) is not serialized with `tx locks({})`. Two concurrent invocations can read the same value and cause a lost update.",
+                        w.target_var, w.field_name, w.res_name, w.target_var
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"field\":{},\"flow\":{},\"interleaving\":[\"T1 reads {}.{}\",\"T2 reads {}.{}\",\"T1 writes {}.{}\",\"T2 overwrites {}.{} (lost update)\"]}}",
+                        json_escape_str(&w.res_name),
+                        json_escape_str(&w.field_name),
+                        json_escape_str(&w.flow_label),
+                        w.target_var, w.field_name,
+                        w.target_var, w.field_name,
+                        w.target_var, w.field_name,
+                        w.target_var, w.field_name
+                    )),
+                );
+            }
+        }
+
+        // Cross-flow concurrent write-write race check on same (Resource, field)
+        let mut reported_pairs: Vec<(String, String, String, String)> = Vec::new();
+        for i in 0..all_writes.len() {
+            for j in (i + 1)..all_writes.len() {
+                let a = &all_writes[i];
+                let b = &all_writes[j];
+                if a.flow_label == b.flow_label {
+                    continue;
+                }
+                if a.res_name == b.res_name && a.field_name == b.field_name && (!a.locked || !b.locked) {
+                    let key = (
+                        a.flow_label.clone(),
+                        b.flow_label.clone(),
+                        a.res_name.clone(),
+                        a.field_name.clone(),
+                    );
+                    if reported_pairs.contains(&key) {
+                        continue;
+                    }
+                    reported_pairs.push(key);
+                    self.report(
+                        "CONCURRENT_WRITE_RACE",
+                        &a.subject,
+                        a.branch.as_deref(),
+                        a.loc,
+                        &format!(
+                            "Concurrent write race on '{}.{}' between '{}' and '{}' without mutually locking `tx locks(...)` on both flows.",
+                            a.res_name, a.field_name, a.flow_label, b.flow_label
+                        ),
+                        Some(format!(
+                            "{{\"resource\":{},\"field\":{},\"flow_a\":{},\"flow_b\":{},\"flow_a_locked\":{},\"flow_b_locked\":{}}}",
+                            json_escape_str(&a.res_name),
+                            json_escape_str(&a.field_name),
+                            json_escape_str(&a.flow_label),
+                            json_escape_str(&b.flow_label),
+                            a.locked,
+                            b.locked
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_flow_stmts(
+        &mut self,
+        subject: &str,
+        branch: Option<&str>,
+        flow_label: &str,
+        owner_sys: Option<usize>,
+        owner_sys_name: &str,
+        params: &[ParamDecl],
+        stmts: &[Stmt],
+        active_tx: Option<&str>,
+        active_locks: &[String],
+        is_idem: bool,
+        writes_out: &mut Vec<(String, String, String, bool, bool, SrcLoc)>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Tx { label, locks, body } => {
+                    let tx_name = label.as_deref().unwrap_or("tx");
+                    let mut next_locks = active_locks.to_vec();
+                    for l in locks {
+                        if !next_locks.contains(l) {
+                            next_locks.push(l.clone());
+                        }
+                    }
+                    self.scan_flow_stmts(
+                        subject,
+                        branch,
+                        flow_label,
+                        owner_sys,
+                        owner_sys_name,
+                        params,
+                        body,
+                        Some(tx_name),
+                        &next_locks,
+                        is_idem,
+                        writes_out,
+                    );
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.scan_flow_stmts(
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params,
+                        then_body, active_tx, active_locks, is_idem, writes_out,
+                    );
+                    self.scan_flow_stmts(
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params,
+                        else_body, active_tx, active_locks, is_idem, writes_out,
+                    );
+                }
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                    if let Some(target_act) = self.spec.actions.iter().find(|a| a.name == *callee) {
+                        let target_sys = target_act.system_idx;
+                        let target_sys_name = target_sys
+                            .and_then(|i| self.spec.systems.get(i))
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        let target_is_idem = target_act.idempotent;
+                        let target_has_effects = target_act.branches.iter().any(|b| !b.body.is_empty());
+
+                        if let Some(tx_name) = active_tx {
+                            if owner_sys.is_some() && target_sys.is_some() && owner_sys != target_sys {
+                                self.report(
+                                    "CROSS_SYSTEM_TX",
+                                    subject,
+                                    branch,
+                                    st.loc,
+                                    &format!(
+                                        "Cross-system call '{}' ({}) inside transaction '{}' of '{}'. Move remote calls outside `tx` or use an outbox `spawn`.",
+                                        callee, target_sys_name, tx_name, owner_sys_name
+                                    ),
+                                    Some(format!(
+                                        "{{\"tx\":{},\"caller_system\":{},\"callee\":{},\"callee_system\":{}}}",
+                                        json_escape_str(tx_name),
+                                        json_escape_str(owner_sys_name),
+                                        json_escape_str(callee),
+                                        json_escape_str(&target_sys_name)
+                                    )),
+                                );
+                            }
+                        }
+                        if is_idem && !target_is_idem && target_has_effects {
+                            self.report(
+                                "NON_IDEMPOTENT_DEPENDENCY",
+                                subject,
+                                branch,
+                                st.loc,
+                                &format!(
+                                    "Idempotent '{}' calls non-idempotent action '{}'. Mark '{}' as `idempotent` or isolate side effects.",
+                                    subject, callee, callee
+                                ),
+                                Some(format!(
+                                    "{{\"caller\":{},\"callee\":{}}}",
+                                    json_escape_str(subject),
+                                    json_escape_str(callee)
+                                )),
+                            );
+                        }
+                    }
+                }
+                StmtKind::Spawn { event_name, .. } => {
+                    if is_idem {
+                        if let Some(ev) = self.spec.events.iter().find(|e| e.name == *event_name) {
+                            let ev_has_effects = ev.handlers.iter().any(|h| !h.body.is_empty());
+                            if !ev.idempotent && ev_has_effects {
+                                self.report(
+                                    "NON_IDEMPOTENT_DEPENDENCY",
+                                    subject,
+                                    branch,
+                                    st.loc,
+                                    &format!(
+                                        "Idempotent '{}' spawns non-idempotent event '{}'. Duplicate execution may trigger duplicate downstream effects.",
+                                        subject, event_name
+                                    ),
+                                    Some(format!(
+                                        "{{\"caller\":{},\"spawned_event\":{}}}",
+                                        json_escape_str(subject),
+                                        json_escape_str(event_name)
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                }
+                StmtKind::Assign {
+                    target_name,
+                    field_name,
+                    value,
+                } => {
+                    let res_name = params
+                        .iter()
+                        .find(|p| p._name == *target_name)
+                        .and_then(|p| match &p.ty {
+                            ValueType::Resource { name, .. } => Some(name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| target_name.clone());
+                    let is_rmw = Self::expr_reads_field(value, target_name, field_name);
+                    let in_tx = active_tx.is_some();
+                    let locked = in_tx && active_locks.iter().any(|l| l == target_name);
+                    if !in_tx {
+                        self.report(
+                            "UNPROTECTED_MUTATION",
+                            subject,
+                            branch,
+                            st.loc,
+                            &format!(
+                                "Mutation '{}.{}' in '{}' occurs outside any `tx {{ ... }}` transactional boundary.",
+                                target_name, field_name, flow_label
+                            ),
+                            Some(format!(
+                                "{{\"resource\":{},\"target\":{},\"field\":{}}}",
+                                json_escape_str(&res_name),
+                                json_escape_str(target_name),
+                                json_escape_str(field_name)
+                            )),
+                        );
+                    }
+                    writes_out.push((
+                        res_name,
+                        target_name.clone(),
+                        field_name.clone(),
+                        is_rmw,
+                        locked,
+                        st.loc,
+                    ));
+                }
+                StmtKind::Return { .. } => {}
+            }
+        }
+    }
+
+    fn expr_reads_field(e: &Expr, target: &str, field: &str) -> bool {
+        match &e.kind {
+            ExprKind::Field { target: t, field: f, .. } => {
+                if f == field {
+                    if let ExprKind::Ident { name, .. } = &t.kind {
+                        if name == target {
+                            return true;
+                        }
+                    }
+                }
+                Self::expr_reads_field(t, target, field)
+            }
+            ExprKind::Unary { operand, .. } => Self::expr_reads_field(operand, target, field),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::expr_reads_field(lhs, target, field) || Self::expr_reads_field(rhs, target, field)
+            }
+            ExprKind::RelCall { arg0, arg1, .. } => {
+                Self::expr_reads_field(arg0, target, field) || Self::expr_reads_field(arg1, target, field)
+            }
+            ExprKind::InGroup { actor, .. } => Self::expr_reads_field(actor, target, field),
+            ExprKind::Quant { body, .. } => Self::expr_reads_field(body, target, field),
+            _ => false,
+        }
+    }
+
+    fn find_state_transition(stmts: &[Stmt], primary_var: &str) -> Option<String> {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assign {
+                    target_name,
+                    field_name,
+                    value,
+                } if target_name == primary_var && field_name == "state" => {
+                    if let ExprKind::Ident { name, .. } = &value.kind {
+                        return Some(name.clone());
+                    }
+                }
+                StmtKind::Tx { body, .. } => {
+                    if let Some(s) = Self::find_state_transition(body, primary_var) {
+                        return Some(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Uses the QF_LIA SMT solver to check whether applying a branch's integer field assignments
+    /// twice produces a different state than applying them once (`f(f(x)) != f(x)`).
+    fn check_block_idempotency_smt(
+        &mut self,
+        subject: &str,
+        branch: &str,
+        params: &[ParamDecl],
+        stmts: &[Stmt],
+    ) {
+        let mut assigns: Vec<(&str, &str, &Expr, SrcLoc)> = Vec::new();
+        Self::collect_int_assigns(stmts, &mut assigns);
+        for (target_name, field_name, rhs, loc) in assigns {
+            let mut s = Solver::new();
+            let x0_v = s.fresh_int();
+            let x0 = LinExpr::var(x0_v);
+            let mut pvars: Vec<(String, usize)> = Vec::new();
+            for p in params {
+                if p.ty == ValueType::Int {
+                    let pv = s.fresh_int();
+                    pvars.push((p._name.clone(), pv));
+                }
+            }
+            let Some(x1) = Self::eval_lin_for_idem(rhs, target_name, field_name, &x0, &pvars) else {
+                continue;
+            };
+            let Some(x2) = Self::eval_lin_for_idem(rhs, target_name, field_name, &x1, &pvars) else {
+                continue;
+            };
+            // Check if there exists an input where running twice differs from running once (x2 != x1)
+            s.assert(BoolExpr::not(BoolExpr::eq_lin(&x2, &x1)));
+            if let Some(m) = s.check_sat() {
+                let v0 = Self::eval_model_lin(&m, &x0);
+                let v1 = Self::eval_model_lin(&m, &x1);
+                let v2 = Self::eval_model_lin(&m, &x2);
+                self.report(
+                    "NON_IDEMPOTENT_MUTATION",
+                    subject,
+                    Some(branch),
+                    loc,
+                    &format!(
+                        "Declared `idempotent`, but mutating '{}.{}' changes state on duplicate execution (f(f(x)) != f(x)).",
+                        target_name, field_name
+                    ),
+                    Some(format!(
+                        "{{\"target\":\"{}.{}\",\"initial\":{},\"after_1st_run\":{},\"after_2nd_run\":{}}}",
+                        target_name, field_name, v0, v1, v2
+                    )),
+                );
+            }
+        }
+    }
+
+    fn collect_int_assigns<'b>(stmts: &'b [Stmt], out: &mut Vec<(&'b str, &'b str, &'b Expr, SrcLoc)>) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assign {
+                    target_name,
+                    field_name,
+                    value,
+                } if value.ty == ValueType::Int => {
+                    out.push((target_name.as_str(), field_name.as_str(), value, st.loc));
+                }
+                StmtKind::Tx { body, .. } => Self::collect_int_assigns(body, out),
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_int_assigns(then_body, out);
+                    Self::collect_int_assigns(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn eval_lin_for_idem(
+        e: &Expr,
+        target: &str,
+        field: &str,
+        cur_val: &LinExpr,
+        pvars: &[(String, usize)],
+    ) -> Option<LinExpr> {
+        match &e.kind {
+            ExprKind::IntLit(n) => Some(LinExpr::constant(*n)),
+            ExprKind::Ident { name, .. } => {
+                pvars.iter().find(|(n, _)| n == name).map(|(_, v)| LinExpr::var(*v))
+            }
+            ExprKind::Field {
+                target: t,
+                field: f,
+                ..
+            } => {
+                if f == field {
+                    if let ExprKind::Ident { name, .. } = &t.kind {
+                        if name == target {
+                            return Some(cur_val.clone());
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => Self::eval_lin_for_idem(operand, target, field, cur_val, pvars).map(|l| l.scale(-1)),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let l = Self::eval_lin_for_idem(lhs, target, field, cur_val, pvars)?;
+                let r = Self::eval_lin_for_idem(rhs, target, field, cur_val, pvars)?;
+                match op {
+                    BinaryOp::Add => Some(l.add(&r)),
+                    BinaryOp::Sub => Some(l.sub(&r)),
+                    BinaryOp::Mul => {
+                        if l.terms.is_empty() {
+                            Some(r.scale(l.constant))
+                        } else if r.terms.is_empty() {
+                            Some(l.scale(r.constant))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 

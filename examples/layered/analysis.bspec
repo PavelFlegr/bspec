@@ -58,12 +58,12 @@ refine action InitiateTransfer {
     on Ok {
         let risk = call FraudEngine.CheckRisk(src, amount)
         if risk > 80 {
-            tx "FlagHighRisk" {
+            tx "FlagHighRisk" locks(src) {
                 src.state = Frozen
                 spawn CollectionsAlert(src)
             }
         } else {
-            tx "ReserveFunds" {
+            tx "ReserveFunds" locks(src) {
                 src.reserved = src.reserved + amount
             }
             call Ledger.PostTransfer(src, dst, amount)
@@ -73,11 +73,11 @@ refine action InitiateTransfer {
 
 system Payments
 
-event ReconciliationRequired(t: Transfer) {
+event ReconciliationRequired(t: Transfer) idempotent {
     on Pending
     on Reconciling {
         call Ledger.PostTransfer
-        tx "MarkSettled" {
+        tx "MarkSettled" locks(t) {
             t.state = Settled
         }
     }

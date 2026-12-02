@@ -257,6 +257,9 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
+            if ra.idempotent {
+                spec.actions[aidx].idempotent = true;
+            }
             for f in &ra.declared_faults {
                 if !spec.actions[aidx].declared_faults.contains(f) {
                     spec.actions[aidx].declared_faults.push(f.clone());

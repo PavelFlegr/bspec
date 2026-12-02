@@ -262,6 +262,7 @@ impl Db {
                 system_name   TEXT NOT NULL DEFAULT '',
                 name          TEXT NOT NULL,
                 is_refinement INTEGER NOT NULL DEFAULT 0,
+                idempotent    INTEGER NOT NULL DEFAULT 0,
                 params_decl   TEXT NOT NULL DEFAULT '',
                 return_type   TEXT NOT NULL DEFAULT '',
                 faults_csv    TEXT NOT NULL DEFAULT '',
@@ -281,6 +282,7 @@ impl Db {
                 layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
                 system_name TEXT NOT NULL DEFAULT '',
                 name        TEXT NOT NULL,
+                idempotent  INTEGER NOT NULL DEFAULT 0,
                 params_decl TEXT NOT NULL,
                 calls_csv   TEXT NOT NULL DEFAULT ''
             );
@@ -369,7 +371,7 @@ impl Db {
             &[BindVal::Int(prod)],
         )?;
         let act_ledger = self.execute(
-            "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 'src: Account, dst: Account, amount: int', '', '')",
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 1, 'src: Account, dst: Account, amount: int', '', '')",
             &[BindVal::Int(prod)],
         )?;
         for (ord, cat, sub) in [
@@ -388,7 +390,7 @@ impl Db {
             "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 'src: Account, dst: Account, amount: int', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
-        let prod_ok_flow = "tx \"DebitAccount\" {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount)";
+        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount)";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", "", ""),
             (1, "InvalidState", "", ""),
@@ -463,17 +465,17 @@ impl Db {
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        src.reserved = src.reserved + amount\n    }\n    call Ledger.PostTransfer(src, dst, amount)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
         )?;
 
         let ev_rec = self.execute(
-            "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 't: Transfer', '')",
+            "INSERT INTO events (layer_id, system_name, name, idempotent, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 1, 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
-        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" {\n    t.state = Settled\n}";
+        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" locks(t) {\n    t.state = Settled\n}";
         for (ord, st, body) in [
             (0, "Pending", ""),
             (1, "Reconciling", rec_flow),
@@ -695,11 +697,12 @@ impl Db {
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&act.name),
+                    BindVal::Int(if act.idempotent { 1 } else { 0 }),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
@@ -728,10 +731,11 @@ impl Db {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
+                    BindVal::Int(if ra.idempotent { 1 } else { 0 }),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],
@@ -763,11 +767,12 @@ impl Db {
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
             let eid = self.execute(
-                "INSERT INTO events (layer_id, system_name, name, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO events (layer_id, system_name, name, idempotent, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(ev.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&ev.name),
+                    BindVal::Int(if ev.idempotent { 1 } else { 0 }),
                     BindVal::Text(&params),
                     BindVal::Text(&ccsv),
                 ],
@@ -985,14 +990,15 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, idempotent, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.text(7)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.text(7), r.text(8)),
         )?;
-        for (aid, sys_name, name, is_ref, params, ret_ty, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, params, ret_ty, faults_csv, calls_csv) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
+            let idem_clause = if is_idem { " idempotent" } else { "" };
             let ret_clause = if ret_ty.trim().is_empty() {
                 String::new()
             } else {
@@ -1009,9 +1015,9 @@ impl Db {
                 format!(" calls {}", calls_csv.trim())
             };
             if is_ref {
-                out.push_str(&format!("refine action {}{}{} {{\n", name, faults_clause, calls_clause));
+                out.push_str(&format!("refine action {}{}{}{} {{\n", name, idem_clause, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{}{} {{\n", name, params, ret_clause, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{}{} {{\n", name, params, ret_clause, idem_clause, faults_clause, calls_clause));
             }
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
@@ -1042,20 +1048,21 @@ impl Db {
 
         // Events
         let events = self.query(
-            "SELECT id, system_name, name, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, idempotent, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5)),
         )?;
-        for (eid, sys_name, name, params, calls_csv) in events {
+        for (eid, sys_name, name, is_idem, params, calls_csv) in events {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
+            let idem_clause = if is_idem { " idempotent" } else { "" };
             let calls_clause = if calls_csv.trim().is_empty() {
                 String::new()
             } else {
                 format!(" calls {}", calls_csv.trim())
             };
-            out.push_str(&format!("event {}({}){} {{\n", name, params, calls_clause));
+            out.push_str(&format!("event {}({}){}{} {{\n", name, params, idem_clause, calls_clause));
             let handlers = self.query(
                 "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(eid)],
@@ -1195,10 +1202,15 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));
             }
-            StmtKind::Tx { label, body } => {
+            StmtKind::Tx { label, locks, body } => {
+                let lock_clause = if locks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" locks({})", locks.join(", "))
+                };
                 let hdr = match label {
-                    Some(lbl) => format!("{}tx \"{}\" {{\n", pad, lbl),
-                    None => format!("{}tx {{\n", pad),
+                    Some(lbl) => format!("{}tx \"{}\"{} {{\n", pad, lbl, lock_clause),
+                    None => format!("{}tx{} {{\n", pad, lock_clause),
                 };
                 let mut block = hdr;
                 let tb = format_stmts(body, indent + 1);

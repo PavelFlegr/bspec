@@ -47,7 +47,7 @@ permission P_LEDGER_POST on Ledger.PostTransfer(actor, src, dst, amount) {
     actor == Payments or actor in Staff
 }
 
-action Ledger.PostTransfer(src: Account, dst: Account, amount: int) {
+action Ledger.PostTransfer(src: Account, dst: Account, amount: int) idempotent {
     on Unauthorized
     on InvalidState
     on RuleViolation("insufficient_funds")
@@ -67,7 +67,7 @@ action InitiateTransfer(src: Account, dst: Account, amount: int) {
     on RuleViolation("bad_amount")
     on RuleViolation("insufficient_funds")
     on Ok {
-        tx "DebitAccount" {
+        tx "DebitAccount" locks(src) {
             src.balance = src.balance - amount
         }
         call Ledger.PostTransfer(src, dst, amount)

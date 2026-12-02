@@ -176,6 +176,7 @@ pub struct RefineResourceDecl {
 pub struct RefineActionDecl {
     pub name: String,
     pub loc: SrcLoc,
+    pub idempotent: bool,
     pub declared_faults: Vec<String>,
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
@@ -295,6 +296,7 @@ pub enum StmtKind {
     },
     Tx {
         label: Option<String>,
+        locks: Vec<String>,
         body: Vec<Stmt>,
     },
 }
@@ -330,6 +332,7 @@ pub struct ActionDecl {
     pub loc: SrcLoc,
     pub layer_idx: usize,
     pub system_idx: Option<usize>,
+    pub idempotent: bool,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<ValueType>,
     /// Infrastructure faults explicitly declared on this action (or refined onto it).
@@ -347,6 +350,7 @@ pub struct EventDecl {
     pub loc: SrcLoc,
     pub layer_idx: usize,
     pub system_idx: Option<usize>,
+    pub idempotent: bool,
     pub params: Vec<ParamDecl>,
     pub calls: Vec<String>,
     pub handlers: Vec<EventHandler>,
