@@ -30,6 +30,9 @@ I/O, parse, layer-resolution or semantic errors).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
+Findings count as the same only when kind, location and message match and the rules they depend
+on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
+reported in its own view).
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
