@@ -107,7 +107,7 @@ struct Verifier<'a> {
 /// source location, so `_filename` is not needed to place it.
 pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions) -> Vec<VerifyFinding> {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts);
+    let mut v = Verifier::new(spec, opts, None);
     v.run();
     v.collected
 }
@@ -117,8 +117,8 @@ pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions
 /// interrupted. Returns the findings so far and whether every check ran.
 pub fn verify_spec_collect_until(spec: &Spec, mut opts: VerifyOptions, deadline: std::time::Instant) -> (Vec<VerifyFinding>, bool) {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts);
-    v.deadline = Some(deadline);
+    // Summarizing the flows is bounded by the deadline too: `run` checks it before starting.
+    let mut v = Verifier::new(spec, opts, Some(deadline));
     v.run();
     (v.collected, !v.stopped_at_deadline)
 }
@@ -151,13 +151,15 @@ pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std:
 }
 
 impl<'a> Verifier<'a> {
-    fn new(spec: &'a Spec, opts: VerifyOptions) -> Self {
-        Self::with_summary(spec, opts, summary::SpecSummary::build(spec))
+    fn new(spec: &'a Spec, opts: VerifyOptions, deadline: Option<std::time::Instant>) -> Self {
+        let mut v = Self::with_summary(spec, opts, summary::SpecSummary::build(spec, deadline));
+        v.deadline = deadline;
+        v
     }
 
     /// A verifier for questions about rules only: it skips summarizing the flows.
     fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
-        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default()))
+        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default(), None))
     }
 
     fn with_summary(spec: &'a Spec, mut opts: VerifyOptions, summary: summary::SpecSummary) -> Self {
@@ -3826,32 +3828,32 @@ impl<'a> Verifier<'a> {
 
     /// `PII_EGRESS`: a `pii` field value passed to an action or event of an external system,
     /// directly or through internal actions/events that forward the argument (see
-    /// `FlowSummary::egress`).
+    /// `SpecSummary::egress_path`).
     fn check_pii_egress(&mut self, subject: &str, branch: &str, params: &[ParamDecl], stmts: &[Stmt]) {
         let summary = std::rc::Rc::clone(&self.summary);
-        let mut sites: Vec<(&str, &[Expr], Option<usize>, Option<&summary::FlowSummary>, &[ParamDecl])> = Vec::new();
+        let mut sites: Vec<(&str, &[Expr], Option<usize>, summary::Flow, &[ParamDecl])> = Vec::new();
         walk_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                 if let Some(i) = self.spec.actions.iter().position(|a| a.name == *callee) {
                     let act = &self.spec.actions[i];
-                    sites.push((callee, args, act.system_idx, Some(&summary.actions[i]), &act.params));
+                    sites.push((callee, args, act.system_idx, summary::Flow::Action(i), &act.params));
                 }
             }
             StmtKind::Spawn { event_name, args, .. } => {
                 if let Some(i) = self.spec.events.iter().position(|e| e.name == *event_name) {
                     let ev = &self.spec.events[i];
-                    sites.push((event_name, args, ev.system_idx, Some(&summary.events[i]), &ev.params));
+                    sites.push((event_name, args, ev.system_idx, summary::Flow::Event(i), &ev.params));
                 }
             }
             _ => {}
         });
-        for (target, args, system, target_summary, target_params) in sites {
+        for (target, args, system, target_flow, target_params) in sites {
             let external = system.is_some_and(|s| summary::is_external_system(self.spec, s));
             for (i, arg) in args.iter().enumerate() {
                 let sink = if external {
                     target.to_string()
                 } else {
-                    match target_summary.and_then(|t| t.egress.get(i).cloned().flatten()) {
+                    match summary.egress_path(self.spec, target_flow, i) {
                         Some(path) => format!("{} -> {}", target, path),
                         None => continue,
                     }
