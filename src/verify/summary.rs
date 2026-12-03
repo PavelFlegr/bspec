@@ -356,15 +356,18 @@ fn action_branch_effects(act: &ActionDecl) -> Vec<BranchEffects> {
         .collect()
 }
 
+/// Unlike an action's header `calls` (where sema also lists every branch body's calls, so
+/// only a call no body makes is known to be header-only), an event's own `calls` list holds
+/// just what its header says: sema adds a handler's body calls to that handler's list. So an
+/// event-level `calls X` is run by every handler whose body does not make it, whatever the
+/// other handlers do.
 fn event_handler_effects(ev: &EventDecl) -> Vec<BranchEffects> {
-    let made_by_some_body: Vec<&String> = ev.handlers.iter().flat_map(|h| body_call_and_spawn_names(&h.body).0).collect();
-    let event_level: Vec<&String> = ev.calls.iter().filter(|c| !made_by_some_body.contains(c)).collect();
     ev.handlers
         .iter()
         .map(|h| {
             let (body_calls, body_spawns) = body_call_and_spawn_names(&h.body);
-            let mut calls = event_level.clone();
-            for c in h.calls.iter().filter(|c| !body_calls.contains(c)) {
+            let mut calls: Vec<&String> = Vec::new();
+            for c in ev.calls.iter().chain(&h.calls).filter(|c| !body_calls.contains(c)) {
                 push_unique(&mut calls, c);
             }
             let spawns: Vec<&String> = h.spawns.iter().filter(|e| !body_spawns.contains(e)).collect();
