@@ -39,7 +39,11 @@ whole old spec if it has none and is a single view). Without it: each layer of t
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
 layers, it is compared as a whole against every leaf view of the other (plus
 `BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A spec whose only layer is
-an explicit `layer default` counts as unlayered: adding or dropping that line removes no layer. A
+an explicit `layer default` (with no parent) counts as unlayered, with and without `--layer`:
+adding or dropping that line changes nothing. An unlayered spec has the layer `default`: it is
+not removed from a layered old spec by a new unlayered one, and `--layer default` from an
+unlayered old spec to a layered one compares it against every new leaf view (as without
+`--layer`). A
 change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a
