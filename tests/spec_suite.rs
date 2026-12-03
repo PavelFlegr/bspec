@@ -6,7 +6,7 @@
 //!   // expect: ok                      exit 0 and "verified cleanly"
 //!   // expect: finding KIND            stdout contains "[KIND]"
 //!   // expect: no-finding KIND         stdout does not contain "[KIND]"
-//!   // expect: error SUBSTRING         nonzero exit, stderr contains SUBSTRING
+//!   // expect: error SUBSTRING         exit 2 (error), stderr contains SUBSTRING
 //! Every run must finish within the timeout and must not panic or die by signal.
 
 use std::path::{Path, PathBuf};
@@ -93,7 +93,7 @@ fn check_spec(spec: &Path) -> Result<(), String> {
             "ok" => code == 0 && run.stdout.contains("verified cleanly"),
             "finding" => run.stdout.contains(&format!("[{arg}]")),
             "no-finding" => !run.stdout.contains(&format!("[{arg}]")),
-            "error" => code != 0 && run.stderr.contains(arg),
+            "error" => code == 2 && run.stderr.contains(arg),
             other => return Err(format!("unknown directive verb '{other}'")),
         };
         if !ok {
