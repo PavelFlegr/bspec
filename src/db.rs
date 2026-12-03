@@ -526,7 +526,7 @@ impl Db {
             "INSERT INTO events (layer_id, system_name, name, idempotent, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 1, 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
-        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" locks(t) {\n    t.state = Settled\n}";
+        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" locks(t) {\n    assume t.state == Reconciling\n    t.state = Settled\n}";
         for (ord, st, body) in [
             (0, "Pending", ""),
             (1, "Reconciling", rec_flow),
