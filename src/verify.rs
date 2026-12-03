@@ -139,16 +139,23 @@ impl<'a> Verifier<'a> {
             actor_in_group.push(slots);
         }
 
-        // Assert group hierarchy transitive closure axioms for all actors (generic + systems).
-        for a in 0..actor_count {
-            for child in 0..spec.groups.len() {
-                for anc in 0..spec.groups.len() {
-                    if child != anc && spec.group_closure[child][anc] {
-                        solver.assert(BoolExpr::implies(
-                            BoolExpr::Var(actor_in_group[child][a]),
-                            BoolExpr::Var(actor_in_group[anc][a]),
-                        ));
-                    }
+        // Group hierarchy: one implication per actor and direct `child -> parent` edge. The
+        // transitive closure follows by chaining them (unit propagation), so the encoding stays
+        // linear in the declared edges instead of quadratic in the group count.
+        let mut group_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, g) in spec.groups.iter().enumerate() {
+            group_idx.entry(g.name.as_str()).or_insert(i); // the first declaration, like sema
+        }
+        for (child, g) in spec.groups.iter().enumerate() {
+            for parent in g.parents.iter().filter_map(|p| group_idx.get(p.as_str())) {
+                if *parent == child {
+                    continue;
+                }
+                for a in 0..actor_count {
+                    solver.assert(BoolExpr::implies(
+                        BoolExpr::Var(actor_in_group[child][a]),
+                        BoolExpr::Var(actor_in_group[*parent][a]),
+                    ));
                 }
             }
         }
@@ -257,6 +264,10 @@ impl<'a> Verifier<'a> {
     }
 
     fn run(&mut self) {
+        // Setup (summaries, solver variables) may already have used up a tight budget.
+        if self.out_of_time() {
+            return;
+        }
         // Check 1: Rule satisfiability (a valid non-empty state exists). Checked before the
         // rules become global assumptions, so a contradiction can be traced to a rule.
         let rule_exprs: Vec<BoolExpr> = (0..self.spec.rules.len()).map(|i| self.eval_rule(i)).collect();
