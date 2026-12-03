@@ -1,0 +1,32 @@
+// Core.Fwd is internal but forwards its argument to Vendor.Send.
+// expect: finding PII_EGRESS
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Vendor
+resource Customer {
+    states { Active }
+    initial Active
+    ssn : pii int
+}
+action Vendor.Send(v: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Fwd(v: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Vendor.Send(v)
+    }
+}
+action Core.Export(c: Customer) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Core.Fwd(c.ssn)
+    }
+}

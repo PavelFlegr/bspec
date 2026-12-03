@@ -1,0 +1,23 @@
+// Spawning an event of the external Vendor system hands it the ssn.
+// expect: finding PII_EGRESS
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Vendor
+resource Customer {
+    states { Active }
+    initial Active
+    ssn : pii int
+}
+event Vendor.Got(c: Customer, v: int) {
+    on Active
+}
+action Core.Export(c: Customer) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        spawn Vendor.Got(c, c.ssn)
+    }
+}

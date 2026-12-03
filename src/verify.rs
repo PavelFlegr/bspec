@@ -3631,7 +3631,6 @@ impl<'a> Verifier<'a> {
 
         // 10d. PII / Sensitive Data Egress (`PII_EGRESS`)
         // Flag any call to an external system (not in `InternalSystem`) that passes a `pii`/`secret` field!
-        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
         for aidx in 0..self.spec.actions.len() {
             if self.out_of_time() {
                 return;
@@ -3641,7 +3640,7 @@ impl<'a> Verifier<'a> {
             let branches = self.spec.actions[aidx].branches.clone();
             for br in &branches {
                 let bl = format!("on {}", br.category.as_str());
-                self.check_pii_egress(&act_name, &bl, &params, &br.body, internal_gidx);
+                self.check_pii_egress(&act_name, &bl, &params, &br.body);
             }
         }
         for eidx in 0..self.spec.events.len() {
@@ -3653,7 +3652,7 @@ impl<'a> Verifier<'a> {
             let handlers = self.spec.events[eidx].handlers.clone();
             for h in &handlers {
                 let bl = format!("on {}", h.state_name);
-                self.check_pii_egress(&ev_name, &bl, &params, &h.body, internal_gidx);
+                self.check_pii_egress(&ev_name, &bl, &params, &h.body);
             }
         }
     }
@@ -3803,68 +3802,57 @@ impl<'a> Verifier<'a> {
         found
     }
 
-    fn check_pii_egress(
-        &mut self,
-        subject: &str,
-        branch: &str,
-        params: &[ParamDecl],
-        stmts: &[Stmt],
-        internal_gidx: Option<usize>,
-    ) {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
-                    let is_external = self
-                        .spec
-                        .actions
-                        .iter()
-                        .find(|a| a.name == *callee)
-                        .and_then(|a| a.system_idx)
-                        .is_some_and(|sidx| {
-                            let sys = &self.spec.systems[sidx];
-                            match internal_gidx {
-                                Some(ig) => !sys
-                                    .group_idxs
-                                    .iter()
-                                    .any(|&g| self.spec.group_closure[g][ig]),
-                                None => true,
-                            }
-                        });
-                    if is_external {
-                        for arg in args {
-                            if let Some((rname, fname)) = self.find_pii_in_expr(arg, params) {
-                                self.report(
-                                    "PII_EGRESS",
-                                    subject,
-                                    Some(branch),
-                                    arg.loc,
-                                    &format!(
-                                        "PII egress violation: sensitive field '{}.{}' is passed to external system action '{}'.",
-                                        rname, fname, callee
-                                    ),
-                                    Some(format!(
-                                        "{{\"resource\":{},\"pii_field\":{},\"external_callee\":{}}}",
-                                        json_escape_str(&rname),
-                                        json_escape_str(&fname),
-                                        json_escape_str(callee)
-                                    )),
-                                );
-                            }
-                        }
+    /// `PII_EGRESS`: a `pii` field value passed to an action or event of an external system,
+    /// directly or through internal actions/events that forward the argument (see
+    /// `FlowSummary::egress`).
+    fn check_pii_egress(&mut self, subject: &str, branch: &str, params: &[ParamDecl], stmts: &[Stmt]) {
+        let summary = std::rc::Rc::clone(&self.summary);
+        let mut sites: Vec<(&str, &[Expr], Option<usize>, Option<&summary::FlowSummary>)> = Vec::new();
+        walk_stmts(stmts, &mut |st| match &st.kind {
+            StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                if let Some(i) = self.spec.actions.iter().position(|a| a.name == *callee) {
+                    sites.push((callee, args, self.spec.actions[i].system_idx, Some(&summary.actions[i])));
+                }
+            }
+            StmtKind::Spawn { event_name, args, .. } => {
+                if let Some(i) = self.spec.events.iter().position(|e| e.name == *event_name) {
+                    sites.push((event_name, args, self.spec.events[i].system_idx, Some(&summary.events[i])));
+                }
+            }
+            _ => {}
+        });
+        for (target, args, system, target_summary) in sites {
+            let external = system.is_some_and(|s| summary::is_external_system(self.spec, s));
+            for (i, arg) in args.iter().enumerate() {
+                let sink = if external {
+                    target.to_string()
+                } else {
+                    match target_summary.and_then(|t| t.egress.get(i).cloned().flatten()) {
+                        Some(path) => format!("{} -> {}", target, path),
+                        None => continue,
                     }
-                }
-                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                    self.check_pii_egress(subject, branch, params, body, internal_gidx);
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    self.check_pii_egress(subject, branch, params, then_body, internal_gidx);
-                    self.check_pii_egress(subject, branch, params, else_body, internal_gidx);
-                }
-                _ => {}
+                };
+                let Some((rname, fname)) = self.find_pii_in_expr(arg, params) else { continue };
+                let via = if external { String::new() } else { format!(" through '{}'", sink) };
+                let external_target = sink.rsplit(" -> ").next().unwrap_or(target).to_string();
+                let kind = if self.spec.events.iter().any(|e| e.name == external_target) { "event" } else { "action" };
+                self.report(
+                    "PII_EGRESS",
+                    subject,
+                    Some(branch),
+                    arg.loc,
+                    &format!(
+                        "PII egress violation: sensitive field '{}.{}' is passed to external system {} '{}'{}.",
+                        rname, fname, kind, external_target, via
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"pii_field\":{},\"external_callee\":{},\"path\":{}}}",
+                        json_escape_str(&rname),
+                        json_escape_str(&fname),
+                        json_escape_str(&external_target),
+                        json_escape_str(&sink)
+                    )),
+                );
             }
         }
     }
