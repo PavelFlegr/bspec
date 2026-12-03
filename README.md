@@ -24,20 +24,35 @@ cargo build --release
 ./target/release/bspec-rs check --json examples/layered/engineering.bspec
 ```
 
+A flag value cannot start with `-` (`check --layer --json` is a usage error); `--` ends the
+options, so later arguments are file paths even if they start with `-`.
+
 Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
-unlayered side is compared as a whole); without it, each layer of the old spec against the same
-layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
-of the new one. A change found in several views is listed once.
+unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`).
+Without it: each layer of the old spec against the same layer of the new one, and each new leaf
+layer against the old view of its nearest ancestor the old spec has; when one spec has no
+layers, it is compared as a whole against every leaf view of the other (plus
+`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
+views is listed once if it is about the same declarations (an ancestor's change); equal changes
+about different declarations (each leaf removing its own `T`) are listed per view, tagged with
+the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
-Findings count as the same only when kind, location and message match and the rules they depend
-on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
-reported in its own view).
+Findings count as the same only when kind, location and message match and they are caused by the
+same source declarations, i.e. one edit would fix both:
+- the action, event, resource or liveness property the finding is about, with every `refine` and
+  `delegate` that changed it in that view, the resources of its parameters (with their
+  refinements), and the actions and events it calls or spawns (transitively). So a
+  `refine action F faults { Boom }` in each of two leaves gives one finding per leaf;
+- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`);
+- for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
+  (a leaf rule merely declared between two conflicting base rules does not count), so the same
+  base-layer contradiction is reported once, and contradictions of different rule sets per view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -57,15 +72,24 @@ findings already listed for an earlier view. When the check could not run, the r
 checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
 they would leave the spec unparsable or its layers unresolvable.
 
+`/api/import` takes `{"bspec": "<source>"}`: a single document, so a spec with `import "..."`
+lines is refused (`400`; use `load` for multi-file specs). It is checked off the DB thread (other
+requests are served meanwhile) within a 15 s wall-clock budget; a spec that takes longer is
+refused with `422` (too large or complex for the studio) and nothing is changed. `503` means
+another import is being checked; nothing was changed, retry later. An import replaces the whole
+spec, including edits made while it was being checked.
+
 A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
 first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store
 exactly: the stored copy, rendered back, must parse to the same declarations as the import.
 
 Verification runs off the request path, one layer view at a time with a 10 s budget per view. The
 budget is enforced inside the SMT solver too, so a single slow check cannot overrun it; a view
-whose checks were cut short is `budget_exceeded` (its `INCONCLUSIVE` findings are dropped, since
-those queries were interrupted rather than undecided). A write cancels verification of the
-previous version at once.
+whose checks were cut short is `budget_exceeded`. Its findings are those found so far, minus the
+ones that can rest on an interrupted query: `INCONCLUSIVE` (the query was cut short rather than
+undecided), `LIVENESS_VIOLATION` (an undecided transition counts as possible) and
+`CONFUSED_DEPUTY` (an unproven credit counts as a debit). If parsing and sema alone use up the
+budget, the checks are not started. A write cancels verification of the previous version at once.
 `GET /api/state?layer=<name>` returns full errors and findings (at most 50 listed;
 `finding_count` is the total) only for the requested layer; every layer carries a `verify`
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
@@ -75,14 +99,15 @@ Every state response carries `server_id` and `state_seq`; `state_seq` grows with
 client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
 
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
-retry; `504` means it was accepted but its result is unknown — reload the state before repeating
+retry; `422` means an import was refused because checking it exceeded its time budget (nothing
+was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
 first). A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
-its own thread, so other requests are served meanwhile. The rewrite is refused (`400`) if it changes
+its own thread, so other requests are served meanwhile. Each layer keeps its subsystem. The rewrite is refused (`400`) if it changes
 what a flow does (`optimize::rewrite_problems`), breaks a layer, or adds a finding; `503` if another
 optimization is running; `409` if the spec was edited while it was being optimized.
 
@@ -108,6 +133,9 @@ optimization is running; `409` if the spec was edited while it was being optimiz
 Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
 variable name:
 - Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- At most 1024 groups per layer view.
+- Systems, resources and groups share one namespace (no two with the same name), and none may be named `actor` or like a built-in type (`int`, `bool`, `key`, `Actor`).
+- An action or event declared after a `system S` line (in the same layer) is `S.Name`: `action F` there and `action Pay.F` are the same action, and messages and findings use the qualified name. A reference (`call`, `spawn`, `calls`/`spawns`, permission target, `refine action`, `delegate`) may be qualified or not: an unqualified `F` means an unowned `F` if there is one, else `S.F` when written inside a declaration of system `S`, else the only `X.F` visible; when several systems declare `F` it is an error (qualify it).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 
 ## Spec Diff
@@ -121,7 +149,9 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   neither loosening nor removal is breaking — but removing one of several alternative permissions
   can be a tightening. Names are not part of the contract: a renamed rule or permission with the
   same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
-  matches the child states a lower layer maps to it).
+  matches the child states that layers strictly below the comparison's layer map to it), so
+  moving an unchanged rule or permission to another layer, or a refined state to a deeper or
+  shallower layer, is compared like an edit of its text.
 - **Signatures**: removed resources, states, fields, actions, events, relations, groups and
   systems; changed parameter or field types; parameters that kept their names but moved
   (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
@@ -131,6 +161,11 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
   `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
   fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+- **Trusted groups**: gaining a group membership only widens access, except for the groups checks
+  trust by name. A system that joins `InternalSystem` (also when the group is new: without it
+  every system is external) is no longer covered by `PII_EGRESS` (`BREAKING_WEAKENED_PII_EGRESS`),
+  and a group placed under the staff group (`Staff`, else `Admin`) or `InternalSystem` exempts its
+  members from `CONFUSED_DEPUTY` (`BREAKING_WEAKENED_CONFUSED_DEPUTY`).
 
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
@@ -148,15 +183,27 @@ JSON `errors` list), not as findings:
 - `tx locks(Account)` locks the whole table: a nested `locks(a)` of an `Account` row takes nothing new. The reverse (a row, then the table) is reported like two rows.
 - Rows of different types must be locked in one global type order across all flows (also `LOCK_ORDER_DEADLOCK`); `bspec-rs optimize` canonicalizes that order.
 
+## Header Calls and Spawns
+A header `calls X` or `spawns X` that no body statement makes is an effect of the flow all the
+same, and every check sees it as the bare statement it stands for:
+- an action-level `calls X` that no branch body makes is a `call X` (no arguments) at the end of
+  every `on Ok` branch (of every branch, if the action has no `on Ok`); an event-level `calls X`
+  or a handler's `calls X` that its body does not make is a `call X` at the end of the handler;
+- a branch or handler `spawns X` its body does not make is a `spawn X` after that, published
+  when the branch completes (after its transactions commit).
+
+Such a call has no position in the branch, so it never counts as something that happens on
+every path (e.g. as the cascade covering a `delete`).
+
 ## Reliability Checks
 - `TOCTOU_INTERLEAVING_BUG`: a row's state is checked (`assume` / `if` over `row.state`, a `state` filter of the query or loop that bound it, or event dispatch), then a remote `call` is made outside a `tx`, then the row is written (assigned, deleted, or passed to a call that writes it) without a re-check that dominates the write, while another flow can change that resource's state. Every remote call makes earlier checks stale; calls inside a `tx` do not.
-- `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path (every `on Ok` branch, with or without a subcode) commits a write — a `tx` write, or a call to an action that writes — and then calls an action of another system (directly or through its own callees). Some `on Timeout` / fault branch must compensate: write a row the success path wrote (directly or by passing it to a call that writes it), pass one of those rows to a call or `spawn`, delete or write rows of a type the success path created (e.g. `delete Hold by(n)`, also inside a callee), or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
-- `DANGLING_REFERENCE`: a commit unit (one top-level `tx`, or a `delete` outside any `tx`) deletes a row that `ref` fields of other rows may point at, without a cascade in the same unit that runs whenever the delete runs: a loop that deletes each row it visits, `for c in query Card by(acct == a) { delete c }` (the rows pointing at `a`) or unfiltered (every row), or a call to an action whose `on Ok` branches make such a cascade for the row passed to it. Deleting some other row of the referencing type does not count; a row deleted by key can only be covered by an unfiltered cascade.
+- `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path (every `on Ok` branch, with or without a subcode) commits a write — a `tx` write, or a call to an action that writes — and then calls an action of another system (directly or through its own callees). In a loop, a call early in the body comes after the commits of the previous iteration. Some `on Timeout` / fault branch must compensate: write a row the success path wrote (directly or by passing it to a call that writes it), pass one of those rows to a call or `spawn`, delete or write rows of a type the success path created (e.g. `delete Hold by(n)`, also inside a callee), or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
+- `DANGLING_REFERENCE`: a commit unit (one top-level `tx`, or a `delete` outside any `tx`) deletes a row that `ref` fields of other rows may point at, without a cascade in the same unit that runs whenever the delete runs: a loop that deletes each row it visits, `for c in query Card by(acct == a) { delete c }` (the rows pointing at `a`) or unfiltered (every row), or a call to an action whose `on Ok` branches make such a cascade for the row passed to it. Deleting some other row of the referencing type does not count; a row deleted by key can only be covered by an unfiltered cascade. "Runs whenever the delete runs" means: not under an `if` arm or inside a loop that the delete is not also under (a cascade loop running zero times is fine — then no row points at the deleted one — but a cascade nested in a loop over other rows, `for x in query Card by(tag == t) { ... }`, runs only if that loop does), and not after the delete with a `return` in between. In a callee, the cascade must run on every path of every `on Ok` branch (no earlier `return`), and the call must not be `try call` or to a `best_effort` action, whose failure does not fail the caller.
 - `DUAL_WRITE_HAZARD`: a flow that commits writes (in a `tx`, or through a call to an action that writes) publishes an event outside a transaction that writes: a `spawn` outside any `tx` or in a `tx` with no writes of its own, a header spawn, or a call made there to an action that publishes events that way. A branch header `on Ok spawns X` is published when the branch completes, after its transactions commit, so it counts as a spawn outside the `tx`; write `spawn X(...)` inside the `tx` body that writes instead (transactional outbox). A call inside a writing `tx` joins it, so its spawns are paired with that commit.
-- `PII_EGRESS`: a `pii` field value is passed to an action or event of a system outside the `InternalSystem` group (every system, if the spec has no such group), directly or through internal actions and events that pass the argument on (`call Core.Fwd(c.ssn)` where `Core.Fwd` calls `Vendor.Send(v)`).
-- `TIMEOUT_BUDGET_EXCEEDED`: an action's `timeout` is not longer than the downstream time its slowest path can wait: per call, the callee's timeout times its attempts (`retries` + 1); a callee without a timeout costs its own critical path (it waits for its callees). `if` arms take the longer arm.
+- `PII_EGRESS`: a `pii` field value is passed to an action or event of a system outside the `InternalSystem` group (every system, if the spec has no such group), directly or through internal actions and events that pass the argument on (`call Core.Fwd(c.ssn)` where `Core.Fwd` calls `Vendor.Send(v)`). Passing a whole row whose type has `pii` fields (or `x.r` for a `ref` to such a row) to a row parameter of an external action or event is egress too: it hands over every field. Through an internal action, a row is reported where it reaches the external system (the internal action may pass on only its non-`pii` fields).
+- `TIMEOUT_BUDGET_EXCEEDED`: an action's `timeout` is not longer than the downstream time its slowest path can wait: per call (header `calls` included), the callee's timeout times its attempts (`retries` + 1); a callee without a timeout costs its own critical path (it waits for its callees). `if` arms take the longer arm.
 - `N_PLUS_ONE_LOOP`: a call, `query`, nested `for ... in query`, or `tx` inside a `for ... in query` loop runs once per row.
 - `CONFUSED_DEPUTY`: a non-staff, non-`InternalSystem` actor that passes an action's permission must have authority over the rows the action debits (or, when it only credits, over some row it writes). Authority means: some `Actor -> R` relation holds between the actor and the row (**every** such relation in the spec counts as ownership, e.g. `watcher(Actor, Account)` too), a `ref Actor` field of the row is the actor, or an `Actor -> Actor` relation links the actor to that field's actor.
-  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`.
+  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`. Conditions and values reading a cell the path already wrote — itself or through a call that may write it — are not the pre-state's: such conditions do not count and such a value is a debit. A called action's writes are classified without the caller's permission (it acts for whoever calls it).
   - A row passed to a `call` or `spawn` is debited when the callee or event (transitively, through its own calls and spawns) debits that parameter. Passing `c.acct` (a `ref` field of a row parameter) makes the row it points at an argument too: the actor needs authority over that row (e.g. `owner(actor, c.acct)` in the permission).
   - Rows the caller selects by value (`query`, `for ... in query`, `let x = call`, `delete R by(key)`, a `ref` field of such a row) cannot be related to the actor by a permission, so debiting such rows of an owned resource is reported whenever a non-staff actor passes the permission. This includes rows a called action or spawned event selects and debits itself. Take the row as a parameter instead. Created and upserted rows do not count.

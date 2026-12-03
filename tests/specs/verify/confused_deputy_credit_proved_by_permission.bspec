@@ -1,0 +1,27 @@
+// Bug: the action's own writes were classified twice, with and without its permission, keeping
+// the worse result: a credit only the permission proves (n > 0) became a debit of 'dst'.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst, n) { actor in Customer and owner(actor, src) and n > 0 }
+action Move(src: Account, dst: Account, n: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(src, dst) {
+            src.balance = src.balance - n
+            dst.balance = dst.balance + n
+        }
+    }
+}

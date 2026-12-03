@@ -1,0 +1,45 @@
+// A cascade through `try call` may fail without failing the caller: it covers nothing.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Tag {
+    states { Active }
+    initial Active
+    n : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+    tag : ref Tag index(tag)
+}
+action DropCards(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+        }
+    }
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, Card) {
+            try call DropCards(a)
+            delete a
+        }
+    }
+}

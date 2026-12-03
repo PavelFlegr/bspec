@@ -11,6 +11,15 @@ struct DiffRun {
 }
 
 fn run_diff(case: &str, old_src: &str, new_src: &str) -> DiffRun {
+    run_diff_with_args(case, &[], old_src, new_src)
+}
+
+/// `bspec-rs diff --layer <layer>`: compares only that layer view.
+fn run_diff_in_layer(case: &str, layer: &str, old_src: &str, new_src: &str) -> DiffRun {
+    run_diff_with_args(case, &["--layer", layer], old_src, new_src)
+}
+
+fn run_diff_with_args(case: &str, args: &[&str], old_src: &str, new_src: &str) -> DiffRun {
     let dir = std::env::temp_dir().join(format!("bspec-diff-{}-{}", std::process::id(), case));
     std::fs::create_dir_all(&dir).unwrap();
     let old_path: PathBuf = dir.join("old.bspec");
@@ -19,6 +28,7 @@ fn run_diff(case: &str, old_src: &str, new_src: &str) -> DiffRun {
     std::fs::write(&new_path, new_src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
         .arg("diff")
+        .args(args)
         .arg(&old_path)
         .arg(&new_path)
         .output()
@@ -388,8 +398,45 @@ fn removed_group_parent_is_breaking() {
     let new = format!("{ACCT}group Staff\ngroup Manager\n{PAY_BY_STAFF}");
     let run = run_diff("group-parent", &old, &new);
     assert_breaking(&run, &["[BREAKING_REMOVED_GROUP_PARENT] (Manager)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
-    // Adding a parent only grants access.
-    assert_not_breaking(&run_diff("group-parent-added", &new, &old));
+    // Adding a parent only grants access...
+    let pay_by_ops = PAY_BY_STAFF.replace("Staff", "Ops");
+    let (without_parent, with_parent) =
+        (format!("{ACCT}group Ops\ngroup Manager\n{pay_by_ops}"), format!("{ACCT}group Ops\ngroup Manager in Ops\n{pay_by_ops}"));
+    assert_not_breaking(&run_diff("group-parent-added", &without_parent, &with_parent));
+    // ...except under the staff group, whose members the confused-deputy check exempts.
+    let run = run_diff("group-parent-added-staff", &new, &old);
+    assert_breaking(&run, &["[BREAKING_WEAKENED_CONFUSED_DEPUTY] (Manager)"]);
+    assert!(!run.stdout.contains("PERMISSION"), "{}", run.stdout);
+}
+
+/// `Core.Leak` passes a `pii` field to `Analytics`; `membership` places the systems in groups.
+fn pii_spec(groups: &str) -> String {
+    format!(
+        "{groups}\n\
+         resource Account {{ states {{ Active }} iban : pii key }}\n\
+         action Analytics.Track(iban: key) {{ on Ok }}\n\
+         action Core.Leak(a: Account) {{ on Ok {{ call Analytics.Track(a.iban) }} }}\n"
+    )
+}
+
+#[test]
+fn joining_internal_system_is_a_privacy_regression() {
+    // PII_EGRESS only covers systems outside `InternalSystem`: joining it switches the check off.
+    let external = pii_spec("group InternalSystem\ngroup External\nsystem Core in InternalSystem\nsystem Analytics in External");
+    let internal = pii_spec(
+        "group InternalSystem\ngroup External\nsystem Core in InternalSystem\nsystem Analytics in External, InternalSystem",
+    );
+    let run = run_diff("pii-internal", &external, &internal);
+    assert_breaking(&run, &["[BREAKING_WEAKENED_PII_EGRESS] (Analytics)"]);
+    assert!(!run.stdout.contains("(Core)"), "Core was internal already:\n{}", run.stdout);
+    // Without an `InternalSystem` group every system is external, so adding one is a regression
+    // for the systems placed in it.
+    let no_group = pii_spec("system Core\nsystem Analytics");
+    let run = run_diff("pii-group-added", &no_group, &pii_spec("group InternalSystem\nsystem Core\nsystem Analytics in InternalSystem"));
+    assert_breaking(&run, &["[BREAKING_WEAKENED_PII_EGRESS] (Analytics)"]);
+    // Leaving the group is reported as a lost membership, not as a privacy regression.
+    let run = run_diff("pii-internal-left", &internal, &external);
+    assert!(!run.stdout.contains("PII"), "{}", run.stdout);
 }
 
 #[test]
@@ -397,10 +444,12 @@ fn removed_system_membership_is_breaking() {
     let old = format!("{ACCT}group Staff\nsystem Cron in Staff\n{PAY_BY_STAFF}");
     let left_group = format!("{ACCT}group Staff\nsystem Cron\n{PAY_BY_STAFF}");
     let run = run_diff("system-group", &old, &left_group);
-    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM_GROUP] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM_GROUP] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Cron.Pay)"]);
     let removed = format!("{ACCT}group Staff\n{PAY_BY_STAFF}");
     let run = run_diff("system-removed", &old, &removed);
-    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    // `action Pay` after `system Cron` is `Cron.Pay`; without the system it is a different
+    // (unowned) action, so callers of `Cron.Pay` break.
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM] (Cron)", "[BREAKING_REMOVED_ACTION] (Cron.Pay)"]);
     // Unchanged hierarchy with the same permission text stays clean.
     assert_not_breaking(&run_diff("system-same", &old, &old));
 }
@@ -419,4 +468,81 @@ fn changed_state_map_is_breaking() {
     let run = run_diff("state-map", &spec("Frozen"), &spec("Active"));
     assert_breaking(&run, &["[BREAKING_CHANGED_STATE_MAP] (Account.Overdrawn)", "[BREAKING_TIGHTENED_RULE] (NonNeg)"]);
     assert_not_breaking(&run_diff("state-map-same", &spec("Frozen"), &spec("Frozen")));
+}
+
+/// `x.state == Frozen` also matches `Overdrawn` (which maps to `Frozen`) only where the
+/// comparison is written in a layer strictly above the one declaring `Overdrawn`. `rule_layer`
+/// and `state_layer` place the rule and the refined state in `product` (top), `analysis` or
+/// `engineering` (bottom).
+fn layered_frozen_rule(rule_layer: &str, state_layer: &str) -> String {
+    let mut src = String::new();
+    for (layer, parent) in [("product", None), ("analysis", Some("product")), ("engineering", Some("analysis"))] {
+        match parent {
+            None => src.push_str(&format!("layer {layer}\n")),
+            Some(parent) => src.push_str(&format!("layer {layer} refines {parent}\n")),
+        }
+        if layer == "product" {
+            src.push_str("resource Account {\n    states { Active, Frozen }\n    initial Active\n    flagged : bool\n}\n");
+        }
+        if layer == state_layer {
+            src.push_str("refine resource Account {\n    states { Overdrawn }\n    map Overdrawn -> Frozen\n}\n");
+        }
+        if layer == rule_layer {
+            src.push_str("rule R { forall a: Account => a.state == Frozen -> a.flagged == true }\n");
+        }
+    }
+    src
+}
+
+#[test]
+fn moving_a_rule_or_a_child_state_across_layers_is_breaking() {
+    // Same rule text, but moved above the layer of `Overdrawn`: it now also constrains
+    // `Overdrawn` rows in the engineering view.
+    let run = run_diff_in_layer(
+        "rule-moved-up",
+        "engineering",
+        &layered_frozen_rule("engineering", "engineering"),
+        &layered_frozen_rule("analysis", "engineering"),
+    );
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (R)"]);
+    // Moving it down again only loosens.
+    assert_not_breaking(&run_diff_in_layer(
+        "rule-moved-down",
+        "engineering",
+        &layered_frozen_rule("analysis", "engineering"),
+        &layered_frozen_rule("engineering", "engineering"),
+    ));
+    // Same for moving the child state below the rule's layer.
+    let run = run_diff_in_layer(
+        "state-moved-down",
+        "engineering",
+        &layered_frozen_rule("analysis", "analysis"),
+        &layered_frozen_rule("analysis", "engineering"),
+    );
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (R)"]);
+    assert_not_breaking(&run_diff_in_layer(
+        "state-moved-up",
+        "engineering",
+        &layered_frozen_rule("analysis", "engineering"),
+        &layered_frozen_rule("analysis", "analysis"),
+    ));
+}
+
+#[test]
+fn moving_a_permission_below_a_child_state_is_breaking() {
+    // In `product` the permission admits `Overdrawn` accounts (a child of `Frozen` declared
+    // below it); written in `analysis` next to `Overdrawn`, it no longer does.
+    let spec = |product_perm: &str, analysis_perm: &str| {
+        format!(
+            "layer product\ngroup Staff\n\
+             resource Account {{ states {{ Active, Frozen }} initial Active  balance : int }}\n\
+             system Core\naction Core.Thaw(a: Account) {{ on Unauthorized on Ok }}\n{product_perm}\n\
+             layer analysis refines product\n\
+             refine resource Account {{\n    states {{ Overdrawn }}\n    map Overdrawn -> Frozen\n}}\n{analysis_perm}\n"
+        )
+    };
+    let perm = "permission P on Core.Thaw(actor, a) { a.state == Frozen }";
+    let run = run_diff_in_layer("perm-moved-down", "analysis", &spec(perm, ""), &spec("", perm));
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_PERMISSION] (Core.Thaw)"]);
+    assert_not_breaking(&run_diff_in_layer("perm-moved-up", "analysis", &spec("", perm), &spec(perm, "")));
 }

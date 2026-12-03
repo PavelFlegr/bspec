@@ -149,6 +149,71 @@ fn contradictions_of_different_rule_sets_are_reported_per_view() {
     assert_eq!(stdout.matches("\"already_reported\":0}").count(), 2, "{stdout}");
 }
 
+/// The base contradiction R1+R3 does not involve l1's own rule R2, which only happens to be
+/// declared between them in l1's view; it used to be printed once per leaf.
+#[test]
+fn contradiction_among_base_rules_is_reported_once_despite_interleaved_leaf_rule() {
+    let specs = TempSpecs::new("dedupe-contradiction-core", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } v: int }\n\
+         rule R1 { forall a: A => a.v > 5 }\n\
+         layer l1 refines base\n\
+         rule R2 { forall a: A => a.v > 1 }\n\
+         layer l2 refines base\n\
+         layer base\n\
+         rule R3 { forall a: A => a.v < 3 }\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[RULE_CONTRADICTION]").count(), 1, "{stdout}");
+    assert!(stdout.contains("[layer=l2], all already reported for an earlier layer view"), "{stdout}");
+}
+
+/// Each leaf adds fault Boom to the shared action F with its own `refine action`; fixing l1's
+/// refinement does not fix l2's, so the finding is reported in both views. It used to be
+/// printed for l1 only, l2's counted as "already reported".
+#[test]
+fn findings_caused_by_different_leaf_refinements_are_reported_per_view() {
+    let spec = |l1_branches: &str| {
+        format!(
+            "layer base\n\
+             resource A {{ states {{ X }} v: int }}\n\
+             action F(a: A) {{ on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok }}\n\
+             layer l1 refines base\n\
+             refine action F faults {{ Boom }} {{ {l1_branches} }}\n\
+             layer l2 refines base\n\
+             refine action F faults {{ Boom }} {{ }}\n"
+        )
+    };
+    let specs = TempSpecs::new("dedupe-refinement", &[("both.bspec", &spec("")), ("one.bspec", &spec("on Boom"))]);
+    let (code, stdout, _) = check(&[], &specs.path("both.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[UNHANDLED_EDGE_CASE]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+    // Handling Boom in l1 leaves exactly l2's finding.
+    let (code, stdout, _) = check(&[], &specs.path("one.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[UNHANDLED_EDGE_CASE]").count(), 1, "{stdout}");
+}
+
+/// A shared action with no leaf refinement is still one finding.
+#[test]
+fn findings_of_an_unrefined_shared_action_are_reported_once() {
+    let specs = TempSpecs::new("dedupe-unrefined", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } v: int }\n\
+         action F(a: A) faults { Boom } { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok }\n\
+         layer l1 refines base\n\
+         layer l2 refines base\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[UNHANDLED_EDGE_CASE]").count(), 1, "{stdout}");
+    assert!(stdout.contains("[layer=l2], all already reported for an earlier layer view"), "{stdout}");
+}
+
 /// The error report used the bare path while the success report used the view name.
 #[test]
 fn json_error_report_has_the_same_file_and_layer_fields() {
@@ -211,4 +276,16 @@ fn invariant_counterexample_shows_computed_cells_and_blames_the_breaking_write()
     assert!(finding.contains("s.bspec:17:"), "{stdout}");
     assert!(stdout.contains("\"post\":{\"state\":\"Active\",\"balance\":"), "{stdout}");
     assert!(stdout.contains(",\"note\":1}}"), "{stdout}");
+}
+
+/// A flow writing a cell both under a row lock and without one used to be reported at its
+/// first (locked) write; the race comes from the unlocked one.
+#[test]
+fn write_race_points_at_the_unlocked_write() {
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/verify/write_race_located_at_unlocked_write.bspec");
+    let source = std::fs::read_to_string(&spec).unwrap();
+    let unlocked_line = source.lines().position(|l| l.contains("b.balance = 2")).unwrap() + 1;
+    let (_, stdout, _) = check(&[], &spec);
+    let race = stdout.lines().find(|l| l.starts_with("[CONCURRENT_WRITE_RACE]")).expect("race reported");
+    assert!(race.contains(&format!(".bspec:{}:", unlocked_line)), "{}", race);
 }

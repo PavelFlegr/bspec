@@ -1,8 +1,8 @@
 // A permission parameter named `Pay` made `actor == Pay` compare with the parameter, not the
 // system, hiding the DEAD_PERMISSION; action parameters named like a system did the same.
 // expect: error parameter of permission 'P' 'Pay' has the name of system 'Pay'
-// expect: error parameter of action 'G' 'Pay' has the name of system 'Pay'
-// expect: error parameter of event 'E' 'Pay' has the name of system 'Pay'
+// expect: error parameter of action 'Pay.G' 'Pay' has the name of system 'Pay'
+// expect: error parameter of event 'Pay.E' 'Pay' has the name of system 'Pay'
 group Staff
 system Pay
 resource A { states { X } v: int }

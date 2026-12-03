@@ -1,0 +1,37 @@
+// The cascade after the delete is skipped when the `return` between them is taken.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Tag {
+    states { Active }
+    initial Active
+    n : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+    tag : ref Tag index(tag)
+}
+action Close(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, Card) {
+            delete a
+            if a.balance > 0 {
+                return 0
+            }
+            for c in query Card by(acct == a) {
+                delete c
+            }
+        }
+    }
+}

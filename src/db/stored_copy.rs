@@ -76,20 +76,47 @@ fn debug_all<T: std::fmt::Debug>(items: &[T]) -> Vec<String> {
     items.iter().map(|item| without_locations(&format!("{:?}", item))).collect()
 }
 
-/// `text` (a `Debug` rendering) with every `SrcLoc { .. }` replaced by `SrcLoc`.
+/// `text` (a derived `Debug` rendering) with every `SrcLoc { .. }` value replaced by `SrcLoc`.
+///
+/// This works on the structure of `Debug` output rather than on raw text: user text only
+/// ever appears in it as quoted, escaped string literals (the AST has no `char` fields or
+/// custom `Debug` impls), so `SrcLoc {` outside a literal is always a location, and one
+/// inside a literal (a lock name, a subcode) is kept as it is. A location holds only numbers,
+/// so the first `}` after it closes it.
 fn without_locations(text: &str) -> String {
     const MARKER: &str = "SrcLoc {";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find(MARKER) {
-        out.push_str(&rest[..start]);
-        out.push_str("SrcLoc");
-        let after_marker = &rest[start + MARKER.len()..];
-        // A location holds only numbers, so its first `}` closes it.
-        rest = after_marker.find('}').map_or("", |end| &after_marker[end + 1..]);
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let literal_len = string_literal_len(rest);
+            out.push_str(&rest[..literal_len]);
+            rest = &rest[literal_len..];
+        } else if rest.starts_with(MARKER) {
+            out.push_str("SrcLoc");
+            let fields = &rest[MARKER.len()..];
+            rest = fields.find('}').map_or("", |end| &fields[end + 1..]);
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
     }
-    out.push_str(rest);
     out
+}
+
+/// Length in bytes of the `Debug` string literal that `text` starts with (quotes included);
+/// all of `text` if it is unterminated.
+fn string_literal_len(text: &str) -> usize {
+    let mut escaped = false;
+    for (offset, c) in text.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return offset + 1,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 #[cfg(test)]
@@ -105,5 +132,21 @@ mod tests {
         assert_eq!(first_difference(&a, &b), None);
         let c = spec("resource R { states { A } }\naction F(r: R) serialized(\"k \") { on Ok }\n");
         assert!(first_difference(&a, &c).is_some_and(|d| d.contains("\"k \"")));
+    }
+
+    /// Text that looks like a location inside a string literal is not a location: it used to
+    /// hide the rest of the declaration up to the next `}` from the comparison.
+    #[test]
+    fn location_lookalikes_in_string_literals_hide_nothing() {
+        let spec = |timeout: u32| {
+            let source = format!(
+                "resource R {{ states {{ A }} }}\naction F(r: R) serialized(\"SrcLoc {{ x\") timeout {}ms {{ on Ok }}\n",
+                timeout
+            );
+            parse_source("t.bspec", &source).unwrap()
+        };
+        assert_eq!(first_difference(&spec(5), &spec(5)), None);
+        let difference = first_difference(&spec(5), &spec(6)).expect("the timeouts differ");
+        assert!(difference.contains("timeout_ms: Some(6)"), "{}", difference);
     }
 }

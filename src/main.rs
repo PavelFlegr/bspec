@@ -64,7 +64,8 @@ fn usage_error(msg: &str) -> ! {
 /// usage error can stop argument parsing before `--json` is reached.
 fn check_json_requested() -> bool {
     let args: Vec<String> = env::args().skip(1).collect();
-    args.first().is_some_and(|cmd| cmd == "check") && args.iter().any(|a| a == "--json")
+    let options = args.iter().take_while(|a| a.as_str() != END_OF_OPTIONS);
+    args.first().is_some_and(|cmd| cmd == "check") && options.into_iter().any(|a| a == "--json")
 }
 
 /// Reports errors that stopped `check` and exits with `EXIT_ERROR`. In `--json` mode they
@@ -80,15 +81,21 @@ fn exit_with_check_errors(file: &str, layer: Option<&str>, opts: verify::VerifyO
     process::exit(EXIT_ERROR);
 }
 
-/// Returns the value after the flag at `args[*i]` and advances `i` onto it.
+/// Returns the value after the flag at `args[*i]` and advances `i` onto it. A value that
+/// looks like a flag is a missing value (`check --layer --json f.bspec` must not verify a
+/// layer named `--json`).
 fn flag_value<'a>(args: &'a [String], i: &mut usize) -> &'a str {
     let flag = &args[*i];
     *i += 1;
     match args.get(*i) {
-        Some(v) => v,
+        Some(v) if !v.starts_with('-') => v,
+        Some(v) => usage_error(&format!("missing value for {} (got the flag '{}')", flag, v)),
         None => usage_error(&format!("missing value for {}", flag)),
     }
 }
+
+/// `--` ends the options: every later argument is a file path, even one starting with `-`.
+const END_OF_OPTIONS: &str = "--";
 
 fn load_file_recursive(
     path: &Path,
@@ -148,69 +155,170 @@ fn explicit_layer_names(spec: &ast::Spec) -> Vec<String> {
     spec.layers.iter().filter(|l| !l.is_implicit).map(|l| l.name.clone()).collect()
 }
 
-/// Diffs the old spec against the new one, view by view:
+/// One comparison `diff` makes: a view of the old spec against a view of the new one. `None`
+/// is the whole spec (an unlayered spec, or one with a single leaf).
+struct ViewPair {
+    old: Option<String>,
+    new: Option<String>,
+}
+
+impl ViewPair {
+    /// How the pair is shown next to a change whose text another view's change shares.
+    fn label(&self) -> String {
+        let side = |view: &Option<String>| view.as_ref().map_or("whole spec".to_string(), |l| format!("layer {}", l));
+        if self.old == self.new {
+            side(&self.old)
+        } else {
+            format!("old {} vs new {}", side(&self.old), side(&self.new))
+        }
+    }
+}
+
+/// A breaking change and the view pair it was found in.
+struct ViewChange {
+    change: diff::BreakingChange,
+    view: String,
+}
+
+/// The view pairs to compare (and the old layers the new spec no longer has):
 /// - with `--layer`, only that layer's view (an unlayered side is compared as a whole);
-/// - with an unlayered old spec, against every leaf view of the new spec (one view if it
-///   has a single leaf), since an unlayered spec has no layer to pair views by;
+/// - with an unlayered side, the whole of it against every leaf view of the other side, since
+///   there is no layer to pair views by;
 /// - otherwise every layer of the old spec against the same layer of the new spec, so a
-///   removal in any leaf layer is caught (not just in the deepest one).
-///
-/// A change found in several views (an ancestor's change shows up in every descendant view)
-/// is reported once.
-fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<diff::BreakingChange> {
-    let old_layers = explicit_layer_names(&load_or_exit(old_path));
-    let new_spec = load_or_exit(new_path);
-    let new_layers = explicit_layer_names(&new_spec);
+///   removal in any layer is caught (not just in the deepest one), and every new leaf layer
+///   against the old view of its nearest ancestor the old spec has, so what the new leaf
+///   adds (a rule, say) is checked too.
+fn diff_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: Option<&str>) -> Result<(Vec<ViewPair>, Vec<String>), String> {
+    let old_layers = explicit_layer_names(old_spec);
+    let new_layers = explicit_layer_names(new_spec);
     // The view of `layer` in a spec, or the whole spec when it has no layers.
     let view_of = |layers: &[String], layer: &str| (!layers.is_empty()).then(|| layer.to_string());
-
-    let mut changes: Vec<diff::BreakingChange> = Vec::new();
-    let add_view_diff = |changes: &mut Vec<diff::BreakingChange>, old_view: Option<String>, new_view: Option<String>| {
-        let old_spec = load_resolved_or_exit(old_path, old_view.as_deref());
-        let new_spec = load_resolved_or_exit(new_path, new_view.as_deref());
-        for c in diff::diff_specs(&old_spec, &new_spec) {
-            if !changes.contains(&c) {
-                changes.push(c);
-            }
+    // Leaf views of a spec; the whole spec when it has at most one leaf.
+    let leaf_views = |spec: &ast::Spec| -> Vec<Option<String>> {
+        match layers::leaf_layer_names(spec) {
+            leaves if leaves.len() > 1 => leaves.into_iter().map(Some).collect(),
+            _ => vec![None],
         }
     };
 
     if let Some(layer) = layer {
-        for (path, layers) in [(old_path, &old_layers), (new_path, &new_layers)] {
-            if !layers.is_empty() && !layers.iter().any(|l| l == layer) {
-                eprintln_lossy!("{}: layer error: unknown layer '{}'", path, layer);
-                process::exit(EXIT_ERROR);
-            }
+        // Like `check --layer`: a layer neither spec declares is an error, also when both
+        // specs are unlayered (it used to compare the whole specs and exit 0).
+        let unknown_in = |layers: &[String]| !layers.iter().any(|l| l == layer);
+        if (old_layers.is_empty() && new_layers.is_empty()) || (!old_layers.is_empty() && unknown_in(&old_layers)) {
+            return Err(format!("layer error: unknown layer '{}'", layer));
         }
-        add_view_diff(&mut changes, view_of(&old_layers, layer), view_of(&new_layers, layer));
-        return changes;
+        if !new_layers.is_empty() && unknown_in(&new_layers) {
+            return Err(format!("layer error: unknown layer '{}'", layer));
+        }
+        let pair = ViewPair { old: view_of(&old_layers, layer), new: view_of(&new_layers, layer) };
+        return Ok((vec![pair], Vec::new()));
     }
 
     if old_layers.is_empty() {
-        let new_leaves = layers::leaf_layer_names(&new_spec);
-        if new_leaves.len() > 1 {
-            for leaf in new_leaves {
-                add_view_diff(&mut changes, None, Some(leaf));
-            }
-        } else {
-            add_view_diff(&mut changes, None, None);
-        }
-        return changes;
+        let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
+        return Ok((pairs, Vec::new()));
+    }
+    let removed_layers: Vec<String> = old_layers.iter().filter(|l| !new_layers.contains(l)).cloned().collect();
+    if new_layers.is_empty() {
+        let pairs = leaf_views(old_spec).into_iter().map(|old| ViewPair { old, new: None }).collect();
+        return Ok((pairs, removed_layers));
     }
 
-    for layer in &old_layers {
-        if !new_layers.contains(layer) {
-            let removal = diff::BreakingChange {
+    let mut pairs: Vec<ViewPair> = old_layers
+        .iter()
+        .filter(|l| new_layers.contains(l))
+        .map(|l| ViewPair { old: Some(l.clone()), new: Some(l.clone()) })
+        .collect();
+    for leaf in layers::leaf_layer_names(new_spec) {
+        if old_layers.contains(&leaf) {
+            continue;
+        }
+        // A layer tree the old spec has no part of has nothing old to break.
+        if let Some(ancestor) = nearest_ancestor_in(new_spec, &leaf, &old_layers) {
+            pairs.push(ViewPair { old: Some(ancestor), new: Some(leaf) });
+        }
+    }
+    Ok((pairs, removed_layers))
+}
+
+/// The nearest proper ancestor of `layer` in `spec` that is one of `candidates`.
+fn nearest_ancestor_in(spec: &ast::Spec, layer: &str, candidates: &[String]) -> Option<String> {
+    let parent_of = |name: &str| spec.layers.iter().find(|l| l.name == name).and_then(|l| l.parent_name.clone());
+    let mut current = parent_of(layer);
+    // An acyclic chain has fewer steps than layers (a cycle is reported when resolving).
+    for _ in 0..spec.layers.len() {
+        let name = current?;
+        if candidates.contains(&name) {
+            return Some(name);
+        }
+        current = parent_of(&name);
+    }
+    None
+}
+
+/// Where the declaration a change is about comes from in one view: the item named by the
+/// change's subject (`T`, `Pay.F`, `R`), or the resource of `Account.state`-style subjects,
+/// with the refinements that changed it. Empty when the view has no such item.
+fn change_origin(spec: &ast::Spec, subject: &str) -> Vec<ast::SrcLoc> {
+    let named = |name: &str| -> Vec<ast::SrcLoc> {
+        if let Some(r) = spec.resources.iter().find(|r| r.name == name) {
+            return std::iter::once(r.loc).chain(r.refined_at.iter().copied()).collect();
+        }
+        if let Some(a) = spec.actions.iter().find(|a| a.name == name) {
+            return std::iter::once(a.loc).chain(a.refined_at.iter().copied()).collect();
+        }
+        let other = spec.events.iter().filter(|e| e.name == name).map(|e| e.loc)
+            .chain(spec.rules.iter().filter(|r| r.name == name).map(|r| r.loc))
+            .chain(spec.liveness.iter().filter(|l| l.name == name).map(|l| l.loc))
+            .chain(spec.relations.iter().filter(|r| r.name == name).map(|r| r.loc))
+            .chain(spec.groups.iter().filter(|g| g.name == name).map(|g| g.loc))
+            .chain(spec.systems.iter().filter(|s| s.name == name).map(|s| s.loc));
+        other.collect()
+    };
+    let origin = named(subject);
+    match subject.split_once('.') {
+        Some((owner, _)) if origin.is_empty() => named(owner),
+        _ => origin,
+    }
+}
+
+/// Diffs the old spec against the new one over the view pairs of `diff_view_pairs`. A change
+/// found in several views (an ancestor's change shows up in every descendant view) is
+/// reported once; changes with the same text about different declarations (each leaf removing
+/// its own `T`) are reported separately.
+fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewChange> {
+    let (pairs, removed_layers) = match diff_view_pairs(&load_or_exit(old_path), &load_or_exit(new_path), layer) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln_lossy!("{}: {}", new_path, e);
+            process::exit(EXIT_ERROR);
+        }
+    };
+    let mut changes: Vec<ViewChange> = removed_layers
+        .iter()
+        .map(|layer| ViewChange {
+            change: diff::BreakingChange {
                 kind: "BREAKING_REMOVED_LAYER",
                 subject: layer.clone(),
                 message: format!("Layer '{}' was removed.", layer),
-            };
-            if !changes.contains(&removal) {
-                changes.push(removal);
+            },
+            view: format!("layer {}", layer),
+        })
+        .collect();
+    type Origin = (Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>);
+    let mut seen: Vec<(diff::BreakingChange, Origin)> = Vec::new();
+    let loc_key = |locs: Vec<ast::SrcLoc>| locs.into_iter().map(|l| (l.file, l.line, l.col)).collect::<Vec<_>>();
+    for pair in pairs {
+        let old_spec = load_resolved_or_exit(old_path, pair.old.as_deref());
+        let new_spec = load_resolved_or_exit(new_path, pair.new.as_deref());
+        for c in diff::diff_specs(&old_spec, &new_spec) {
+            let origin = (loc_key(change_origin(&old_spec, &c.subject)), loc_key(change_origin(&new_spec, &c.subject)));
+            if !seen.iter().any(|(seen_change, seen_origin)| seen_change == &c && seen_origin == &origin) {
+                changes.push(ViewChange { change: c.clone(), view: pair.label() });
+                seen.push((c, origin));
             }
-            continue;
         }
-        add_view_diff(&mut changes, Some(layer.clone()), Some(layer.clone()));
     }
     changes
 }
@@ -235,6 +343,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown diff argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -250,7 +362,13 @@ fn run_command() {
         }
         let mut out = String::new();
         for c in &changes {
-            let _ = writeln!(out, "[{}] ({}) {}", c.kind, c.subject, c.message);
+            let ch = &c.change;
+            let _ = write!(out, "[{}] ({}) {}", ch.kind, ch.subject, ch.message);
+            // Same text about different declarations (each leaf's own `T`): say which view.
+            if changes.iter().filter(|other| &other.change == ch).count() > 1 {
+                let _ = write!(out, " [{}]", c.view);
+            }
+            out.push('\n');
         }
         let _ = writeln!(out, "\nBREAKING: {} breaking change(s) detected.", changes.len());
         report::write_stdout_or_exit(&out, 1);
@@ -264,6 +382,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown optimize argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -361,6 +483,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--db" => db_path = flag_value(&args, &mut i).to_string(),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown load argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -466,6 +592,10 @@ fn run_command() {
                     Ok(n) if (2..=8).contains(&n) => n,
                     _ => usage_error(&format!("invalid --scope '{}' (expected an integer from 2 to 8)", value)),
                 };
+            }
+            END_OF_OPTIONS => {
+                paths.extend(args[i + 1..].iter().cloned());
+                break;
             }
             flag if flag.starts_with('-') => usage_error(&format!("unknown flag '{}'", flag)),
             p => paths.push(p.to_string()),

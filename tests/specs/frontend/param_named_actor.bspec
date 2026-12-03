@@ -1,5 +1,5 @@
 // An action parameter named `actor` replaced the acting party in the flow.
-// expect: error parameter of action 'F' cannot be named 'actor'
+// expect: error parameter of action 'Pay.F' cannot be named 'actor'
 // expect: error parameter of permission 'P' cannot be named 'actor'
 group G
 system Pay in G

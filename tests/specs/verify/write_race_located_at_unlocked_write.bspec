@@ -1,0 +1,36 @@
+// A grouped write race is located at the flow's first unlocked write to the cell (b.balance,
+// in a tx without locks), not at its first write, which is locked (see tests/check_output.rs).
+// expect: finding CONCURRENT_WRITE_RACE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+}
+action A(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A1" locks(a) {
+            a.balance = 1
+        }
+        tx "A2" {
+            b.balance = 2
+        }
+    }
+}
+action B(c: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(c) {
+            c.balance = 3
+        }
+    }
+}

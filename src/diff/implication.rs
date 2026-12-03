@@ -282,22 +282,14 @@ impl<'old> RowWorld<'old> {
             (Some(constant), None) => (constant, rhs, lhs.origin_layer),
             _ => return Ok(None),
         };
-        let res = &spec.resources[ridx];
-        let matching: Vec<&String> = (0..res.states.len())
-            .filter(|&s| {
-                s == target
-                    || (state_maps_to(res, s, target)
-                        && is_strict_descendant_layer(spec, res.state_layer.get(s).copied(), written_in))
-            })
-            .map(|s| &res.states[s])
-            .collect();
+        let matching = states_matched_by(spec, ridx, target, written_in);
         if matching.len() == 1 {
             return Ok(None);
         }
         let state = self.encode_int(spec, env, row_state)?;
-        let res_name = res.name.clone();
+        let res = &spec.resources[ridx];
         Ok(Some(BoolExpr::or(
-            matching.into_iter().map(|s| BoolExpr::eq_lin(&state, &self.state_constant(&res_name, s))).collect(),
+            matching.into_iter().map(|s| BoolExpr::eq_lin(&state, &self.state_constant(&res.name, &res.states[s]))).collect(),
         )))
     }
 
@@ -353,6 +345,22 @@ impl<'old> RowWorld<'old> {
         member_as_system.push(as_user);
         BoolExpr::or(member_as_system)
     }
+}
+
+/// The states (indices into resource `ridx`) that `x.state == target` matches when the
+/// comparison is written in layer `written_in`: `target` itself, and every state of a strictly
+/// lower layer that maps (transitively) to it. This is the verifier's reading (see
+/// `eval_projected_state_eq`), so the same text means a different predicate when either the
+/// comparison or a child state moves to another layer.
+pub(super) fn states_matched_by(spec: &Spec, ridx: usize, target: usize, written_in: usize) -> Vec<usize> {
+    let res = &spec.resources[ridx];
+    (0..res.states.len())
+        .filter(|&s| {
+            s == target
+                || (state_maps_to(res, s, target)
+                    && is_strict_descendant_layer(spec, res.state_layer.get(s).copied(), written_in))
+        })
+        .collect()
 }
 
 /// Does state `st` map (through one or more `map Child -> Parent` steps) to `target`?

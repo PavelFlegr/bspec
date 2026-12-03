@@ -449,46 +449,49 @@ fn report_duplicates<'a>(
     }
 }
 
-/// `action F` after `system Pay` and `action Pay.F` both declare F of system Pay, with
-/// differently spelled names, so the plain duplicate-name check misses them. Exact duplicates
-/// are left to that check.
-fn report_same_system_member<'a>(
-    names: &SourceNames,
-    spec: &Spec,
-    what: &str,
-    members: impl IntoIterator<Item = (&'a str, Option<usize>, SrcLoc)>,
-    errors: &mut Vec<String>,
-) {
-    let mut seen: std::collections::HashMap<(String, &str), (&str, SrcLoc)> = std::collections::HashMap::new();
-    for (name, system_idx, loc) in members {
-        let Some(system) = system_idx.and_then(|idx| spec.systems.get(idx)) else {
-            continue;
-        };
-        let local_name = name.rsplit_once('.').map_or(name, |(_, local)| local);
-        match seen.get(&(system.name.clone(), local_name)) {
-            Some(&(first_name, first_loc)) if first_name != name => errors.push(fmt_err(
+/// Names the language gives a meaning of its own: the built-in types and the acting party.
+const BUILT_IN_TYPE_NAMES: [&str; 5] = ["int", "bool", "key", "Actor", "actor"];
+
+/// Systems, resources and groups share one namespace: a bare name in an expression or type
+/// (`actor == A`, `x: A`, `actor in A`) must mean one thing, and `Actor` / `int` / `bool` /
+/// `key` / `actor` already mean a built-in type or the acting party (`resource Actor` would
+/// silently be the built-in `Actor` type in every parameter declared with it).
+fn check_type_level_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    let declared = spec
+        .systems
+        .iter()
+        .map(|s| ("system", s.name.as_str(), s.loc))
+        .chain(spec.resources.iter().map(|r| ("resource", r.name.as_str(), r.loc)))
+        .chain(spec.groups.iter().map(|g| ("group", g.name.as_str(), g.loc)));
+    let mut seen: Vec<(&str, &str, SrcLoc)> = Vec::new();
+    for (what, name, loc) in declared {
+        if BUILT_IN_TYPE_NAMES.contains(&name) {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("{} cannot be named '{}': it is a built-in name; rename it", what, name),
+            ));
+        } else if let Some(&(first_what, _, first_loc)) = seen.iter().find(|(kind, n, _)| *n == name && *kind != what) {
+            // Same-kind duplicates are reported by `check_duplicate_names`.
+            errors.push(fmt_err(
                 names,
                 loc,
                 format!(
-                    "duplicate {}: '{}' is {} '{}' of system '{}', already declared as '{}' at {}",
+                    "{} '{}' has the name of {} '{}' (declared at {}); systems, resources and groups need distinct names",
                     what,
                     name,
-                    what,
-                    local_name,
-                    system.name,
-                    first_name,
+                    first_what,
+                    name,
                     names.at(first_loc)
                 ),
-            )),
-            Some(_) => {}
-            None => {
-                seen.insert((system.name.clone(), local_name), (name, loc));
-            }
+            ));
         }
+        seen.push((what, name, loc));
     }
 }
 
 fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    check_type_level_names(names, spec, errors);
     report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     for r in &spec.resources {
         // States carry no individual location; report them at the resource.
@@ -510,10 +513,10 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
     report_duplicates(names, "rule", spec.rules.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     report_duplicates(names, "liveness property", spec.liveness.iter().map(|l| (l.name.as_str(), l.loc)), errors);
     report_duplicates(names, "permission", spec.permissions.iter().map(|p| (p.name.as_str(), p.loc)), errors);
+    // Action and event names are canonical (`layers::canonicalize_declared_names`), so `F`
+    // after `system Pay` and `Pay.F` collide here.
     report_duplicates(names, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.loc)), errors);
     report_duplicates(names, "event", spec.events.iter().map(|e| (e.name.as_str(), e.loc)), errors);
-    report_same_system_member(names, spec, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.system_idx, a.loc)), errors);
-    report_same_system_member(names, spec, "event", spec.events.iter().map(|e| (e.name.as_str(), e.system_idx, e.loc)), errors);
     for a in &spec.actions {
         report_duplicates(
             names,
@@ -634,46 +637,66 @@ fn check_relation_param(
     ));
 }
 
+/// Most groups a spec may declare. The group closure is an n×n table (and the verifier
+/// adds membership axioms per pair), so a huge hierarchy would stall `load` and the studio.
+const MAX_GROUPS: usize = 1024;
+
+/// Fills `spec.group_closure[i][j]` = group `i` is `j` or (transitively) inside `j`, and
+/// reports unknown parent groups and cycles. One breadth-first walk up the parent links per
+/// group: O(groups × (groups + links)), so a long `group gK in gK+1` chain stays fast.
 fn compute_group_closure(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
     let n = spec.groups.len();
-    let mut closure = vec![vec![false; n]; n];
-    for i in 0..n {
-        closure[i][i] = true;
-        for parent in &spec.groups[i].parents {
-            match spec.groups.iter().position(|g| &g.name == parent) {
-                Some(pidx) => closure[i][pidx] = true,
-                None => errors.push(fmt_err(
-                    names,
-                    spec.groups[i].loc,
-                    format!("unknown parent group '{}'", parent),
-                )),
+    if n > MAX_GROUPS {
+        errors.push(fmt_err(
+            names,
+            spec.groups[MAX_GROUPS].loc,
+            format!("too many groups: {} declared, at most {} are supported", n, MAX_GROUPS),
+        ));
+        spec.group_closure = Vec::new();
+        return;
+    }
+    // The first group of a name wins, like every other lookup (duplicates are errors).
+    let mut index_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, g) in spec.groups.iter().enumerate() {
+        index_of.entry(g.name.as_str()).or_insert(i);
+    }
+    let mut parent_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, g) in spec.groups.iter().enumerate() {
+        for parent in &g.parents {
+            match index_of.get(parent.as_str()) {
+                Some(&pidx) => parent_idxs[i].push(pidx),
+                None => errors.push(fmt_err(names, g.loc, format!("unknown parent group '{}'", parent))),
             }
         }
     }
-    for k in 0..n {
-        for i in 0..n {
-            if !closure[i][k] {
-                continue;
-            }
-            for j in 0..n {
-                if closure[k][j] {
-                    closure[i][j] = true;
+
+    let mut closure = vec![vec![false; n]; n];
+    let mut queue: Vec<usize> = Vec::new();
+    for (start, reachable) in closure.iter_mut().enumerate() {
+        reachable[start] = true;
+        queue.clear();
+        queue.push(start);
+        while let Some(g) = queue.pop() {
+            for &p in &parent_idxs[g] {
+                if !reachable[p] {
+                    reachable[p] = true;
+                    queue.push(p);
                 }
             }
         }
     }
+    // One error per group on a cycle (not one per pair: a 1,000-group ring would print
+    // half a million).
     for i in 0..n {
-        for j in (i + 1)..n {
-            if closure[i][j] && closure[j][i] {
-                errors.push(fmt_err(
-                    names,
-                    spec.groups[i].loc,
-                    format!(
-                        "group hierarchy cycle detected between '{}' and '{}'",
-                        spec.groups[i].name, spec.groups[j].name
-                    ),
-                ));
-            }
+        if let Some(j) = ((i + 1)..n).find(|&j| closure[i][j] && closure[j][i]) {
+            errors.push(fmt_err(
+                names,
+                spec.groups[i].loc,
+                format!(
+                    "group hierarchy cycle detected between '{}' and '{}'",
+                    spec.groups[i].name, spec.groups[j].name
+                ),
+            ));
         }
     }
     spec.group_closure = closure;
@@ -1644,5 +1667,44 @@ fn check_stmt_list(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod group_closure_tests {
+    use super::*;
+
+    /// `group g0`, `group g1 in g0`, ... `group g<n-1> in g<n-2>`, resolved and sema-checked.
+    fn check_group_chain(n: usize) -> (Spec, Result<(), Vec<String>>) {
+        let mut src = String::from("group g0\n");
+        for i in 1..n {
+            src.push_str(&format!("group g{} in g{}\n", i, i - 1));
+        }
+        src.push_str("resource A { states { X } }\n");
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec("g.bspec", &src, &mut spec).expect("parses");
+        crate::layers::resolve_layers("g.bspec", &mut spec, None).expect("resolves");
+        let result = sema_check("g.bspec", &mut spec);
+        (spec, result)
+    }
+
+    #[test]
+    fn long_group_chain_closes_transitively_and_quickly() {
+        let started = std::time::Instant::now();
+        let (spec, result) = check_group_chain(MAX_GROUPS);
+        assert!(result.is_ok(), "{:?}", result);
+        // The cubic closure took seconds here (20 s for 4,000 groups).
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        let last = MAX_GROUPS - 1;
+        assert!(spec.group_closure[last][0], "the deepest group is inside the root");
+        assert!(spec.group_closure[last][last]);
+        assert!(!spec.group_closure[0][last], "the root is not inside its descendant");
+    }
+
+    #[test]
+    fn too_many_groups_is_an_error() {
+        let (_, result) = check_group_chain(MAX_GROUPS + 1);
+        let errors = result.expect_err("over the cap");
+        assert!(errors.iter().any(|e| e.contains("too many groups: 1025 declared, at most 1024")), "{:?}", errors);
     }
 }

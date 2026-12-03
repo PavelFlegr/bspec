@@ -1,0 +1,30 @@
+// A header-only `calls Writer` commits writes; the header spawn is published after it.
+// expect: finding DUAL_WRITE_HAZARD
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+event Notify(a: Account) {
+    on Active
+}
+action Writer(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" locks(a) {
+            a.balance = 1
+        }
+    }
+}
+action Go(a: Account) calls Writer {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Notify
+}

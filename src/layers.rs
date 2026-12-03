@@ -11,6 +11,7 @@ pub fn resolve_layers(
 ) -> Result<usize, Vec<String>> {
     let names = SourceNames::new(filename, spec);
     let mut errors = Vec::new();
+    canonicalize_declared_names(spec);
 
     if spec.layers.is_empty() {
         spec.layers.push(LayerDecl {
@@ -92,6 +93,7 @@ pub fn resolve_layers(
         }
         d.target_layer_idx = Some(tidx);
     }
+    canonicalize_layer_references(&names, spec, &mut errors);
     for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
         check_delegated_faults_declared(&names, spec, d, &mut errors);
     }
@@ -186,6 +188,7 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
+            spec.actions[aidx].refined_at.push(ra.loc);
             let owner = format!("refine action '{}'", ra.name);
             check_duplicate_branches(&names, &owner, &ra.branches, &mut errors);
             check_fault_list(&names, &owner, ra.loc, &ra.declared_faults, &mut errors);
@@ -244,6 +247,7 @@ pub fn resolve_layers(
     spec.events.retain(|e| in_chain(e.layer_idx));
     spec.relations.retain(|r| in_chain(r.layer_idx));
     spec.groups.retain(|g| in_chain(g.layer_idx));
+    canonicalize_view_references(&names, spec, &mut errors);
     assign_qualified_owners(&names, spec, &chain, &mut errors);
     retain_visible_systems(spec, &chain);
 
@@ -253,7 +257,9 @@ pub fn resolve_layers(
     //      this view, so the ancestor's handlers for them are never required here.
     //    - Upper layer: ONLY the faults delegated into `chain` (or handled in `chain`).
     for act in &mut spec.actions {
-        act.delegated_faults = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
+        let (delegated_faults, delegated_at) = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
+        act.delegated_faults = delegated_faults;
+        act.refined_at.extend(delegated_at);
         if is_bottom_layer {
             act.required_faults = act.declared_faults.clone();
         } else {
@@ -273,6 +279,227 @@ pub fn resolve_layers(
         Ok(target_idx)
     } else {
         Err(errors)
+    }
+}
+
+/// Gives every action and event its fully qualified name: `action F` after `system Pay` is
+/// `Pay.F`, the same item as `action Pay.F`. Every later stage (duplicate checks, lookups,
+/// refinement, delegation, messages) sees only this canonical name; references to it are
+/// rewritten to it by `canonicalize_layer_references` / `canonicalize_view_references`.
+/// Done here rather than in the parser so the stored (DB) copy keeps the spelling written.
+fn canonicalize_declared_names(spec: &mut Spec) {
+    let systems = &spec.systems;
+    let qualify = |name: &mut String, system_idx: Option<usize>| {
+        if let (false, Some(system)) = (name.contains('.'), system_idx.and_then(|i| systems.get(i))) {
+            *name = format!("{}.{}", system.name, name);
+        }
+    };
+    for a in &mut spec.actions {
+        qualify(&mut a.name, a.system_idx);
+    }
+    for e in &mut spec.events {
+        qualify(&mut e.name, e.system_idx);
+    }
+}
+
+/// What a reference to an action or event (`call F`, `refine action F`, `delegate ... { event
+/// E }`) names, among the declarations visible to it.
+enum MemberRef {
+    /// The canonical (system-qualified, see `Parser::parse_declared_member_name`) name.
+    Resolved(String),
+    /// Nothing visible has that name; left as written for the "unknown ..." error.
+    Unknown,
+    /// Several systems declare that local name; the reference must be qualified.
+    Ambiguous(Vec<String>),
+}
+
+/// Resolves the reference `name`, written in a declaration of system `referrer_system` (if
+/// any), against the canonical names `declared`:
+/// 1. a declaration with exactly that name (`Pay.F`, or an unowned `F`);
+/// 2. for an unqualified `F` written in a declaration of system `S`: `S.F`;
+/// 3. for an unqualified `F`: the only declaration whose local name is `F`, whichever system
+///    owns it (so `call F` reaches `action F` declared after `system Pay`, now `Pay.F`).
+fn resolve_member_reference<'d>(
+    name: &str,
+    referrer_system: Option<&str>,
+    declared: impl Iterator<Item = &'d str> + Clone,
+) -> MemberRef {
+    if declared.clone().any(|d| d == name) {
+        return MemberRef::Resolved(name.to_string());
+    }
+    if name.contains('.') {
+        return MemberRef::Unknown;
+    }
+    if let Some(system) = referrer_system {
+        let own = format!("{}.{}", system, name);
+        if declared.clone().any(|d| d == own) {
+            return MemberRef::Resolved(own);
+        }
+    }
+    let mut same_local: Vec<String> = declared
+        .filter(|d| d.rsplit_once('.').is_some_and(|(_, local)| local == name))
+        .map(str::to_string)
+        .collect();
+    same_local.dedup();
+    match same_local.len() {
+        0 => MemberRef::Unknown,
+        1 => MemberRef::Resolved(same_local.remove(0)),
+        _ => MemberRef::Ambiguous(same_local),
+    }
+}
+
+/// The system part of a canonical member name (`Pay` for `Pay.F`).
+fn system_of(member_name: &str) -> Option<&str> {
+    member_name.split_once('.').map(|(system, _)| system)
+}
+
+/// Rewrites the reference `name` to the canonical name it resolves to; reports an ambiguous one.
+fn canonicalize_reference<'d>(
+    names: &SourceNames,
+    what: &str,
+    name: &mut String,
+    referrer_system: Option<&str>,
+    declared: impl Iterator<Item = &'d str> + Clone,
+    loc: SrcLoc,
+    errors: &mut Vec<String>,
+) {
+    match resolve_member_reference(name, referrer_system, declared) {
+        MemberRef::Resolved(canonical) => *name = canonical,
+        MemberRef::Unknown => {}
+        MemberRef::Ambiguous(candidates) => {
+            let error = format!(
+                "{}: semantic error: ambiguous {} '{}': it could be {}; qualify it with its system",
+                names.at(loc),
+                what,
+                name,
+                candidates.iter().map(|c| format!("'{}'", c)).collect::<Vec<_>>().join(" or ")
+            );
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+    }
+}
+
+/// Canonicalizes the references that are resolved per layer, before the view is composed:
+/// `refine action` targets and `delegate` items, each against the actions and events of its
+/// own layer and that layer's ancestors.
+fn canonicalize_layer_references(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
+    let layers = &spec.layers;
+    let actions_visible_from = |lidx: usize| {
+        spec.actions
+            .iter()
+            .filter(move |a| is_ancestor_or_same(layers, lidx, a.layer_idx))
+            .map(|a| a.name.as_str())
+    };
+    let events_visible_from = |lidx: usize| {
+        spec.events
+            .iter()
+            .filter(move |e| is_ancestor_or_same(layers, lidx, e.layer_idx))
+            .map(|e| e.name.as_str())
+    };
+    for ra in &mut spec.refine_actions {
+        let declared = actions_visible_from(ra.layer_idx);
+        canonicalize_reference(names, "action", &mut ra.name, None, declared, ra.loc, errors);
+    }
+    for d in &mut spec.delegates {
+        for item in &mut d.items {
+            match item {
+                DelegateItem::ActionCategories { action_name, loc, .. } => {
+                    let declared = actions_visible_from(d.from_layer);
+                    canonicalize_reference(names, "action", action_name, None, declared, *loc, errors);
+                }
+                DelegateItem::Event { event_name, loc } => {
+                    let declared = events_visible_from(d.from_layer);
+                    canonicalize_reference(names, "event", event_name, None, declared, *loc, errors);
+                }
+                DelegateItem::State { .. } => {}
+            }
+        }
+    }
+}
+
+/// The canonical action and event names of a composed view, which flow references resolve to.
+struct ViewMembers {
+    actions: Vec<String>,
+    events: Vec<String>,
+}
+
+impl ViewMembers {
+    fn action(&self, names: &SourceNames, callee: &mut String, system: Option<&str>, loc: SrcLoc, errors: &mut Vec<String>) {
+        let declared = self.actions.iter().map(String::as_str);
+        canonicalize_reference(names, "action", callee, system, declared, loc, errors);
+    }
+
+    fn event(&self, names: &SourceNames, event: &mut String, system: Option<&str>, loc: SrcLoc, errors: &mut Vec<String>) {
+        let declared = self.events.iter().map(String::as_str);
+        canonicalize_reference(names, "event", event, system, declared, loc, errors);
+    }
+
+    /// The `call`/`spawn` statements of one flow body, written in a declaration of `system`.
+    fn flow_body(&self, names: &SourceNames, body: &mut [Stmt], system: Option<&str>, errors: &mut Vec<String>) {
+        for_each_stmt_mut(body, &mut |stmt| match &mut stmt.kind {
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                self.action(names, callee, system, stmt.loc, errors)
+            }
+            StmtKind::Spawn { event_name, .. } => self.event(names, event_name, system, stmt.loc, errors),
+            _ => {}
+        });
+    }
+}
+
+/// Canonicalizes the references inside the composed view (only its declarations are left):
+/// permission targets, header `calls`/`spawns` lists and `call`/`spawn` statements. A
+/// reference written inside a declaration of system `S` prefers `S`'s own member.
+fn canonicalize_view_references(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
+    let members = ViewMembers {
+        actions: spec.actions.iter().map(|a| a.name.clone()).collect(),
+        events: spec.events.iter().map(|e| e.name.clone()).collect(),
+    };
+    for p in &mut spec.permissions {
+        members.action(names, &mut p.action_name, None, p.loc, errors);
+    }
+    for act in &mut spec.actions {
+        let system = system_of(&act.name);
+        for callee in &mut act.calls {
+            members.action(names, callee, system, act.loc, errors);
+        }
+        for br in &mut act.branches {
+            for event in &mut br.spawns {
+                members.event(names, event, system, br.loc, errors);
+            }
+            members.flow_body(names, &mut br.body, system, errors);
+        }
+    }
+    for ev in &mut spec.events {
+        let system = system_of(&ev.name);
+        for callee in &mut ev.calls {
+            members.action(names, callee, system, ev.loc, errors);
+        }
+        for h in &mut ev.handlers {
+            for callee in &mut h.calls {
+                members.action(names, callee, system, h.loc, errors);
+            }
+            for event in &mut h.spawns {
+                members.event(names, event, system, h.loc, errors);
+            }
+            members.flow_body(names, &mut h.body, system, errors);
+        }
+    }
+}
+
+/// Calls `f` on every statement of `body`, including those nested in `if`, `tx` and `for`.
+fn for_each_stmt_mut(body: &mut [Stmt], f: &mut dyn FnMut(&mut Stmt)) {
+    for stmt in body {
+        f(stmt);
+        match &mut stmt.kind {
+            StmtKind::If { then_body, else_body, .. } => {
+                for_each_stmt_mut(then_body, f);
+                for_each_stmt_mut(else_body, f);
+            }
+            StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => for_each_stmt_mut(body, f),
+            _ => {}
+        }
     }
 }
 
@@ -309,20 +536,22 @@ fn check_delegated_faults_declared(names: &SourceNames, spec: &Spec, d: &Delegat
 }
 
 /// Fault names that any layer (in this chain or not) delegates for `action_name` to a layer
-/// of `chain`.
-fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> Vec<String> {
+/// of `chain`, and where those delegations are.
+fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> (Vec<String>, Vec<SrcLoc>) {
     let mut faults: Vec<String> = Vec::new();
+    let mut delegated_at: Vec<SrcLoc> = Vec::new();
     for d in delegates {
         if !d.target_layer_idx.is_some_and(|t| chain.contains(&t)) {
             continue;
         }
         for item in &d.items {
-            let DelegateItem::ActionCategories { action_name: name, categories, .. } = item else {
+            let DelegateItem::ActionCategories { action_name: name, categories, loc } = item else {
                 continue;
             };
             if name != action_name {
                 continue;
             }
+            delegated_at.push(*loc);
             for fname in categories.iter().filter_map(|c| c.fault_name()) {
                 if !faults.iter().any(|f| f == fname) {
                     faults.push(fname.to_string());
@@ -330,7 +559,7 @@ fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], acti
             }
         }
     }
-    faults
+    (faults, delegated_at)
 }
 
 /// Declarations outside any `layer` line live in the implicit `default` root layer. When the
@@ -407,6 +636,7 @@ fn apply_refine_resource(
         return;
     };
     check_map_entries(names, &spec.resources[ridx], rr, errors);
+    spec.resources[ridx].refined_at.push(rr.loc);
 
     // A resource declared in this very layer has no parent version, so its extra states
     // need no map: they are plain states of this layer, like those in the declaration.
