@@ -3,8 +3,10 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::verify::VerifyFinding;
 
-#[cfg(test)]
+mod call_effects;
 mod effect_trace;
+
+use call_effects::{CallAccess, CallSummaries, DELETED};
 
 #[derive(Debug, Clone)]
 pub struct OptChange {
@@ -20,19 +22,7 @@ pub struct OptChange {
 pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     let mut changes = Vec::new();
 
-    // Precompute action -> system_idx lookup for cross-system call hoisting
-    let spec_names = SpecNames {
-        action_sys: spec.actions.iter().map(|a| (a.name.clone(), a.system_idx)).collect(),
-        resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
-        returned_resource: spec
-            .actions
-            .iter()
-            .filter_map(|a| match &a.return_type {
-                Some(ValueType::Resource { name, .. }) => Some((a.name.clone(), name.clone())),
-                _ => None,
-            })
-            .collect(),
-    };
+    let spec_names = SpecNames::of(spec);
 
     // 1. Optimize every action branch flow
     for act in &mut spec.actions {
@@ -44,22 +34,25 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
             }
             let target = format!("{} :: on {}", act_name, br.category.as_str());
             let param_types = resource_typed_params(&act.params);
-            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &mut br.body, &mut changes);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &[], &mut br.body, &mut changes);
             canonicalize_lock_order(&target, &spec_names, &mut br.body, &mut param_types.clone(), &mut changes);
         }
     }
 
     // 2. Optimize every event handler flow
+    let resources = spec.resources.clone();
     for ev in &mut spec.events {
         let owner_sys = ev.system_idx;
         let ev_name = ev.name.clone();
-        for h in &mut ev.handlers {
-            if h.body.is_empty() {
+        for hidx in 0..ev.handlers.len() {
+            if ev.handlers[hidx].body.is_empty() {
                 continue;
             }
+            let dispatch: Vec<Stmt> = dispatch_check(&resources, ev, &ev.handlers[hidx]).into_iter().collect();
+            let h = &mut ev.handlers[hidx];
             let target = format!("{} :: on {}", ev_name, h.state_name);
             let param_types = resource_typed_params(&ev.params);
-            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &mut h.body, &mut changes);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &dispatch, &mut h.body, &mut changes);
             canonicalize_lock_order(&target, &spec_names, &mut h.body, &mut param_types.clone(), &mut changes);
         }
     }
@@ -71,13 +64,82 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     changes
 }
 
-/// Findings present after an optimization that were not present before it, compared by
-/// kind and subject. A non-empty result means the rewrite must be rejected.
+/// The condition event dispatch establishes before a handler runs: `assume <primary
+/// row>.state == <handled state>`, located at the handler. `None` when the handler also
+/// receives child states a refinement maps to its state (the condition would be too strong)
+/// or the event has no row parameter.
+fn dispatch_check(resources: &[ResourceDecl], ev: &EventDecl, handler: &EventHandler) -> Option<Stmt> {
+    let (row, res_name) = ev.params.iter().find_map(|p| Some((&p._name, call_effects::row_type_of(&p.ty)?)))?;
+    let ridx = resources.iter().position(|r| r.name == res_name)?;
+    let res = &resources[ridx];
+    let sidx = res.states.iter().position(|s| *s == handler.state_name)?;
+    let maps_to_handled = |mut st: usize| {
+        // Bounded walk: a malformed map must not loop forever.
+        for _ in 0..res.states.len() {
+            match res.state_parent_map.get(st).copied().flatten() {
+                Some(parent) if parent == sidx => return true,
+                Some(parent) => st = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    if (0..res.states.len()).any(|st| st != sidx && maps_to_handled(st)) {
+        return None;
+    }
+    let expr = |kind: ExprKind, ty: ValueType| Expr { loc: handler.loc, kind, ty, origin_layer: ev.layer_idx };
+    let ident = |name: &str, state: Option<usize>| ExprKind::Ident {
+        name: name.to_string(),
+        state_res_idx: state.map(|_| ridx),
+        state_val_idx: state,
+        system_idx: None,
+    };
+    let row_state = ExprKind::Field {
+        target: Box::new(expr(ident(row, None), ValueType::Resource { name: res_name.clone(), res_idx: Some(ridx) })),
+        field: "state".to_string(),
+        res_idx: Some(ridx),
+        field_idx: None,
+    };
+    let cond = ExprKind::Binary {
+        op: BinaryOp::Eq,
+        lhs: Box::new(expr(row_state, ValueType::State { res_idx: ridx })),
+        rhs: Box::new(expr(ident(&handler.state_name, Some(sidx)), ValueType::State { res_idx: ridx })),
+    };
+    Some(Stmt { loc: handler.loc, kind: StmtKind::Assume { cond: expr(cond, ValueType::Bool) } })
+}
+
+/// Findings present after an optimization that were not present before it. Findings are
+/// compared as a multiset keyed by kind, flow (action or event), branch or handler, and rule,
+/// but not by location or message: rewrites move lines and rename calls in messages. A second
+/// finding of a kind in the same branch counts as new even if one already existed there.
+/// A non-empty result means the rewrite must be rejected.
 pub fn findings_introduced<'a>(before: &[VerifyFinding], after: &'a [VerifyFinding]) -> Vec<&'a VerifyFinding> {
+    let key = |f: &VerifyFinding| (f.kind.clone(), f.subject.clone(), f.branch.clone(), f.rule.clone());
+    let mut unmatched_before: HashMap<_, usize> = HashMap::new();
+    for f in before {
+        *unmatched_before.entry(key(f)).or_default() += 1;
+    }
     after
         .iter()
-        .filter(|a| !before.iter().any(|b| b.kind == a.kind && b.subject == a.subject))
+        .filter(|a| match unmatched_before.get_mut(&key(a)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
         .collect()
+}
+
+/// Explains every flow of `optimized` (the result of `optimize_spec` on a copy of `original`)
+/// whose rewrite is not one the passes are allowed to make: an effect dropped, reordered or
+/// moved to another row, a call that lost a lock on a row it touches, or an added re-check
+/// that this flow itself may have made false. Empty when the rewrite keeps every flow's
+/// meaning. Cheap (linear in the flows); a stricter gate than `findings_introduced`, which only
+/// sees what the verifier reports.
+#[allow(dead_code)] // Used by the tests; not yet called by the CLI or the web studio.
+pub fn rewrite_problems(original: &Spec, optimized: &Spec) -> Vec<String> {
+    effect_trace::rewrite_problems(original, optimized)
 }
 
 /// Spec-level lookups the flow rewrites need.
@@ -88,6 +150,31 @@ struct SpecNames {
     resources: HashSet<String>,
     /// Action name -> resource type it returns (types `let x = call ...` bindings).
     returned_resource: HashMap<String, String>,
+    /// Action name -> the cells a call to it may read and write (transitively).
+    calls: CallSummaries,
+    /// Action name -> row type of each parameter.
+    param_types: HashMap<String, Vec<Option<String>>>,
+}
+
+impl SpecNames {
+    fn of(spec: &Spec) -> Self {
+        SpecNames {
+            action_sys: spec.actions.iter().map(|a| (a.name.clone(), a.system_idx)).collect(),
+            resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
+            returned_resource: spec
+                .actions
+                .iter()
+                .filter_map(|a| Some((a.name.clone(), call_effects::row_type_of(a.return_type.as_ref()?)?)))
+                .collect(),
+            calls: call_effects::call_summaries(spec),
+            param_types: call_effects::action_param_types(spec),
+        }
+    }
+
+    /// What a call to `callee` may read and write, in terms of row types.
+    fn call_access(&self, callee: &str) -> CallAccess {
+        CallAccess::of(&self.calls, &self.param_types, callee)
+    }
 }
 
 /// In-scope row variables and their resource type. A name missing from the map is either
@@ -101,11 +188,15 @@ type RowTypes = HashMap<String, String>;
 /// more atomicity, a call outside a lock, or an extra re-check. Each pass states the
 /// preconditions that make this hold; `tests::optimized_flows_keep_their_effects` checks them
 /// on every spec in the repository.
+///
+/// `entry_checks` are `assume`s that hold when the block starts without being part of it (event
+/// dispatch on the handler's state): they are re-checked under later locks like the block's own.
 fn optimize_stmt_block(
     target: &str,
     owner_sys: Option<usize>,
     names: &SpecNames,
     entry_types: &RowTypes,
+    entry_checks: &[Stmt],
     stmts: &mut Vec<Stmt>,
     changes: &mut Vec<OptChange>,
 ) {
@@ -113,7 +204,7 @@ fn optimize_stmt_block(
     hoist_cross_system_calls(target, owner_sys, names, entry_types, stmts, changes);
     absorb_spawns_into_tx(target, stmts, changes);
     coalesce_adjacent_txs(target, stmts, changes);
-    recheck_assumes_under_lock(target, names, entry_types, stmts, changes);
+    recheck_assumes_under_lock(target, names, entry_types, entry_checks, stmts, changes);
     remove_unused_queries(target, stmts, changes);
 }
 
@@ -151,12 +242,12 @@ fn fold_constant_ifs(
                             format!("Folded constant `if {}` branch", b),
                         ));
                         let mut chosen = if b { then_body } else { else_body };
-                        optimize_stmt_block(target, owner_sys, names, &types, &mut chosen, changes);
+                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut chosen, changes);
                         chosen
                     }
                     _ => {
-                        optimize_stmt_block(target, owner_sys, names, &types, &mut then_body, changes);
-                        optimize_stmt_block(target, owner_sys, names, &types, &mut else_body, changes);
+                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut then_body, changes);
+                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut else_body, changes);
                         vec![Stmt { loc: st.loc, kind: StmtKind::If { cond, then_body, else_body } }]
                     }
                 }
@@ -164,7 +255,7 @@ fn fold_constant_ifs(
             StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, mut body } => {
                 let mut body_types = types.clone();
                 body_types.insert(var_name.clone(), res_name.clone());
-                optimize_stmt_block(target, owner_sys, names, &body_types, &mut body, changes);
+                optimize_stmt_block(target, owner_sys, names, &body_types, &[], &mut body, changes);
                 vec![Stmt {
                     loc: st.loc,
                     kind: StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body },
@@ -189,7 +280,11 @@ fn fold_constant_ifs(
 ///   moved before the tx, it would change which row the tx locks;
 /// - its arguments read no field of a row that may be locked by the tx. Moved out, the read
 ///   would happen without the lock. Any row whose type matches a locked row's type may alias
-///   it, so only reads of rows of other (known) types are safe.
+///   it, so only reads of rows of other (known) types are safe;
+/// - the callee (transitively) reads or writes no field of a row that may be locked by the tx
+///   (`let nb = call Recompute(a); a.balance = nb` under `locks(a)`): moved out, the callee
+///   would see or change the row while another flow can update it, and the write after it
+///   would be a lost update.
 fn hoist_cross_system_calls(
     target: &str,
     owner_sys: Option<usize>,
@@ -213,7 +308,8 @@ fn hoist_cross_system_calls(
             .map(|s| {
                 let ok = is_cross_system_call(s, owner_sys, &names.action_sys)
                     && !binds_lock_variable(s, &locks)
-                    && !call_reads_possibly_locked_fields(s, &locked, &types_in_body);
+                    && !call_reads_possibly_locked_fields(s, &locked, &types_in_body)
+                    && !names.call_access(callee_of(s)).touches_any_of(&|ty| locked.may_cover(ty));
                 bind_row_types(s, names, &mut types_in_body);
                 ok
             })
@@ -597,11 +693,19 @@ fn recheck_assumes_under_lock(
     target: &str,
     names: &SpecNames,
     entry_types: &RowTypes,
+    entry_checks: &[Stmt],
     stmts: &mut [Stmt],
     changes: &mut Vec<OptChange>,
 ) {
     let mut types = entry_types.clone();
     let mut pending: Vec<PendingRecheck> = Vec::new();
+    for check in entry_checks {
+        if let StmtKind::Assume { cond } = &check.kind {
+            let mut conjuncts = Vec::new();
+            split_conjuncts(cond, &mut conjuncts);
+            pending.extend(conjuncts.into_iter().filter_map(|c| PendingRecheck::new(c, check.loc, &types)));
+        }
+    }
     let mut seen_yield = false;
     for st in stmts.iter_mut() {
         match &mut st.kind {
@@ -724,7 +828,10 @@ fn collect_effects(st: &Stmt, names: &SpecNames, types: &mut RowTypes, out: &mut
             out.written.push((types.get(target_name).cloned(), field_name.clone()));
         }
         StmtKind::Delete { .. } => out.deletes = true,
-        StmtKind::LetCall { var_name, .. } => {
+        // The callee may write cells of the rows passed to it and of rows it finds itself.
+        StmtKind::Call { callee, .. } => out.add_call_writes(&names.call_access(callee)),
+        StmtKind::LetCall { var_name, callee, .. } => {
+            out.add_call_writes(&names.call_access(callee));
             out.bound.insert(var_name.clone());
         }
         StmtKind::Create { var_name, .. } | StmtKind::Query { var_name, .. } => {
@@ -748,7 +855,19 @@ fn collect_effects(st: &Stmt, names: &SpecNames, types: &mut RowTypes, out: &mut
             block(body, &mut body_types, out);
         }
         StmtKind::Tx { body, .. } => block(body, &mut types.clone(), out),
-        StmtKind::Call { .. } | StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } => {}
+        StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } => {}
+    }
+}
+
+impl StmtEffects {
+    fn add_call_writes(&mut self, access: &CallAccess) {
+        for (ty, field) in &access.writes {
+            if field == DELETED {
+                self.deletes = true;
+            } else {
+                self.written.push((ty.clone(), field.clone()));
+            }
+        }
     }
 }
 
@@ -1059,6 +1178,29 @@ action Ledger.Post(acc: Account, amount: int) -> int {
 action Ledger.FindAccount(amount: int) -> Account {
     on Ok
 }
+action Ledger.Freeze(acc: Account) {
+    on Ok {
+        tx locks(acc) {
+            acc.state = Frozen
+        }
+    }
+}
+action Ledger.FreezeVia(acc: Account) {
+    on Ok {
+        call Ledger.Freeze(acc)
+    }
+}
+action Ledger.Recompute(acc: Account) -> int {
+    on Ok {
+        return acc.balance + 1
+    }
+}
+action Ledger.RecomputeVia(acc: Account) -> int {
+    on Ok {
+        let r = call Ledger.Recompute(acc)
+        return r
+    }
+}
 system Payments
 "#;
 
@@ -1290,32 +1432,6 @@ system Payments
         assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
     }
 
-    fn spec_names(spec: &Spec) -> SpecNames {
-        SpecNames {
-            action_sys: HashMap::new(),
-            resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
-            returned_resource: spec
-                .actions
-                .iter()
-                .filter_map(|a| match &a.return_type {
-                    Some(ValueType::Resource { name, .. }) => Some((a.name.clone(), name.clone())),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Every flow of `spec` as `(name, params, body)`.
-    fn flows(spec: &Spec) -> Vec<(String, &[ParamDecl], &[Stmt])> {
-        let actions = spec.actions.iter().flat_map(|a| {
-            a.branches.iter().map(move |b| (format!("{} :: on {}", a.name, b.category.as_str()), &a.params[..], &b.body[..]))
-        });
-        let events = spec.events.iter().flat_map(|e| {
-            e.handlers.iter().map(move |h| (format!("{} :: on {}", e.name, h.state_name), &e.params[..], &h.body[..]))
-        });
-        actions.chain(events).collect()
-    }
-
     /// Optimizes a resolved, sema-clean spec and checks that the result still passes sema and
     /// that every flow keeps its effect trace (see `effect_trace`). Returns the problems.
     fn check_optimization_preserves_flows(label: &str, spec: &Spec) -> Vec<String> {
@@ -1325,14 +1441,7 @@ system Payments
         if let Err(errors) = crate::sema::sema_check(label, &mut optimized.clone()) {
             problems.push(format!("{label}: optimized spec fails sema: {errors:?}"));
         }
-        let (names_before, names_after) = (spec_names(spec), spec_names(&optimized));
-        for ((flow, params, before), (_, _, after)) in flows(spec).into_iter().zip(flows(&optimized)) {
-            let original = effect_trace::flow_trace(&names_before, params, before);
-            let rewritten = effect_trace::flow_trace(&names_after, params, after);
-            if let Some(problem) = effect_trace::trace_mismatch(&original, &rewritten) {
-                problems.push(format!("{label} / {flow}: {problem}"));
-            }
-        }
+        problems.extend(rewrite_problems(spec, &optimized).into_iter().map(|p| format!("{label} / {p}")));
         problems
     }
 
@@ -1405,6 +1514,263 @@ system Payments
             let problems = check_optimization_preserves_flows("test.bspec", &spec);
             assert!(problems.is_empty(), "{flow}\n{}", problems.join("\n"));
         }
+    }
+
+    #[test]
+    fn recheck_is_not_copied_after_a_call_that_writes_the_row() {
+        // `Ledger.Freeze` sets `acc.state = Frozen`, so re-checking `Active` afterwards would
+        // make the tx always fail. Also through a nested call.
+        for callee in ["Ledger.Freeze", "Ledger.FreezeVia"] {
+            let (_, changes) = optimize_flow(&format!(
+                "assume acc.state == Active\n call {callee}(acc)\n tx \"W\" locks(acc) {{\n acc.balance = 1\n }}"
+            ));
+            assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 0, "{callee}: {changes:?}");
+        }
+        // A call that only reads the row leaves the condition true: the re-check is inserted.
+        let (_, changes) = optimize_flow(
+            "assume acc.state == Active\n let r = call Ledger.Recompute(acc)\n tx \"W\" locks(acc) {\n acc.balance = r\n }",
+        );
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 1, "{changes:?}");
+    }
+
+    #[test]
+    fn hoist_keeps_call_that_writes_a_locked_row() {
+        // Hoisted, `Freeze` would run before the tx and the copied `Active` re-check would be
+        // impossible; it also changes the row without the lock.
+        let (body, changes) = optimize_flow(
+            "assume acc.state == Active\n tx \"W\" locks(acc) {\n call Ledger.Freeze(acc)\n acc.balance = 1\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{changes:?}");
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 0, "{changes:?}");
+        assert!(matches!(tx_body(&body[1])[0].kind, StmtKind::Call { .. }));
+    }
+
+    #[test]
+    fn hoist_keeps_call_whose_callee_reads_a_locked_row() {
+        // Hoisted, the callee reads `acc.balance` without the lock: lost update.
+        for callee in ["Ledger.Recompute", "Ledger.RecomputeVia"] {
+            let (_, changes) = optimize_flow(&format!(
+                "tx \"B\" locks(acc) {{\n let nb = call {callee}(acc)\n acc.balance = nb\n }}"
+            ));
+            assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{callee}: {changes:?}");
+        }
+        // Also for a possibly aliased Account and for a table lock.
+        for flow in [
+            "let b = query Account by(balance == amount)\n tx locks(acc) {\n let nb = call Ledger.Recompute(b)\n acc.balance = nb\n }",
+            "tx locks(Account) {\n let nb = call Ledger.Recompute(acc)\n acc.balance = nb\n }",
+        ] {
+            let (_, changes) = optimize_flow(flow);
+            assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{flow}: {changes:?}");
+        }
+        // A callee touching only other types may still be hoisted.
+        let (_, changes) =
+            optimize_flow("tx locks(t) {\n let nb = call Ledger.Recompute(acc)\n t.state = Done\n }");
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
+    }
+
+    /// `Tick` checks `j.state` only through dispatch; the remote call inside the tx is hoisted.
+    const DISPATCH_SPEC: &str = r#"
+system Core
+system Ops
+resource Job { states { Open, Closed } initial Open  n : int  m : int }
+action Ops.Ping(n: int) { on ResourceUnavailable on Timeout on Ok }
+system Core
+event Tick(j: Job) {
+  on Open {
+    tx "w" locks(j) {
+      call Ops.Ping(1)
+      j.n = 1
+    }
+  }
+  on Closed
+}
+"#;
+
+    #[test]
+    fn event_dispatch_is_rechecked_under_lock() {
+        let mut spec = resolved_spec("ev.bspec", DISPATCH_SPEC).expect("valid spec");
+        let original = spec.clone();
+        let changes = optimize_spec(&mut spec);
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 1, "{changes:?}");
+        let body = &spec.events[0].handlers[0].body;
+        assert_eq!(assumes_in(tx_body(&body[1])), ["(j.state == Open)"]);
+        assert!(rewrite_problems(&original, &spec).is_empty(), "{:?}", rewrite_problems(&original, &spec));
+        // The rewritten spec is still valid (the synthesized condition resolves).
+        assert!(crate::sema::sema_check("ev.bspec", &mut spec).is_ok());
+    }
+
+    /// Effect traces of `flow` before and after a hand-made `rewritten` version of it.
+    fn hand_rewrite_problem(flow: &str, rewritten: &str) -> Option<String> {
+        let parse = |flow: &str| {
+            let src = format!("{PRELUDE}\naction X(acc: Account, t: Transfer, amount: int) {{\n    on Ok {{\n{flow}\n    }}\n}}\n");
+            resolved_spec("test.bspec", &src).unwrap_or_else(|| panic!("spec is valid:\n{src}"))
+        };
+        let (original, rewritten) = (parse(flow), parse(rewritten));
+        rewrite_problems(&original, &rewritten).into_iter().next()
+    }
+
+    #[test]
+    fn effect_trace_rejects_recheck_made_false_by_a_call() {
+        // Lines must match for the bindings to line up: keep the statements on the same lines.
+        let problem = hand_rewrite_problem(
+            "assume acc.state == Active\n call Ledger.Freeze(acc)\n tx \"W\" locks(acc) {\n acc.balance = 1\n }",
+            "assume acc.state == Active\n call Ledger.Freeze(acc)\n tx \"W\" locks(acc) {\n acc.balance = 1\n assume acc.state == Active }",
+        );
+        assert!(problem.is_some_and(|p| p.contains("made false")));
+    }
+
+    #[test]
+    fn effect_trace_rejects_hoisting_a_call_that_touches_a_locked_row() {
+        let problem = hand_rewrite_problem(
+            "tx \"B\" locks(acc) {\n let nb = call Ledger.Recompute(acc)\n acc.balance = nb\n }",
+            "tx \"B\" {\n let nb = call Ledger.Recompute(acc)\n }\n tx locks(acc) { acc.balance = nb\n }",
+        );
+        assert!(problem.is_some_and(|p| p.contains("may only lose locks")));
+        // Losing the lock is fine when the callee does not touch the locked type.
+        let problem = hand_rewrite_problem(
+            "tx \"B\" locks(t) {\n let nb = call Ledger.Recompute(acc)\n t.state = Done\n }",
+            "tx \"B\" {\n let nb = call Ledger.Recompute(acc)\n }\n tx locks(t) { t.state = Done\n }",
+        );
+        assert_eq!(problem, None);
+    }
+
+    #[test]
+    fn effect_trace_accepts_only_rechecks_of_the_dispatch_condition() {
+        let mut spec = resolved_spec("ev.bspec", DISPATCH_SPEC).expect("valid spec");
+        let original = spec.clone();
+        let StmtKind::Tx { body, .. } = &mut spec.events[0].handlers[0].body[0].kind else { panic!("expected tx") };
+        let check = |state: &str| {
+            let src = DISPATCH_SPEC.replace("j.n = 1", &format!("assume j.state == {state}\n      j.n = 1"));
+            let parsed = resolved_spec("ev.bspec", &src).expect("valid spec");
+            let StmtKind::Tx { body, .. } = &parsed.events[0].handlers[0].body[0].kind else { panic!("expected tx") };
+            body[1].clone()
+        };
+        body.insert(0, check("Open"));
+        assert!(rewrite_problems(&original, &spec).is_empty(), "{:?}", rewrite_problems(&original, &spec));
+        let StmtKind::Tx { body, .. } = &mut spec.events[0].handlers[0].body[0].kind else { panic!("expected tx") };
+        body[0] = check("Closed");
+        assert_eq!(rewrite_problems(&original, &spec).len(), 1);
+    }
+
+    /// Whole specs from the third review: a call that writes or reads the locked row
+    /// (rc1, rc2, lu) and event dispatch as the only state check (ev1, ev2).
+    const REVIEWER_SPECS: &[(&str, &str)] = &[
+        ("rc1", r#"system Core
+resource Job { states { Open, Closed } initial Open  n : int }
+action Core.Close(j: Job) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "c" locks(j) { j.state = Closed } } }
+action Core.Run(j: Job) {
+  on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+  on Ok {
+    assume j.state == Open
+    call Core.Close(j)
+    tx "w" locks(j) { j.n = 1 }
+  }
+}
+"#),
+        ("rc2", r#"system Core
+system Ops
+resource Job { states { Open, Closed } initial Open  n : int }
+permission PC on Ops.Close(actor, j) { actor == Core }
+action Ops.Close(j: Job) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "c" locks(j) { j.state = Closed } } }
+action Core.Run(j: Job) {
+  on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Unauthorized
+  on Ok {
+    assume j.state == Open
+    tx "w" locks(j) {
+      call Ops.Close(j)
+      j.n = 1
+    }
+  }
+}
+"#),
+        ("lu", r#"system Core
+system Ledger
+resource Account { states { Active } initial Active  balance : int }
+permission PL on Ledger.Recompute(actor, a) { actor == Core }
+action Ledger.Recompute(a: Account) -> int { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok { return a.balance + 1 } }
+action Core.Bump(a: Account) {
+  on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+  on Ok {
+    tx "b" locks(a) {
+      let nb = call Ledger.Recompute(a)
+      a.balance = nb
+    }
+  }
+}
+"#),
+        ("ev1", r#"system Core
+system Ops
+resource Job { states { Open, Closed } initial Open  n : int  m : int }
+permission PC on Ops.Close(actor, j) { actor == Core }
+action Ops.Close(j: Job) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "c" locks(j) { j.state = Closed } } }
+action Ops.Ping(n: int) { on ResourceUnavailable on Timeout on Ok }
+system Core
+event Tick(j: Job) {
+  on Open {
+    tx "w" locks(j) {
+      call Ops.Ping(1)
+      j.n = 1
+    }
+  }
+  on Closed
+}
+"#),
+        ("ev2", r#"system Core
+system Ops
+resource Job { states { Open, Closed } initial Open  n : int  m : int }
+permission PC on Ops.Close(actor, j) { actor == Core }
+action Ops.Close(j: Job) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "c" locks(j) { j.state = Closed } } }
+action Ops.Ping(n: int) { on ResourceUnavailable on Timeout on Ok }
+system Core
+event Tick(j: Job) {
+  on Open {
+    tx "w" locks(j) {
+      call Ops.Ping(1)
+      j.n = 1
+    }
+  }
+  on Closed {
+    call Ops.Ping(2)
+    tx "x" locks(j) { j.m = 1 }
+  }
+}
+"#),
+    ];
+
+    #[test]
+    fn optimized_reviewer_specs_keep_their_effects() {
+        for (name, src) in REVIEWER_SPECS {
+            let spec = resolved_spec(name, src).unwrap_or_else(|| panic!("{name} is valid"));
+            let problems = check_optimization_preserves_flows(name, &spec);
+            assert!(problems.is_empty(), "{}", problems.join("\n"));
+        }
+    }
+
+    #[test]
+    fn introduced_findings_count_each_branch_separately() {
+        let finding = |branch: &str| VerifyFinding {
+            kind: "TOCTOU_INTERLEAVING_BUG".to_string(),
+            subject: "Tick".to_string(),
+            branch: Some(branch.to_string()),
+            rule: None,
+            loc: crate::ast::SrcLoc { line: 0, col: 0, file: 0 },
+            message: String::new(),
+            counterexample_json: None,
+        };
+        // A new finding in `on Open` is not hidden by an existing one in `on Closed`.
+        let before = vec![finding("on Closed")];
+        let after = vec![finding("on Closed"), finding("on Open")];
+        let introduced = findings_introduced(&before, &after);
+        assert_eq!(introduced.len(), 1);
+        assert_eq!(introduced[0].branch.as_deref(), Some("on Open"));
+        // Nor is a second finding in the same branch.
+        assert_eq!(findings_introduced(&before, &[finding("on Closed"), finding("on Closed")]).len(), 1);
+        // Moved findings (other line, other message) are not new.
+        let mut moved = finding("on Closed");
+        moved.loc.line = 9;
+        moved.message = "other call".to_string();
+        assert!(findings_introduced(&before, &[moved]).is_empty());
     }
 
     #[test]
