@@ -1,4 +1,7 @@
+mod implication;
+
 use crate::ast::*;
+use implication::{permissions_imply, rules_imply, Implication};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreakingChange {
@@ -59,6 +62,14 @@ fn index_still_covered(old_ix: &IndexDecl, new_indexes: &[IndexDecl]) -> bool {
     })
 }
 
+/// A new unique index only constrains existing data if no old unique index already covered a
+/// subset of its columns (uniqueness on fewer columns implies uniqueness on more).
+fn uniqueness_already_enforced(new_ix: &IndexDecl, old_indexes: &[IndexDecl]) -> bool {
+    old_indexes
+        .iter()
+        .any(|old_ix| old_ix.is_unique && old_ix.columns.iter().all(|c| new_ix.columns.contains(c)))
+}
+
 fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     for or in &old.resources {
         let Some(nr) = new.resources.iter().find(|r| r.name == or.name) else {
@@ -102,6 +113,19 @@ fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                     format!("Field '{}.{}' changed type.", or.name, of.name),
                 )),
                 _ => {}
+            }
+        }
+        for nix in &nr.indexes {
+            if nix.is_unique && !uniqueness_already_enforced(nix, &or.indexes) {
+                out.push(change(
+                    "BREAKING_ADDED_UNIQUE_INDEX",
+                    &or.name,
+                    format!(
+                        "unique index ({}) on '{}' is new; existing rows may violate it.",
+                        nix.columns.join(", "),
+                        or.name
+                    ),
+                ));
             }
         }
         for oix in &or.indexes {
@@ -253,6 +277,8 @@ fn diff_events(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
 /// Removing a rule or permission silently drops a guarantee or an access check;
 /// removing or retyping a relation breaks every expression using it.
 fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    diff_tightened_rules(old, new, out);
+    diff_tightened_permissions(old, new, out);
     for rule in &old.rules {
         if !new.rules.iter().any(|r| r.name == rule.name) {
             out.push(change(
@@ -286,6 +312,96 @@ fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>
                 ))
             }
             _ => {}
+        }
+    }
+}
+
+/// A new or changed rule may reject data that the old rules accepted. It is safe only when the
+/// old rules imply it; an unchanged rule (same text up to bound-variable names) is skipped.
+fn diff_tightened_rules(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    for rule in &new.rules {
+        let old_rule = old.rules.iter().find(|r| r.name == rule.name);
+        if old_rule.is_some_and(|o| canonical_text(&o.body, &[]) == canonical_text(&rule.body, &[])) {
+            continue;
+        }
+        let (kind, what) = match old_rule {
+            None => ("BREAKING_ADDED_RULE", "is new"),
+            Some(_) => ("BREAKING_TIGHTENED_RULE", "changed"),
+        };
+        let reason = match rules_imply(old, new, &rule.body) {
+            Implication::Proven => continue,
+            Implication::Refuted => "existing data valid under the old rules can violate it",
+            Implication::Unproven => "could not prove the old rules imply it, so existing data may violate it",
+        };
+        out.push(change(kind, &rule.name, format!("Business rule '{}' {}; {}.", rule.name, what, reason)));
+    }
+}
+
+/// Permissions of one action are alternatives; changing them breaks callers unless everyone
+/// the old permissions admitted is still admitted.
+fn diff_tightened_permissions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    for old_action in &old.actions {
+        let Some(new_action) = new.actions.iter().find(|a| a.name == old_action.name) else {
+            continue;
+        };
+        if !same_param_types(&old_action.params, &new_action.params) {
+            continue; // reported as BREAKING_CHANGED_SIGNATURE
+        }
+        let old_perms = permissions_of(old, &old_action.name);
+        let new_perms = permissions_of(new, &old_action.name);
+        let texts = |perms: &[&PermissionDecl]| {
+            let mut texts: Vec<String> = perms.iter().map(|p| permission_text(p)).collect();
+            texts.sort();
+            texts
+        };
+        if texts(&old_perms) == texts(&new_perms) {
+            continue;
+        }
+        let reason = match permissions_imply(old, new, old_action, &old_perms, &new_perms) {
+            Implication::Proven => continue,
+            Implication::Refuted => "some callers the old permissions allowed are now rejected",
+            Implication::Unproven => "could not prove every caller the old permissions allowed is still allowed",
+        };
+        out.push(change(
+            "BREAKING_TIGHTENED_PERMISSION",
+            &old_action.name,
+            format!("Permissions of action '{}' changed; {}.", old_action.name, reason),
+        ));
+    }
+}
+
+fn permissions_of<'s>(spec: &'s Spec, action_name: &str) -> Vec<&'s PermissionDecl> {
+    spec.permissions.iter().filter(|p| p.action_name == action_name).collect()
+}
+
+fn permission_text(perm: &PermissionDecl) -> String {
+    let positional: Vec<(String, String)> =
+        perm.param_names.iter().enumerate().map(|(i, n)| (n.clone(), format!("${i}"))).collect();
+    canonical_text(&perm.body, &positional)
+}
+
+/// Source-like rendering of an expression that ignores locations, resolved indices, and the
+/// names of bound variables (`renames` maps them to positional placeholders), so equal text
+/// means the same predicate.
+fn canonical_text(e: &Expr, renames: &[(String, String)]) -> String {
+    let text = |e: &Expr| canonical_text(e, renames);
+    match &e.kind {
+        ExprKind::IntLit(n) => n.to_string(),
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::Ident { name, .. } => {
+            renames.iter().rev().find(|(n, _)| n == name).map_or_else(|| name.clone(), |(_, r)| r.clone())
+        }
+        ExprKind::Field { target, field, .. } => format!("{}.{}", text(target), field),
+        ExprKind::RelCall { name, arg0, arg1, .. } => format!("{}({}, {})", name, text(arg0), text(arg1)),
+        ExprKind::InGroup { actor, group_name, .. } => format!("({} in {})", text(actor), group_name),
+        ExprKind::Unary { op, operand } => format!("({:?} {})", op, text(operand)),
+        ExprKind::Binary { op, lhs, rhs } => format!("({} {:?} {})", text(lhs), op, text(rhs)),
+        ExprKind::Quant { is_forall, var_name, res_name, body, .. } => {
+            let mut inner = renames.to_vec();
+            let placeholder = format!("$q{}", renames.len());
+            inner.push((var_name.clone(), placeholder.clone()));
+            let quantifier = if *is_forall { "forall" } else { "exists" };
+            format!("({} {}: {} => {})", quantifier, placeholder, res_name, canonical_text(body, &inner))
         }
     }
 }

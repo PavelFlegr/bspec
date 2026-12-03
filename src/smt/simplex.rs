@@ -165,8 +165,13 @@ impl Tableau {
     }
 
     /// Dutertre–de Moura Simplex with Bland's rule (guaranteed termination, no cycling).
-    fn check_lra(&mut self) -> LraResult {
+    /// Every iteration (one pivot, or the final feasibility scan) consumes one unit of `work`.
+    fn check_lra(&mut self, work: &mut usize) -> LraResult {
         for _ in 0..MAX_PIVOTS {
+            if *work == 0 {
+                return LraResult::Unknown;
+            }
+            *work -= 1;
             // Find smallest-index basic variable violating a bound.
             let mut violating: Option<(usize, bool, Rat)> = None; // (basic_var, is_below_lower, target)
             for b in 0..self.total_vars {
@@ -307,14 +312,15 @@ impl Tableau {
     /// Branch-and-bound over original integer variables, explored breadth-first so an
     /// unbounded variable cannot drag the search down one infinite branch.
     /// Returns the integer values of the original variables.
-    fn branch_and_bound(self) -> Result<Option<Vec<i128>>, Unknown> {
+    /// Simplex pivots of every node are charged to `work`; an exhausted budget gives up.
+    fn branch_and_bound(self, work: &mut usize) -> Result<Option<Vec<i128>>, Unknown> {
         let mut queue = VecDeque::from([self]);
         let mut incomplete = false;
         for _ in 0..MAX_BRANCH_NODES {
             let Some(mut node) = queue.pop_front() else {
                 return if incomplete { Err(Unknown) } else { Ok(None) };
             };
-            match node.check_lra() {
+            match node.check_lra(work) {
                 LraResult::Infeasible => continue,
                 LraResult::Unknown => {
                     incomplete = true;
@@ -357,25 +363,41 @@ impl From<Overflow> for Unknown {
     }
 }
 
-/// Fast rational feasibility check (used for pruning partial boolean assignments).
+/// Rational feasibility check without a work budget.
+#[allow(dead_code)] // The solver uses `check_lra_within`; kept as the standalone entry point.
 pub fn check_lra(num_vars: usize, constraints: &[LinConstraint]) -> LraResult {
+    let mut unlimited_work = usize::MAX;
+    check_lra_within(num_vars, constraints, &mut unlimited_work)
+}
+
+/// Rational feasibility check (used for pruning partial boolean assignments), charging its
+/// simplex pivots to a caller-owned work budget so a solver can bound the total work.
+pub fn check_lra_within(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -> LraResult {
     match Tableau::from_constraints(num_vars, constraints) {
-        Ok(Some(mut tab)) => tab.check_lra(),
+        Ok(Some(mut tab)) => tab.check_lra(work),
         Ok(None) => LraResult::Infeasible,
         Err(Overflow) => LraResult::Unknown,
     }
 }
 
 /// Exact integer feasibility check returning a concrete integer assignment.
+#[allow(dead_code)] // The solver uses `check_lia_within`; kept as the standalone entry point.
 pub fn check_lia(num_vars: usize, constraints: &[LinConstraint]) -> LiaResult {
-    match solve_lia(num_vars, constraints) {
+    let mut unlimited_work = usize::MAX;
+    check_lia_within(num_vars, constraints, &mut unlimited_work)
+}
+
+/// `check_lia` charging the simplex pivots of all its branch-and-bound nodes to a caller-owned
+/// work budget (on top of the per-call `MAX_BRANCH_NODES` limit).
+pub fn check_lia_within(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -> LiaResult {
+    match solve_lia(num_vars, constraints, work) {
         Ok(Some(model)) => LiaResult::Sat(model),
         Ok(None) => LiaResult::Unsat,
         Err(Unknown) => LiaResult::Unknown,
     }
 }
 
-fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Vec<i64>>, Unknown> {
+fn solve_lia(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -> Result<Option<Vec<i64>>, Unknown> {
     let Some((equalities, inequalities)) = split_equalities(constraints)? else {
         return Ok(None);
     };
@@ -391,7 +413,7 @@ fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Ve
     let Some(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
         return Ok(None);
     };
-    let Some(mut values) = tableau.branch_and_bound()? else {
+    let Some(mut values) = tableau.branch_and_bound(work)? else {
         return Ok(None);
     };
 

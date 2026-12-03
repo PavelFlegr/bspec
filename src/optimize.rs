@@ -18,11 +18,18 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     let mut changes = Vec::new();
 
     // Precompute action -> system_idx lookup for cross-system call hoisting
-    let action_sys: HashMap<String, Option<usize>> = spec
-        .actions
-        .iter()
-        .map(|a| (a.name.clone(), a.system_idx))
-        .collect();
+    let spec_names = SpecNames {
+        action_sys: spec.actions.iter().map(|a| (a.name.clone(), a.system_idx)).collect(),
+        resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
+        returned_resource: spec
+            .actions
+            .iter()
+            .filter_map(|a| match &a.return_type {
+                Some(ValueType::Resource { name, .. }) => Some((a.name.clone(), name.clone())),
+                _ => None,
+            })
+            .collect(),
+    };
 
     // 1. Optimize every action branch flow
     for act in &mut spec.actions {
@@ -33,9 +40,9 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
                 continue;
             }
             let target = format!("{} :: on {}", act_name, br.category.as_str());
-            optimize_stmt_block(&target, owner_sys, &action_sys, &mut br.body, &mut changes);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &mut br.body, &mut changes);
             let mut local_types = resource_typed_params(&act.params);
-            canonicalize_lock_order(&target, &mut br.body, &mut local_types, &mut changes);
+            canonicalize_lock_order(&target, &spec_names, &mut br.body, &mut local_types, &mut changes);
         }
     }
 
@@ -48,9 +55,9 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
                 continue;
             }
             let target = format!("{} :: on {}", ev_name, h.state_name);
-            optimize_stmt_block(&target, owner_sys, &action_sys, &mut h.body, &mut changes);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &mut h.body, &mut changes);
             let mut local_types = resource_typed_params(&ev.params);
-            canonicalize_lock_order(&target, &mut h.body, &mut local_types, &mut changes);
+            canonicalize_lock_order(&target, &spec_names, &mut h.body, &mut local_types, &mut changes);
         }
     }
 
@@ -70,10 +77,20 @@ pub fn findings_introduced<'a>(before: &[VerifyFinding], after: &'a [VerifyFindi
         .collect()
 }
 
+/// Spec-level lookups the flow rewrites need.
+struct SpecNames {
+    /// Action name -> owning system index.
+    action_sys: HashMap<String, Option<usize>>,
+    /// Declared resource names (a `tx locks(Account)` entry may name a whole table).
+    resources: HashSet<String>,
+    /// Action name -> resource type it returns (types `let x = call ...` bindings).
+    returned_resource: HashMap<String, String>,
+}
+
 fn optimize_stmt_block(
     target: &str,
     owner_sys: Option<usize>,
-    action_sys: &HashMap<String, Option<usize>>,
+    names: &SpecNames,
     stmts: &mut Vec<Stmt>,
     changes: &mut Vec<OptChange>,
 ) {
@@ -93,11 +110,11 @@ fn optimize_stmt_block(
                         description: format!("Folded constant `if {}` branch", b),
                     });
                     let mut chosen = if b { then_body } else { else_body };
-                    optimize_stmt_block(target, owner_sys, action_sys, &mut chosen, changes);
+                    optimize_stmt_block(target, owner_sys, names, &mut chosen, changes);
                     folded.extend(chosen);
                 } else {
-                    optimize_stmt_block(target, owner_sys, action_sys, &mut then_body, changes);
-                    optimize_stmt_block(target, owner_sys, action_sys, &mut else_body, changes);
+                    optimize_stmt_block(target, owner_sys, names, &mut then_body, changes);
+                    optimize_stmt_block(target, owner_sys, names, &mut else_body, changes);
                     folded.push(Stmt {
                         loc: st.loc,
                         kind: StmtKind::If {
@@ -115,7 +132,7 @@ fn optimize_stmt_block(
                 filter_values,
                 mut body,
             } => {
-                optimize_stmt_block(target, owner_sys, action_sys, &mut body, changes);
+                optimize_stmt_block(target, owner_sys, names, &mut body, changes);
                 folded.push(Stmt {
                     loc: st.loc,
                     kind: StmtKind::ForQuery {
@@ -135,10 +152,14 @@ fn optimize_stmt_block(
     // Pass 2: Hoist cross-system calls out of `tx` blocks (eliminates CROSS_SYSTEM_TX).
     // Only calls at the very start or very end of the tx move, so no other statement is
     // reordered relative to them and every call result is still defined before its uses.
+    // A call whose arguments read fields of a locked row stays: moved out, it would read
+    // the row without holding the lock.
     let mut hoisted = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
         if let StmtKind::Tx { label, locks, mut body } = st.kind {
-            let is_cross = |s: &Stmt| is_cross_system_call(s, owner_sys, action_sys);
+            let is_cross = |s: &Stmt| {
+                is_cross_system_call(s, owner_sys, &names.action_sys) && !call_reads_locked_fields(s, &locks, &names.resources)
+            };
             let leading = body.iter().take_while(|s| is_cross(s)).count();
             let trailing = body[leading..].iter().rev().take_while(|s| is_cross(s)).count();
             let after: Vec<Stmt> = body.split_off(body.len() - trailing);
@@ -287,6 +308,34 @@ fn is_cross_system_call(st: &Stmt, owner_sys: Option<usize>, action_sys: &HashMa
     owner_sys.is_some() && callee_sys.is_some() && owner_sys != callee_sys
 }
 
+/// True if a call argument reads a field (`acc.balance`, `acc.state`) of a row named in `locks`.
+/// Passing the row itself (its identity) or other values does not read locked data. A lock on
+/// a whole resource type covers rows of any variable, so then every field read counts.
+fn call_reads_locked_fields(st: &Stmt, locks: &[String], resource_names: &HashSet<String>) -> bool {
+    let args = match &st.kind {
+        StmtKind::Call { args, .. } | StmtKind::LetCall { args, .. } => args,
+        _ => return false,
+    };
+    let locks_whole_table = locks.iter().any(|l| resource_names.contains(l));
+    args.iter().any(|arg| expr_reads_field_of(arg, &|row| locks_whole_table || locks.iter().any(|l| l == row)))
+}
+
+/// True if `e` reads a field of a row variable for which `is_locked` holds.
+fn expr_reads_field_of(e: &Expr, is_locked: &dyn Fn(&str) -> bool) -> bool {
+    let reads = |e: &Expr| expr_reads_field_of(e, is_locked);
+    match &e.kind {
+        ExprKind::Field { target, .. } => {
+            matches!(&target.kind, ExprKind::Ident { name, .. } if is_locked(name)) || reads(target)
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => reads(arg0) || reads(arg1),
+        ExprKind::InGroup { actor, .. } => reads(actor),
+        ExprKind::Unary { operand, .. } => reads(operand),
+        ExprKind::Binary { lhs, rhs, .. } => reads(lhs) || reads(rhs),
+        ExprKind::Quant { body, .. } => reads(body),
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => false,
+    }
+}
+
 fn callee_of(st: &Stmt) -> &str {
     match &st.kind {
         StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee,
@@ -316,8 +365,13 @@ fn resource_typed_params(params: &[ParamDecl]) -> HashMap<String, String> {
 /// recursing into nested blocks. This gives every flow the same type-level acquisition
 /// order, which is what LOCK_ORDER_DEADLOCK checks. Rows of the same type inside one
 /// `locks(from, to)` need no reordering: the language acquires them in primary-key order.
+///
+/// `local_types` maps in-scope variables to their resource type. It follows the language's
+/// scoping: `if` and `for` bodies get their own copy (their bindings must not leak into
+/// sibling blocks), while `tx` bodies share it (`tx` is not a lexical scope).
 fn canonicalize_lock_order(
     target: &str,
+    names: &SpecNames,
     stmts: &mut [Stmt],
     local_types: &mut HashMap<String, String>,
     changes: &mut Vec<OptChange>,
@@ -329,13 +383,23 @@ fn canonicalize_lock_order(
             | StmtKind::Query { var_name: Some(v), res_name, .. } => {
                 local_types.insert(v.clone(), res_name.clone());
             }
+            StmtKind::LetCall { var_name, callee, .. } => match names.returned_resource.get(callee) {
+                Some(res_name) => {
+                    local_types.insert(var_name.clone(), res_name.clone());
+                }
+                // Rebinding to a non-resource value shadows any earlier row variable.
+                None => {
+                    local_types.remove(var_name);
+                }
+            },
             StmtKind::ForQuery { var_name, res_name, body, .. } => {
-                local_types.insert(var_name.clone(), res_name.clone());
-                canonicalize_lock_order(target, body, local_types, changes);
+                let mut body_types = local_types.clone();
+                body_types.insert(var_name.clone(), res_name.clone());
+                canonicalize_lock_order(target, names, body, &mut body_types, changes);
             }
             StmtKind::If { then_body, else_body, .. } => {
-                canonicalize_lock_order(target, then_body, local_types, changes);
-                canonicalize_lock_order(target, else_body, local_types, changes);
+                canonicalize_lock_order(target, names, then_body, &mut local_types.clone(), changes);
+                canonicalize_lock_order(target, names, else_body, &mut local_types.clone(), changes);
             }
             StmtKind::Tx { locks, label, body } => {
                 if locks.len() > 1 {
@@ -357,7 +421,7 @@ fn canonicalize_lock_order(
                         });
                     }
                 }
-                canonicalize_lock_order(target, body, local_types, changes);
+                canonicalize_lock_order(target, names, body, local_types, changes);
             }
             _ => {}
         }
@@ -645,12 +709,20 @@ fn collect_used_vars(st: &Stmt, out: &mut HashSet<String>) {
                 collect_used_vars(s, out);
             }
         }
-        StmtKind::ForQuery { body, .. } => {
+        StmtKind::ForQuery { filter_values, body, .. } => {
+            collect_filter_vars(filter_values, out);
             for s in body {
                 collect_used_vars(s, out);
             }
         }
-        StmtKind::Query { .. } => {}
+        // A query's filter values can read earlier bindings (`by(src == a.k)`).
+        StmtKind::Query { filter_values, .. } => collect_filter_vars(filter_values, out),
+    }
+}
+
+fn collect_filter_vars(filter_values: &[Option<Expr>], out: &mut HashSet<String>) {
+    for value in filter_values.iter().flatten() {
+        collect_expr_vars(value, out);
     }
 }
 
@@ -718,6 +790,9 @@ system Ledger
 action Ledger.Post(acc: Account, amount: int) -> int {
     on Ok
 }
+action Ledger.FindAccount(amount: int) -> Account {
+    on Ok
+}
 system Payments
 "#;
 
@@ -768,6 +843,35 @@ system Payments
     }
 
     #[test]
+    fn hoist_keeps_call_reading_locked_row_fields() {
+        // Hoisting would read `acc.balance` before `locks(acc)` is acquired.
+        let (body, changes) = optimize_flow(
+            "tx \"T\" locks(acc) {\n let r = call Ledger.Post(acc, acc.balance)\n acc.balance = acc.balance - r\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0);
+        assert!(matches!(tx_body(&body[0])[0].kind, StmtKind::LetCall { .. }));
+        // Same for a lock on the whole resource type.
+        let (_, changes) = optimize_flow(
+            "tx \"T\" locks(Account) {\n let r = call Ledger.Post(acc, acc.balance)\n acc.balance = r\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0);
+    }
+
+    #[test]
+    fn dead_query_elimination_counts_uses_in_query_filters() {
+        let (body, changes) = optimize_flow(
+            "let a = query Account by(balance == amount)\n let b = query Account by(balance == a.balance)\n tx locks(b) {\n b.balance = 1\n }",
+        );
+        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
+        assert!(matches!(&body[0].kind, StmtKind::Query { var_name: Some(v), .. } if v == "a"));
+        // Uses in a `for` filter and in a nested block count too.
+        let (_, changes) = optimize_flow(
+            "let a = query Account by(balance == amount)\n if amount > 0 {\n for t2 in query Transfer by(state == a.balance) {\n }\n }",
+        );
+        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
+    }
+
+    #[test]
     fn recheck_is_not_copied_after_state_was_changed() {
         let (body, changes) = optimize_flow(
             "assume acc.state == Active\n call Ledger.Post(acc, amount)\n tx \"A\" locks(acc) {\n acc.state = Frozen\n }\n call Ledger.Post(acc, amount)\n tx \"B\" locks(acc) {\n acc.balance = 0\n }",
@@ -805,6 +909,35 @@ system Payments
     fn lock_order_keeps_same_type_locks_in_place() {
         let (_, changes) = optimize_flow("let b = query Account\n tx locks(b, acc) {\n acc.balance = b.balance\n }");
         assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 0);
+    }
+
+    #[test]
+    fn lock_order_uses_return_type_of_call_bindings() {
+        // `b` is an Account: sorted by type it goes before Transfer `t` (by name it would not).
+        let (body, changes) =
+            optimize_flow("let b = call Ledger.FindAccount(amount)\n tx locks(t, b) {\n b.balance = 1\n }");
+        assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 1);
+        match &body[1].kind {
+            StmtKind::Tx { locks, .. } => assert_eq!(locks, &["b".to_string(), "t".to_string()]),
+            other => panic!("expected tx, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lock_order_bindings_do_not_leak_out_of_if_and_for_bodies() {
+        // Inside the `for`, `acc` is a Transfer; after it, `acc` is the Account parameter again,
+        // so `locks(t, acc)` must be reordered to Account-before-Transfer.
+        for flow in [
+            "if amount > 0 {\n for acc in query Transfer {\n }\n }\n tx locks(t, acc) {\n t.state = Done\n }",
+            "if amount > 0 {\n let acc = query Transfer\n }\n tx locks(t, acc) {\n t.state = Done\n }",
+        ] {
+            let (body, changes) = optimize_flow(flow);
+            assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 1, "{flow}");
+            match &body[1].kind {
+                StmtKind::Tx { locks, .. } => assert_eq!(locks, &["acc".to_string(), "t".to_string()]),
+                other => panic!("expected tx, got {:?}", other),
+            }
+        }
     }
 
     #[test]
