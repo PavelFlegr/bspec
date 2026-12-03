@@ -1,0 +1,44 @@
+// The header call Touch (writes any Account's bonus) runs before the early return only, not
+// before the later read of src.bonus: the credit to dst is still proved.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+rule R { forall x: Account => x.bonus >= 0 }
+permission P on Payout(actor, src, dst, n) { actor in Customer and owner(actor, src) }
+action Payout(src: Account, dst: Account, n: int) -> int calls Touch {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" locks(src, dst) {
+            if n <= 0 {
+                return 0
+            }
+            assume src.bonus >= 0 and src != dst
+            dst.balance = dst.balance + src.bonus
+            src.bonus = 0
+        }
+        return 1
+    }
+}
+action Touch() {
+    on NotFound
+    on Ok {
+        for x in query Account {
+            tx "T" locks(x) {
+                x.bonus = x.bonus + 1
+            }
+        }
+    }
+}
