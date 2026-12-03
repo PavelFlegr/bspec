@@ -2487,7 +2487,8 @@ impl<'a> Verifier<'a> {
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
             let mut local_res: Vec<(String, usize)> = Vec::new();
-            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut locks);
+            let mut call_stack = vec![subject.clone()];
+            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut call_stack, &mut locks);
 
             // 8b. Dual-write / missing transactional outbox check
             let has_tx_write = Self::stmts_have_tx_write(body);
@@ -2689,6 +2690,8 @@ impl<'a> Verifier<'a> {
     }
 
     /// `outer_locks` holds `(resource, lock variable)` for every row locked by enclosing `tx`s.
+    /// `call_stack` lists the flow and the actions being followed through calls (cycle guard).
+    #[allow(clippy::too_many_arguments)]
     fn collect_lock_edges(
         &self,
         flow_label: &str,
@@ -2696,6 +2699,7 @@ impl<'a> Verifier<'a> {
         local_res: &mut Vec<(String, usize)>,
         stmts: &[Stmt],
         outer_locks: &[(usize, String)],
+        call_stack: &mut Vec<String>,
         graph: &mut LockGraph,
     ) {
         for st in stmts {
@@ -2728,23 +2732,62 @@ impl<'a> Verifier<'a> {
                             cur_held.push((ridx, l.clone()));
                         }
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, call_stack, graph);
                 }
                 StmtKind::If { then_body, else_body, .. } => {
-                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, graph);
-                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, call_stack, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, call_stack, graph);
                 }
                 StmtKind::ForQuery { var_name, res_name, body, .. } => {
                     let saved = local_res.len();
                     if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
                         local_res.push((var_name.clone(), ridx));
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, call_stack, graph);
                     local_res.truncate(saved);
+                }
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } if !outer_locks.is_empty() => {
+                    self.collect_callee_lock_edges(flow_label, callee, args, outer_locks, call_stack, graph);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// A call made inside a `tx` keeps the caller's row locks held while the callee runs, so
+    /// every lock the callee (transitively) takes is ordered after them. Held rows passed as
+    /// arguments are renamed to the callee's parameter (re-locking the same row is no
+    /// conflict); the others get names no callee variable can have.
+    fn collect_callee_lock_edges(
+        &self,
+        flow_label: &str,
+        callee: &str,
+        args: &[Expr],
+        held: &[(usize, String)],
+        call_stack: &mut Vec<String>,
+        graph: &mut LockGraph,
+    ) {
+        let Some(callee_act) = self.spec.actions.iter().find(|a| a.name == callee) else { return };
+        if call_stack.iter().any(|c| c == callee) {
+            return; // Call cycle: reported as ACTION_CALL_CYCLE; its locks were already followed.
+        }
+        let held_in_callee: Vec<(usize, String)> = held
+            .iter()
+            .map(|(ridx, var)| {
+                let passed_as = args.iter().zip(&callee_act.params).find_map(|(arg, param)| match &arg.kind {
+                    ExprKind::Ident { name, .. } if name == var => Some(param._name.clone()),
+                    _ => None,
+                });
+                (*ridx, passed_as.unwrap_or_else(|| format!("{}::{}", call_stack.len(), var)))
+            })
+            .collect();
+        let callee_label = format!("{} -> {}", flow_label, callee);
+        call_stack.push(callee.to_string());
+        for br in callee_act.branches.iter().filter(|b| !b.body.is_empty()) {
+            let mut callee_locals = Vec::new();
+            self.collect_lock_edges(&callee_label, &callee_act.params, &mut callee_locals, &br.body, &held_in_callee, call_stack, graph);
+        }
+        call_stack.pop();
     }
 
     /// Whether some assignment, create, upsert or delete runs inside a `tx`.

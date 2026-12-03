@@ -1,0 +1,32 @@
+// Pay passes its locked row to Bump, which re-locks that same row: no second row, no deadlock.
+// expect: no-finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Bump(x: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(x) {
+            x.balance = x.balance + 1
+        }
+    }
+}
+action Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(a) {
+            a.balance = a.balance + 1
+            call Bump(a)
+        }
+    }
+}
