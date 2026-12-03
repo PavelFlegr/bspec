@@ -506,8 +506,11 @@ mod tests {
     /// groups) must then not start at all.
     #[test]
     fn no_check_setup_starts_once_the_budget_is_spent() {
+        // A deadline that has already passed by the time sema finishes stands in for a spec
+        // whose parsing and sema used up the whole budget (sema is near-linear now, so no
+        // valid spec is reliably slow enough to exhaust it on its own).
         let mut source = String::from("layer base\ngroup g0\n");
-        for i in 1..3000 {
+        for i in 1..1000 {
             source.push_str(&format!("group g{} in g{}\n", i, i - 1));
         }
         let started = Instant::now();
