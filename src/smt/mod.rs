@@ -1,6 +1,76 @@
 pub mod rat;
 pub mod simplex;
 
+/// Cooperative cancellation of solver work, for callers that must stay responsive (the web
+/// studio verifies on one worker thread and must move on when a view's time budget is spent
+/// or a newer version of the spec arrives).
+///
+/// A single slow query can run for minutes, and the verifier only looks at the clock between
+/// checks, so the solver itself checks the job's deadline and cancel flag wherever it already
+/// counts its work budget. Once either trips, every query on the thread answers
+/// `SatResult::Unknown` promptly, which the verifier reports as `INCONCLUSIVE`.
+pub mod cancellation {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct Watch {
+        deadline: Instant,
+        cancel: Arc<AtomicBool>,
+        tripped: bool,
+    }
+
+    thread_local! {
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    /// Restores the enclosing job's watch when a job ends, also by panic.
+    struct Restore(Option<Watch>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            WATCH.with(|watch| *watch.borrow_mut() = previous);
+        }
+    }
+
+    /// Runs `job` on this thread with every solver query giving up once `deadline` passes or
+    /// `cancel` is set. Returns the job's result and whether any query gave up for that reason
+    /// (its `INCONCLUSIVE` findings may then be artifacts of the cancellation).
+    pub fn run_cancellable<T>(deadline: Instant, cancel: Arc<AtomicBool>, job: impl FnOnce() -> T) -> (T, bool) {
+        let previous = WATCH.with(|watch| watch.borrow_mut().replace(Watch { deadline, cancel, tripped: false }));
+        let restore = Restore(previous);
+        let result = job();
+        let tripped = WATCH.with(|watch| watch.borrow().as_ref().is_some_and(|w| w.tripped));
+        drop(restore);
+        (result, tripped)
+    }
+
+    /// True once the running job's deadline has passed or it was cancelled; always false
+    /// outside `run_cancellable`. Cheap, but callers still poll it only every few work units.
+    pub fn should_stop() -> bool {
+        WATCH.with(|watch| match watch.borrow_mut().as_mut() {
+            None => false,
+            Some(watch) => {
+                if !watch.tripped && (watch.cancel.load(Ordering::Relaxed) || Instant::now() >= watch.deadline) {
+                    watch.tripped = true;
+                }
+                watch.tripped
+            }
+        })
+    }
+
+    /// How many work units pass between two `should_stop` polls: a unit is a DPLL node or a
+    /// simplex pivot (microseconds each), so cancellation takes effect within milliseconds.
+    pub const POLL_INTERVAL: usize = 64;
+
+    /// `should_stop`, polled once every `POLL_INTERVAL` units of the remaining `work`.
+    pub fn should_stop_at(work: usize) -> bool {
+        work % POLL_INTERVAL == 0 && should_stop()
+    }
+}
+
 use std::collections::HashMap;
 use simplex::{LiaResult, LinConstraint, LraResult};
 
@@ -284,8 +354,15 @@ impl Solver {
     }
 
     pub fn check_sat(&self) -> SatResult {
+        if cancellation::should_stop() {
+            return SatResult::Unknown;
+        }
         let mut cnf = CnfBuilder::new(self.num_bool_vars, self.num_int_vars);
         for a in &self.assertions {
+            // Encoding a large formula alone can take a while.
+            if cancellation::should_stop() {
+                return SatResult::Unknown;
+            }
             let lit = cnf.encode(a);
             cnf.add_clause(vec![lit]);
         }
@@ -343,9 +420,11 @@ impl CnfBuilder {
         }
     }
 
-    /// Consumes one unit of search work; false once the budget is exhausted.
+    /// Consumes one unit of search work; false once the budget is exhausted or the job was
+    /// cancelled (see `cancellation`).
     fn spend_work(&mut self) -> bool {
-        if self.work_left == 0 {
+        if self.work_left == 0 || cancellation::should_stop_at(self.work_left) {
+            self.work_left = 0;
             return false;
         }
         self.work_left -= 1;
@@ -354,6 +433,12 @@ impl CnfBuilder {
 
     /// LRA check that counts against the search budget (an exhausted budget answers Unknown).
     fn check_lra_budgeted(&mut self, constraints: &[LinConstraint]) -> LraResult {
+        // Building the tableau costs far more than polling, and pivots are polled only every
+        // `POLL_INTERVAL` units, so poll before every theory check as well.
+        if cancellation::should_stop() {
+            self.work_left = 0;
+            return LraResult::Unknown;
+        }
         simplex::check_lra_within(self.num_int_vars, constraints, &mut self.work_left)
     }
 
@@ -543,6 +628,9 @@ impl CnfBuilder {
         }
 
         let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
+        if cancellation::should_stop() {
+            self.work_left = 0;
+        }
         match simplex::check_lia_within(self.num_int_vars, &cs, &mut self.work_left) {
             LiaResult::Sat(ints) => {
                 let bools = (0..self.num_orig_bools)
@@ -853,6 +941,56 @@ mod tests {
             s.assert(BoolExpr::or(vec![irrelevant_bound, BoolExpr::Var(b)]));
         }
         assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    /// A query that would run until its work budget is spent gives up within milliseconds of
+    /// its job's deadline or cancellation, and only inside the cancellable job.
+    #[test]
+    fn cancelled_jobs_get_unknown_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let slow_query = || {
+            let mut s = Solver::new();
+            let (vars, core) = undecidable_core(&mut s);
+            s.assert(core);
+            for i in 0..24 {
+                let b = s.fresh_bool();
+                s.assert(BoolExpr::or(vec![BoolExpr::le(&vars[i % 4], &int(100 + i as i64)), BoolExpr::Var(b)]));
+            }
+            s
+        };
+        let started = Instant::now();
+        let (result, gave_up) = cancellation::run_cancellable(started + Duration::from_millis(20), Arc::new(AtomicBool::new(false)), || {
+            slow_query().check_sat()
+        });
+        assert!(matches!(result, SatResult::Unknown) && gave_up);
+        assert!(started.elapsed() < Duration::from_millis(500), "deadline ignored: {:?}", started.elapsed());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let canceller = {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let far = started + Duration::from_secs(3600);
+        let (result, gave_up) = cancellation::run_cancellable(far, cancel, || slow_query().check_sat());
+        canceller.join().unwrap();
+        assert!(matches!(result, SatResult::Unknown) && gave_up);
+        assert!(started.elapsed() < Duration::from_millis(500), "cancel ignored: {:?}", started.elapsed());
+
+        // Easy queries are unaffected, and nothing stops outside a job.
+        let (result, gave_up) = cancellation::run_cancellable(far, Arc::new(AtomicBool::new(false)), || {
+            let mut s = Solver::new();
+            let x = LinExpr::var(s.fresh_int());
+            s.assert(BoolExpr::ge(&x, &int(3)));
+            s.check_sat()
+        });
+        assert!(matches!(result, SatResult::Sat(_)) && !gave_up);
+        assert!(!cancellation::should_stop());
     }
 
     #[test]
