@@ -1310,28 +1310,28 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
     let pad = "    ".repeat(indent);
     for st in stmts {
         match &st.kind {
-            StmtKind::LetCall { var_name, callee, args, retries, best_effort } => {
+            StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list } => {
                 let t_pfx = if *best_effort { "try " } else { "" };
                 let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
-                if args.is_empty() {
+                if !has_arg_list {
                     lines.push(format!("{}let {} = {}call {}{}", pad, var_name, t_pfx, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
                     lines.push(format!("{}let {} = {}call {}({}){}", pad, var_name, t_pfx, callee, a.join(", "), r_sfx));
                 }
             }
-            StmtKind::Call { callee, args, retries, best_effort } => {
+            StmtKind::Call { callee, args, retries, best_effort, has_arg_list } => {
                 let t_pfx = if *best_effort { "try " } else { "" };
                 let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
-                if args.is_empty() {
+                if !has_arg_list {
                     lines.push(format!("{}{}call {}{}", pad, t_pfx, callee, r_sfx));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
                     lines.push(format!("{}{}call {}({}){}", pad, t_pfx, callee, a.join(", "), r_sfx));
                 }
             }
-            StmtKind::Spawn { event_name, args } => {
-                if args.is_empty() {
+            StmtKind::Spawn { event_name, args, has_arg_list } => {
+                if !has_arg_list {
                     lines.push(format!("{}spawn {}", pad, event_name));
                 } else {
                     let a: Vec<String> = args.iter().map(format_expr).collect();
@@ -1377,7 +1377,7 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     None => lines.push(format!("{}delete {}", pad, target_name)),
                 }
             }
-            StmtKind::Query { var_name, res_name, filter_cols } => {
+            StmtKind::Query { var_name, res_name, filter_cols, .. } => {
                 let prefix = match var_name {
                     Some(v) => format!("{}let {} = query {}", pad, v, res_name),
                     None => format!("{}query {}", pad, res_name),
@@ -1413,7 +1413,7 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                 block.push_str(&format!("{}}}", pad));
                 lines.push(block);
             }
-            StmtKind::ForQuery { var_name, res_name, filter_cols, body } => {
+            StmtKind::ForQuery { var_name, res_name, filter_cols, body, .. } => {
                 let by_cl = if filter_cols.is_empty() {
                     String::new()
                 } else {

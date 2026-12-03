@@ -1,0 +1,7 @@
+// Reopening a layer with a different `refines` parent used to silently keep the first one.
+// expect: error layer 'eng' is reopened with `refines alt` but was declared with `refines base`
+layer base
+layer alt
+layer eng refines base
+resource R { states { A } initial A }
+layer eng refines alt

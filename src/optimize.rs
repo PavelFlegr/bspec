@@ -119,6 +119,7 @@ fn optimize_stmt_block(
                 var_name,
                 res_name,
                 filter_cols,
+                filter_values,
                 mut body,
             } => {
                 optimize_stmt_block(target, owner_sys, params, action_sys, res_names, &mut body, changes);
@@ -128,6 +129,7 @@ fn optimize_stmt_block(
                         var_name,
                         res_name,
                         filter_cols,
+                        filter_values,
                         body,
                     },
                 });

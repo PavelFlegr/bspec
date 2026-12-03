@@ -1,8 +1,14 @@
 use crate::ast::*;
 use crate::lexer::{Lexer, Token, TokenKind};
 
+/// Deepest allowed nesting of expressions/blocks. Deeper input would overflow the stack
+/// in this recursive-descent parser and in the recursive checkers that run after it.
+const MAX_NESTING_DEPTH: usize = 200;
+
 pub fn parse_into_spec(filename: &str, src: &str, spec: &mut Spec) -> Result<(), String> {
-    let mut p = Parser::new(filename, src, spec);
+    let file_idx = spec.source_files.len();
+    spec.source_files.push(filename.to_string());
+    let mut p = Parser::new(filename, src, file_idx, spec);
     p.parse()
 }
 
@@ -12,12 +18,15 @@ struct Parser<'a, 's> {
     cur: Token,
     spec: &'s mut Spec,
     current_layer: usize,
+    /// Whether this file has had a `layer` line yet.
+    seen_layer_line: bool,
     current_system: Option<usize>,
+    nesting_depth: usize,
 }
 
 impl<'a, 's> Parser<'a, 's> {
-    fn new(filename: &'a str, src: &'a str, spec: &'s mut Spec) -> Self {
-        let mut lex = Lexer::new(src);
+    fn new(filename: &'a str, src: &'a str, file_idx: usize, spec: &'s mut Spec) -> Self {
+        let mut lex = Lexer::new(src, file_idx);
         let cur = lex.next_token();
         Self {
             filename,
@@ -25,23 +34,42 @@ impl<'a, 's> Parser<'a, 's> {
             cur,
             spec,
             current_layer: 0,
+            seen_layer_line: false,
             current_system: None,
+            nesting_depth: 0,
         }
     }
 
+    /// Declarations made before this file's first `layer` line belong to the implicit
+    /// `default` layer. `resolve_layers` rejects that layer when explicit layers also exist,
+    /// so such declarations can never be silently dropped from verification.
     fn ensure_default_layer(&mut self) {
-        if self.spec.layers.is_empty() {
-            self.spec.layers.push(LayerDecl {
-                name: "default".to_string(),
-                parent_name: None,
-                parent_idx: None,
-                loc: SrcLoc { line: 1, col: 1 },
-            });
-            self.current_layer = 0;
+        if self.seen_layer_line {
+            return;
         }
+        self.current_layer = match self.spec.layers.iter().position(|l| l.is_implicit) {
+            Some(idx) => idx,
+            None => {
+                self.spec.layers.push(LayerDecl {
+                    name: "default".to_string(),
+                    parent_name: None,
+                    parent_idx: None,
+                    loc: self.cur.loc,
+                    is_implicit: true,
+                });
+                self.spec.layers.len() - 1
+            }
+        };
     }
 
     fn err(&self, loc: SrcLoc, msg: impl Into<String>) -> String {
+        // A malformed token makes whatever the parser expected fail; report the lexer's reason.
+        if let TokenKind::Error(lex_msg) = &self.cur.kind {
+            return format!(
+                "{}:{}:{}: lex error: {}",
+                self.filename, self.cur.loc.line, self.cur.loc.col, lex_msg
+            );
+        }
         format!(
             "{}:{}:{}: parse error: {}",
             self.filename,
@@ -49,6 +77,27 @@ impl<'a, 's> Parser<'a, 's> {
             loc.col,
             msg.into()
         )
+    }
+
+    /// Runs `parse` one nesting level deeper, failing cleanly instead of overflowing the stack.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.deepen()?;
+        let result = parse(self);
+        self.nesting_depth -= 1;
+        result
+    }
+
+    /// Counts one more nesting level. Errors abort the whole parse, so callers only
+    /// need to restore the depth on success.
+    fn deepen(&mut self) -> Result<(), String> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH {
+            return Err(self.err(
+                self.cur.loc,
+                format!("nesting too deep (limit {})", MAX_NESTING_DEPTH),
+            ));
+        }
+        self.nesting_depth += 1;
+        Ok(())
     }
 
     fn advance(&mut self) -> Token {
@@ -275,9 +324,9 @@ impl<'a, 's> Parser<'a, 's> {
         }
         let loc = self.cur.loc;
         let n = match self.cur.kind {
-            TokenKind::Int(v) if v >= 0 => {
+            TokenKind::Int(v) => {
                 self.advance();
-                v as u64
+                v
             }
             ref other => {
                 return Err(self.err(loc, format!("expected non-negative integer after 'timeout', got {:?}", other)));
@@ -295,7 +344,11 @@ impl<'a, 's> Parser<'a, 's> {
             }
             _ => 1,
         };
-        Ok(Some(n.saturating_mul(mult)))
+        // Keep timeouts within i64 so latency budgets can be summed and compared safely.
+        match n.checked_mul(mult).filter(|&ms| ms <= i64::MAX as u64) {
+            Some(ms) => Ok(Some(ms)),
+            None => Err(self.err(loc, "timeout is out of range")),
+        }
     }
 
     fn parse_call_modifiers(&mut self, initial_best_effort: bool) -> Result<(u32, bool), String> {
@@ -319,10 +372,13 @@ impl<'a, 's> Parser<'a, 's> {
         }
         let loc = self.cur.loc;
         match self.cur.kind {
-            TokenKind::Int(v) if v >= 0 => {
-                self.advance();
-                Ok(v as u32)
-            }
+            TokenKind::Int(v) => match u32::try_from(v) {
+                Ok(retries) => {
+                    self.advance();
+                    Ok(retries)
+                }
+                Err(_) => Err(self.err(loc, format!("retries count {} is out of range (max {})", v, u32::MAX))),
+            },
             ref other => Err(self.err(loc, format!("expected non-negative integer after 'retries', got {:?}", other))),
         }
     }
@@ -394,9 +450,23 @@ impl<'a, 's> Parser<'a, 's> {
         } else {
             None
         };
+        self.seen_layer_line = true;
         if let Some(idx) = self.spec.layers.iter().position(|l| l.name == name) {
+            // Reopening a layer: `refines` may be added or repeated, but never changed.
+            let existing = &self.spec.layers[idx];
+            if let (Some(old), Some(new)) = (&existing.parent_name, &parent_name) {
+                if old != new {
+                    return Err(self.err(
+                        loc,
+                        format!(
+                            "layer '{}' is reopened with `refines {}` but was declared with `refines {}`",
+                            name, new, old
+                        ),
+                    ));
+                }
+            }
             self.current_layer = idx;
-            if self.spec.layers[idx].parent_name.is_none() && parent_name.is_some() {
+            if parent_name.is_some() {
                 self.spec.layers[idx].parent_name = parent_name;
             }
         } else {
@@ -406,6 +476,7 @@ impl<'a, 's> Parser<'a, 's> {
                 parent_name,
                 parent_idx: None,
                 loc,
+                is_implicit: false,
             });
         }
         Ok(())
@@ -821,19 +892,24 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
-    fn parse_query_body(&mut self) -> Result<(String, Vec<String>), String> {
+    /// Parses `Res [by|where (col [== expr], ...)]` into the resource name, filter columns,
+    /// and the compared value of each column (kept so sema can type-check it).
+    fn parse_query_body(&mut self) -> Result<(String, Vec<String>, Vec<Option<Expr>>), String> {
         let res_name = self.expect_ident()?;
         let mut filter_cols = Vec::new();
+        let mut filter_values = Vec::new();
         if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "by" || s == "where") {
             self.advance();
             self.expect(&TokenKind::LParen)?;
             if self.cur.kind != TokenKind::RParen {
                 loop {
-                    let col = self.expect_field_name()?;
-                    if self.eat(&TokenKind::Eq) || self.eat(&TokenKind::Assign) {
-                        let _ = self.parse_expr()?;
-                    }
-                    filter_cols.push(col);
+                    filter_cols.push(self.expect_field_name()?);
+                    let value = if self.eat(&TokenKind::Eq) || self.eat(&TokenKind::Assign) {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    filter_values.push(value);
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
@@ -841,7 +917,7 @@ impl<'a, 's> Parser<'a, 's> {
             }
             self.expect(&TokenKind::RParen)?;
         }
-        Ok((res_name, filter_cols))
+        Ok((res_name, filter_cols, filter_values))
     }
 
     fn parse_create_body(&mut self) -> Result<(String, Vec<(String, Expr)>), String> {
@@ -867,23 +943,30 @@ impl<'a, 's> Parser<'a, 's> {
         Ok((res_name, fields))
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+    /// Parses an optional `(arg, ...)` list. Returns the args and whether the list was present,
+    /// because bare `call X` is a shorthand that skips the arity check while `call X()` does not.
+    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, bool), String> {
         let mut args = Vec::new();
-        if self.eat(&TokenKind::LParen) {
-            if self.cur.kind != TokenKind::RParen {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
+        if !self.eat(&TokenKind::LParen) {
+            return Ok((args, false));
+        }
+        if self.cur.kind != TokenKind::RParen {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
                 }
             }
-            self.expect(&TokenKind::RParen)?;
         }
-        Ok(args)
+        self.expect(&TokenKind::RParen)?;
+        Ok((args, true))
     }
 
     fn parse_stmt_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.nested(Self::parse_stmt_block_unguarded)
+    }
+
+    fn parse_stmt_block_unguarded(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
@@ -912,31 +995,32 @@ impl<'a, 's> Parser<'a, 's> {
                         },
                     });
                 } else if self.eat(&TokenKind::Query) {
-                    let (res_name, filter_cols) = self.parse_query_body()?;
+                    let (res_name, filter_cols, filter_values) = self.parse_query_body()?;
                     stmts.push(Stmt {
                         loc,
                         kind: StmtKind::Query {
                             var_name: Some(var_name),
                             res_name,
                             filter_cols,
+                            filter_values,
                         },
                     });
                 } else {
                     let is_try = self.eat(&TokenKind::Try);
                     self.expect(&TokenKind::Call)?;
                     let callee = self.parse_qualified_name()?;
-                    let args = self.parse_call_args()?;
+                    let (args, has_arg_list) = self.parse_call_args()?;
                     let (retries, best_effort) = self.parse_call_modifiers(is_try)?;
                     stmts.push(Stmt {
                         loc,
-                        kind: StmtKind::LetCall { var_name, callee, args, retries, best_effort },
+                        kind: StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list },
                     });
                 }
             } else if self.eat(&TokenKind::For) {
                 let var_name = self.expect_ident()?;
                 self.expect(&TokenKind::In)?;
                 self.expect(&TokenKind::Query)?;
-                let (res_name, filter_cols) = self.parse_query_body()?;
+                let (res_name, filter_cols, filter_values) = self.parse_query_body()?;
                 let body = self.parse_stmt_block()?;
                 stmts.push(Stmt {
                     loc,
@@ -944,17 +1028,19 @@ impl<'a, 's> Parser<'a, 's> {
                         var_name,
                         res_name,
                         filter_cols,
+                        filter_values,
                         body,
                     },
                 });
             } else if self.eat(&TokenKind::Query) {
-                let (res_name, filter_cols) = self.parse_query_body()?;
+                let (res_name, filter_cols, filter_values) = self.parse_query_body()?;
                 stmts.push(Stmt {
                     loc,
                     kind: StmtKind::Query {
                         var_name: None,
                         res_name,
                         filter_cols,
+                        filter_values,
                     },
                 });
             } else if self.eat(&TokenKind::Create) {
@@ -995,26 +1081,26 @@ impl<'a, 's> Parser<'a, 's> {
             } else if self.eat(&TokenKind::Try) {
                 self.expect(&TokenKind::Call)?;
                 let callee = self.parse_qualified_name()?;
-                let args = self.parse_call_args()?;
+                let (args, has_arg_list) = self.parse_call_args()?;
                 let (retries, best_effort) = self.parse_call_modifiers(true)?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args, retries, best_effort },
+                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list },
                 });
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;
-                let args = self.parse_call_args()?;
+                let (args, has_arg_list) = self.parse_call_args()?;
                 let (retries, best_effort) = self.parse_call_modifiers(false)?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args, retries, best_effort },
+                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list },
                 });
             } else if self.eat(&TokenKind::Spawn) {
                 let event_name = self.parse_qualified_name()?;
-                let args = self.parse_call_args()?;
+                let (args, has_arg_list) = self.parse_call_args()?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Spawn { event_name, args },
+                    kind: StmtKind::Spawn { event_name, args, has_arg_list },
                 });
             } else if self.eat(&TokenKind::Return) {
                 let value = self.parse_expr()?;
@@ -1060,42 +1146,8 @@ impl<'a, 's> Parser<'a, 's> {
                     loc,
                     kind: StmtKind::Tx { label, locks, body },
                 });
-            } else if self.eat(&TokenKind::If) {
-                let cond = self.parse_expr()?;
-                let then_body = self.parse_stmt_block()?;
-                let else_body = if self.eat(&TokenKind::Else) {
-                    if self.cur.kind == TokenKind::If {
-                        let eloc = self.cur.loc;
-                        self.advance();
-                        let econd = self.parse_expr()?;
-                        let ethen = self.parse_stmt_block()?;
-                        let eelse = if self.eat(&TokenKind::Else) {
-                            self.parse_stmt_block()?
-                        } else {
-                            Vec::new()
-                        };
-                        vec![Stmt {
-                            loc: eloc,
-                            kind: StmtKind::If {
-                                cond: econd,
-                                then_body: ethen,
-                                else_body: eelse,
-                            },
-                        }]
-                    } else {
-                        self.parse_stmt_block()?
-                    }
-                } else {
-                    Vec::new()
-                };
-                stmts.push(Stmt {
-                    loc,
-                    kind: StmtKind::If {
-                        cond,
-                        then_body,
-                        else_body,
-                    },
-                });
+            } else if self.cur.kind == TokenKind::If {
+                stmts.push(self.parse_if()?);
             } else {
                 let target_name = self.expect_ident()?;
                 self.expect(&TokenKind::Dot)?;
@@ -1114,6 +1166,30 @@ impl<'a, 's> Parser<'a, 's> {
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(stmts)
+    }
+
+    /// Parses `if cond { } [else if cond { }]* [else { }]`; each `else if` becomes a nested
+    /// `If` in the else-branch of the previous one.
+    fn parse_if(&mut self) -> Result<Stmt, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::If)?;
+        let cond = self.parse_expr()?;
+        let then_body = self.parse_stmt_block()?;
+        let else_body = if !self.eat(&TokenKind::Else) {
+            Vec::new()
+        } else if self.cur.kind == TokenKind::If {
+            vec![self.nested(Self::parse_if)?]
+        } else {
+            self.parse_stmt_block()?
+        };
+        Ok(Stmt {
+            loc,
+            kind: StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            },
+        })
     }
 
     fn parse_action_branches(&mut self) -> Result<Vec<Branch>, String> {
@@ -1296,14 +1372,17 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_implies()
+        self.nested(Self::parse_implies)
     }
+
+    // The left-associative chains below (`or`, `and`, `+`, `*`, `.field`) build trees as deep
+    // as the chain is long, so every extra operand counts as one nesting level.
 
     fn parse_implies(&mut self) -> Result<Expr, String> {
         let lhs = self.parse_or()?;
         if self.eat(&TokenKind::Arrow) {
             let loc = lhs.loc;
-            let rhs = self.parse_implies()?;
+            let rhs = self.nested(Self::parse_implies)?;
             Ok(self.mk_expr(
                 loc,
                 ExprKind::Binary {
@@ -1318,8 +1397,10 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
+        let saved_depth = self.nesting_depth;
         let mut lhs = self.parse_and()?;
         while self.eat(&TokenKind::Or) {
+            self.deepen()?;
             let loc = lhs.loc;
             let rhs = self.parse_and()?;
             lhs = self.mk_expr(
@@ -1331,12 +1412,15 @@ impl<'a, 's> Parser<'a, 's> {
                 },
             );
         }
+        self.nesting_depth = saved_depth;
         Ok(lhs)
     }
 
     fn parse_and(&mut self) -> Result<Expr, String> {
+        let saved_depth = self.nesting_depth;
         let mut lhs = self.parse_cmp()?;
         while self.eat(&TokenKind::And) {
+            self.deepen()?;
             let loc = lhs.loc;
             let rhs = self.parse_cmp()?;
             lhs = self.mk_expr(
@@ -1348,6 +1432,7 @@ impl<'a, 's> Parser<'a, 's> {
                 },
             );
         }
+        self.nesting_depth = saved_depth;
         Ok(lhs)
     }
 
@@ -1392,6 +1477,7 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn parse_add(&mut self) -> Result<Expr, String> {
+        let saved_depth = self.nesting_depth;
         let mut lhs = self.parse_mul()?;
         loop {
             let op = match self.cur.kind {
@@ -1401,6 +1487,7 @@ impl<'a, 's> Parser<'a, 's> {
             };
             let loc = self.cur.loc;
             self.advance();
+            self.deepen()?;
             let rhs = self.parse_mul()?;
             lhs = self.mk_expr(
                 loc,
@@ -1411,12 +1498,15 @@ impl<'a, 's> Parser<'a, 's> {
                 },
             );
         }
+        self.nesting_depth = saved_depth;
         Ok(lhs)
     }
 
     fn parse_mul(&mut self) -> Result<Expr, String> {
+        let saved_depth = self.nesting_depth;
         let mut lhs = self.parse_unary()?;
         while self.eat(&TokenKind::Star) {
+            self.deepen()?;
             let loc = lhs.loc;
             let rhs = self.parse_unary()?;
             lhs = self.mk_expr(
@@ -1428,13 +1518,14 @@ impl<'a, 's> Parser<'a, 's> {
                 },
             );
         }
+        self.nesting_depth = saved_depth;
         Ok(lhs)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         let loc = self.cur.loc;
         if self.eat(&TokenKind::Bang) {
-            let operand = self.parse_unary()?;
+            let operand = self.nested(Self::parse_unary)?;
             return Ok(self.mk_expr(
                 loc,
                 ExprKind::Unary {
@@ -1444,7 +1535,13 @@ impl<'a, 's> Parser<'a, 's> {
             ));
         }
         if self.eat(&TokenKind::Minus) {
-            let operand = self.parse_unary()?;
+            // Fold `-<literal>` directly so i64::MIN (whose magnitude exceeds i64::MAX) is writable.
+            if let TokenKind::Int(magnitude) = self.cur.kind {
+                self.advance();
+                let value = (magnitude as i128).wrapping_neg() as i64;
+                return Ok(self.mk_expr(loc, ExprKind::IntLit(value)));
+            }
+            let operand = self.nested(Self::parse_unary)?;
             return Ok(self.mk_expr(
                 loc,
                 ExprKind::Unary {
@@ -1457,8 +1554,10 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let saved_depth = self.nesting_depth;
         let mut expr = self.parse_primary()?;
         while self.eat(&TokenKind::Dot) {
+            self.deepen()?;
             let loc = self.cur.loc;
             let field = self.expect_field_name()?;
             expr = self.mk_expr(
@@ -1471,15 +1570,20 @@ impl<'a, 's> Parser<'a, 's> {
                 },
             );
         }
+        self.nesting_depth = saved_depth;
         Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let loc = self.cur.loc;
         match self.cur.kind.clone() {
-            TokenKind::Int(v) => {
+            TokenKind::Int(magnitude) => {
+                // Only a negated literal may reach |i64::MIN| (see `parse_unary`).
+                let Ok(value) = i64::try_from(magnitude) else {
+                    return Err(self.err(loc, format!("integer literal out of range (max {})", i64::MAX)));
+                };
                 self.advance();
-                Ok(self.mk_expr(loc, ExprKind::IntLit(v)))
+                Ok(self.mk_expr(loc, ExprKind::IntLit(value)))
             }
             TokenKind::True => {
                 self.advance();

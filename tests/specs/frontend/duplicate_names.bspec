@@ -1,0 +1,20 @@
+// Duplicate declarations used to be accepted, with lookups silently taking the first.
+// expect: error duplicate resource: 'R'
+// expect: error duplicate state in resource 'R': 'A'
+// expect: error duplicate field in resource 'R': 'x'
+// expect: error duplicate parameter of action 'Do': 'a'
+// expect: error duplicate action: 'Do'
+// expect: error duplicate event: 'E'
+// expect: error duplicate rule: 'Q'
+// expect: error duplicate permission: 'P'
+// expect: error :12:1: semantic error: duplicate resource
+resource R { states { A, A } x : int x : bool }
+resource R { states { B } }
+action Do(a: int, a: bool) { on Ok }
+action Do(b: int) { on Ok }
+event E(r: R) { on A }
+event E(r: R) { on A }
+rule Q { true }
+rule Q { false }
+permission P on Do(actor, a, b) { true }
+permission P on Do(actor, a, b) { true }

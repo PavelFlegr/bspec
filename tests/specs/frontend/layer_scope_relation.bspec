@@ -1,0 +1,12 @@
+// A parent layer must not see relations or groups declared by a child layer.
+// args: --layer product
+// expect: error unknown relation 'rel'
+// expect: error unknown group 'Ops'
+layer product
+resource R { states { A, B } initial A }
+rule uses_child_relation { forall r: R => r.state == A or rel(r, r) }
+permission P on Do(actor, r) { actor in Ops }
+action Do(r: R) { on Ok on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout }
+layer eng refines product
+group Ops
+relation rel(R, R)

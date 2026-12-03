@@ -1,0 +1,5 @@
+// `retries` used to be truncated to u32 (4294967297 became 1).
+// expect: error retries count 4294967297 is out of range
+resource R { states { A } initial A }
+action Callee(x: int) { on Ok }
+action Caller(x: int) { on Ok { call Callee(1) retries 4294967297 } }

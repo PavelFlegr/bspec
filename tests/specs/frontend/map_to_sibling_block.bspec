@@ -1,0 +1,7 @@
+// Same as map_to_sibling_state, with the sibling state added by an earlier refine block.
+// expect: error map target 'C' is not a state of 'R' in a parent layer of 'eng'
+layer product
+resource R { states { A } initial A }
+layer eng refines product
+refine resource R { states { C } map C -> A }
+refine resource R { states { D } map D -> C }

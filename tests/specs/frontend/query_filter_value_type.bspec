@@ -1,0 +1,14 @@
+// Values in `query R by(col == expr)` used to be parsed and discarded without type checks.
+// expect: error undefined identifier 'nonexistent'
+// expect: error query on 'R' compares column 'k' with a value of the wrong type
+// expect: error for-query on 'R' compares column 'n' with a value of the wrong type
+resource R { states { A } initial A  k : key  n : int  index(k) index(n) }
+action Do(x: int) -> R {
+    on Ok {
+        let r = query R by(k == nonexistent)
+        let s = query R by(k == x)
+        for t in query R by(n == true) { }
+        return r
+    }
+    on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout
+}

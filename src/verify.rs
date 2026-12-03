@@ -252,7 +252,7 @@ impl<'a> Verifier<'a> {
                 "RULE_CONTRADICTION",
                 "Rules",
                 None,
-                SrcLoc { line: 1, col: 1 },
+                SrcLoc { line: 1, col: 1, file: 0 },
                 "Global rules are mutually contradictory: no valid non-empty state exists.",
                 None,
             );
@@ -1424,7 +1424,7 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
-                StmtKind::Spawn { event_name, args } => {
+                StmtKind::Spawn { event_name, args, .. } => {
                     if let Some(ev) = self.spec.events.iter().find(|e| e.name == *event_name) {
                         let ev_has_effects = ev.handlers.iter().any(|h| !h.body.is_empty());
                         let ev_is_idem = ev.idempotent;
@@ -2075,7 +2075,7 @@ impl<'a> Verifier<'a> {
                         // Symbolically apply assignments along the path to compute post-state
                         let mut post_state = pre_state.clone();
                         let mut post_fields = pre_fields.clone();
-                        let mut last_loc = SrcLoc { line: 1, col: 1 };
+                        let mut last_loc = SrcLoc { line: 1, col: 1, file: 0 };
                         let mut applied_any = false;
                         for (tname, fname, val_expr, loc) in &assigns {
                             if tname != &pname {

@@ -2,6 +2,34 @@
 pub struct SrcLoc {
     pub line: usize,
     pub col: usize,
+    /// Index into `Spec::source_files` of the file this location belongs to.
+    pub file: usize,
+}
+
+/// Resolves `SrcLoc::file` back to a path so errors in imported files name the right file.
+pub struct SourceNames {
+    fallback: String,
+    files: Vec<String>,
+}
+
+impl SourceNames {
+    pub fn new(fallback: &str, spec: &Spec) -> Self {
+        Self {
+            fallback: fallback.to_string(),
+            files: spec.source_files.clone(),
+        }
+    }
+
+    /// Formats `file:line:col` for a location.
+    pub fn at(&self, loc: SrcLoc) -> String {
+        let file = self.files.get(loc.file).unwrap_or(&self.fallback);
+        format!("{}:{}:{}", file, loc.line, loc.col)
+    }
+
+    /// Name used for errors that have no source location.
+    pub fn fallback(&self) -> &str {
+        &self.fallback
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +273,8 @@ pub struct LayerDecl {
     pub parent_name: Option<String>,
     pub parent_idx: Option<usize>,
     pub loc: SrcLoc,
+    /// True for the `default` layer created for declarations made outside any `layer` line.
+    pub is_implicit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -317,16 +347,22 @@ pub enum StmtKind {
         args: Vec<Expr>,
         retries: u32,
         best_effort: bool,
+        /// False for the bare `call X` / `spawn X` shorthand without an argument list.
+        has_arg_list: bool,
     },
     Call {
         callee: String,
         args: Vec<Expr>,
         retries: u32,
         best_effort: bool,
+        /// False for the bare `call X` / `spawn X` shorthand without an argument list.
+        has_arg_list: bool,
     },
     Spawn {
         event_name: String,
         args: Vec<Expr>,
+        /// False for the bare `call X` / `spawn X` shorthand without an argument list.
+        has_arg_list: bool,
     },
     Assign {
         target_name: String,
@@ -351,6 +387,8 @@ pub enum StmtKind {
         var_name: Option<String>,
         res_name: String,
         filter_cols: Vec<String>,
+        /// Compared value per filter column (`by(col == expr)`), `None` for a bare column.
+        filter_values: Vec<Option<Expr>>,
     },
     Return {
         value: Expr,
@@ -372,6 +410,8 @@ pub enum StmtKind {
         var_name: String,
         res_name: String,
         filter_cols: Vec<String>,
+        /// Compared value per filter column (`by(col == expr)`), `None` for a bare column.
+        filter_values: Vec<Option<Expr>>,
         body: Vec<Stmt>,
     },
 }
@@ -439,6 +479,8 @@ pub struct EventDecl {
 
 #[derive(Debug, Default)]
 pub struct Spec {
+    /// Paths of all parsed files, indexed by `SrcLoc::file`.
+    pub source_files: Vec<String>,
     pub subsystems: Vec<String>,
     pub systems: Vec<SystemDecl>,
     pub imports: Vec<String>,

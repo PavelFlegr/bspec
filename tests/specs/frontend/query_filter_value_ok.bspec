@@ -1,0 +1,10 @@
+// Well-typed filter values (including state names) pass.
+// expect: ok
+resource R { states { A, B } initial A  k : key  n : int  index(k, state) }
+action Do(key_in: key) -> R {
+    on Ok {
+        let r = query R by(k == key_in, state == B)
+        return r
+    }
+    on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout
+}

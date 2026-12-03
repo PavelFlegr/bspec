@@ -1,0 +1,5 @@
+// Columns count characters, not bytes: `zz` is at column 38 despite the multi-byte comment.
+// expect: error :5:38: semantic error: undefined identifier 'zz'
+resource R { states { A } }
+// ééé
+rule x { true == true and /*éééééé*/ zz }

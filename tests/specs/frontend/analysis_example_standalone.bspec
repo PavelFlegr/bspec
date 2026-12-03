@@ -1,0 +1,4 @@
+// The shipped analysis layer must check on its own (it used to handle a fault only
+// Engineering declared).
+// expect: ok
+import "../../../examples/layered/analysis.bspec"

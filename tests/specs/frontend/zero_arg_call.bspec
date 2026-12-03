@@ -1,0 +1,10 @@
+// `call X()` with an explicit empty argument list is arity-checked like any other call.
+// expect: error call 'Two' expects 2 arg(s), got 0
+// expect: error spawn 'Evt' expects 1 arg(s), got 0
+resource R { states { A } initial A }
+event Evt(r: R) { on A }
+action Two(a: int, b: R) { on Ok on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout }
+action Do(x: int) {
+    on Ok { call Two() spawn Evt() }
+    on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout
+}

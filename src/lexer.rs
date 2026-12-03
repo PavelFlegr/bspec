@@ -6,7 +6,8 @@ pub enum TokenKind {
     Error(String),
 
     Ident(String),
-    Int(i64),
+    /// Unsigned literal magnitude, at most 2^63 so that `-9223372036854775808` is writable.
+    Int(u64),
     Str(String),
 
     Group,
@@ -96,20 +97,27 @@ pub struct Token {
     pub loc: SrcLoc,
 }
 
+/// Largest literal magnitude: |i64::MIN|. The parser rejects it unless it is negated.
+pub const MAX_INT_LITERAL: u64 = 1 << 63;
+
 pub struct Lexer<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
     col: usize,
+    file: usize,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str) -> Self {
+    pub fn new(src: &'a str, file: usize) -> Self {
         Self {
+            src,
             bytes: src.as_bytes(),
             pos: 0,
             line: 1,
             col: 1,
+            file,
         }
     }
 
@@ -127,7 +135,8 @@ impl<'a> Lexer<'a> {
         if b == b'\n' {
             self.line += 1;
             self.col = 1;
-        } else {
+        } else if b & 0xC0 != 0x80 {
+            // Count characters, not bytes: UTF-8 continuation bytes don't start a new column.
             self.col += 1;
         }
         Some(b)
@@ -169,6 +178,7 @@ impl<'a> Lexer<'a> {
         let loc = SrcLoc {
             line: self.line,
             col: self.col,
+            file: self.file,
         };
 
         let Some(c) = self.peek() else {
@@ -251,17 +261,8 @@ impl<'a> Lexer<'a> {
         }
 
         if c.is_ascii_digit() {
-            let mut val: i64 = 0;
-            while let Some(ch) = self.peek() {
-                if ch.is_ascii_digit() {
-                    val = val.saturating_mul(10).saturating_add((ch - b'0') as i64);
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
             return Token {
-                kind: TokenKind::Int(val),
+                kind: self.lex_int(),
                 loc,
             };
         }
@@ -350,8 +351,36 @@ impl<'a> Lexer<'a> {
                     TokenKind::Gt
                 }
             }
-            other => TokenKind::Error(format!("unexpected character '{}'", other as char)),
+            _ => {
+                // Report the whole (possibly multi-byte) character and skip all of its bytes.
+                let ch = self.src[self.pos - 1..].chars().next().unwrap_or('?');
+                for _ in 1..ch.len_utf8() {
+                    self.advance();
+                }
+                TokenKind::Error(format!("unexpected character '{}'", ch))
+            }
         };
         Token { kind, loc }
+    }
+
+    fn lex_int(&mut self) -> TokenKind {
+        let mut magnitude: Option<u64> = Some(0);
+        while let Some(ch) = self.peek() {
+            if !ch.is_ascii_digit() {
+                break;
+            }
+            magnitude = magnitude
+                .and_then(|v| v.checked_mul(10))
+                .and_then(|v| v.checked_add((ch - b'0') as u64))
+                .filter(|&v| v <= MAX_INT_LITERAL);
+            self.advance();
+        }
+        match magnitude {
+            Some(v) => TokenKind::Int(v),
+            None => TokenKind::Error(format!(
+                "integer literal out of range (max {})",
+                i64::MAX
+            )),
+        }
     }
 }

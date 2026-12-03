@@ -1,0 +1,4 @@
+// Integer literals used to saturate silently, so this rule "verified".
+// expect: error integer literal out of range
+resource R { states { A } initial A }
+rule x { 99999999999999999999 == 9223372036854775807 }

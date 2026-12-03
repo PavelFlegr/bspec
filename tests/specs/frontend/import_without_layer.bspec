@@ -1,0 +1,5 @@
+// An imported file without a `layer` line used to land in whichever layer came first.
+// expect: error declaration outside any `layer` in a spec that declares layers
+import "no_layer_helper.inc"
+layer product
+resource R { states { A } }

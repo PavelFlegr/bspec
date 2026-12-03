@@ -1,0 +1,4 @@
+// Multiplying by a constant expression stays linear and is accepted.
+// expect: ok
+resource R { states { A } initial A  n : int  m : int }
+rule scaled { forall r: R => r.n >= 0 -> (2 + 1) * r.n >= 0 and r.n * -2 <= 0 }

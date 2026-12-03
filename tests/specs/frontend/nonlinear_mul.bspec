@@ -1,0 +1,4 @@
+// QF_LIA cannot express var * var; this used to pass sema and panic in the verifier.
+// expect: error multiplication requires at least one constant operand
+resource R { states { A } initial A  n : int }
+rule square { forall r: R => r.n * r.n >= 0 }

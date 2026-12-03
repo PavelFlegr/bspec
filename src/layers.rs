@@ -8,6 +8,7 @@ pub fn resolve_layers(
     spec: &mut Spec,
     target_layer_name: Option<&str>,
 ) -> Result<usize, Vec<String>> {
+    let names = SourceNames::new(filename, spec);
     let mut errors = Vec::new();
 
     if spec.layers.is_empty() {
@@ -15,48 +16,27 @@ pub fn resolve_layers(
             name: "default".to_string(),
             parent_name: None,
             parent_idx: None,
-            loc: SrcLoc { line: 1, col: 1 },
+            loc: SrcLoc { line: 1, col: 1, file: 0 },
+            is_implicit: true,
         });
     }
 
-    // 1. Resolve layer parent links and detect cycles.
+    // 1. Reject layer-less declarations mixed with layers (they would be silently dropped),
+    //    resolve parent links, and stop on cycles (the parent chain walk below would never end).
+    check_no_implicit_layer_among_explicit(&names, spec, &mut errors);
+    link_layer_parents(&names, spec, &mut errors);
+    check_refinement_cycles(&names, spec, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let n_layers = spec.layers.len();
-    for i in 0..n_layers {
-        if let Some(ref pname) = spec.layers[i].parent_name.clone() {
-            match spec.layers.iter().position(|l| &l.name == pname) {
-                Some(pidx) => spec.layers[i].parent_idx = Some(pidx),
-                None => errors.push(format!(
-                    "{}:{}:{}: layer error: unknown parent layer '{}'",
-                    filename, spec.layers[i].loc.line, spec.layers[i].loc.col, pname
-                )),
-            }
-        }
-    }
-    for i in 0..n_layers {
-        let mut cur = spec.layers[i].parent_idx;
-        let mut steps = 0;
-        while let Some(p) = cur {
-            if p == i {
-                errors.push(format!(
-                    "{}:{}:{}: layer error: refinement cycle involving layer '{}'",
-                    filename, spec.layers[i].loc.line, spec.layers[i].loc.col, spec.layers[i].name
-                ));
-                break;
-            }
-            cur = spec.layers[p].parent_idx;
-            steps += 1;
-            if steps > n_layers {
-                break;
-            }
-        }
-    }
 
     // 2. Resolve target layer index (default: deepest leaf layer).
     let target_idx = if let Some(name) = target_layer_name {
         match spec.layers.iter().position(|l| l.name == name) {
             Some(idx) => idx,
             None => {
-                errors.push(format!("{}: layer error: unknown layer '{}'", filename, name));
+                errors.push(format!("{}: layer error: unknown layer '{}'", names.fallback(), name));
                 return Err(errors);
             }
         }
@@ -86,15 +66,26 @@ pub fn resolve_layers(
     let in_chain = |lidx: usize| -> bool { chain.contains(&lidx) };
     let is_bottom_layer = !spec.layers.iter().any(|l| l.parent_idx == Some(target_idx));
 
-    // 3. Resolve delegate targets.
+    // 3. Resolve delegate targets; delegation only ever goes upward to an ancestor layer.
     for d in &mut spec.delegates {
-        match spec.layers.iter().position(|l| l.name == d.target_layer_name) {
-            Some(tidx) => d.target_layer_idx = Some(tidx),
-            None => errors.push(format!(
-                "{}:{}:{}: delegation error: unknown target layer '{}'",
-                filename, d.loc.line, d.loc.col, d.target_layer_name
-            )),
+        let Some(tidx) = spec.layers.iter().position(|l| l.name == d.target_layer_name) else {
+            errors.push(format!(
+                "{}: delegation error: unknown target layer '{}'",
+                names.at(d.loc),
+                d.target_layer_name
+            ));
+            continue;
+        };
+        if tidx == d.from_layer || !is_ancestor_or_same(&spec.layers, d.from_layer, tidx) {
+            errors.push(format!(
+                "{}: delegation error: layer '{}' can only delegate to an ancestor layer, but '{}' is not one",
+                names.at(d.loc),
+                spec.layers[d.from_layer].name,
+                d.target_layer_name
+            ));
+            continue;
         }
+        d.target_layer_idx = Some(tidx);
     }
 
     // 4. Validate delegation completeness (for every delegation whose target is in the active chain).
@@ -123,10 +114,8 @@ pub fn resolve_layers(
                         );
                         if !handled {
                             errors.push(format!(
-                                "{}:{}:{}: UNHANDLED_DELEGATION: category '{}' on action '{}' was delegated from '{}' to '{}' but is never handled",
-                                filename,
-                                loc.line,
-                                loc.col,
+                                "{}: UNHANDLED_DELEGATION: category '{}' on action '{}' was delegated from '{}' to '{}' but is never handled",
+                                names.at(*loc),
                                 cat.as_str(),
                                 action_name,
                                 spec.layers[d.from_layer].name,
@@ -139,10 +128,8 @@ pub fn resolve_layers(
                     let handled = layer_or_ancestor_handles_event(spec, tidx, event_name);
                     if !handled {
                         errors.push(format!(
-                            "{}:{}:{}: UNHANDLED_DELEGATION: event '{}' was delegated from '{}' to '{}' but has no handler in '{}'",
-                            filename,
-                            loc.line,
-                            loc.col,
+                            "{}: UNHANDLED_DELEGATION: event '{}' was delegated from '{}' to '{}' but has no handler in '{}'",
+                            names.at(*loc),
                             event_name,
                             spec.layers[d.from_layer].name,
                             spec.layers[tidx].name,
@@ -158,10 +145,8 @@ pub fn resolve_layers(
                     let declared = layer_or_ancestor_has_state(spec, tidx, res_name, state_name);
                     if !declared {
                         errors.push(format!(
-                            "{}:{}:{}: UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}'",
-                            filename,
-                            loc.line,
-                            loc.col,
+                            "{}: UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}'",
+                            names.at(*loc),
                             res_name,
                             state_name,
                             spec.layers[d.from_layer].name,
@@ -179,15 +164,21 @@ pub fn resolve_layers(
     let refines_res = std::mem::take(&mut spec.refine_resources);
     for &lidx in &chain {
         for rr in refines_res.iter().filter(|r| r.layer_idx == lidx) {
-            let Some(ridx) = spec.resources.iter().position(|r| r.name == rr.name) else {
+            let Some(ridx) = spec
+                .resources
+                .iter()
+                .position(|r| r.name == rr.name && in_chain(r.layer_idx))
+            else {
                 errors.push(format!(
-                    "{}:{}:{}: refine error: unknown resource '{}'",
-                    filename, rr.loc.line, rr.loc.col, rr.name
+                    "{}: refine error: unknown resource '{}'",
+                    names.at(rr.loc),
+                    rr.name
                 ));
                 continue;
             };
 
             let parent_layer = spec.layers[lidx].parent_idx;
+            check_map_sources(&names, rr, &mut errors);
 
             // Add new states
             for st_name in &rr.added_states {
@@ -197,20 +188,24 @@ pub fn resolve_layers(
                 let mapped_parent_idx = if let Some(entry) =
                     rr.state_maps.iter().find(|m| &m.child_state == st_name)
                 {
-                    match spec.resources[ridx]
+                    // Map targets must be states of an ancestor layer, never states added by
+                    // this layer (including those from an earlier `refine` block of it).
+                    let resource = &spec.resources[ridx];
+                    let parent_state_idx = resource
                         .states
                         .iter()
-                        .position(|s| s == &entry.parent_state)
-                    {
-                        Some(pidx) => Some(pidx),
-                        None => {
-                            errors.push(format!(
-                                "{}:{}:{}: refine error: mapped parent state '{}' does not exist on '{}'",
-                                filename, entry.loc.line, entry.loc.col, entry.parent_state, rr.name
-                            ));
-                            None
-                        }
+                        .zip(&resource.state_layer)
+                        .position(|(s, &layer)| s == &entry.parent_state && layer != lidx);
+                    if parent_state_idx.is_none() {
+                        errors.push(format!(
+                            "{}: refine error: map target '{}' is not a state of '{}' in a parent layer of '{}'",
+                            names.at(entry.loc),
+                            entry.parent_state,
+                            rr.name,
+                            spec.layers[lidx].name
+                        ));
                     }
+                    parent_state_idx
                 } else {
                     // Check if explicitly delegated to parent layer
                     let delegated_up = parent_layer.map_or(false, |p| {
@@ -218,10 +213,8 @@ pub fn resolve_layers(
                     });
                     if !delegated_up && parent_layer.is_some() {
                         errors.push(format!(
-                            "{}:{}:{}: UNMAPPED_REFINEMENT_STATE: state '{}.{}' added in layer '{}' must either `map {} -> <parent_state>` or be delegated to '{}'",
-                            filename,
-                            rr.loc.line,
-                            rr.loc.col,
+                            "{}: UNMAPPED_REFINEMENT_STATE: state '{}.{}' added in layer '{}' must either `map {} -> <parent_state>` or be delegated to '{}'",
+                            names.at(rr.loc),
                             rr.name,
                             st_name,
                             spec.layers[lidx].name,
@@ -254,10 +247,15 @@ pub fn resolve_layers(
     let refines_act = std::mem::take(&mut spec.refine_actions);
     for &lidx in &chain {
         for ra in refines_act.iter().filter(|a| a.layer_idx == lidx) {
-            let Some(aidx) = spec.actions.iter().position(|a| a.name == ra.name) else {
+            let Some(aidx) = spec
+                .actions
+                .iter()
+                .position(|a| a.name == ra.name && in_chain(a.layer_idx))
+            else {
                 errors.push(format!(
-                    "{}:{}:{}: refine error: unknown action '{}'",
-                    filename, ra.loc.line, ra.loc.col, ra.name
+                    "{}: refine error: unknown action '{}'",
+                    names.at(ra.loc),
+                    ra.name
                 ));
                 continue;
             };
@@ -314,6 +312,9 @@ pub fn resolve_layers(
     spec.permissions.retain(|p| in_chain(p.layer_idx));
     spec.actions.retain(|a| in_chain(a.layer_idx));
     spec.events.retain(|e| in_chain(e.layer_idx));
+    spec.relations.retain(|r| in_chain(r.layer_idx));
+    spec.groups.retain(|g| in_chain(g.layer_idx));
+    retain_visible_systems(spec, &chain);
 
     // 8. Compute `required_faults` for each action in `target_idx`.
     //    - Bottom layer: all faults explicitly declared via `faults { ... }` on this action.
@@ -363,6 +364,104 @@ pub fn resolve_layers(
         Ok(target_idx)
     } else {
         Err(errors)
+    }
+}
+
+/// Declarations outside any `layer` line live in the implicit `default` root layer. When the
+/// spec also declares real layers, that root is never part of a verified chain, so the
+/// declarations would silently go unverified; make that an error instead.
+fn check_no_implicit_layer_among_explicit(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    if spec.layers.len() < 2 {
+        return;
+    }
+    if let Some(implicit) = spec.layers.iter().find(|l| l.is_implicit) {
+        errors.push(format!(
+            "{}: layer error: declaration outside any `layer` in a spec that declares layers; add a `layer` line before it",
+            names.at(implicit.loc)
+        ));
+    }
+}
+
+fn link_layer_parents(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
+    for i in 0..spec.layers.len() {
+        let Some(pname) = spec.layers[i].parent_name.clone() else {
+            continue;
+        };
+        match spec.layers.iter().position(|l| l.name == pname) {
+            Some(pidx) => spec.layers[i].parent_idx = Some(pidx),
+            None => errors.push(format!(
+                "{}: layer error: unknown parent layer '{}'",
+                names.at(spec.layers[i].loc),
+                pname
+            )),
+        }
+    }
+}
+
+fn check_refinement_cycles(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    let n_layers = spec.layers.len();
+    for i in 0..n_layers {
+        let mut cur = spec.layers[i].parent_idx;
+        // An acyclic parent chain has fewer than `n_layers` steps.
+        for _ in 0..n_layers {
+            let Some(p) = cur else { break };
+            if p == i {
+                errors.push(format!(
+                    "{}: layer error: refinement cycle involving layer '{}'",
+                    names.at(spec.layers[i].loc),
+                    spec.layers[i].name
+                ));
+                break;
+            }
+            cur = spec.layers[p].parent_idx;
+        }
+    }
+}
+
+/// Every `map X -> Y` must name a state this refinement adds; otherwise it is a typo
+/// that would be silently ignored.
+fn check_map_sources(names: &SourceNames, rr: &RefineResourceDecl, errors: &mut Vec<String>) {
+    for entry in &rr.state_maps {
+        if !rr.added_states.contains(&entry.child_state) {
+            errors.push(format!(
+                "{}: refine error: `map {}` names a state that this `refine resource {}` does not add",
+                names.at(entry.loc),
+                entry.child_state,
+                rr.name
+            ));
+        }
+    }
+}
+
+/// Keeps systems declared in the active chain (plus any that a visible action/event belongs
+/// to) and remaps the `system_idx` references accordingly.
+fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
+    let owner_of_visible = |sidx: usize| {
+        spec.actions.iter().any(|a| a.system_idx == Some(sidx))
+            || spec.events.iter().any(|e| e.system_idx == Some(sidx))
+    };
+    let keep: Vec<bool> = (0..spec.systems.len())
+        .map(|sidx| chain.contains(&spec.systems[sidx].layer_idx) || owner_of_visible(sidx))
+        .collect();
+
+    let mut new_index = vec![None; spec.systems.len()];
+    let mut next = 0;
+    for (old, &kept) in keep.iter().enumerate() {
+        if kept {
+            new_index[old] = Some(next);
+            next += 1;
+        }
+    }
+    let mut old_idx = 0;
+    spec.systems.retain(|_| {
+        old_idx += 1;
+        keep[old_idx - 1]
+    });
+    for a in &mut spec.actions {
+        a.system_idx = a.system_idx.and_then(|s| new_index[s]);
+    }
+    for e in &mut spec.events {
+        e.system_idx = e.system_idx.and_then(|s| new_index[s]);
     }
 }
 

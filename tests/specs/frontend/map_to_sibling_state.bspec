@@ -1,0 +1,7 @@
+// A child state may only map to a parent-layer state, never to another state added by the
+// same layer (the result used to depend on declaration order).
+// expect: error map target 'D' is not a state of 'R' in a parent layer of 'eng'
+layer product
+resource R { states { A, B } initial A }
+layer eng refines product
+refine resource R { states { D, C } map D -> A map C -> D }

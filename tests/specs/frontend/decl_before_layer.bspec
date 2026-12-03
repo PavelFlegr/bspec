@@ -1,0 +1,7 @@
+// Declarations before the first `layer` line went to an implicit root layer that was then
+// dropped, so the rule below was never verified.
+// expect: error declaration outside any `layer` in a spec that declares layers
+resource Hidden { states { X, Y } }
+rule R1 { forall h: Hidden => h.state == X }
+layer product
+resource R { states { A } }
