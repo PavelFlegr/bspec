@@ -1,0 +1,36 @@
+// 18 resource arguments over 3 types: aliasing enumeration must stay bounded.
+// expect: no-finding DEAD_PERMISSION
+subsystem S
+layer test
+group Customer
+resource A {
+ states { On }
+ initial On
+ v : int
+}
+relation ownA(Actor, A)
+resource B {
+ states { On }
+ initial On
+ v : int
+}
+relation ownB(Actor, B)
+resource C {
+ states { On }
+ initial On
+ v : int
+}
+relation ownC(Actor, C)
+permission P on Big(actor, a1, a2, a3, a4, a5, a6, b1, b2, b3, b4, b5, b6, c1, c2, c3, c4, c5, c6) { actor in Customer and ownA(actor, a1) and ownB(actor, b1) and ownC(actor, c1) }
+action Big(a1: A, a2: A, a3: A, a4: A, a5: A, a6: A, b1: B, b2: B, b3: B, b4: B, b5: B, b6: B, c1: C, c2: C, c3: C, c4: C, c5: C, c6: C) {
+ on Unauthorized
+ on NotFound
+ on ConcurrencyConflict
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  tx "T" locks(a1) {
+   a1.v = 1
+  }
+ }
+}

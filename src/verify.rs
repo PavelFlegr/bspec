@@ -830,8 +830,12 @@ impl<'a> Verifier<'a> {
     /// arguments of one type may be distinct rows or the same row, so every aliasing is tried.
     fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> SatResult {
         let params = self.spec.actions[action_idx].params.clone();
+        let relevant = self.params_mentioned_by_permissions(action_idx, params.len());
+        let Some(assignments) = self.param_row_assignments(&params, &relevant) else {
+            return SatResult::Unknown;
+        };
         let mut outcome = SatResult::Unsat;
-        for rows in self.param_row_assignments(&params) {
+        for rows in assignments {
             match self.check_action_permitted_with_rows(action_idx, &actor_expr, &params, &rows) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
@@ -841,17 +845,42 @@ impl<'a> Verifier<'a> {
         outcome
     }
 
+    /// `mentioned[k]`: some permission of the action refers to argument `k`.
+    fn params_mentioned_by_permissions(&self, action_idx: usize, param_count: usize) -> Vec<bool> {
+        (0..param_count)
+            .map(|k| {
+                self.spec.permissions.iter().filter(|p| p.action_idx == Some(action_idx)).any(|perm| {
+                    perm.param_names.get(k + 1).is_some_and(|name| Self::expr_mentions_ident(&perm.body, name))
+                })
+            })
+            .collect()
+    }
+
     /// Row choices for every resource argument (`rows[k]`, unused for other types): the
-    /// cartesian product of each resource type's aliasings (see `row_aliasings`).
-    fn param_row_assignments(&self, params: &[ParamDecl]) -> Vec<Vec<usize>> {
+    /// cartesian product of each resource type's aliasings (see `row_aliasings`) over the
+    /// `relevant` arguments. Each choice costs an SMT query, so only arguments a query
+    /// constrains need distinguishing: the others sit on row 0 of their type, which is either
+    /// the first relevant argument's row or a row the argument needs anyway, so it adds no
+    /// constraint. `None` when more than `MAX_ROW_ASSIGNMENTS` choices remain; callers
+    /// report the check as inconclusive rather than hang.
+    fn param_row_assignments(&self, params: &[ParamDecl], relevant: &[bool]) -> Option<Vec<Vec<usize>>> {
+        let positions_by_type: Vec<Vec<usize>> = (0..self.spec.resources.len())
+            .map(|ridx| {
+                (0..params.len())
+                    .filter(|&k| relevant[k])
+                    .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
+                    .collect()
+            })
+            .collect();
+        let total = positions_by_type
+            .iter()
+            .fold(1usize, |acc, positions| acc.saturating_mul(row_aliasing_count(positions.len(), self.opts.scope)));
+        if total > MAX_ROW_ASSIGNMENTS {
+            return None;
+        }
+
         let mut assignments = vec![vec![0usize; params.len()]];
-        for ridx in 0..self.spec.resources.len() {
-            let positions: Vec<usize> = (0..params.len())
-                .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
-                .collect();
-            if positions.is_empty() {
-                continue;
-            }
+        for positions in positions_by_type.iter().filter(|p| !p.is_empty()) {
             let aliasings = row_aliasings(positions.len(), self.opts.scope);
             let mut extended = Vec::with_capacity(assignments.len() * aliasings.len());
             for base in &assignments {
@@ -865,7 +894,7 @@ impl<'a> Verifier<'a> {
             }
             assignments = extended;
         }
-        assignments
+        Some(assignments)
     }
 
     fn check_action_permitted_with_rows(
@@ -1802,7 +1831,9 @@ impl<'a> Verifier<'a> {
             ExprKind::RelCall { arg0, arg1, .. } => {
                 Self::expr_mentions_ident(arg0, target) || Self::expr_mentions_ident(arg1, target)
             }
-            _ => false,
+            ExprKind::InGroup { actor, .. } => Self::expr_mentions_ident(actor, target),
+            ExprKind::Quant { var_name, body, .. } => var_name != target && Self::expr_mentions_ident(body, target),
+            ExprKind::IntLit(_) | ExprKind::BoolLit(_) => false,
         }
     }
 
@@ -3529,8 +3560,16 @@ impl<'a> Verifier<'a> {
                 let typed_positions: Vec<usize> = (0..params.len())
                     .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
                     .collect();
+                let mut relevant = self.params_mentioned_by_permissions(aidx, params.len());
+                for &k in &typed_positions {
+                    relevant[k] = true;
+                }
                 let mut unrelated_access = SatResult::Unsat;
-                for rows in self.param_row_assignments(&params) {
+                let assignments = self.param_row_assignments(&params, &relevant);
+                if assignments.is_none() {
+                    unrelated_access = SatResult::Unknown;
+                }
+                for rows in assignments.unwrap_or_default() {
                     match self.unrelated_actor_permitted(&params, &perms_for_act, &ownership_rels, &typed_positions, &rows, staff_gidx, internal_gidx) {
                         SatResult::Unsat => continue,
                         other => {
@@ -3868,6 +3907,25 @@ pub fn json_escape_str(s: &str) -> String {
 
 fn json_escape_print(s: &str) {
     print!("{}", json_escape_str(s));
+}
+
+/// Upper bound on the argument aliasings one permission check enumerates (one SMT query
+/// each, ~0.1 ms): beyond it the check is reported INCONCLUSIVE instead of running for minutes.
+const MAX_ROW_ASSIGNMENTS: usize = 2048;
+
+/// `row_aliasings(count, scope).len()` without building them: partitions of `count`
+/// arguments into at most `scope` rows (a sum of Stirling numbers of the second kind).
+fn row_aliasing_count(count: usize, scope: usize) -> usize {
+    // partitions[k]: ways to split the arguments seen so far into exactly k rows.
+    let mut partitions = vec![0usize; scope + 1];
+    partitions[0] = 1;
+    for _ in 0..count {
+        for k in (1..=scope).rev() {
+            partitions[k] = k.saturating_mul(partitions[k]).saturating_add(partitions[k - 1]);
+        }
+        partitions[0] = 0;
+    }
+    partitions.iter().fold(0usize, |acc, &n| acc.saturating_add(n))
 }
 
 /// Every way `count` arguments can be assigned rows `0..scope`, up to renaming rows
