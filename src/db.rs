@@ -242,15 +242,31 @@ const SEED_EXAMPLE_KEY: &str = "seed_example";
 ///    which made `timeout 0ms` indistinguishable from no timeout).
 /// 2: `distributed_lock` and `action_branches.subcode` are NULL when absent (earlier versions
 ///    stored '', which made `serialized("")` and `on X("")` indistinguishable from none).
-/// 3: the same conversion again, once: the seeded banking example (and `/api/reset`) still
-///    stored '' subcodes in DBs already stamped version 2, so those showed `on X("")`.
+/// 3: the subcode half of that conversion again, once: the seeded banking example (and
+///    `/api/reset`) still stored '' subcodes in DBs already stamped version 2, so those showed
+///    `on X("")`. Locks are left alone: the seed never stored a '' lock, so in a version-2 DB
+///    '' is a deliberate `serialized("")`. An `on X("")` is kept where the action also has a
+///    plain `on X` (converting it would make two identical branches).
+///
+/// The first release of version 3 converted '' locks too, and also subcodes next to a plain
+/// branch of the same category. DBs it already upgraded cannot be told apart from correct
+/// ones (the '' is gone), so nothing is done about them; only fresh upgrades are correct.
 const DATA_VERSION: i64 = 3;
 
-/// Turns the '' that older versions stored for "no lock" / "no subcode" into NULL. These are
-/// the only nullable text columns; every other '' means "empty" and is rendered as nothing.
-const EMPTY_SENTINELS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
-     UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';
-     UPDATE action_branches SET subcode = NULL WHERE subcode = '';";
+/// Before version 2, '' was stored for "no lock"; turns it into NULL.
+const EMPTY_LOCKS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
+     UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';";
+
+/// Turns '' subcodes ("no subcode" in older versions and in the version-2 seed) into NULL,
+/// except where the action already has a branch of that category without a subcode: there
+/// the '' was written as `on X("")` next to `on X`, and NULL would duplicate the branch.
+const EMPTY_SUBCODES_TO_NULL: &str = "UPDATE action_branches SET subcode = NULL
+     WHERE subcode = ''
+       AND NOT EXISTS (
+         SELECT 1 FROM action_branches AS plain
+         WHERE plain.action_id = action_branches.action_id
+           AND plain.category = action_branches.category
+           AND plain.subcode IS NULL);";
 
 fn create_table_sql(table: &str, columns: &str) -> String {
     format!("CREATE TABLE IF NOT EXISTS {} (\n    {}\n);", table, columns)
@@ -447,11 +463,14 @@ impl Db {
         if data_version < 1 {
             self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
         }
-        // Versions 2 and 3 run the same conversion; a DB older than 2 needs it only once.
-        // Version 3 also rewrites a deliberately imported `on X("")` of a version-2 DB as
-        // `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
+        if data_version < 2 {
+            self.exec(EMPTY_LOCKS_TO_NULL)?;
+        }
+        // Versions 2 and 3 convert subcodes the same way; a DB older than 2 needs it only
+        // once. Version 3 also rewrites a lone deliberately imported `on X("")` of a version-2
+        // DB as `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
         if data_version < 3 {
-            self.exec(EMPTY_SENTINELS_TO_NULL)?;
+            self.exec(EMPTY_SUBCODES_TO_NULL)?;
         }
         self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
     }
@@ -2553,7 +2572,8 @@ mod persistence_tests {
     }
 
     /// A DB created by the buggy seed is already stamped version 2, so the version-2
-    /// conversion never ran on it; version 3 converts its '' subcodes and locks once.
+    /// conversion never ran on it; version 3 converts its '' subcodes once. Its '' locks are
+    /// deliberate `serialized("")` (the seed never stored one) and stay.
     #[test]
     fn version_2_databases_lose_their_empty_subcodes_once() {
         let path = temp_db_path("v2-empty-subcodes");
@@ -2568,13 +2588,41 @@ mod persistence_tests {
             .unwrap();
         }
         let db = Db::open(path.to_str().unwrap()).unwrap();
-        assert!(db.render_all_bspec().unwrap().contains("action Pay(x: int) {\n    on Ok\n}"), "{}", db.render_all_bspec().unwrap());
+        let rendered = db.render_all_bspec().unwrap();
+        assert!(rendered.contains("action Pay(x: int) serialized(\"\") {\n    on Ok\n}"), "{}", rendered);
         assert_eq!(db.query("PRAGMA user_version", &[], |r| r.int(0)).unwrap(), [DATA_VERSION]);
         // Once converted, an `on X("")` stored later is kept on the next start.
         db.exec("UPDATE action_branches SET subcode = '';").unwrap();
         drop(db);
         let db = Db::open(path.to_str().unwrap()).unwrap();
         assert!(db.render_all_bspec().unwrap().contains("    on Ok(\"\")\n"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Upgrading a version-2 DB keeps what a spec imported into it says: a `serialized("")`
+    /// lock (NULL would mean "not serialized") and an `on X("")` next to a plain `on X`
+    /// (NULL would make two identical `on X` branches, a "duplicate branch" error).
+    #[test]
+    fn version_2_upgrade_keeps_imported_empty_locks_and_paired_subcodes() {
+        let source = "layer base\nresource R { states { A } initial A v: int }\n\
+                      action F(r: R) serialized(\"\") {\n\
+                        on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                        on Ok\n\
+                        on Ok(\"\") { tx locks(r) { r.v = 1 } }\n\
+                      }\n";
+        let path = temp_db_path("v2-imported-empties");
+        let imported = {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            db.import_checked("mig.bspec", &parse_source("mig.bspec", source).unwrap(), || parse_source("mig.bspec", source)).unwrap();
+            db.exec("PRAGMA user_version = 2;").unwrap();
+            db.render_all_bspec().unwrap()
+        };
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let upgraded = db.render_all_bspec().unwrap();
+        assert_eq!(upgraded, imported);
+        assert!(upgraded.contains("action F(r: R) serialized(\"\") {"), "{}", upgraded);
+        check_layer_views("db.bspec", || parse_source("db.bspec", &upgraded), ViewCheck::Semantics).unwrap();
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
