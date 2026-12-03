@@ -1,0 +1,31 @@
+// `exists y: Account => y.bonus == 1` reads a.bonus too (y may be a), which the path just
+// wrote, so it says nothing about the pre-state and does not prove the debit of b away.
+// Quantifier variables had no row type, so their reads were kept apart from every write.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(a, b) {
+            assume forall x: Account => x.bonus == 0
+            a.bonus = 1
+            assume exists y: Account => y.bonus == 1
+            b.balance = b.balance - 50
+        }
+    }
+}
