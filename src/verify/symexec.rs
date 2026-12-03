@@ -174,6 +174,9 @@ struct RowSlot {
     /// Cells a write through a handle changed since the window start (see
     /// `match_earlier_copies_now`).
     handle_written: Vec<Cell>,
+    /// A checkpoint since the window start did not prove the row valid (see
+    /// `note_may_break_rules`).
+    may_break_rules: bool,
     /// `(guard, formula)`: formulas known to hold on the row's values (the filter that selected
     /// it) wherever the row is used, provided the selecting statement ran (`guard`): for ruling
     /// out aliases cheaply (`select_row`).
@@ -1052,6 +1055,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             slot.cur = slot.pre.clone();
             slot.stamp = stamp;
             slot.handle_written.clear();
+            slot.may_break_rules = false;
         }
         // Copies of one row got the same new values.
         for idx in 0..self.slots.len() {
@@ -1802,6 +1806,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             initial: (pre, stamp),
             last_writes: Vec::new(),
             handle_written: Vec::new(),
+            may_break_rules: false,
             facts: Vec::new(),
             known_constants: Vec::new(),
             introduced_by: None,
@@ -2014,21 +2019,41 @@ impl<'v, 'a> SymExec<'v, 'a> {
         // aliasing).
         let mut violated: Vec<(usize, SrcLoc)> = Vec::new();
         let mut open = Vec::new();
-        for (rule_idx, slot) in unproven {
+        for &(rule_idx, slot) in &unproven {
             let key = (rule_idx, self.blamed_location(rule_idx, slot, checkpoint, loc));
             if violated.contains(&key) {
+                self.note_may_break_rules(slot);
                 continue;
             }
             match self.check_rule_on(rule_idx, slot, checkpoint, guard, loc, CheckMode::DistinctRowsFirst) {
-                Some(finding_key) => violated.push(finding_key),
+                Some(finding_key) => {
+                    violated.push(finding_key);
+                    self.note_may_break_rules(slot);
+                }
                 None => open.push((rule_idx, slot)),
             }
         }
         for (rule_idx, slot) in open {
             let key = (rule_idx, self.blamed_location(rule_idx, slot, checkpoint, loc));
+            let checks_before = self.rule_checks.len();
             if !violated.contains(&key) {
                 self.check_rule_on(rule_idx, slot, checkpoint, guard, loc, CheckMode::Exact);
             }
+            let proven = self.rule_checks.len() > checks_before
+                && self.rule_checks.last().is_some_and(|check| matches!(check.result, SatResult::Unsat));
+            if !proven {
+                self.note_may_break_rules(slot);
+            }
+        }
+    }
+
+    /// The row may break a rule from this checkpoint on (a check found or could not exclude
+    /// a violation): until the next rebase, its later changes cannot be proven write by write
+    /// (`proven_by_steps` assumes rows valid at the last checkpoint). Without this a loop or
+    /// callee havoc after a commit that broke one rule could not be seen to break another.
+    fn note_may_break_rules(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.slots[slot].may_break_rules = true;
         }
     }
 

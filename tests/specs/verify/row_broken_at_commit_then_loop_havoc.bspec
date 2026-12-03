@@ -1,0 +1,32 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output into one violating rule 'FrozenZero'
+// T0 can commit a with note > 10 (NoteSmall broken, reported). The loop after it runs outside any
+// tx, so no other flow revalidates a: earlier iterations may leave a broken row anywhere, Frozen
+// with a positive balance too. The write steps assumed every row valid at the last commit point
+// and proved FrozenZero without a check (fuzz spec rev5 fz2/s1096).
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    index (balance)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule FrozenZero { forall a: Account => a.state != Frozen or a.balance == 0 }
+rule NoteSmall { forall a: Account => a.note <= 10 }
+action W(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a) {
+            a.note = a.balance
+        }
+        for x1 in query Account by(balance == b.note) {
+            x1.state = Active
+        }
+    }
+}

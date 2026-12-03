@@ -195,7 +195,9 @@ impl SymExec<'_, '_> {
     /// rule is proven only if the steps preserve every row-local rule of the row, which keeps
     /// all of them holding up to and across each havoc.
     pub(super) fn proven_by_steps(&mut self, rule_idx: usize, slot: usize, proofs: &mut HashMap<(u64, usize), bool>) -> bool {
-        if !self.locally_checkable(rule_idx) || self.slots[slot].created {
+        let s = &self.slots[slot];
+        // Steps only carry a row valid at the last checkpoint to the next one.
+        if !self.locally_checkable(rule_idx) || s.created || s.may_break_rules {
             return false;
         }
         let row_local = self.rules[rule_idx].row_local;
