@@ -272,6 +272,17 @@ pub struct DelegateDecl {
     pub items: Vec<DelegateItem>,
 }
 
+/// A `subsystem X` line. It names the subsystem of the layer whose `layer` line comes right
+/// after it (the studio stores one subsystem per layer and renders each layer that way).
+#[derive(Debug, Clone)]
+pub struct SubsystemDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    /// The layer declared or reopened by the `layer` line right after this line; `None` when
+    /// anything else follows (another declaration, or the end of the file).
+    pub layer_idx: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LayerDecl {
     pub name: String,
@@ -496,7 +507,7 @@ pub struct EventDecl {
 pub struct Spec {
     /// Paths of all parsed files, indexed by `SrcLoc::file`.
     pub source_files: Vec<String>,
-    pub subsystems: Vec<String>,
+    pub subsystems: Vec<SubsystemDecl>,
     pub systems: Vec<SystemDecl>,
     pub imports: Vec<String>,
     pub layers: Vec<LayerDecl>,

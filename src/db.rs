@@ -1651,86 +1651,65 @@ pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
 
 /// The subsystem stored for each layer of `spec` (one entry for a spec without layers).
 ///
-/// The parser keeps `subsystem` lines as a flat list, without the layer (or position) each
-/// belongs to, so they can only be assigned when that is unambiguous:
-/// - one line per layer (the rendered form: each layer's line comes right before its `layer`
-///   line, so `/api/optimize` stores every layer's own back) is paired by position;
-/// - lines that all name the same subsystem (or no line: `Main`) apply to every layer.
-///
-/// Anything else (e.g. two different lines for three layers) is refused: pairing by position
-/// gave layers the wrong subsystem and dropped the extra lines without a word.
+/// Each `subsystem` line names the subsystem of the layer whose `layer` line comes right after
+/// it (the parser records which; the rendered form has one such line per layer). Lines that
+/// all name the same subsystem (or no line: `Main`) apply to every layer, wherever they are.
+/// Otherwise every line must be right before a `layer` line, and every layer must get exactly
+/// one subsystem, or the spec is refused: storing it would give some layers another layer's
+/// subsystem, or drop lines without a word.
 fn layer_subsystems(spec: &Spec) -> Result<Vec<String>, String> {
     let layer_count = spec.layers.len().max(1);
     let lines = &spec.subsystems;
-    if lines.len() == layer_count {
-        return Ok(lines.clone());
-    }
-    let single = lines.first().map_or("Main", String::as_str);
-    if lines.iter().all(|line| line == single) {
+    let single = lines.first().map_or("Main", |line| line.name.as_str());
+    if lines.iter().all(|line| line.name == single) {
         return Ok(vec![single.to_string(); layer_count]);
     }
-    Err(format!(
-        "spec rejected: it has {} `subsystem` lines ({}) for {} layer(s), and the studio cannot tell which layer each belongs to; write exactly one `subsystem` line before each `layer` line, or a single one for all layers",
-        lines.len(),
-        lines.join(", "),
-        layer_count
-    ))
-}
-
-/// Checks that the `subsystem` lines of a single-document `source` say which layer each
-/// belongs to, so storing them by position (`layer_subsystems`) gives every layer its own.
-/// Lines that all name the same subsystem apply to every layer and are always fine.
-/// Otherwise each `subsystem` line must come right before a `layer` line, and every layer
-/// must get exactly one. The parser does not record where a `subsystem` line was, so this
-/// looks at the tokens; e.g. lines after the last `layer` line used to be paired with
-/// other layers by position, and extra ones dropped.
-pub fn check_subsystem_lines(source: &str) -> Result<(), String> {
-    use crate::lexer::{Lexer, TokenKind};
-    let mut lexer = Lexer::new(source, 0);
-    let next_ident = |lexer: &mut Lexer| match lexer.next_token().kind {
-        TokenKind::Ident(name) => name,
-        _ => String::new(),
-    };
-    let mut names: Vec<String> = Vec::new();
+    let mut per_layer: Vec<Option<&str>> = vec![None; layer_count];
     let mut problems: Vec<String> = Vec::new();
-    let mut seen_layers: Vec<String> = Vec::new();
-    // The `subsystem` line just read (name, line), still waiting for its `layer` line.
-    let mut pending: Option<(String, usize)> = None;
-    let not_before_a_layer = |(name, line): (String, usize)| format!("`subsystem {}` (line {}) is not right before a `layer` line", name, line);
-    loop {
-        let token = lexer.next_token();
-        match token.kind {
-            TokenKind::Subsystem => {
-                problems.extend(pending.take().map(not_before_a_layer));
-                let name = next_ident(&mut lexer);
-                names.push(name.clone());
-                pending = Some((name, token.loc.line));
-            }
-            TokenKind::Layer => {
-                let layer = next_ident(&mut lexer);
-                let reopened = seen_layers.contains(&layer);
-                match (pending.take(), reopened) {
-                    (Some(_), true) => problems.push(format!("layer '{}' gets a second `subsystem` line where it is reopened (line {})", layer, token.loc.line)),
-                    (None, false) => problems.push(format!("layer '{}' (line {}) has no `subsystem` line before it", layer, token.loc.line)),
-                    _ => {}
-                }
-                if !reopened {
-                    seen_layers.push(layer);
-                }
-            }
-            TokenKind::Eof | TokenKind::Error(_) => break,
-            _ => problems.extend(pending.take().map(not_before_a_layer)),
+    for line in lines {
+        let Some(lidx) = line.layer_idx else {
+            problems.push(format!("`subsystem {}` ({}) is not right before a `layer` line", line.name, line_ref(spec, line.loc)));
+            continue;
+        };
+        match per_layer[lidx] {
+            None => per_layer[lidx] = Some(&line.name),
+            Some(earlier) if earlier == line.name => {}
+            Some(earlier) => problems.push(format!(
+                "layer '{}' gets a second `subsystem` line where it is reopened (`subsystem {}`, {}; it already has {})",
+                spec.layers[lidx].name,
+                line.name,
+                line_ref(spec, line.loc),
+                earlier
+            )),
         }
     }
-    problems.extend(pending.take().map(not_before_a_layer));
-    let all_agree = names.iter().all(|name| *name == names[0]);
-    if all_agree || problems.is_empty() {
-        return Ok(());
+    for (lidx, subsystem) in per_layer.iter().enumerate() {
+        // The implicit `default` layer has no `layer` line to put a `subsystem` line before.
+        if let (None, Some(layer)) = (subsystem, spec.layers.get(lidx).filter(|layer| !layer.is_implicit)) {
+            problems.push(format!("layer '{}' ({}) has no `subsystem` line before it", layer.name, line_ref(spec, layer.loc)));
+        }
     }
-    Err(format!(
-        "spec rejected: the studio stores one subsystem per layer, from the `subsystem` line right before each `layer` line, but {}; write one `subsystem` line before each `layer` line, or a single one for all layers",
-        problems.join("; ")
-    ))
+    if !problems.is_empty() {
+        return Err(format!(
+            "spec rejected: the studio stores one subsystem per layer, from the `subsystem` line right before each `layer` line, but {}; write one `subsystem` line before each `layer` line, or a single one for all layers",
+            problems.join("; ")
+        ));
+    }
+    Ok(per_layer.into_iter().map(|subsystem| subsystem.unwrap_or(single).to_string()).collect())
+}
+
+/// `line 3`, or `file.bspec line 3` when the spec was read from several files.
+fn line_ref(spec: &Spec, loc: SrcLoc) -> String {
+    match spec.source_files.get(loc.file) {
+        Some(file) if spec.source_files.len() > 1 => format!("{} line {}", file, loc.line),
+        _ => format!("line {}", loc.line),
+    }
+}
+
+/// Checks that the `subsystem` lines of `spec` give every layer exactly one subsystem (see
+/// `layer_subsystems`), before the expensive checks of an import.
+pub fn check_subsystem_lines(spec: &Spec) -> Result<(), String> {
+    layer_subsystems(spec).map(drop)
 }
 
 /* ---- Which specs may be stored ---- */
@@ -2942,10 +2921,33 @@ mod persistence_tests {
         assert_eq!(subsystems(), expected);
     }
 
+    /// A spec read from several files (as `load` reads them) keeps each layer's own subsystem:
+    /// each line is paired with the `layer` line right after it, not by count.
+    #[test]
+    fn subsystem_lines_of_several_files_go_to_their_layers() {
+        let files = [
+            ("base.bspec", "subsystem Payments\nlayer base\nresource R { states { A } initial A }\n"),
+            ("mid.bspec", "subsystem Ledger\nlayer mid refines base\n"),
+            ("eng.bspec", "subsystem Ops\nlayer eng refines mid\n"),
+        ];
+        let parse_all = || {
+            let mut spec = Spec::default();
+            for (name, source) in files {
+                crate::parser::parse_into_spec(name, source, &mut spec)?;
+            }
+            Ok(spec)
+        };
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("base.bspec", &parse_all().unwrap(), parse_all).unwrap();
+        let stored = db.query("SELECT name, subsystem FROM layers ORDER BY sort_order", &[], |r| (r.text(0), r.text(1))).unwrap();
+        let expected = [("base", "Payments"), ("mid", "Ledger"), ("eng", "Ops")].map(|(l, s)| (l.to_string(), s.to_string()));
+        assert_eq!(stored, expected);
+    }
+
     /// `subsystem` lines that cannot be assigned one per layer are refused rather than
-    /// storing some layers with another layer's subsystem and dropping the rest: by count
-    /// when storing a parsed spec, and by position in the source of a single document (the
-    /// parser does not record where they were). Lines that all agree apply to every layer.
+    /// storing some layers with another layer's subsystem and dropping the rest. The parser
+    /// records which layer each line is right before, so this is exact for a parsed spec
+    /// (`load` used to pair lines with layers by count). Lines that all agree apply to every layer.
     #[test]
     fn subsystem_lines_that_cannot_be_assigned_to_layers_are_refused() {
         let import = |source: &str| {
@@ -2953,26 +2955,32 @@ mod persistence_tests {
             db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source))
                 .map(|()| db.query("SELECT subsystem FROM layers ORDER BY sort_order", &[], |r| r.text(0)).unwrap())
         };
+        let check = |source: &str| check_subsystem_lines(&parse_source("t.bspec", source).unwrap());
         let two_for_three = "subsystem Alpha\nlayer l1\nresource R { states { A } initial A }\n\
                              layer l2 refines l1\nsubsystem Beta\nlayer l3 refines l2\n";
         let error = import(two_for_three).unwrap_err();
-        assert!(error.contains("2 `subsystem` lines (Alpha, Beta) for 3 layer(s)"), "{}", error);
+        assert!(error.contains("layer 'l2' (line 4) has no `subsystem` line before it"), "{}", error);
+        // As many lines as layers, but not one before each `layer` line: storing by count
+        // gave l1 Alpha, l2 Gamma and l3 Beta.
         let trailing = "layer l1\nsubsystem Alpha\nresource R { states { A } initial A }\n\
                         layer l2 refines l1\nlayer l3 refines l2\nsubsystem Gamma\nsubsystem Beta\n";
-        let error = check_subsystem_lines(trailing).unwrap_err();
+        let error = import(trailing).unwrap_err();
         assert!(error.contains("`subsystem Alpha` (line 2) is not right before a `layer` line"), "{}", error);
         assert!(error.contains("layer 'l2' (line 4) has no `subsystem` line before it"), "{}", error);
         assert!(error.contains("`subsystem Beta` (line 7)"), "{}", error);
-        assert!(check_subsystem_lines(two_for_three).is_err());
+        assert_eq!(check(trailing), import(trailing).map(drop));
         let reopened = "subsystem A\nlayer l1\nsubsystem B\nlayer l2 refines l1\nsubsystem C\nlayer l1\n";
-        assert!(check_subsystem_lines(reopened).unwrap_err().contains("layer 'l1' gets a second `subsystem` line"));
+        assert!(check(reopened).unwrap_err().contains("layer 'l1' gets a second `subsystem` line"));
         let rendered = "subsystem A\nlayer l1\n// comment\nsubsystem B\n// comment\nlayer l2 refines l1\nresource R { states { A } }\n";
-        assert_eq!(check_subsystem_lines(rendered), Ok(()));
+        assert_eq!(check(rendered), Ok(()));
+        // A reopened layer may carry its only line, or repeat the one it has.
+        let on_reopening = "layer l1\nsubsystem B\nlayer l2 refines l1\nsubsystem A\nlayer l1\nresource R { states { A } initial A }\n";
+        assert_eq!(import(on_reopening).unwrap(), ["A", "B"]);
 
         let agreeing = "subsystem Alpha\nlayer l1\nresource R { states { A } initial A }\n\
                         layer l2 refines l1\nsubsystem Alpha\nlayer l3 refines l2\n";
         assert_eq!(import(agreeing).unwrap(), ["Alpha", "Alpha", "Alpha"]);
-        assert_eq!(check_subsystem_lines(agreeing), Ok(()));
+        assert_eq!(check(agreeing), Ok(()));
         let none = "layer l1\nresource R { states { A } initial A }\nlayer l2 refines l1\n";
         assert_eq!(import(none).unwrap(), ["Main", "Main"]);
     }
