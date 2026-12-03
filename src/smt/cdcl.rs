@@ -74,40 +74,42 @@ type ClauseId = usize;
 
 /// An unsatisfied problem clause with its best decision candidate `lit` (see
 /// `Search::pick_decision`). Ordered best first: highest `(activity, occurrences)` of the
-/// candidate, then the first clause.
-#[derive(Clone, Copy, Debug)]
+/// candidate, then the first clause, packed into one integer `key` (smallest first):
+/// complemented activity bits (activities are never negative, so their bits order like the
+/// values), complemented occurrences, slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OpenClause {
-    activity: f64,
-    occurrences: u32,
-    slot: usize,
+    key: u128,
     lit: i32,
 }
 
-impl Ord for OpenClause {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .activity
-            .total_cmp(&self.activity)
-            .then(other.occurrences.cmp(&self.occurrences))
-            .then(self.slot.cmp(&other.slot))
-    }
-}
-
 impl OpenClause {
+    fn new(activity: f64, occurrences: u32, slot: usize, lit: i32) -> Self {
+        debug_assert!(activity >= 0.0 && slot <= u32::MAX as usize);
+        let rank = (u128::from(!activity.to_bits()) << 32) | u128::from(!occurrences);
+        OpenClause { key: (rank << 32) | slot as u128, lit }
+    }
+
+    fn slot(&self) -> usize {
+        (self.key & u128::from(u32::MAX)) as usize
+    }
+
     /// A better candidate of the same clause: higher `(activity, occurrences)`, then the
     /// higher variable.
     fn beats(&self, other: &OpenClause) -> bool {
-        let key = (self.activity, self.occurrences);
-        let other_key = (other.activity, other.occurrences);
-        key > other_key || (key == other_key && var_of(self.lit) > var_of(other.lit))
+        let (rank, other_rank) = (self.key >> 32, other.key >> 32);
+        rank < other_rank || (rank == other_rank && var_of(self.lit) > var_of(other.lit))
     }
 
     /// The same entry (not only the same rank).
     fn same_as(&self, other: &OpenClause) -> bool {
-        self.slot == other.slot
-            && self.lit == other.lit
-            && self.occurrences == other.occurrences
-            && self.activity.to_bits() == other.activity.to_bits()
+        self == other
+    }
+}
+
+impl Ord for OpenClause {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
     }
 }
 
@@ -116,14 +118,6 @@ impl PartialOrd for OpenClause {
         Some(self.cmp(other))
     }
 }
-
-impl PartialEq for OpenClause {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for OpenClause {}
 
 /// Where a clause came from, which decides what may be concluded from it (see module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -844,7 +838,7 @@ impl Search {
             self.file_open_changes();
         }
         while let Some(Reverse(top)) = self.open_order.peek() {
-            if self.open_entry[top.slot].is_some_and(|entry| entry.same_as(top)) {
+            if self.open_entry[top.slot()].is_some_and(|entry| entry.same_as(top)) {
                 return Some(top.lit);
             }
             self.open_order.pop();
@@ -925,7 +919,7 @@ impl Search {
     }
 
     fn candidate(&self, slot: usize, lit: i32) -> OpenClause {
-        OpenClause { activity: self.activity[var_of(lit)], occurrences: self.problem_occurrences[lit_index(lit)], slot, lit }
+        OpenClause::new(self.activity[var_of(lit)], self.problem_occurrences[lit_index(lit)], slot, lit)
     }
 
     /// Updates `open_order` for `lit` having become true, every entry being exact for the
