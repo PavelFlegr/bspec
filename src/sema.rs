@@ -127,7 +127,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
 
     /* Check rules */
     for rule in &mut spec.rules {
-        let mut sc = Scope::new(false);
+        let mut sc = Scope::new();
         let ty = check_expr(names, &ctx, &mut sc, &mut rule.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
             errors.push(fmt_err(
@@ -213,7 +213,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             ));
             continue;
         }
-        let mut sc = Scope::new(false);
+        let mut sc = Scope::new();
         sc.push(&perm.param_names[0], ValueType::Actor);
         for (i, ty) in expected_params.iter().enumerate() {
             sc.push(&perm.param_names[i + 1], ty.clone());
@@ -288,7 +288,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !br.body.is_empty() {
-                let mut sc = Scope::new(false);
+                let mut sc = Scope::new();
                 sc.push("actor", ValueType::Actor);
                 for p in &act.params {
                     sc.push(&p._name, p.ty.clone());
@@ -384,7 +384,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !h.body.is_empty() {
-                let mut sc = Scope::new(false);
+                let mut sc = Scope::new();
                 for p in &ev.params {
                     sc.push(&p._name, p.ty.clone());
                 }
@@ -662,16 +662,14 @@ const MAX_QUANTIFIER_DEPTH: usize = 4;
 
 struct Scope {
     items: Vec<(String, ValueType)>,
-    allow_permitted: bool,
     /// Number of quantifiers enclosing the expression being checked.
     quantifier_depth: usize,
 }
 
 impl Scope {
-    fn new(allow_permitted: bool) -> Self {
+    fn new() -> Self {
         Self {
             items: Vec::new(),
-            allow_permitted,
             quantifier_depth: 0,
         }
     }
@@ -707,31 +705,28 @@ fn check_expr(
             state_val_idx,
             system_idx,
         } => {
-            if name == "permitted" {
-                if !sc.allow_permitted {
-                    errors.push(fmt_err(
-                        names,
-                        loc,
-                        "'permitted' can only be used inside action guards".to_string(),
-                    ));
-                    ValueType::Unknown
-                } else {
-                    ValueType::Bool
-                }
-            } else if let Some(t) = sc.lookup(name) {
+            // Variables shadow everything. Where a state of a known resource is expected,
+            // its state literals come next: `d.state == Review` means the state even when a
+            // `system Review` exists (a system there would be a type error anyway).
+            let hinted_state = expected_state_res
+                .and_then(|ridx| ctx.resources[ridx].states.iter().position(|s| s == name).map(|sidx| (ridx, sidx)));
+            // The verifier reads these resolutions first, so clear any left by an earlier
+            // check of the same tree (`optimize` re-checks rewritten specs).
+            *state_res_idx = None;
+            *state_val_idx = None;
+            *system_idx = None;
+            if let Some(t) = sc.lookup(name) {
                 t.clone()
+            } else if let Some((ridx, sidx)) = hinted_state {
+                *state_res_idx = Some(ridx);
+                *state_val_idx = Some(sidx);
+                ValueType::State { res_idx: ridx }
             } else if let Some(sidx) = ctx.systems.iter().position(|s| s == name) {
                 *system_idx = Some(sidx);
                 ValueType::Actor
-            } else if let Some(ridx) = expected_state_res {
-                if let Some(sidx) = ctx.resources[ridx].states.iter().position(|s| s == name) {
-                    *state_res_idx = Some(ridx);
-                    *state_val_idx = Some(sidx);
-                    ValueType::State { res_idx: ridx }
-                } else {
-                    errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
-                    ValueType::Unknown
-                }
+            } else if expected_state_res.is_some() {
+                errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
+                ValueType::Unknown
             } else {
                 let mut found = Vec::new();
                 for (ridx, r) in ctx.resources.iter().enumerate() {
@@ -876,7 +871,7 @@ fn check_expr(
             BinaryOp::Eq | BinaryOp::Neq => {
                 // A bare state literal takes its resource from the other side, so check the
                 // other side first when the literal is on the left (`Active == a.state`).
-                let (lt, rt) = if is_unbound_name(ctx, sc, lhs) {
+                let (lt, rt) = if is_bare_name(sc, lhs) {
                     let rt = check_expr(names, ctx, sc, rhs, None, errors);
                     let lt = check_expr(names, ctx, sc, lhs, state_hint(&rt), errors);
                     (lt, rt)
@@ -1009,13 +1004,12 @@ fn state_hint(ty: &ValueType) -> Option<usize> {
     }
 }
 
-/// True for an identifier that is neither a variable in scope nor a system, i.e. one that
-/// can only be a state literal (whose resource may need a hint to be unambiguous).
-fn is_unbound_name(ctx: &LookupCtx, sc: &Scope, expr: &Expr) -> bool {
+/// True for an identifier that is not a variable in scope, i.e. a state literal or a system
+/// name. A state literal takes its resource from the other side of a comparison, and that
+/// context also decides between a state and a system of the same name.
+fn is_bare_name(sc: &Scope, expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident { name, .. } => {
-            name != "permitted" && sc.lookup(name).is_none() && !ctx.systems.iter().any(|s| s == name)
-        }
+        ExprKind::Ident { name, .. } => sc.lookup(name).is_none(),
         _ => false,
     }
 }
