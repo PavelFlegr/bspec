@@ -28,6 +28,12 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// forever; enough such clients lock everyone else out (slowloris).
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_OPEN_CONNECTIONS: usize = 64;
+/// Largest `.bspec` source accepted by /api/import (the request body may be larger
+/// because of JSON escaping).
+const MAX_IMPORT_SOURCE_BYTES: usize = 1024 * 1024;
+/// How long a connection waits for the DB thread before answering 503. Requests run one
+/// at a time, so a slow verification would otherwise leave every caller hanging.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Request {
     method: String,
@@ -59,8 +65,12 @@ impl Response {
     }
 }
 
-/// A parsed request plus the channel its connection thread waits on for the reply.
-type DbJob = (Request, mpsc::Sender<Response>);
+/// A parsed request, when it was queued, and the channel its connection thread waits on.
+struct DbJob {
+    request: Request,
+    queued_at: Instant,
+    reply: mpsc::Sender<Response>,
+}
 
 pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     let db = Db::open(db_path)?;
@@ -78,9 +88,15 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     let allowed_hosts = Arc::new(allowed_host_headers(bound_port));
     thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts));
 
-    for (request, reply) in job_receiver {
-        let response = execute_request(&request, &db);
-        let _ = reply.send(response);
+    let mut verify_cache = VerifyCache::default();
+    for job in job_receiver {
+        // The caller already got a 503 for a job that waited this long; running it now
+        // would apply a write the client believes failed.
+        if job.queued_at.elapsed() >= REPLY_TIMEOUT {
+            continue;
+        }
+        let response = execute_request(&job.request, &db, &mut verify_cache);
+        let _ = job.reply.send(response);
     }
     Ok(())
 }
@@ -139,22 +155,41 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
         Some(rejection) => rejection,
         None => {
             let (reply_sender, reply_receiver) = mpsc::channel();
-            if jobs.send((request, reply_sender)).is_err() {
+            let job = DbJob { request, queued_at: Instant::now(), reply: reply_sender };
+            if jobs.send(job).is_err() {
                 return;
             }
-            reply_receiver
-                .recv()
-                .unwrap_or_else(|_| Response::error("500 Internal Server Error", "request handler failed"))
+            match reply_receiver.recv_timeout(REPLY_TIMEOUT) {
+                Ok(response) => response,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Response::error("503 Service Unavailable", "server is busy; try again later")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Response::error("500 Internal Server Error", "request handler failed")
+                }
+            }
         }
     };
     write_response(&mut stream, &response);
 }
 
 /// Runs one request against the DB; a panic in verification must not take the server down.
-fn execute_request(request: &Request, db: &Db) -> Response {
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| route(&request.method, &request.path, &request.body, db)));
+fn execute_request(request: &Request, db: &Db, verify_cache: &mut VerifyCache) -> Response {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let routed = if request.method == "GET" || request.method == "HEAD" {
+            route(&request.method, &request.path, &request.body, db)?
+        } else {
+            apply_write(request, db)?
+        };
+        Ok::<_, String>(match routed {
+            Routed::Html(page) => Response { status: "200 OK", content_type: "text/html", body: page },
+            Routed::State => state_response(db, verify_cache, "")?,
+            Routed::StateWith(extra_members) => state_response(db, verify_cache, &extra_members)?,
+            Routed::NotFound(msg) => Response::error("404 Not Found", &msg),
+        })
+    }));
     match outcome {
-        Ok(Ok((status, content_type, body))) => Response { status, content_type, body },
+        Ok(Ok(response)) => response,
         Ok(Err(msg)) => Response::error("400 Bad Request", &msg),
         Err(_) => {
             // The panic may have interrupted a transaction; never leave one open.
@@ -162,6 +197,41 @@ fn execute_request(request: &Request, db: &Db) -> Response {
             Response::error("500 Internal Server Error", "internal error while handling request")
         }
     }
+}
+
+/// Runs a state-changing request in a transaction that is rolled back if the change leaves
+/// the spec unparsable or its layers unresolvable (e.g. a layer refining itself, or a
+/// `map` on a base resource). Such a write would break verification of every layer, not
+/// just report a finding. A DB that was already broken stays editable so it can be repaired.
+fn apply_write(request: &Request, db: &Db) -> Result<Routed, String> {
+    let source_before = db.render_all_bspec()?;
+    db.in_transaction(|| {
+        let routed = route(&request.method, &request.path, &request.body, db)?;
+        let source_after = db.render_all_bspec()?;
+        if source_after != source_before {
+            if let Err(e) = check_structure(&source_after) {
+                if check_structure(&source_before).is_ok() {
+                    return Err(format!("change rejected: the spec would no longer parse or resolve: {}", e));
+                }
+            }
+        }
+        Ok(routed)
+    })
+}
+
+fn check_structure(source: &str) -> Result<(), String> {
+    db::check_layer_views("db.bspec", || db::parse_source("db.bspec", source), db::ViewCheck::Structure)
+}
+
+fn state_response(db: &Db, verify_cache: &mut VerifyCache, extra_members: &str) -> Result<Response, String> {
+    let mut body = build_state_json(db, verify_cache)?;
+    if !extra_members.is_empty() {
+        body.pop(); // the closing '}'
+        body.push(',');
+        body.push_str(extra_members);
+        body.push('}');
+    }
+    Ok(Response { status: "200 OK", content_type: "application/json", body })
 }
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
@@ -324,41 +394,61 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str, &'static str, String), String> {
+/// What a routed request produced. Responses that carry the spec state are rendered by the
+/// caller, after a write's transaction has been checked and committed.
+enum Routed {
+    Html(String),
+    /// The full state JSON.
+    State,
+    /// The full state JSON plus extra top-level members (`"key":value,...`).
+    StateWith(String),
+    NotFound(String),
+}
+
+/// `State` if the preceding UPDATE/DELETE by id hit a row, else 404.
+fn changed_or_not_found(db: &Db) -> Routed {
+    if db.changes() == 0 {
+        Routed::NotFound("no row with that id".to_string())
+    } else {
+        Routed::State
+    }
+}
+
+fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String> {
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return Ok(("200 OK", "text/html", UI_HTML.to_string()));
+        return Ok(Routed::Html(UI_HTML.to_string()));
     }
     if method == "GET" && path == "/api/state" {
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if method == "POST" && path == "/api/reset" {
         db.reset_to_banking_example()?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if method == "POST" && path == "/api/optimize" {
         let changes = optimize_db_verified(db)?;
-        let state_json = build_state_json(db)?;
-        // Inject `opt_changes` array into the response JSON
-        let mut ch_json = String::from(",\"opt_changes\":[");
+        let mut changes_json = String::from("\"opt_changes\":[");
         for (i, c) in changes.iter().enumerate() {
-            if i > 0 { ch_json.push(','); }
-            ch_json.push_str(&format!(
+            if i > 0 { changes_json.push(','); }
+            changes_json.push_str(&format!(
                 "{{\"pass\":{},\"target\":{},\"description\":{}}}",
                 json_escape_str(&c.pass),
                 json_escape_str(&c.target),
                 json_escape_str(&c.description)
             ));
         }
-        ch_json.push(']');
-        let merged = format!("{}{}}}", &state_json[..state_json.len() - 1], ch_json);
-        return Ok(("200 OK", "application/json", merged));
+        changes_json.push(']');
+        return Ok(Routed::StateWith(changes_json));
     }
     if method == "POST" && path == "/api/import" {
         let obj = parse_json_object(body)?;
         let bspec_src = req_str(&obj, "bspec")?;
+        if bspec_src.len() > MAX_IMPORT_SOURCE_BYTES {
+            return Err(format!("spec source is {} bytes; at most {} are accepted", bspec_src.len(), MAX_IMPORT_SOURCE_BYTES));
+        }
         let spec = db::parse_source("import.bspec", &bspec_src)?;
         db.import_checked("import.bspec", &spec, || db::parse_source("import.bspec", &bspec_src))?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
 
     // ---- Layers ----
@@ -372,6 +462,9 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             validate::identifier("parent_name", p)?;
         }
         validate::identifier("subsystem", &subsystem)?;
+        if db.layer_count()? >= db::MAX_LAYERS {
+            return Err(format!("at most {} layers are supported", db::MAX_LAYERS));
+        }
         let max_ord = db.query("SELECT COALESCE(MAX(sort_order), -1) FROM layers", &[], |r| r.int(0))?[0];
         db.execute(
             "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES (?, ?, ?, ?)",
@@ -382,7 +475,16 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 BindVal::Int(max_ord + 1),
             ],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
+    }
+    if let Some(id_s) = path.strip_prefix("/api/layers/") {
+        let id: i64 = id_s.parse().map_err(|_| "invalid layer id")?;
+        if method == "DELETE" {
+            // Everything declared in the layer goes with it (ON DELETE CASCADE). Deleting a
+            // layer that others refine is refused by the structure check of the write.
+            db.execute("DELETE FROM layers WHERE id = ?", &[BindVal::Int(id)])?;
+            return Ok(changed_or_not_found(db));
+        }
     }
 
     // ---- Rules ----
@@ -397,7 +499,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             "INSERT INTO rules (layer_id, name, body) VALUES (?, ?, ?)",
             &[BindVal::Int(layer_id), BindVal::Text(&name), BindVal::Text(&rule_body)],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/rules/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid rule id")?;
@@ -411,11 +513,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 "UPDATE rules SET name = ?, body = ? WHERE id = ?",
                 &[BindVal::Text(&name), BindVal::Text(&rule_body), BindVal::Int(id)],
             )?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
         if method == "DELETE" {
             db.execute("DELETE FROM rules WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -431,7 +533,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
             &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(&mapped_to)],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_states/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid state id")?;
@@ -445,11 +547,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 "UPDATE resource_states SET name = ?, mapped_to = ? WHERE id = ?",
                 &[BindVal::Text(&name), BindVal::Text(&mapped_to), BindVal::Int(id)],
             )?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
         if method == "DELETE" {
             db.execute("DELETE FROM resource_states WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -464,13 +566,13 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
             &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(&field_type)],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_fields/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid field id")?;
         if method == "DELETE" {
             db.execute("DELETE FROM resource_fields WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -488,13 +590,13 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             "INSERT INTO resource_indexes (resource_id, is_unique, columns_csv) VALUES (?, ?, ?)",
             &[BindVal::Int(res_id), BindVal::Int(is_unique), BindVal::Text(&columns_csv)],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_indexes/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid index id")?;
         if method == "DELETE" {
             db.execute("DELETE FROM resource_indexes WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -510,13 +612,13 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             "INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, ?, ?)",
             &[BindVal::Int(layer_id), BindVal::Text(&name), BindVal::Text(&groups_csv)],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/systems/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid system id")?;
         if method == "DELETE" {
             db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -532,7 +634,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     "UPDATE actions SET faults_csv = ? WHERE id = ?",
                     &[BindVal::Text(&faults_csv), BindVal::Int(id)],
                 )?;
-                return Ok(("200 OK", "application/json", build_state_json(db)?));
+                return Ok(changed_or_not_found(db));
             }
         }
         if let Some(id_s) = rest.strip_suffix("/calls") {
@@ -545,7 +647,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     "UPDATE actions SET calls_csv = ? WHERE id = ?",
                     &[BindVal::Text(&calls_csv), BindVal::Int(id)],
                 )?;
-                return Ok(("200 OK", "application/json", build_state_json(db)?));
+                return Ok(changed_or_not_found(db));
             }
         }
         if let Some(id_s) = rest.strip_suffix("/return_type") {
@@ -558,7 +660,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     "UPDATE actions SET return_type = ? WHERE id = ?",
                     &[BindVal::Text(&return_type), BindVal::Int(id)],
                 )?;
-                return Ok(("200 OK", "application/json", build_state_json(db)?));
+                return Ok(changed_or_not_found(db));
             }
         }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
@@ -576,7 +678,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     "UPDATE actions SET idempotent = ?, idempotency_key = ? WHERE id = ?",
                     &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
                 )?;
-                return Ok(("200 OK", "application/json", build_state_json(db)?));
+                return Ok(changed_or_not_found(db));
             }
         }
     }
@@ -607,7 +709,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 BindVal::Text(&body_txt),
             ],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/action_branches/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid branch id")?;
@@ -619,11 +721,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 "UPDATE action_branches SET body_txt = ? WHERE id = ?",
                 &[BindVal::Text(&body_txt), BindVal::Int(id)],
             )?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
         if method == "DELETE" {
             db.execute("DELETE FROM action_branches WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -644,7 +746,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     "UPDATE events SET idempotent = ?, idempotency_key = ? WHERE id = ?",
                     &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
                 )?;
-                return Ok(("200 OK", "application/json", build_state_json(db)?));
+                return Ok(changed_or_not_found(db));
             }
         }
     }
@@ -677,7 +779,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 BindVal::Text(&body_txt),
             ],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/event_handlers/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid event handler id")?;
@@ -689,11 +791,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 "UPDATE event_handlers SET body_txt = ? WHERE id = ?",
                 &[BindVal::Text(&body_txt), BindVal::Int(id)],
             )?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
         if method == "DELETE" {
             db.execute("DELETE FROM event_handlers WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
@@ -717,21 +819,17 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 BindVal::Text(&categories),
             ],
         )?;
-        return Ok(("200 OK", "application/json", build_state_json(db)?));
+        return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/delegations/") {
         let id: i64 = id_s.parse().map_err(|_| "invalid delegation id")?;
         if method == "DELETE" {
             db.execute("DELETE FROM delegations WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(("200 OK", "application/json", build_state_json(db)?));
+            return Ok(changed_or_not_found(db));
         }
     }
 
-    Ok((
-        "404 Not Found",
-        "application/json",
-        "{\"error\":\"not found\"}".to_string(),
-    ))
+    Ok(Routed::NotFound("not found".to_string()))
 }
 
 /// Optimizes the DB spec and keeps the rewrite only if every layer still parses, resolves
@@ -780,6 +878,7 @@ fn verify_all_layers(db: &Db, all_src: &str) -> Result<Vec<(String, Vec<VerifyFi
 
 /* ---- Live Verification + Full State Serialization ---- */
 
+#[derive(Clone)]
 struct LayerVerifyReport {
     ok: bool,
     elapsed_ms: f64,
@@ -830,17 +929,41 @@ fn verify_layer_from_source(all_src: &str, layer_name: &str) -> LayerVerifyRepor
     }
 }
 
-fn build_state_json(db: &Db) -> Result<String, String> {
+/// Verification reports for the spec as last rendered. Every state response used to
+/// re-parse and re-verify every layer on the single DB thread, so with many layers even a
+/// GET took seconds and held up all other requests. Reports depend only on the rendered
+/// source, so they stay valid until a write changes it; comparing the whole source (not
+/// a hash) makes a stale hit impossible.
+#[derive(Default)]
+struct VerifyCache {
+    source: String,
+    reports: HashMap<String, LayerVerifyReport>,
+}
+
+impl VerifyCache {
+    fn report(&mut self, all_src: &str, layer_name: &str) -> LayerVerifyReport {
+        if self.source != all_src {
+            self.source = all_src.to_string();
+            self.reports.clear();
+        }
+        self.reports
+            .entry(layer_name.to_string())
+            .or_insert_with(|| verify_layer_from_source(all_src, layer_name))
+            .clone()
+    }
+}
+
+fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, String> {
     let layers = db.load_layers()?;
-    let all_bspec = db.render_all_bspec()?;
+    let layer_sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
+    let all_bspec = layer_sources.concat();
 
     let mut out = String::from("{\"layers\":[");
-    for (i, l) in layers.iter().enumerate() {
+    for (i, (l, layer_src)) in layers.iter().zip(&layer_sources).enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let layer_src = db.render_layer_bspec(l)?;
-        let report = verify_layer_from_source(&all_bspec, &l.name);
+        let report = verify_cache.report(&all_bspec, &l.name);
 
         out.push_str(&format!(
             "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{},\"verify\":{{",

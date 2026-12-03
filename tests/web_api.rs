@@ -64,6 +64,16 @@ impl Server {
         (status, body)
     }
 
+    /// Sends raw request bytes and returns the whole response, headers included.
+    fn send_raw_full(&self, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.write_all(request).expect("write request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        String::from_utf8(response).expect("response is UTF-8")
+    }
+
     fn get_state(&self) -> (u16, String) {
         self.send_raw(format!("GET /api/state HTTP/1.1\r\nHost: {}\r\n\r\n", self.host()).as_bytes())
     }
@@ -316,4 +326,83 @@ fn slow_trickling_request_hits_the_request_deadline() {
     assert!(elapsed >= Duration::from_secs(14), "cut off too early: {:?}", elapsed);
     let text = String::from_utf8_lossy(&response);
     assert!(text.is_empty() || text.contains(" 408 "), "{}", text);
+}
+
+/// Id of the JSON object whose `"name"` member is `name`, searching from `section`.
+fn id_named(state: &str, section: &str, name: &str) -> i64 {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let before = tail.split(&format!("\"name\":\"{}\"", name)).next().unwrap();
+    before.rsplit("\"id\":").next().unwrap().split(',').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn writes_that_break_the_whole_spec_are_rolled_back() {
+    let server = Server::start();
+    let (status, body) = server.send_json("POST", "/api/layers", "{\"name\":\"selfy\",\"parent_name\":\"selfy\"}");
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("change rejected"), "{}", body);
+
+    let (_, state) = server.get_state();
+    let base_account = id_named(&state, "resources", "Account");
+    let json = format!("{{\"resource_id\":{},\"name\":\"Gone\",\"mapped_to\":\"Active\"}}", base_account);
+    let (status, body) = server.send_json("POST", "/api/resource_states", &json);
+    assert_eq!(status, 400, "{}", body);
+
+    let (_, state) = server.get_state();
+    assert!(!state.contains("selfy") && !state.contains("\"Gone\""), "{}", state);
+    assert!(!state.contains("\"ok\":false"), "seed layers should still verify: {}", state);
+}
+
+#[test]
+fn layers_can_be_deleted_leaves_first() {
+    let server = Server::start();
+    let (_, state) = server.get_state();
+    let product = id_named(&state, "layers", "product");
+    let engineering = id_named(&state, "layers", "engineering");
+    // `analysis` still refines `product`, so deleting it would break resolution.
+    assert_eq!(server.send_json("DELETE", &format!("/api/layers/{}", product), "{}").0, 400);
+    let (status, body) = server.send_json("DELETE", &format!("/api/layers/{}", engineering), "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("\"name\":\"engineering\""), "{}", body);
+    assert_eq!(server.send_json("DELETE", &format!("/api/layers/{}", engineering), "{}").0, 404);
+}
+
+#[test]
+fn updates_and_deletes_of_missing_rows_are_404() {
+    let server = Server::start();
+    assert_eq!(server.send_json("PUT", "/api/rules/999999", "{\"name\":\"R\",\"body\":\"true\"}").0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/rules/999999", "{}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/action_branches/999999", "{\"body_txt\":\"\"}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/actions/999999/faults", "{\"faults_csv\":\"\"}").0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/delegations/999999", "{}").0, 404);
+}
+
+#[test]
+fn layer_count_and_import_size_are_capped() {
+    let server = Server::start();
+    let mut source = String::from("layer l0\\nresource R { states { A } initial A }\\n");
+    for i in 1..=64 {
+        source.push_str(&format!("layer l{} refines l{}\\n", i, i - 1));
+    }
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", source));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("at most 64"), "{}", body);
+
+    let huge = format!("{{\"bspec\":\"{}\"}}", "/".repeat(1024 * 1024 + 1));
+    let (status, body) = server.send_json("POST", "/api/import", &huge);
+    assert_eq!(status, 400, "{}", body);
+}
+
+/// Verification results are reused until the spec changes, so repeated GETs do not
+/// re-verify (the cached report keeps its original timing).
+#[test]
+fn state_reads_reuse_cached_verification() {
+    let server = Server::start();
+    let timings = |state: &str| -> Vec<String> {
+        state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
+    };
+    let first = timings(&server.get_state().1);
+    let second = timings(&server.get_state().1);
+    assert_eq!(first.len(), 3);
+    assert_eq!(first, second);
 }

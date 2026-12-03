@@ -49,6 +49,7 @@ extern "C" {
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
     fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
+    fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
 }
 
 /// Upper bound on layers per spec. Every layer view re-parses the whole spec, so the
@@ -365,15 +366,26 @@ impl Db {
         self.in_transaction(|| self.insert_banking_example())
     }
 
-    /// Runs `body` in a transaction; any error, including a failed COMMIT, rolls back
-    /// so the connection is never left inside an open transaction.
-    fn in_transaction(&self, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        self.exec("BEGIN TRANSACTION;")?;
-        let result = body().and_then(|_| self.exec("COMMIT;"));
+    /// Runs `body` in a transaction; any error, including a failed commit, rolls back
+    /// so the connection is never left inside an open transaction. Uses a savepoint so
+    /// calls nest: the web server wraps each write request in one, and an import inside
+    /// it opens another.
+    pub fn in_transaction<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.exec("SAVEPOINT bspec_tx;")?;
+        let result = body().and_then(|value| self.exec("RELEASE bspec_tx;").map(|_| value));
         if result.is_err() {
-            let _ = self.exec("ROLLBACK;");
+            let _ = self.exec("ROLLBACK TO bspec_tx; RELEASE bspec_tx;");
         }
         result
+    }
+
+    /// Rows changed by the last INSERT/UPDATE/DELETE (rows matched, for an UPDATE).
+    pub fn changes(&self) -> i64 {
+        unsafe { sqlite3_changes(self.handle) as i64 }
+    }
+
+    pub fn layer_count(&self) -> Result<usize, String> {
+        Ok(self.query("SELECT COUNT(*) FROM layers", &[], |r| r.int(0))?[0] as usize)
     }
 
     fn insert_banking_example(&self) -> Result<(), String> {
