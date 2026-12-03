@@ -2374,11 +2374,15 @@ mod round_trip_tests {
         }
     }
 
-    /// Findings (kind, subject) of one view, or the first resolution/sema error.
-    fn check_view(source: &str, view: Option<&str>) -> ViewOutcome {
+    /// Findings (kind, subject) of one view, or the first resolution/sema error. Without
+    /// `verify`, only resolution and sema run (no findings).
+    fn check_view(source: &str, view: Option<&str>, verify: bool) -> ViewOutcome {
         let mut spec = parse_source("spec.bspec", source)?;
         crate::layers::resolve_layers("spec.bspec", &mut spec, view).map_err(|e| e.join("; "))?;
         crate::sema::sema_check("spec.bspec", &mut spec).map_err(|e| e.join("; "))?;
+        if !verify {
+            return Ok(Vec::new());
+        }
         let options = crate::verify::VerifyOptions { scope: 3, json_mode: false };
         let mut findings: Vec<(String, String)> = crate::verify::verify_spec_collect("spec.bspec", &spec, options)
             .into_iter()
@@ -2389,13 +2393,13 @@ mod round_trip_tests {
     }
 
     /// Outcomes keyed by view; an unlayered spec is stored as one layer named `default`.
-    fn check_all_views(source: &str) -> Vec<(String, ViewOutcome)> {
+    fn check_all_views(source: &str, verify: bool) -> Vec<(String, ViewOutcome)> {
         let spec = parse_source("spec.bspec", source).expect("parses");
         layer_views(&spec)
             .into_iter()
             .map(|view| {
                 let key = view.clone().unwrap_or_else(|| "default".to_string());
-                (key, check_view(source, view.as_deref()))
+                (key, check_view(source, view.as_deref(), verify))
             })
             .collect()
     }
@@ -2406,7 +2410,12 @@ mod round_trip_tests {
         if !spec.imports.is_empty() {
             return Ok(()); // imports are resolved relative to the file by the CLI, not here
         }
-        let original = check_all_views(&source);
+        // Stress specs (`stress_*`) exist to time the verifier, and the spec suite already
+        // verifies each of them; verifying them twice more here made this test take minutes in
+        // a debug build. Their round trip still has to resolve and pass sema the same way.
+        let is_stress_spec = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("stress_"));
+        let verify = !is_stress_spec;
+        let original = check_all_views(&source, verify);
         let db = Db::open(":memory:")?;
         let imported = db.import_checked("spec.bspec", &spec, || parse_source("spec.bspec", &source));
         if original.iter().any(|(_, outcome)| outcome.is_err()) {
@@ -2417,7 +2426,7 @@ mod round_trip_tests {
         }
         imported.map_err(|e| format!("valid spec was refused: {}", e))?;
         let rendered = db.render_all_bspec()?;
-        let after = check_all_views(&rendered);
+        let after = check_all_views(&rendered, verify);
         if after != original {
             return Err(format!("outcome changed\n  before: {:?}\n  after:  {:?}\n--- rendered ---\n{}", original, after, rendered));
         }
