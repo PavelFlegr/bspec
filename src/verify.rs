@@ -2,6 +2,7 @@ use crate::ast::*;
 use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
 
 mod flow_checks;
+mod summary;
 mod symexec;
 
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +96,9 @@ struct Verifier<'a> {
     /// Checks stop being started once this passes (see `verify_spec_collect_until`).
     deadline: Option<std::time::Instant>,
     stopped_at_deadline: bool,
+    /// What every action and event does, through calls and spawns (shared with the passes,
+    /// which also need `&mut self`).
+    summary: std::rc::Rc<summary::SpecSummary>,
     /// `classify_row_writes(owner, false)`, computed once per flow.
     permission_free_writes: std::collections::HashMap<FlowOwner, Vec<RowWrite>>,
 }
@@ -194,6 +198,7 @@ impl<'a> Verifier<'a> {
             param_writes: param_field_writes(spec),
             deadline: None,
             stopped_at_deadline: false,
+            summary: std::rc::Rc::new(summary::SpecSummary::build(spec)),
             permission_free_writes: std::collections::HashMap::new(),
         }
     }
@@ -1240,14 +1245,21 @@ impl<'a> Verifier<'a> {
             let params = act.params.clone();
             let branches = act.branches.clone();
 
+            if is_idem {
+                let bodies: Vec<&[Stmt]> = branches.iter().map(|b| b.body.as_slice()).collect();
+                self.check_header_dependencies(&act_name, None, self.spec.actions[aidx].loc, &bodies, &self.spec.actions[aidx].calls, &[]);
+            }
             for br in &branches {
-                if br.body.is_empty() {
-                    continue;
-                }
                 let br_label = match &br.subcode {
                     Some(sc) => format!("on {}(\"{}\")", br.category.as_str(), sc),
                     None => format!("on {}", br.category.as_str()),
                 };
+                if is_idem {
+                    self.check_header_dependencies(&act_name, Some(&br_label), br.loc, &[&br.body], &[], &br.spawns);
+                }
+                if br.body.is_empty() {
+                    continue;
+                }
                 let flow_label = format!("{} :: {}", act_name, br_label);
                 let mut local_writes = Vec::new();
                 self.scan_flow_stmts(
@@ -1317,11 +1329,18 @@ impl<'a> Verifier<'a> {
             let handlers = ev.handlers.clone();
             let primary_var = Self::event_primary_param(ev).map(|(name, _)| name).unwrap_or_default();
 
+            if is_idem {
+                let bodies: Vec<&[Stmt]> = handlers.iter().map(|h| h.body.as_slice()).collect();
+                self.check_header_dependencies(&ev_name, None, self.spec.events[eidx].loc, &bodies, &self.spec.events[eidx].calls, &[]);
+            }
             for h in &handlers {
+                let h_label = format!("on {}", h.state_name);
+                if is_idem {
+                    self.check_header_dependencies(&ev_name, Some(&h_label), h.loc, &[&h.body], &h.calls, &h.spawns);
+                }
                 if h.body.is_empty() {
                     continue;
                 }
-                let h_label = format!("on {}", h.state_name);
                 let flow_label = format!("{} :: {}", ev_name, h_label);
                 let mut local_writes = Vec::new();
                 self.scan_flow_stmts(
@@ -1359,7 +1378,7 @@ impl<'a> Verifier<'a> {
                     } else {
                         // A handler that moves the primary row into a state whose handler does
                         // nothing is idempotent by dispatch: redelivery hits the no-op handler.
-                        match self.dispatch_idempotency(&params, h, &handlers, &primary_var) {
+                        match self.dispatch_idempotency(&self.spec.events[eidx], h, &primary_var) {
                             DispatchIdempotency::NoOpOnRedelivery => {}
                             DispatchIdempotency::SplitTx(txs) => self.report(
                                 "SPLIT_TX_IDEMPOTENCY_HAZARD",
@@ -1557,7 +1576,6 @@ impl<'a> Verifier<'a> {
                         let target_key_idx = target_idem_key
                             .as_ref()
                             .and_then(|k| target_act.params.iter().position(|p| &p._name == k));
-                        let target_has_effects = target_act.branches.iter().any(|b| !b.body.is_empty());
 
                         if let Some(tx_name) = active_tx {
                             if owner_sys.is_some() && target_sys.is_some() && owner_sys != target_sys {
@@ -1580,22 +1598,8 @@ impl<'a> Verifier<'a> {
                                 );
                             }
                         }
-                        if is_idem && !target_is_idem && target_has_effects {
-                            self.report(
-                                "NON_IDEMPOTENT_DEPENDENCY",
-                                subject,
-                                branch,
-                                st.loc,
-                                &format!(
-                                    "Idempotent '{}' calls non-idempotent action '{}'. Mark '{}' as `idempotent` or isolate side effects.",
-                                    subject, callee, callee
-                                ),
-                                Some(format!(
-                                    "{{\"caller\":{},\"callee\":{}}}",
-                                    json_escape_str(subject),
-                                    json_escape_str(callee)
-                                )),
-                            );
+                        if is_idem && !target_is_idem {
+                            self.check_idempotent_call(subject, branch, st.loc, callee);
                         }
                         // Check idempotency key propagation into downstream keyed action
                         if let (Some(ckey), Some(tkey), Some(tidx)) =
@@ -1628,28 +1632,13 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Spawn { event_name, args, .. } => {
                     if let Some(ev) = self.spec.events.iter().find(|e| e.name == *event_name) {
-                        let ev_has_effects = ev.handlers.iter().any(|h| !h.body.is_empty());
                         let ev_is_idem = ev.idempotent;
                         let ev_idem_key = ev.idempotency_key.clone();
                         let ev_key_idx = ev_idem_key
                             .as_ref()
                             .and_then(|k| ev.params.iter().position(|p| &p._name == k));
-                        if is_idem && !ev_is_idem && ev_has_effects {
-                            self.report(
-                                "NON_IDEMPOTENT_DEPENDENCY",
-                                subject,
-                                branch,
-                                st.loc,
-                                &format!(
-                                    "Idempotent '{}' spawns non-idempotent event '{}'. Duplicate execution may trigger duplicate downstream effects.",
-                                    subject, event_name
-                                ),
-                                Some(format!(
-                                    "{{\"caller\":{},\"spawned_event\":{}}}",
-                                    json_escape_str(subject),
-                                    json_escape_str(event_name)
-                                )),
-                            );
+                        if is_idem && !ev_is_idem {
+                            self.check_idempotent_spawn(subject, branch, st.loc, event_name);
                         }
                         if let (Some(ckey), Some(ekey), Some(eidx)) =
                             (caller_idem_key, ev_idem_key.as_deref(), ev_key_idx)
@@ -1810,6 +1799,77 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Assume { .. } | StmtKind::Return { .. } | StmtKind::Query { .. } => {}
             }
+        }
+    }
+
+    /// `NON_IDEMPOTENT_DEPENDENCY` when an idempotent flow calls a non-idempotent action
+    /// that has effects (writes, creates or spawns, itself or through its callees and the
+    /// events it spawns, headers included).
+    fn check_idempotent_call(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, callee: &str) {
+        let Some(target) = self.spec.actions.iter().position(|a| a.name == callee) else { return };
+        if self.spec.actions[target].idempotent || !self.summary.actions[target].has_effects() {
+            return;
+        }
+        self.report(
+            "NON_IDEMPOTENT_DEPENDENCY",
+            subject,
+            branch,
+            loc,
+            &format!(
+                "Idempotent '{}' calls non-idempotent action '{}'. Mark '{}' as `idempotent` or isolate side effects.",
+                subject, callee, callee
+            ),
+            Some(format!("{{\"caller\":{},\"callee\":{}}}", json_escape_str(subject), json_escape_str(callee))),
+        );
+    }
+
+    /// `NON_IDEMPOTENT_DEPENDENCY` when an idempotent flow spawns a non-idempotent event that
+    /// has effects (see `check_idempotent_call`).
+    fn check_idempotent_spawn(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, event_name: &str) {
+        let Some(target) = self.spec.events.iter().position(|e| e.name == event_name) else { return };
+        if self.spec.events[target].idempotent || !self.summary.events[target].has_effects() {
+            return;
+        }
+        self.report(
+            "NON_IDEMPOTENT_DEPENDENCY",
+            subject,
+            branch,
+            loc,
+            &format!(
+                "Idempotent '{}' spawns non-idempotent event '{}'. Duplicate execution may trigger duplicate downstream effects.",
+                subject, event_name
+            ),
+            Some(format!("{{\"caller\":{},\"spawned_event\":{}}}", json_escape_str(subject), json_escape_str(event_name))),
+        );
+    }
+
+    /// The dependency checks for the `calls` / `spawns` a header names but the body never
+    /// makes: they run on every execution just like body statements. (Sema lists the body's
+    /// own calls and spawns in the header lists too; those are checked at their statements.)
+    #[allow(clippy::too_many_arguments)]
+    fn check_header_dependencies(
+        &mut self,
+        subject: &str,
+        branch: Option<&str>,
+        loc: SrcLoc,
+        bodies: &[&[Stmt]],
+        header_calls: &[String],
+        header_spawns: &[String],
+    ) {
+        let mut body_calls: Vec<&str> = Vec::new();
+        let mut body_spawns: Vec<&str> = Vec::new();
+        for body in bodies {
+            walk_stmts(body, &mut |st| match &st.kind {
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => body_calls.push(callee),
+                StmtKind::Spawn { event_name, .. } => body_spawns.push(event_name),
+                _ => {}
+            });
+        }
+        for callee in header_calls.iter().filter(|c| !body_calls.contains(&c.as_str())) {
+            self.check_idempotent_call(subject, branch, loc, callee);
+        }
+        for event in header_spawns.iter().filter(|e| !body_spawns.contains(&e.as_str())) {
+            self.check_idempotent_spawn(subject, branch, loc, event);
         }
     }
 
@@ -1975,25 +2035,31 @@ impl<'a> Verifier<'a> {
 
     /// Whether duplicate delivery of handler `h` is a no-op by dispatch: the handler leaves the
     /// primary row in another state whose handler does nothing. Requires that
-    /// - the transition is unconditional and the name still means the parameter (not rebound),
-    /// - no call that receives the row may (transitively) change its state again, and
+    /// - the transition is unconditional, the name still means the parameter (not rebound),
+    ///   and no `return` can skip it,
+    /// - nothing else may change the state of a row of the primary's type, which may be the
+    ///   primary row itself: no other row of the type written by the handler (aliased
+    ///   parameters, loop rows, queried rows), no call that receives the row or finds rows of
+    ///   the type itself, and no spawned event (body or header, transitively),
     /// - every side effect commits with the transition or after it: effects committed in an
     ///   earlier transaction are repeated when a crash before the transition causes redelivery.
-    fn dispatch_idempotency(
-        &self,
-        params: &[ParamDecl],
-        h: &EventHandler,
-        handlers: &[EventHandler],
-        primary_var: &str,
-    ) -> DispatchIdempotency {
+    fn dispatch_idempotency(&self, ev: &EventDecl, h: &EventHandler, primary_var: &str) -> DispatchIdempotency {
+        let params = &ev.params;
         let rebound = self.row_var_bindings(params, &h.body).iter().filter(|(v, _)| v == primary_var).count() > 1;
         let Some(next_state) = Self::find_state_transition(&h.body, primary_var) else {
             return DispatchIdempotency::NotShown;
         };
-        let next_is_noop = handlers
+        let next_is_noop = ev
+            .handlers
             .iter()
             .any(|oh| oh.state_name == next_state && oh.body.is_empty() && oh.calls.is_empty() && oh.spawns.is_empty());
-        if rebound || next_state == h.state_name || !next_is_noop || self.passes_row_to_state_writer(&h.body, primary_var) {
+        if rebound
+            || next_state == h.state_name
+            || !next_is_noop
+            || Self::has_return(&h.body)
+            || self.passes_row_to_state_writer(&h.body, primary_var)
+            || self.other_state_writes(ev, h, primary_var)
+        {
             return DispatchIdempotency::NotShown;
         }
         // `find_state_transition` succeeded, so the last top-level statement assigning the
@@ -2006,6 +2072,25 @@ impl<'a> Verifier<'a> {
             return DispatchIdempotency::SplitTx(Self::max_sequential_txs(&h.body));
         }
         DispatchIdempotency::NoOpOnRedelivery
+    }
+
+    /// Whether handler `h` may change the state of a row of its primary parameter's type other
+    /// than by its own assignments to the primary row: such a row may be the primary row.
+    fn other_state_writes(&self, ev: &EventDecl, h: &EventHandler, primary_var: &str) -> bool {
+        let Some(primary) = ev.params.iter().position(|p| p._name == primary_var) else { return true };
+        let Some(primary_type) = summary::row_type(self.spec, &ev.params, summary::RowRef::Param(primary)) else { return true };
+        let effects = self.summary.summarize_body(self.spec, &ev.params, &h.body, &h.calls, &h.spawns);
+        let is_primary_type = |row| summary::row_type(self.spec, &ev.params, row) == Some(primary_type);
+        // The handler's own `primary.state = ...` (and calls passing the primary, checked by
+        // `passes_row_to_state_writer`) show up as writes of `Param(primary)`.
+        effects.writes.iter().any(|&(row, cell)| cell == symexec::Cell::State && row != summary::RowRef::Param(primary) && is_primary_type(row))
+            || effects.later_writes.iter().any(|&(row, cell)| cell == symexec::Cell::State && is_primary_type(row))
+    }
+
+    fn has_return(stmts: &[Stmt]) -> bool {
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| found |= matches!(st.kind, StmtKind::Return { .. }));
+        found
     }
 
     /// Whether some call in `stmts` passes `var` to an action that may write its state.
