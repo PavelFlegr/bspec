@@ -1,0 +1,63 @@
+// expect: finding LIVENESS_VIOLATION
+// expect: finding DEAD_BRANCH
+// `a.owner == b.owner` makes `a.owner.limit > b.owner.limit` impossible: Unstick never
+// commits, so no Job reaches Done (liveness L fails), and Probe's `if` is dead.
+// The two references used to read unrelated Owner rows (equal ids, different values), so
+// the impossible escape edge hid the liveness trap and the dead branch.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    owner : ref Owner
+}
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+}
+liveness L { Job: Queued ~> Done }
+action StallJob(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Stall" locks(j) {
+            assume j.state == Queued
+            j.state = Stuck
+        }
+    }
+}
+action Unstick(j: Job, a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "U" locks(j, Account) {
+            assume a.owner == b.owner
+            assume a.owner.limit > b.owner.limit
+            j.state = Done
+        }
+    }
+}
+action Probe(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" locks(Account) {
+            assume a.owner == b.owner
+            if a.owner.limit > b.owner.limit {
+                a.balance = 1
+            }
+        }
+    }
+}

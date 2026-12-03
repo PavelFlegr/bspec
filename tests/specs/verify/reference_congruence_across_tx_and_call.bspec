@@ -1,0 +1,48 @@
+// expect: finding DEAD_BRANCH
+// Congruence survives a new transaction (rebase) and a callee changing every Owner's limit:
+// `a.owner` and `b.owner` are still one row, so the `if` is dead.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    owner : ref Owner
+}
+action Bump(k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(Owner) {
+            let o = query Owner by(limit == k)
+            o.limit = o.limit + 1
+        }
+    }
+}
+action Probe(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P1" locks(Account) {
+            a.balance = 2
+        }
+        tx "P2" locks(Account, Owner) {
+            assume a.owner == b.owner
+            assume a.owner.limit >= 0
+            call Bump(3)
+            if a.owner.limit > b.owner.limit {
+                a.balance = 1
+            }
+        }
+    }
+}

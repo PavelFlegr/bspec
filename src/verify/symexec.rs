@@ -357,6 +357,15 @@ struct ExecMark {
     written_references: Vec<usize>,
 }
 
+/// Two reference rows of one type. `same_id` holds whenever their ids are equal and forces
+/// their values equal; one variable per pair, so the narrowed rule checks can rule all of a
+/// pair's congruences out with one fact (see `distinct_rows_goals`).
+struct CongruentPair {
+    earlier: usize,
+    later: usize,
+    same_id: BoolExpr,
+}
+
 /// Relations and group membership never change during a flow: they are functions of their
 /// arguments, so equal arguments must give equal results (Ackermann encoding).
 struct StaticApplication {
@@ -433,6 +442,10 @@ pub(super) struct SymExec<'v, 'a> {
     reference_handles: Vec<(usize, LinExpr, usize, usize)>,
     /// Per type: how many rows bound by reference were written through a handle.
     written_references: Vec<usize>,
+    /// Rows bound by reference of the same type that may be the same row although no handle
+    /// chose between them (see `resolve_reference`): their values are kept equal under equal
+    /// ids (congruence).
+    congruent_references: Vec<CongruentPair>,
     next_label: Vec<i64>,
     next_stamp: u64,
     /// Per type: whether some statement of the flow (or of a callee) may change its rows.
@@ -495,6 +508,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             cache_log: Vec::new(),
             reference_handles: Vec::new(),
             written_references: vec![0; types],
+            congruent_references: Vec::new(),
             next_label: vec![0; types],
             next_stamp: 0,
             may_change_type: None,
@@ -1030,6 +1044,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         for idx in 0..self.slots.len() {
             self.assume_rules_on_pre(idx);
         }
+        self.keep_references_congruent(None, &[], true);
         // Rows not bound yet are arbitrary valid rows again.
         self.type_wide_changes.clear();
         self.generation += 1;
@@ -1207,6 +1222,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.note_type_changed(ridx, cell);
             }
             push_unique(&mut self.pending.type_havocs, ridx);
+            self.keep_references_congruent(Some(ridx), &cells, false);
             self.type_wide_changes.push(TypeWideChange::Havoc { ridx, cells, guard: guard.clone() });
         }
     }
@@ -1219,6 +1235,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let alive = self.store.named(alive);
             self.set_cell(slot, Cell::Alive, Val::Bool(alive), false);
         }
+        self.keep_references_congruent(Some(ridx), &[Cell::Alive], false);
         self.note_type_changed(ridx, Cell::Alive);
         self.type_wide_changes.push(TypeWideChange::Kill { ridx, guard: guard.clone() });
     }
@@ -1522,11 +1539,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// or another row.
     ///
     /// Earlier rows bound by reference themselves are only offered once a write through a
-    /// handle may have changed them: until then they hold valid values like any other row, so
-    /// treating two references as distinct rows only forgets that equal ids read equal values
-    /// (an over-approximation, sound for every check). Without this, every rule assumption on
-    /// a row adds a referenced row and each later reference compares its id with all of them:
-    /// the solver then has to decide every pairwise id equality. Named rows (parameters,
+    /// handle may have changed them: until then the new row is kept congruent with them
+    /// instead (equal ids, equal values: `add_reference_congruences`), which is exact but
+    /// leaves the reads plain values. Offering them, every rule assumption on a row adds a
+    /// referenced row and each later reference reads through a choice among all of them.
+    /// Forgetting the congruence would let `a.owner == b.owner` read two unrelated rows: extra
+    /// behaviour that hides dead branches and liveness traps, and reports rules broken by
+    /// copying a reference (`c.owner = b.owner`). Named rows (parameters,
     /// queries) stay options, so `t.src == a` still makes `t.src.f` read `a.f`. When a
     /// reference row is written later, the handles resolved before are not reused (see
     /// `note_written_through_handle`): the next read compares with the written row, and
@@ -1597,6 +1616,85 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let (a, b) = (&self.slots[a].pre, &self.slots[b].pre);
         let equal = a.cells().into_iter().filter_map(|cell| Some(val_equal(&a.get(cell)?, &b.get(cell)?))).collect();
         BoolExpr::and(equal)
+    }
+
+    /// "The listed cells are equal on both slots" (window-start or current values); cells
+    /// that are the same expression on both are left out.
+    fn same_cells(&self, a: usize, b: usize, cells: &[Cell], pre: bool) -> BoolExpr {
+        let values = |slot: usize| if pre { &self.slots[slot].pre } else { &self.slots[slot].cur };
+        let (a, b) = (values(a), values(b));
+        let mut equal = Vec::new();
+        for &cell in cells {
+            if let (Some(x), Some(y)) = (a.get(cell), b.get(cell)) {
+                if !same_val(&x, &y) {
+                    equal.push(val_equal(&x, &y));
+                }
+            }
+        }
+        BoolExpr::and(equal)
+    }
+
+    /// Congruence of two reference rows: equal ids mean the same row, hence equal values in
+    /// `cells` (window-start or current values).
+    fn constrain_congruent(&mut self, pair: usize, cells: &[Cell], pre: bool) {
+        let CongruentPair { earlier, later, ref same_id } = self.congruent_references[pair];
+        let equal = self.same_cells(earlier, later, cells, pre);
+        if !matches!(equal, BoolExpr::True) {
+            self.store.constrain(BoolExpr::implies(same_id.clone(), equal));
+        }
+    }
+
+    /// A new reference row may be any earlier reference row of its type that no handle wrote
+    /// (`resolve_reference` does not offer those): constrain it equal to each of them under
+    /// equal ids, now and after every later type-wide change (`keep_references_congruent`).
+    fn add_reference_congruences(&mut self, slot: usize) {
+        let ridx = self.slots[slot].ridx;
+        let cells = self.slots[slot].cur.cells();
+        for earlier in self.slots_of_type(ridx) {
+            let e = &self.slots[earlier];
+            if earlier == slot || !e.by_reference || e.written_through_handle {
+                continue;
+            }
+            // Only "equal ids -> same_id" is needed: same_id merely forces equal values, so
+            // the search may leave it true wherever the values can be equal anyway, instead
+            // of having to separate the ids.
+            let same_id = self.store.fresh_bool();
+            let ids_equal = BoolExpr::eq_lin(&self.slots[earlier].id, &self.slots[slot].id);
+            self.store.constrain(BoolExpr::implies(ids_equal, same_id.clone()));
+            self.congruent_references.push(CongruentPair { earlier, later: slot, same_id });
+            let pair = self.congruent_references.len() - 1;
+            self.constrain_congruent(pair, &cells, true);
+            // Current values that are still the window-start ones are equal already.
+            let changed: Vec<Cell> =
+                cells.iter().copied().filter(|&c| self.changed_since_pre(earlier, c) || self.changed_since_pre(slot, c)).collect();
+            self.constrain_congruent(pair, &changed, false);
+        }
+    }
+
+    /// Is the slot's current value of `cell` another expression than its window-start value?
+    fn changed_since_pre(&self, slot: usize, cell: Cell) -> bool {
+        let s = &self.slots[slot];
+        match (s.pre.get(cell), s.cur.get(cell)) {
+            (Some(pre), Some(cur)) => !same_val(&pre, &cur),
+            _ => true,
+        }
+    }
+
+    /// After a change to every row of type `ridx` (each slot got its own unknown values):
+    /// congruent reference rows that no handle wrote since still hold the same row's values.
+    /// With `pre`, after a rebase: every congruent pair gets the same window-start values.
+    fn keep_references_congruent(&mut self, ridx: Option<usize>, cells: &[Cell], pre: bool) {
+        for pair in 0..self.congruent_references.len() {
+            let CongruentPair { earlier: a, later: b, .. } = self.congruent_references[pair];
+            if ridx.is_some_and(|t| self.slots[a].ridx != t) {
+                continue;
+            }
+            if !pre && (self.slots[a].written_through_handle || self.slots[b].written_through_handle) {
+                continue;
+            }
+            let cells = if cells.is_empty() { self.slots[a].cur.cells() } else { cells.to_vec() };
+            self.constrain_congruent(pair, &cells, pre);
+        }
     }
 
     /// A write or havoc through a handle reached `slot` (where the handle is that row).
@@ -1681,6 +1779,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.assume_rules_on_pre(idx);
                 self.apply_type_wide_changes(idx);
             }
+        }
+        if by_reference {
+            self.add_reference_congruences(idx);
         }
         let slot = &mut self.slots[idx];
         slot.initial = (slot.cur.clone(), slot.stamp);
@@ -1980,6 +2081,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 pinned.push(id);
             }
         }
+        // Reference rows with distinct pinned ids are distinct rows: stated as facts, their
+        // congruences drop out of the narrowed question instead of leaving the solver to
+        // refute each one.
+        for pair in &self.congruent_references {
+            let (a, b) = (&self.slots[pair.earlier].id, &self.slots[pair.later].id);
+            if a != b && pinned.contains(&a) && pinned.contains(&b) {
+                goals.push(BoolExpr::not(pair.same_id.clone()));
+            }
+        }
         let unpinned = if pinned.is_empty() { Vec::new() } else { self.distinct_rows.clone() };
         (goals, unpinned)
     }
@@ -2018,6 +2128,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.quantifier_values.truncate(mark.quantifier_values);
         self.reference_handles.truncate(mark.reference_handles);
         self.written_references = mark.written_references;
+        self.congruent_references.retain(|pair| pair.later < mark.slots);
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
         // Values defined after the mark lost their definitions with the store rollback, even on
         // handles that existed before it: using them again would read unconstrained variables.

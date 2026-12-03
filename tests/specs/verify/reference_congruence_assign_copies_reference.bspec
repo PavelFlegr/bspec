@@ -1,0 +1,30 @@
+// expect: ok
+// Copying b's owner and note onto c keeps Lim (see reference_congruence_create_copies_reference).
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+}
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+action W(a: Account, b: Account, c: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account) {
+            assume a != c and b != c
+            c.owner = b.owner
+            c.note = b.note
+        }
+    }
+}
