@@ -307,10 +307,12 @@ impl Tableau {
     /// Branch-and-bound over original integer variables, explored breadth-first so an
     /// unbounded variable cannot drag the search down one infinite branch.
     /// Returns the integer values of the original variables.
-    fn branch_and_bound(self) -> Result<Option<Vec<i128>>, Unknown> {
+    /// Each explored node consumes one unit of `node_budget`; an exhausted budget gives up.
+    fn branch_and_bound(self, node_budget: &mut usize) -> Result<Option<Vec<i128>>, Unknown> {
         let mut queue = VecDeque::from([self]);
         let mut incomplete = false;
-        for _ in 0..MAX_BRANCH_NODES {
+        while *node_budget > 0 {
+            *node_budget -= 1;
             let Some(mut node) = queue.pop_front() else {
                 return if incomplete { Err(Unknown) } else { Ok(None) };
             };
@@ -367,15 +369,27 @@ pub fn check_lra(num_vars: usize, constraints: &[LinConstraint]) -> LraResult {
 }
 
 /// Exact integer feasibility check returning a concrete integer assignment.
+#[allow(dead_code)] // The solver uses `check_lia_within`; kept as the standalone entry point.
 pub fn check_lia(num_vars: usize, constraints: &[LinConstraint]) -> LiaResult {
-    match solve_lia(num_vars, constraints) {
+    let mut node_budget = MAX_BRANCH_NODES;
+    check_lia_within(num_vars, constraints, &mut node_budget)
+}
+
+/// `check_lia` that also draws its branch-and-bound nodes from a caller-owned budget (at most
+/// `MAX_BRANCH_NODES` per call), so a solver can bound the total work across many checks.
+pub fn check_lia_within(num_vars: usize, constraints: &[LinConstraint], node_budget: &mut usize) -> LiaResult {
+    let nodes_allowed = MAX_BRANCH_NODES.min(*node_budget);
+    let mut nodes_left = nodes_allowed;
+    let result = solve_lia(num_vars, constraints, &mut nodes_left);
+    *node_budget -= nodes_allowed - nodes_left;
+    match result {
         Ok(Some(model)) => LiaResult::Sat(model),
         Ok(None) => LiaResult::Unsat,
         Err(Unknown) => LiaResult::Unknown,
     }
 }
 
-fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Vec<i64>>, Unknown> {
+fn solve_lia(num_vars: usize, constraints: &[LinConstraint], node_budget: &mut usize) -> Result<Option<Vec<i64>>, Unknown> {
     let Some((equalities, inequalities)) = split_equalities(constraints)? else {
         return Ok(None);
     };
@@ -391,7 +405,7 @@ fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Ve
     let Some(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
         return Ok(None);
     };
-    let Some(mut values) = tableau.branch_and_bound()? else {
+    let Some(mut values) = tableau.branch_and_bound(node_budget)? else {
         return Ok(None);
     };
 
