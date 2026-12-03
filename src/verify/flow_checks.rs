@@ -136,6 +136,10 @@ impl<'a> Verifier<'a> {
         let mut findings = Vec::new();
         let mut mutated_types = Vec::new();
         for flow in self.collect_flows() {
+            // Budgeted runs (the studio) stop between flows; what was found so far is reported.
+            if self.out_of_time() {
+                break;
+            }
             let mut ex = SymExec::new(self, &rules);
             ex.check_rules = true;
             ex.run(&flow);
@@ -215,6 +219,9 @@ impl<'a> Verifier<'a> {
         let rules = self.invariant_rules();
         let mut findings = Vec::new();
         for flow in self.collect_flows() {
+            if self.out_of_time() {
+                break;
+            }
             let mut ex = SymExec::new(self, &rules);
             ex.run(&flow);
             if ex.saw_nonlinear {
@@ -281,10 +288,28 @@ impl<'a> Verifier<'a> {
         if let Some(d) = &dispatch {
             bodies.extend(d.handlers.iter().map(|(_, body)| body.as_slice()));
         }
+        // Every event a run may spawn, with what a delivery of it runs.
+        let events: Vec<(&str, &[ParamDecl], EventDispatch)> = self
+            .spec
+            .events
+            .iter()
+            .filter_map(|ev| Some((ev.name.as_str(), ev.params.as_slice(), self.dispatch_of_event(&ev.name)?)))
+            .collect();
+        bodies.extend(events.iter().flat_map(|(_, _, d)| d.handlers.iter().map(|(_, body)| body.as_slice())));
         ex.analyse_changed_types(&flow.params, &bodies);
+        ex.record_spawns = true;
         ex.run(flow);
+        ex.record_spawns = false;
         // The first run completes: all of its `assume`s hold.
         let first_run_assumptions = ex.assumptions.len();
+        // The events it spawned may run before the duplicate arrives (`spawn Reopen(o)` puts
+        // the row back into the state the flow handles). Their `assume`s are not hypotheses of
+        // the check (only the first run's are): an event whose `assume` fails just does less.
+        for spawn in std::mem::take(&mut ex.spawned) {
+            if let Some((_, params, dispatch)) = events.iter().find(|(name, _, _)| *name == spawn.event) {
+                ex.run_spawned(&spawn, params, dispatch);
+            }
+        }
         let after_first: Vec<_> = (0..ex.slot_count()).map(|s| ex.slot_values(s).clone()).collect();
         ex.run_again(flow, dispatch.as_ref());
         // Cells either run wrote (the second run may write rows the first did not touch).
@@ -303,7 +328,8 @@ impl<'a> Verifier<'a> {
         let mut findings = Vec::new();
         for (slot, cell, loc) in written {
             // A duplicate `create` is reported separately (NON_IDEMPOTENT_MUTATION on the create).
-            if ex.slot_created(slot) {
+            // One finding per statement: its rows may be the same row under two names.
+            if ex.slot_created(slot) || findings.iter().any(|f: &PendingFinding| f.loc == loc) {
                 continue;
             }
             let once_values = after_first.get(slot).cloned().unwrap_or_else(|| ex.slot_values_before_run(slot));
@@ -358,16 +384,21 @@ impl<'a> Verifier<'a> {
     /// For an event handler flow, what a redelivery dispatches on: every handler of the event,
     /// keyed by each state it receives.
     fn event_dispatch(&self, flow: &Flow) -> Option<EventDispatch> {
-        let (primary, _) = flow.entry_state.as_ref()?;
-        let ev = self.spec.events.iter().find(|e| e.name == flow.subject)?;
-        let (_, ridx) = Self::event_primary_param(ev)?;
+        flow.entry_state.as_ref()?;
+        self.dispatch_of_event(&flow.subject)
+    }
+
+    /// What a delivery of event `name` runs, per state of its primary row.
+    fn dispatch_of_event(&self, name: &str) -> Option<EventDispatch> {
+        let ev = self.spec.events.iter().find(|e| e.name == name)?;
+        let (primary, ridx) = Self::event_primary_param(ev)?;
         let mut handlers = Vec::new();
         for state in 0..self.spec.resources[ridx].states.len() {
             if let Some(h) = ev.handlers.iter().find(|h| self.handler_receives(ev, ridx, h, state)) {
                 handlers.push((state, h.body.clone()));
             }
         }
-        Some(EventDispatch { primary: primary.clone(), handlers })
+        Some(EventDispatch { primary, handlers })
     }
 
     /// The states of its primary row in which an event handler runs: its own state, plus the

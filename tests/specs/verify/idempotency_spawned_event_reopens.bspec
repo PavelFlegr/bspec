@@ -1,0 +1,28 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// Process spawns Reopen, which puts the order back to Pending before a duplicate of Process
+// arrives: the duplicate counts again. The double run used to ignore spawned events.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Reopen(o: Order) idempotent {
+    on Pending
+    on Done {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            o.state = Done
+            spawn Reopen(o)
+        }
+    }
+    on Done
+}

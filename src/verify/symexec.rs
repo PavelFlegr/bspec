@@ -300,6 +300,13 @@ enum TypeWideChange {
     Kill { ridx: usize, guard: BoolExpr },
 }
 
+/// An event a run spawned: its arguments as bound when spawned, and where it was spawned.
+pub(super) struct SpawnedEvent {
+    pub event: String,
+    args: Vec<Binding>,
+    guard: BoolExpr,
+}
+
 /// The state of a duplicate run (idempotency check).
 struct DuplicateRun {
     /// Some `assume` failed: the run stopped there.
@@ -420,6 +427,9 @@ pub(super) struct SymExec<'v, 'a> {
     distinct_rows: Vec<BoolExpr>,
     /// Set while executing a duplicate run (`run_again`).
     duplicate_run: Option<DuplicateRun>,
+    /// Record the events the run spawns in `spawned`.
+    pub record_spawns: bool,
+    pub spawned: Vec<SpawnedEvent>,
 }
 
 impl<'v, 'a> SymExec<'v, 'a> {
@@ -471,6 +481,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             next_step_id: 0,
             distinct_rows: Vec::new(),
             duplicate_run: None,
+            record_spawns: false,
+            spawned: Vec::new(),
         }
     }
 
@@ -558,6 +570,30 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// rows the duplicate run binds first.
     pub fn slot_values_before_run(&self, slot: usize) -> RowValues {
         self.slots[slot].initial.0.clone()
+    }
+
+    /// Delivers an event the first run spawned (see `spawned`): the handler for the state its
+    /// primary row is in, where the spawn happened.
+    pub fn run_spawned(&mut self, spawn: &SpawnedEvent, params: &[ParamDecl], dispatch: &EventDispatch) {
+        self.start_run(false);
+        let outer_bindings = self.bindings.len();
+        for (p, arg) in params.iter().zip(&spawn.args) {
+            let binding = match (resource_type(&p.ty), arg) {
+                // A reference passed as the row argument.
+                (Some(ridx), Binding::Scalar(Val::Int(id))) => Binding::Row(self.bind_reference(ridx, id.clone())),
+                (_, binding) => binding.clone(),
+            };
+            self.bindings.push((p._name.clone(), binding));
+        }
+        if let Some(Val::Int(state)) = self.lookup_row(&dispatch.primary).and_then(|h| self.read_cell(h, Cell::State)) {
+            let arms = dispatch.handlers.iter().map(|(s, _)| BoolExpr::eq_lin(&state, &LinExpr::constant(*s as i64))).collect();
+            self.tracking_reads = true;
+            self.exec_arms(&spawn.guard, arms, false, &mut |ex, arm, guard| ex.exec_block(&dispatch.handlers[arm].1, guard));
+            self.tracking_reads = false;
+            let end = dispatch.handlers.iter().find_map(|(_, body)| body.last()).map(|st| st.loc);
+            self.commit(&spawn.guard, end.unwrap_or(SrcLoc { line: 0, col: 0, file: 0 }));
+        }
+        self.bindings.truncate(outer_bindings);
     }
 
     fn start_run(&mut self, replaying: bool) {
@@ -716,7 +752,22 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.bindings.push((var_name.clone(), binding));
             }
             // Spawned events run later, in their own flows.
-            StmtKind::Spawn { .. } => {}
+            // Spawned events run later, in their own flows; the idempotency check runs the
+            // first run's spawns before the duplicate (`run_spawned`).
+            StmtKind::Spawn { event_name, args, .. } => {
+                if self.record_spawns {
+                    let args = args
+                        .iter()
+                        .map(|arg| match &arg.kind {
+                            ExprKind::Ident { name, .. } if self.lookup_row(name).is_some() => self.lookup(name).cloned(),
+                            _ => Some(Binding::Scalar(self.eval(arg))),
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(args) = args {
+                        self.spawned.push(SpawnedEvent { event: event_name.clone(), args, guard: guard.clone() });
+                    }
+                }
+            }
             StmtKind::Return { .. } => {
                 if self.tx_depth == 0 {
                     self.commit_returned_path(guard, st.loc);
@@ -1078,7 +1129,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let valid_before = self.row_local_rules_hold(slot);
             for &cell in cells {
                 let Some(old) = self.slots[slot].cur.get(cell) else { continue };
-                let unknown = self.store.fresh_like(&old);
+                let unknown = self.unknown_value(ridx, cell, &old);
                 let merged = self.store.ite(&when, unknown, old);
                 self.set_cell(slot, cell, merged, true);
                 self.slots[slot].note_write(cell, loc);
@@ -1102,7 +1153,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let live = self.live.clone();
                 for &cell in &cells {
                     let Some(old) = self.slots[slot].cur.get(cell) else { continue };
-                    let unknown = self.store.fresh_like(&old);
+                    let unknown = self.unknown_value(ridx, cell, &old);
                     let merged = self.store.ite(&live, unknown, old);
                     self.set_cell(slot, cell, merged, true);
                     if let Some(loc) = loc {
@@ -1496,7 +1547,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     self.pending.note_change_without_step(slot, !cells.contains(&Cell::Alive));
                     for cell in cells {
                         let Some(old) = self.slots[slot].cur.get(cell) else { continue };
-                        let unknown = self.store.fresh_like(&old);
+                        let unknown = self.unknown_value(ridx, cell, &old);
                         let merged = self.store.ite(&guard, unknown, old);
                         self.slots[slot].cur.set(cell, merged);
                     }
@@ -1513,6 +1564,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if havocked {
             // Valid before (pre-state) and every change preserves the row-local rules.
             self.assume_row_local_rules(slot, &BoolExpr::True);
+        }
+    }
+
+    /// An unknown value for a cell (a state stays one of the type's states).
+    fn unknown_value(&mut self, ridx: usize, cell: Cell, like: &Val) -> Val {
+        let states = self.verifier.spec.resources[ridx].states.len();
+        match cell {
+            Cell::State if states > 0 => Val::Int(self.store.fresh_in_range(states)),
+            _ => self.store.fresh_like(like),
         }
     }
 
