@@ -14,7 +14,7 @@ action Transfer(src: Account, dst: Account, amount: int) {
     on Timeout
     on Ok {
         tx "A" locks(src, dst) {
-                dst.state = Frozen
+            dst.state = Frozen
         }
     }
 }
@@ -25,7 +25,7 @@ action Reverse(src: Account, dst: Account, amount: int) {
     on Timeout
     on Ok {
         tx "A" locks(dst, src) {
-                src.state = Frozen
+            src.state = Frozen
         }
     }
 }
