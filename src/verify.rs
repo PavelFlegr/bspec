@@ -994,7 +994,16 @@ impl<'a> Verifier<'a> {
 
         let res = &self.spec.resources[ridx];
         for (sidx, sname) in res.states.iter().enumerate() {
-            let handled = ev.handlers.iter().any(|h| h.state_idx == Some(sidx));
+            // A handler for a parent state also receives the child states a lower layer maps to
+            // it (`map Retrying -> Pending`): that is what the mapping means to the upper layer.
+            let handled = ev.handlers.iter().any(|h| match h.state_idx {
+                Some(handled_st) => {
+                    handled_st == sidx
+                        || (self.state_maps_to(res, sidx, handled_st)
+                            && self.is_strict_descendant_layer(res.state_layer[sidx], ev.layer_idx))
+                }
+                None => false,
+            });
             if handled {
                 continue;
             }

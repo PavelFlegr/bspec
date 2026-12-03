@@ -1,0 +1,23 @@
+// An event declared in the layer that adds Retrying must handle it itself; the mapping only
+// speaks for handlers written in ancestor layers.
+// expect: finding UNHANDLED_EDGE_CASE
+subsystem S
+layer product
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+layer eng refines product
+refine resource Order {
+    states { Retrying }
+    map Retrying -> Pending
+}
+event Process(o: Order) {
+    on Pending {
+        tx "P" locks(o) {
+            o.state = Done
+        }
+    }
+    on Done
+}
