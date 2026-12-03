@@ -481,7 +481,8 @@ fn responses_forbid_framing() {
 }
 
 /// An import request for a spec whose one action has `10 * size` `if` arms writing two rows
-/// that may be the same row; with 20 its checks run for tens of seconds (release build).
+/// that may be the same row; with 160 its checks run for over a minute in the debug build the
+/// tests use (about 15 s in release), well past the 10 s view and 20 s optimize budgets.
 fn slow_spec_json(size: usize) -> String {
     let mut source = String::from(
         "layer base\\nresource Account { states { Active } initial Active balance: int note: int }\\n\
@@ -506,7 +507,7 @@ fn first_layer_status(state: &str) -> String {
 fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
     let server = Server::start();
     let started = std::time::Instant::now();
-    let (status, body) = server.send_json("POST", "/api/import", &slow_spec_json(20));
+    let (status, body) = server.send_json("POST", "/api/import", &slow_spec_json(160));
     assert_eq!(status, 200, "{}", body);
     let state = loop {
         let (_, state) = server.get_state();
@@ -519,7 +520,7 @@ fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
     assert!(started.elapsed() < Duration::from_secs(20), "budget overrun: {:?}", started.elapsed());
 
     // A new slow version starts verifying; the trivial one right after it must not wait.
-    let (status, _) = server.send_json("POST", "/api/import", &slow_spec_json(21));
+    let (status, _) = server.send_json("POST", "/api/import", &slow_spec_json(161));
     assert_eq!(status, 200);
     let started = std::time::Instant::now();
     let (status, state) = server.send_json("POST", "/api/import", "{\"bspec\":\"layer base\\nresource R { states { A } initial A }\\n\"}");
@@ -534,7 +535,7 @@ fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
 #[test]
 fn optimizing_does_not_hold_up_other_requests() {
     let server = Server::start();
-    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(20)).0, 200);
+    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(160)).0, 200);
     let port = server.port;
     let optimizer = std::thread::spawn(move || {
         let request = format!(

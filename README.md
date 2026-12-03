@@ -4,7 +4,7 @@ A layered, declarative formal specification language, zero-dependency Rust SMT v
 
 ## Highlights
 - **Zero external Cargo dependencies** — pure Rust `std` (plus system `libsqlite3` for the web studio).
-- **Built-in `QF_LIA` SMT solver** (`src/smt/`) — Tseitin CNF + DPLL(T) with minimal UNSAT-core theory lemma learning + Dutertre–de Moura Simplex + Branch-and-Bound over exact `i128` rationals.
+- **Built-in `QF_LIA` SMT solver** (`src/smt/`) — Tseitin CNF + CDCL(T) (watched literals, first-UIP learning, backjumping, VSIDS, restarts) with incremental Dutertre–de Moura Simplex conflict explanations + Branch-and-Bound over exact `i128` rationals.
 - **User-defined refinement layers & delegation** (`layer`, `refines`, `refine resource`, `refine action`, `map <State> -> <ParentState>`, `delegate to <layer>`) so Product, Analysis, and Engineering each work in their own scoped view while the verifier enforces cross-layer consistency.
 - **Engineering-defined faults & event spawning** — infrastructure faults are declared explicitly via `faults { ... }` and actions/events can spawn downstream events via `spawns <Event>` with automatic cycle detection.
 - **Fast** — ~2 ms cold CLI verification on a 3-layer banking stack; ~0.2 ms in-process verification in the web studio. Cranelift (`rustc_codegen_cranelift`) is configured for fast `dev` builds.
