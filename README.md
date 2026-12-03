@@ -108,6 +108,7 @@ optimization is running; `409` if the spec was edited while it was being optimiz
 Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
 variable name:
 - Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- An action or event declared after a `system S` line (in the same layer) is `S.Name`: `action F` there and `action Pay.F` are the same action, and messages and findings use the qualified name. A reference (`call`, `spawn`, `calls`/`spawns`, permission target, `refine action`, `delegate`) may be qualified or not: an unqualified `F` means an unowned `F` if there is one, else `S.F` when written inside a declaration of system `S`, else the only `X.F` visible; when several systems declare `F` it is an error (qualify it).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 
 ## Spec Diff

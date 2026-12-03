@@ -1,0 +1,8 @@
+// `action F` after `system Pay` is `Pay.F`: `call Pay.F(a)` used to be an unknown action;
+// `call F(a)` still reaches it.
+// expect: ok
+system Pay
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Pay.F(a) } }
+action H(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }

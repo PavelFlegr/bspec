@@ -1,0 +1,11 @@
+// `action F` after `system Pay` is `Pay.F`: `refine action Pay.F` (the fix the delegation
+// hint suggests) and `delegate ... { action Pay.F { Boom } }` both name it; they used to
+// fail with "unknown action" / UNHANDLED_DELEGATION.
+// expect: ok
+layer base
+system Pay
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok on Boom }
+layer eng refines base
+refine action Pay.F faults { Boom } { }
+delegate to base { action Pay.F { Boom } }
