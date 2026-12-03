@@ -1,0 +1,4 @@
+// expect: error relation 'Rel' parameter 2 must be a resource type or Actor, not key
+resource A { states { X } k: key }
+relation Rel(A, key)
+rule R { forall a: A => Rel(a, a.k) or true }

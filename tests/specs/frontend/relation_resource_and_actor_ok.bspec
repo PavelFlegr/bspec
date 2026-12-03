@@ -1,0 +1,7 @@
+// Resource and Actor parameters stay valid.
+// expect: ok
+resource A { states { X } }
+relation Owns(Actor, A)
+relation Links(A, A)
+system S
+rule R { forall a: A => (Owns(S, a) or true) and (Links(a, a) or true) }

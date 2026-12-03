@@ -79,6 +79,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     for rel in &mut spec.relations {
         resolve_type(names, rel.loc, &mut rel.left_type, &res_names, &mut errors);
         resolve_type(names, rel.loc, &mut rel.right_type, &res_names, &mut errors);
+        check_relation_param(names, rel, 1, &rel.left_type, &mut errors);
+        check_relation_param(names, rel, 2, &rel.right_type, &mut errors);
     }
 
     /* Resolve action & event parameter types + action return types + idempotency keys */
@@ -527,6 +529,33 @@ fn resolve_type(
             }
         }
     }
+}
+
+/// The verifier models a relation as a boolean matrix over row slots (resource parameters)
+/// and actor slots (`Actor`), so only those types can be relation parameters; an `int` or
+/// `bool` argument has no slot to index.
+fn check_relation_param(
+    names: &SourceNames,
+    rel: &RelationDecl,
+    position: usize,
+    ty: &ValueType,
+    errors: &mut Vec<String>,
+) {
+    let scalar_name = match ty {
+        ValueType::Int => "int",
+        ValueType::Bool => "bool",
+        ValueType::Key => "key",
+        // Unknown was already reported by `resolve_type`; State cannot be written as a type.
+        ValueType::Actor | ValueType::Resource { .. } | ValueType::Unknown | ValueType::State { .. } => return,
+    };
+    errors.push(fmt_err(
+        names,
+        rel.loc,
+        format!(
+            "relation '{}' parameter {} must be a resource type or Actor, not {}",
+            rel.name, position, scalar_name
+        ),
+    ));
 }
 
 fn compute_group_closure(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
