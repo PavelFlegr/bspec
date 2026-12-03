@@ -1063,3 +1063,21 @@ fn studio_inline_handlers_interpolate_no_names() {
     assert!(offenders.is_empty(), "inline handlers interpolating non-ids: {:#?}", offenders);
     assert!(html.contains("case 'delete-declaration': deleteDeclaration(d.path, d.what)"));
 }
+
+/// A reference is not re-resolved when its target is deleted: `Pay.G`'s `call F` means
+/// `Pay.F`, so deleting `Pay.F` is refused even though `Vendor.F` would answer `F` afterwards;
+/// allowing it would silently redirect the call to another action.
+#[test]
+fn deletes_never_redirect_references_to_another_declaration() {
+    let server = Server::start();
+    let source = "layer base\nsystem Vendor\nsystem Pay\nresource A { states { X } initial X }\n\
+                  action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let pay_f = ids_named(&state, "actions", "Pay.F")[0];
+    let (status, body) = server.send_json("DELETE", &format!("/api/actions/{}", pay_f), "{}");
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Pay.F' is still referenced") && body.contains("call in action Pay.G"), "{}", body);
+}
