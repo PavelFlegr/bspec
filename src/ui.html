@@ -41,6 +41,8 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .dot.ok { background: var(--ok); }
   .dot.err { background: var(--err); }
+  .dot.warn { background: var(--warn); }
+  .dot.pending { background: var(--muted); }
   .ms { font-size: 11px; color: var(--muted); font-family: var(--mono); }
   .spacer { flex: 1; }
   .btn {
@@ -231,25 +233,50 @@ let SELECTED_NODE = null;
 let SELECTED_EDGE = null;
 let HOVERED_EDGE = null;
 
-async function api(method, path, body) {
+// Every state response carries verification details for one layer only: the one named by
+// `?layer=` (the shown layer), so requests always say which layer that is.
+function withShownLayer(path) {
+  return ACTIVE_LAYER ? `${path}?layer=${encodeURIComponent(ACTIVE_LAYER)}` : path;
+}
+
+// Sends a request and adopts the state it returns. Returns the response data, or null after
+// reporting an error. A 504 means the server accepted the request but its result is unknown,
+// so the state is reloaded instead of inviting a retry that could apply it twice.
+async function apiData(method, path, body) {
   const opts = { method, headers: {} };
   // The server only accepts state-changing requests as JSON (blocks cross-site form posts).
   if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body ?? {});
   }
-  const r = await fetch(path, opts);
+  const r = await fetch(withShownLayer(path), opts);
   const data = await r.json();
   if (!r.ok) {
     alert(data.error || 'Request failed');
-    return false;
+    if (r.status === 504) refreshState();
+    return null;
   }
   STATE = data;
-  if (!ACTIVE_LAYER && STATE.layers.length) {
+  if (!getLayerByName(ACTIVE_LAYER) && STATE.layers.length) {
     ACTIVE_LAYER = STATE.layers[0].name;
   }
   render();
-  return true;
+  pollWhilePending();
+  return data;
+}
+
+async function api(method, path, body) {
+  return (await apiData(method, path, body)) !== null;
+}
+
+function refreshState() { return api('GET', '/api/state'); }
+
+// The shown layer may still be verifying (large specs); ask again until its report is in.
+let PENDING_POLL = null;
+function pollWhilePending() {
+  const cur = getLayerByName(ACTIVE_LAYER);
+  if (PENDING_POLL || !cur || cur.verify.details) return;
+  PENDING_POLL = setTimeout(() => { PENDING_POLL = null; refreshState(); }, 1500);
 }
 
 function setViewMode(m) {
@@ -311,12 +338,13 @@ function render() {
   if (!STATE) return;
   const tabs = document.getElementById('layerTabs');
   tabs.innerHTML = STATE.layers.map(l => {
-    const ok = l.verify.ok;
+    const v = l.verify;
+    const dot = v.status === 'pending' ? 'pending' : v.status === 'budget_exceeded' ? 'warn' : v.ok ? 'ok' : 'err';
     const act = l.name === ACTIVE_LAYER ? 'active' : '';
     return `<button class="tab ${act}" data-click="select-layer" data-layer="${esc(l.name)}">
-      <span class="dot ${ok ? 'ok' : 'err'}"></span>
+      <span class="dot ${dot}"></span>
       <span>${esc(l.name)}</span>
-      <span class="ms">${l.verify.elapsed_ms.toFixed(1)}ms</span>
+      <span class="ms">${v.elapsed_ms === null ? '…' : v.elapsed_ms.toFixed(1) + 'ms'}</span>
     </button>`;
   }).join('');
 
@@ -1986,8 +2014,12 @@ function wireFlowPanZoom() {
 
 function renderVerifyPanel(layer) {
   const v = layer.verify;
-  document.getElementById('verifyMs').textContent = `${v.elapsed_ms.toFixed(2)} ms`;
+  document.getElementById('verifyMs').textContent = v.elapsed_ms === null ? '' : `${v.elapsed_ms.toFixed(2)} ms`;
   const panel = document.getElementById('verifyPanel');
+  if (!v.details) {
+    panel.innerHTML = `<div class="finding"><div class="finding-msg">Verifying layer "${esc(layer.name)}"…</div></div>`;
+    return;
+  }
   if (v.ok) {
     panel.innerHTML = `<div class="ok-box">✓ Layer "${esc(layer.name)}" verified cleanly.<br>
       <span style="font-size:12px;font-weight:400;color:var(--muted);">No rule contradictions, no unhandled edge cases, no dead branches, and all delegations &amp; state mappings satisfied.</span>
@@ -1995,6 +2027,13 @@ function renderVerifyPanel(layer) {
     return;
   }
   let html = '';
+  if (v.status === 'budget_exceeded') {
+    html += `<div class="finding"><div class="finding-title" style="color:var(--warn)">VERIFICATION INCOMPLETE</div>
+      <div class="finding-msg">Verification of this layer ran out of its time budget. The findings below are the ones found so far; the layer is not verified.</div></div>`;
+  }
+  if (v.findings.length < v.finding_count) {
+    html += `<div class="finding-msg">Showing ${v.findings.length} of ${v.finding_count} findings.</div>`;
+  }
   for (const err of v.errors) {
     html += `<div class="finding"><div class="finding-title">SPEC / LAYER ERROR</div>
       <div class="finding-msg">${esc(err)}</div></div>`;
@@ -2009,21 +2048,19 @@ function renderVerifyPanel(layer) {
   panel.innerHTML = html;
 }
 
-function selectLayer(name) { ACTIVE_LAYER = name; render(); }
+function selectLayer(name) {
+  ACTIVE_LAYER = name;
+  render();
+  // Only the shown layer's details are sent; fetch them for the newly selected one.
+  if (!getLayerByName(name)?.verify.details) refreshState();
+}
 function resetDb() {
   if (!confirm('Reset the database to the banking example? All current layers and edits are discarded.')) return;
   api('POST', '/api/reset');
 }
 async function runOptimize() {
-  const r = await fetch('/api/optimize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}',
-  });
-  const data = await r.json();
-  if (!r.ok) { alert(data.error || 'Optimize failed'); return; }
-  STATE = data;
-  render();
+  const data = await apiData('POST', '/api/optimize', {});
+  if (!data) return;
   const ch = data.opt_changes || [];
   if (!ch.length) {
     alert('Flows are already optimal — no changes needed.');
@@ -2058,6 +2095,7 @@ async function submitImport() {
   GRAPH_SIM.layerKey = '';
   closeImportModal();
   render();
+  pollWhilePending();
 }
 
 function promptNewLayer() {
@@ -2213,7 +2251,7 @@ function addDelegation(fromLayerId, targetLayer) {
   api('POST', '/api/delegations', { from_layer_id: fromLayerId, target_layer: targetLayer, item_kind, item_name, categories });
 }
 
-api('GET', '/api/state');
+refreshState();
 </script>
 </body>
 </html>
