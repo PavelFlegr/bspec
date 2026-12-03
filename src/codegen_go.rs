@@ -244,6 +244,28 @@ pub(crate) fn gen_schema_sql(spec: &Spec) -> String {
         out.push('\n');
     }
 
+    if !spec.groups.is_empty() || !spec.permissions.is_empty() {
+        out.push_str(
+            "CREATE TABLE IF NOT EXISTS actor_groups (\n\
+             \x20   actor TEXT NOT NULL,\n\
+             \x20   grp   SMALLINT NOT NULL,\n\
+             \x20   PRIMARY KEY (actor, grp)\n\
+             );\n\n",
+        );
+    }
+
+    for rel in &spec.relations {
+        let rtbl = to_snake(&rel.name);
+        out.push_str(&format!(
+            "CREATE TABLE IF NOT EXISTS rel_{} (\n\
+             \x20   left_id  TEXT NOT NULL,\n\
+             \x20   right_id TEXT NOT NULL,\n\
+             \x20   PRIMARY KEY (left_id, right_id)\n\
+             );\n\n",
+            rtbl
+        ));
+    }
+
     let has_idem_key = spec.actions.iter().any(|a| a.idempotency_key.is_some())
         || spec.events.iter().any(|e| e.idempotency_key.is_some());
     if has_idem_key {

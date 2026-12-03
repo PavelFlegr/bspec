@@ -631,6 +631,9 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     // Lock-free atomic Prometheus metrics (1 relaxed atomic add per request, zero mutexes)
     out.push_str("#[derive(Default)]\npub struct Metrics {\n");
     out.push_str("    pub http_inflight: AtomicI64,\n");
+    out.push_str("    pub events_inflight: AtomicI64,\n");
+    out.push_str("    pub events_ok: AtomicU64,\n");
+    out.push_str("    pub events_err: AtomicU64,\n");
     out.push_str("    pub outbox_published: AtomicU64,\n");
     for act in &spec.actions {
         let asn = to_sql_ident(&act.name);
@@ -643,6 +646,8 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     out.push_str("        use std::fmt::Write;\n        let mut s = String::with_capacity(2048);\n");
     out.push_str(
         "        let _ = writeln!(s, \"# TYPE http_requests_inflight gauge\\nhttp_requests_inflight {}\", self.http_inflight.load(Ordering::Relaxed));\n\
+         \x20       let _ = writeln!(s, \"# TYPE amqp_events_inflight gauge\\namqp_events_inflight {}\", self.events_inflight.load(Ordering::Relaxed));\n\
+         \x20       let _ = writeln!(s, \"# TYPE amqp_events_processed_total counter\\namqp_events_processed_total{{status=\\\"ok\\\"}} {}\\namqp_events_processed_total{{status=\\\"err\\\"}} {}\", self.events_ok.load(Ordering::Relaxed), self.events_err.load(Ordering::Relaxed));\n\
          \x20       let _ = writeln!(s, \"# TYPE outbox_events_published_total counter\\noutbox_events_published_total {}\", self.outbox_published.load(Ordering::Relaxed));\n\
          \x20       let _ = writeln!(s, \"# TYPE bspec_action_requests_total counter\");\n\
          \x20       let _ = writeln!(s, \"# TYPE bspec_action_duration_microseconds_sum counter\");\n",
@@ -658,9 +663,12 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     }
     out.push_str("        s\n    }\n}\n\n");
 
-    // Fast lock-free W3C Trace ID / Span ID generator + OTLP HTTP/JSON span emitter
+    // Fast lock-free W3C Trace ID / Span ID generator + task-local traceparent propagation
     out.push_str(&format!(
-        "static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);\n\n\
+        "tokio::task_local! {{\n\
+         \x20   pub static TRACEPARENT: String;\n\
+         }}\n\n\
+         static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);\n\n\
          #[inline]\n\
          fn next_trace_and_span(incoming_tp: Option<&str>) -> (String, String, String) {{\n\
          \x20   let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
@@ -897,7 +905,9 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
 
         out.push_str(&format!(
             "        let uri = format!(\"{{}}/actions/{}\", self.urls.{});\n\
-             \x20       let Ok(req) = Request::builder().method(Method::POST).uri(uri).header(\"content-type\", \"application/x-www-form-urlencoded\").body(Full::new({})) else {{\n\
+             \x20       let mut __rb = Request::builder().method(Method::POST).uri(uri).header(\"content-type\", \"application/x-www-form-urlencoded\");\n\
+             \x20       if let Ok(__tp) = TRACEPARENT.try_with(|s| s.clone()) {{ __rb = __rb.header(\"traceparent\", __tp); }}\n\
+             \x20       let Ok(req) = __rb.body(Full::new({})) else {{\n\
              \x20           return {}Result {{ outcome: {}Outcome::ResourceUnavailable{} }};\n\
              \x20       }};\n",
             asn, url_field, payload_expr, ap, ap, ret_none
@@ -1188,6 +1198,116 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         out.push_str("        Ok(())\n    }\n\n");
     }
 
+    // Work-stealing M:N RabbitMQ consumers (dedicated channel + basic_qos prefetch + tokio::spawn per delivery)
+    out.push_str(
+        "    /// Spawns one RabbitMQ consumer per spec event with `basic_qos(prefetch)` backpressure.\n\
+         \x20   /// Each delivery is dispatched via `tokio::spawn` onto Tokio's M:N work-stealing runtime.\n\
+         \x20   pub async fn start_event_consumers(self: &Arc<Self>, conn: &lapin::Connection, prefetch: u16) -> Result<(), lapin::Error> {\n",
+    );
+    for ev in &spec.events {
+        let esn = to_snake(&ev.name);
+        if let Some(p0) = ev.params.first() {
+            if let ValueType::Resource {
+                name: ref rname, ..
+            } = p0.ty
+            {
+                let rp = to_pascal(rname);
+                let tbl = to_sql_ident(rname);
+                let mut extra_decls = String::new();
+                let mut ev_call_args = vec!["&mut item".to_string()];
+                for (pi, ep) in ev.params.iter().enumerate().skip(1) {
+                    let pname = format!("__ep_{}", pi);
+                    match &ep.ty {
+                        ValueType::Int => {
+                            extra_decls.push_str(&format!(
+                                "                            let {}: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);\n",
+                                pname
+                            ));
+                            ev_call_args.push(pname);
+                        }
+                        ValueType::Bool => {
+                            extra_decls.push_str(&format!(
+                                "                            let {}: bool = parts.next().is_some_and(|s| s == \"true\");\n",
+                                pname
+                            ));
+                            ev_call_args.push(pname);
+                        }
+                        ValueType::Resource { name: ername, .. } => {
+                            let erp = to_pascal(ername);
+                            extra_decls.push_str(&format!(
+                                "                            let mut {} = {}::default();\n",
+                                pname, erp
+                            ));
+                            ev_call_args.push(format!("&mut {}", pname));
+                        }
+                        _ => {
+                            extra_decls.push_str(&format!(
+                                "                            let {} = parts.next().unwrap_or(\"\");\n",
+                                pname
+                            ));
+                            ev_call_args.push(pname);
+                        }
+                    }
+                }
+                out.push_str(&format!(
+                    "        {{\n\
+                     \x20           let ch = conn.create_channel().await?;\n\
+                     \x20           ch.basic_qos(prefetch, BasicQosOptions::default()).await?;\n\
+                     \x20           let consumer = ch.basic_consume(\"{ev_name}\", \"{ev_name}_consumer\", BasicConsumeOptions::default(), FieldTable::default()).await?;\n\
+                     \x20           let rt_ev = Arc::clone(self);\n\
+                     \x20           consumer.set_delegate(move |delivery: lapin::message::DeliveryResult| {{\n\
+                     \x20               let rt = Arc::clone(&rt_ev);\n\
+                     \x20               async move {{\n\
+                     \x20                   let Ok(Some(delivery)) = delivery else {{ return }};\n\
+                     \x20                   tokio::spawn(async move {{\n\
+                     \x20                       struct EvGuard<'a>(&'a AtomicI64);\n\
+                     \x20                       impl<'a> Drop for EvGuard<'a> {{ fn drop(&mut self) {{ self.0.fetch_sub(1, Ordering::Relaxed); }} }}\n\
+                     \x20                       rt.metrics.events_inflight.fetch_add(1, Ordering::Relaxed);\n\
+                     \x20                       let _g = EvGuard(&rt.metrics.events_inflight);\n\
+                     \x20                       let raw = std::str::from_utf8(&delivery.data).unwrap_or(\"\").trim().trim_matches('\"');\n\
+                     \x20                       let mut parts = raw.split('|');\n\
+                     \x20                       let res_id = parts.next().unwrap_or(\"\");\n\
+                     \x20                       let loaded = match rt.pg.get().await {{\n\
+                     \x20                           Ok(c) => match c.prepare_cached(\"SELECT * FROM {tbl} WHERE id = $1\").await {{\n\
+                     \x20                               Ok(s) => c.query_opt(&s, &[&res_id]).await.ok().flatten().map(|row| {rp}::from_row(&row)),\n\
+                     \x20                               Err(_) => None,\n\
+                     \x20                           }},\n\
+                     \x20                           Err(_) => None,\n\
+                     \x20                       }};\n\
+                     \x20                       if let Some(mut item) = loaded {{\n\
+                     {extra_decls}\
+                     \x20                           match rt.handle_event_{esn}({call_args}).await {{\n\
+                     \x20                               Ok(()) => {{\n\
+                     \x20                                   rt.metrics.events_ok.fetch_add(1, Ordering::Relaxed);\n\
+                     \x20                                   let _ = delivery.ack(BasicAckOptions::default()).await;\n\
+                     \x20                                   tracing::info!(event = \"{ev_name}\", id = %res_id, \"event_handled\");\n\
+                     \x20                               }}\n\
+                     \x20                               Err(()) => {{\n\
+                     \x20                                   rt.metrics.events_err.fetch_add(1, Ordering::Relaxed);\n\
+                     \x20                                   let _ = delivery.nack(BasicNackOptions {{ requeue: true, ..Default::default() }}).await;\n\
+                     \x20                                   tracing::warn!(event = \"{ev_name}\", id = %res_id, \"event_nacked_requeued\");\n\
+                     \x20                               }}\n\
+                     \x20                           }}\n\
+                     \x20                       }} else {{\n\
+                     \x20                           rt.metrics.events_err.fetch_add(1, Ordering::Relaxed);\n\
+                     \x20                           let _ = delivery.nack(BasicNackOptions {{ requeue: false, ..Default::default() }}).await;\n\
+                     \x20                       }}\n\
+                     \x20                   }});\n\
+                     \x20               }}\n\
+                     \x20           }});\n\
+                     \x20       }}\n",
+                    ev_name = ev.name,
+                    tbl = tbl,
+                    rp = rp,
+                    esn = esn,
+                    extra_decls = extra_decls,
+                    call_args = ev_call_args.join(", ")
+                ));
+            }
+        }
+    }
+    out.push_str("        Ok(())\n    }\n\n");
+
     out.push_str("}\n\n");
 
     // Low-level hyper HTTP/1.1 router (single jump table — zero framework overhead!)
@@ -1297,7 +1417,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         }
         let asn_sql = to_sql_ident(&act.name);
         out.push_str(&format!(
-            "            let res = rt.act_{}({}).await;\n\
+            "            let res = TRACEPARENT.scope(out_tp.clone(), rt.act_{}({})).await;\n\
              \x20           let us = t0.elapsed().as_micros() as u64;\n\
              \x20           let st = res.outcome.http_status();\n\
              \x20           rt.metrics.act_{}_us_sum.fetch_add(us, Ordering::Relaxed);\n\
@@ -1395,7 +1515,9 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   let amqp = amqp_conn.create_channel().await?;\n\
          \x20   let exchange = std::env::var(\"RABBITMQ_EXCHANGE\").unwrap_or_else(|_| \"{}\".to_string());\n\n\
          \x20   let rt = Arc::new(Runtime::new(pg, amqp, exchange, SystemUrls::from_env()));\n\
-         \x20   rt.setup_amqp().await?;\n\n\
+         \x20   rt.setup_amqp().await?;\n\
+         \x20   let prefetch: u16 = std::env::var(\"RABBITMQ_PREFETCH\").ok().and_then(|s| s.parse().ok()).unwrap_or(64);\n\
+         \x20   rt.start_event_consumers(&amqp_conn, prefetch).await?;\n\n\
          \x20   // Background SKIP LOCKED outbox relay\n\
          \x20   let relay_rt = Arc::clone(&rt);\n\
          \x20   tokio::spawn(async move {{\n\
@@ -1436,10 +1558,10 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   // Drain in-flight requests up to SHUTDOWN_GRACE_SECS\n\
          \x20   let grace_secs: u64 = std::env::var(\"SHUTDOWN_GRACE_SECS\").ok().and_then(|s| s.parse().ok()).unwrap_or(15);\n\
          \x20   let deadline = tokio::time::Instant::now() + Duration::from_secs(grace_secs);\n\
-         \x20   while rt.metrics.http_inflight.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {{\n\
+         \x20   while (rt.metrics.http_inflight.load(Ordering::Relaxed) + rt.metrics.events_inflight.load(Ordering::Relaxed)) > 0 && tokio::time::Instant::now() < deadline {{\n\
          \x20       tokio::time::sleep(Duration::from_millis(50)).await;\n\
          \x20   }}\n\
-         \x20   tracing::info!(remaining_inflight = rt.metrics.http_inflight.load(Ordering::Relaxed), \"server_stopped\");\n\
+         \x20   tracing::info!(remaining_http = rt.metrics.http_inflight.load(Ordering::Relaxed), remaining_events = rt.metrics.events_inflight.load(Ordering::Relaxed), \"server_stopped\");\n\
          \x20   Ok(())\n\
          }}\n",
         crate_name, crate_name, crate_name
@@ -1762,7 +1884,24 @@ fn emit_fused_stmts(
                 let payload = if args.is_empty() {
                     "String::new()".to_string()
                 } else {
-                    format!("format!(\"{{:?}}\", {})", emit_rust_expr(&args[0], var_types, spec))
+                    let arg_exprs: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            let is_res = matches!(a.ty, ValueType::Resource { .. })
+                                || matches!(&a.kind, ExprKind::Ident { name, .. } if var_types
+                                    .iter()
+                                    .rev()
+                                    .find(|(n, _, _, _)| n == name)
+                                    .is_some_and(|(_, _, ty, _)| matches!(ty, ValueType::Resource { .. })));
+                            if is_res {
+                                format!("{}.id", emit_rust_expr(a, var_types, spec))
+                            } else {
+                                emit_rust_expr(a, var_types, spec)
+                            }
+                        })
+                        .collect();
+                    let fmt_pat = vec!["{}"; arg_exprs.len()].join("|");
+                    format!("format!(\"{}\", {})", fmt_pat, arg_exprs.join(", "))
                 };
                 if in_tx {
                     out.push_str(&format!(
