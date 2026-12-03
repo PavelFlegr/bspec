@@ -205,15 +205,13 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          [dependencies]\n\
          tokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"time\", \"net\", \"signal\", \"sync\"] }}\n\
          tokio-postgres = \"0.7\"\n\
-         deadpool-postgres = \"0.14\"\n\
-         lapin = {{ version = \"2\", default-features = false, features = [\"rustls\"] }}\n\
-         tokio-executor-trait = \"2\"\n\
-         tokio-reactor-trait = \"1\"\n\
+         deadpool-postgres = \"0.15\"\n\
+         lapin = \"4\"\n\
          hyper = {{ version = \"1\", features = [\"http1\", \"server\", \"client\"] }}\n\
          hyper-util = {{ version = \"0.1\", features = [\"tokio\", \"client-legacy\", \"http1\"] }}\n\
          http-body-util = \"0.1\"\n\
          bytes = \"1\"\n\
-         jsonwebtoken = \"9\"\n\
+         jsonwebtoken = {{ version = \"12\", features = [\"rust_crypto\"] }}\n\
          serde = {{ version = \"1\", features = [\"derive\"] }}\n\
          serde_json = \"1\"\n\
          tracing = \"0.1\"\n\
@@ -908,22 +906,22 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   pub async fn setup_amqp(&self) -> Result<(), lapin::Error> {\n\
          \x20       self.amqp.confirm_select(ConfirmSelectOptions::default()).await?;\n\
          \x20       self.amqp.exchange_declare(\n\
-         \x20           &self.amqp_exchange,\n\
+         \x20           self.amqp_exchange.as_str().into(),\n\
          \x20           ExchangeKind::Topic,\n\
          \x20           ExchangeDeclareOptions { durable: true, ..Default::default() },\n\
          \x20           FieldTable::default(),\n\
          \x20       ).await?;\n\
          \x20       for &ev in SPEC_EVENT_QUEUES {\n\
-         \x20           self.amqp.queue_declare(ev, QueueDeclareOptions { durable: true, ..Default::default() }, FieldTable::default()).await?;\n\
-         \x20           self.amqp.queue_bind(ev, &self.amqp_exchange, ev, QueueBindOptions::default(), FieldTable::default()).await?;\n\
+         \x20           self.amqp.queue_declare(ev.into(), QueueDeclareOptions { durable: true, ..Default::default() }, FieldTable::default()).await?;\n\
+         \x20           self.amqp.queue_bind(ev.into(), self.amqp_exchange.as_str().into(), ev.into(), QueueBindOptions::default(), FieldTable::default()).await?;\n\
          \x20       }\n\
          \x20       Ok(())\n\
          \x20   }\n\n\
          \x20   #[inline(always)]\n\
          \x20   async fn publish_amqp(&self, event_name: &str, payload: &[u8]) -> Result<(), ()> {\n\
          \x20       let c = self.amqp.basic_publish(\n\
-         \x20           &self.amqp_exchange,\n\
-         \x20           event_name,\n\
+         \x20           self.amqp_exchange.as_str().into(),\n\
+         \x20           event_name.into(),\n\
          \x20           BasicPublishOptions::default(),\n\
          \x20           payload,\n\
          \x20           BasicProperties::default().with_delivery_mode(2),\n\
@@ -1412,7 +1410,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                     "        {{\n\
                      \x20           let ch = conn.create_channel().await?;\n\
                      \x20           ch.basic_qos(prefetch, BasicQosOptions::default()).await?;\n\
-                     \x20           let consumer = ch.basic_consume(\"{ev_name}\", \"{ev_name}_consumer\", BasicConsumeOptions::default(), FieldTable::default()).await?;\n\
+                     \x20           let consumer = ch.basic_consume(\"{ev_name}\".into(), \"{ev_name}_consumer\".into(), BasicConsumeOptions::default(), FieldTable::default()).await?;\n\
                      \x20           let rt_ev = Arc::clone(self);\n\
                      \x20           consumer.set_delegate(move |delivery: lapin::message::DeliveryResult| {{\n\
                      \x20               let rt = Arc::clone(&rt_ev);\n\
@@ -1680,11 +1678,7 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   pg_cfg.url = Some(std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"postgres://postgres:postgres@127.0.0.1:5432/postgres\".to_string()));\n\
          \x20   let pg = pg_cfg.create_pool(Some(DpRuntime::Tokio1), NoTls)?;\n\n\
          \x20   let amqp_url = std::env::var(\"RABBITMQ_URL\").unwrap_or_else(|_| \"amqp://guest:guest@127.0.0.1:5672/%2f\".to_string());\n\
-         \x20   // Bind lapin directly to THIS Tokio epoll reactor & M:N work-stealing executor (single unified I/O event loop!)\n\
-         \x20   let amqp_props = ConnectionProperties::default()\n\
-         \x20       .with_executor(tokio_executor_trait::Tokio::current())\n\
-         \x20       .with_reactor(tokio_reactor_trait::Tokio);\n\
-         \x20   let amqp_conn = Connection::connect(&amqp_url, amqp_props).await?;\n\
+         \x20   let amqp_conn = Connection::connect(&amqp_url, ConnectionProperties::default()).await?;\n\
          \x20   let amqp = amqp_conn.create_channel().await?;\n\
          \x20   let exchange = std::env::var(\"RABBITMQ_EXCHANGE\").unwrap_or_else(|_| \"{}\".to_string());\n\n\
          \x20   let oidc_cfg = OidcConfig::from_env();\n\
