@@ -5,9 +5,11 @@
 //! dual writes, PII egress, timeout budgets) all read these instead of walking callees
 //! themselves.
 //!
-//! Computed once per spec as a fixpoint over the call/spawn graph: summaries only grow, so
-//! (mutually) recursive calls and spawn cycles terminate. Names are resolved flat per flow
-//! (sema forbids reusing a binding name within one flow).
+//! Computed once per spec as a fixpoint over the call/spawn graph: summaries are sets of
+//! facts over finitely many rows, cells, types and events that only grow, so (mutually)
+//! recursive calls and spawn cycles terminate. Anything that could grow without bound along a
+//! cycle (a call path for a message) is computed after the fixpoint instead (`EgressRoutes`).
+//! Names are resolved flat per flow (sema forbids reusing a binding name within one flow).
 //!
 //! Also home of the two shared views of a flow every syntactic check should use instead of
 //! walking `Branch::body` itself:
@@ -18,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::time::Instant;
 
 use super::symexec::Cell;
 use crate::ast::*;
@@ -64,11 +67,9 @@ pub(super) struct FlowSummary {
     /// or published by a callee called outside a writing `tx`.
     pub loose_spawns: UniqueList<usize>,
     /// Cascading deletes every `on Ok` branch makes unconditionally (directly or through an
-    /// unconditional call).
+    /// unconditional call). Settled in a second fixpoint, once the rest is (see
+    /// `SpecSummary::settle_cascades`).
     pub cascades: Vec<Cascade>,
-    /// Per parameter: the call path along which a value passed in it reaches an action or
-    /// event of an external system (see `is_external_system`).
-    pub egress: Vec<Option<String>>,
 }
 
 impl FlowSummary {
@@ -90,11 +91,6 @@ impl FlowSummary {
         self.later_creates.extend(&other.later_creates);
         self.spawns.extend(&other.spawns);
         self.loose_spawns.extend(&other.loose_spawns);
-        for (mine, theirs) in self.egress.iter_mut().zip(&other.egress) {
-            if mine.is_none() {
-                mine.clone_from(theirs);
-            }
-        }
     }
 }
 
@@ -108,6 +104,8 @@ pub(super) struct SpecSummary {
     /// Per action: the most transactions one execution commits, its callees' included (see
     /// `sequential_txs`).
     pub committed_txs: Vec<TxSequence>,
+    /// Which parameters reach external systems, and how (see `EgressRoutes`).
+    egress: EgressRoutes,
     /// Per action, per branch: what the branch runs (see `BranchEffects`).
     action_branches: Vec<Vec<BranchEffects>>,
     /// Per event, per handler: what the handler runs.
@@ -115,17 +113,24 @@ pub(super) struct SpecSummary {
 }
 
 impl SpecSummary {
-    pub fn build(spec: &Spec) -> Self {
+    /// Summarizes every flow of `spec`. Past `deadline` it stops early and returns partial
+    /// summaries: the caller must not start checks then (`Verifier::run` does not).
+    pub fn build(spec: &Spec, deadline: Option<Instant>) -> Self {
         let mut summary = SpecSummary {
-            actions: spec.actions.iter().map(|a| empty_summary(a.params.len())).collect(),
-            events: spec.events.iter().map(|e| empty_summary(e.params.len())).collect(),
+            actions: spec.actions.iter().map(|_| FlowSummary::default()).collect(),
+            events: spec.events.iter().map(|_| FlowSummary::default()).collect(),
             critical_paths: Vec::new(),
             committed_txs: Vec::new(),
+            egress: EgressRoutes::default(),
             action_branches: spec.actions.iter().map(|a| action_branch_effects(a)).collect(),
             event_handlers: spec.events.iter().map(|e| event_handler_effects(e)).collect(),
         };
+        let out_of_time = || deadline.is_some_and(|d| Instant::now() >= d);
         let order = summary.callees_first_order(spec);
         loop {
+            if out_of_time() {
+                return summary;
+            }
             let mut changed = false;
             for &flow in &order {
                 match flow {
@@ -149,9 +154,40 @@ impl SpecSummary {
                 break;
             }
         }
+        if !summary.settle_cascades(spec, &order, &out_of_time) {
+            return summary;
+        }
         summary.critical_paths = critical_paths(spec, &summary);
         summary.committed_txs = committed_txs(spec, &summary);
+        summary.egress = EgressRoutes::compute(spec, &summary);
         summary
+    }
+
+    /// The least fixpoint of the actions' `cascades`, once every other fact has settled.
+    /// Cascades are not monotone in the other facts (a callee that turns out to create
+    /// referencing rows voids a cascade), so iterating them together with the rest could keep
+    /// a cascade a cycle only supported by itself, or never settle; with the creates fixed,
+    /// more callee cascades only ever give more cascades, so starting from none terminates at
+    /// the fewest cascades consistent with the call graph (fewest: a missed cascade is reported,
+    /// a wrongly assumed one would hide a dangling reference). Returns `false` when cut short.
+    fn settle_cascades(&mut self, spec: &Spec, order: &[Flow], out_of_time: &impl Fn() -> bool) -> bool {
+        loop {
+            if out_of_time() {
+                return false;
+            }
+            let mut changed = false;
+            for &flow in order {
+                let Flow::Action(aidx) = flow else { continue };
+                let next = self.ok_cascades(spec, aidx);
+                if next != self.actions[aidx].cascades {
+                    self.actions[aidx].cascades = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return true;
+            }
+        }
     }
 
     /// Every action and event, each after the flows it calls or spawns (DFS postorder; within
@@ -175,7 +211,7 @@ impl SpecSummary {
                 };
                 let mut next = Vec::new();
                 for branch in branches {
-                    walk(branch.stmts(), &mut |st| match &st.kind {
+                    walk(branch.effects_last(), &mut |st| match &st.kind {
                         StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
                             next.extend(action_ids.get(callee.as_str()).map(|&i| Flow::Action(i)))
                         }
@@ -260,19 +296,32 @@ impl SpecSummary {
         spec.actions.iter().position(|a| a.name == name).map(|i| &self.actions[i])
     }
 
-    /// The summary of one branch or handler (header effects included).
+    /// The summary of one branch or handler (header effects included). Scans the header
+    /// effects after the body, outside every `tx` (`effects_last`): the facts are a union over
+    /// all paths, and a header call or spawn placed before a `return` inside a `tx` would
+    /// otherwise seem to join that `tx` (e.g. pair a spawn with a commit it runs after).
     pub fn summarize_branch(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> FlowSummary {
         let mut scanner = BodyScanner::new(self, spec, params);
-        scanner.scan(branch.stmts(), TxContext::None);
+        scanner.scan(branch.effects_last(), TxContext::None);
         scanner.out
     }
 
+    /// Everything but the cascades (see `settle_cascades`), which are carried over.
     fn summarize_action(&self, spec: &Spec, aidx: usize) -> FlowSummary {
         let act = &spec.actions[aidx];
-        let mut out = empty_summary(act.params.len());
+        let mut out = FlowSummary::default();
+        for effects in &self.action_branches[aidx] {
+            out.absorb(&self.summarize_branch(spec, &act.params, effects));
+        }
+        out.cascades.clone_from(&self.actions[aidx].cascades);
+        out
+    }
+
+    /// The cascades every `on Ok` branch of the action makes unconditionally.
+    fn ok_cascades(&self, spec: &Spec, aidx: usize) -> Vec<Cascade> {
+        let act = &spec.actions[aidx];
         let mut ok_cascades: Option<Vec<Cascade>> = None;
         for (br, effects) in act.branches.iter().zip(&self.action_branches[aidx]) {
-            out.absorb(&self.summarize_branch(spec, &act.params, effects));
             if br.category == ErrorCategory::Ok {
                 let cascades = self.unconditional_cascades(spec, &act.params, effects);
                 ok_cascades = Some(match ok_cascades {
@@ -281,17 +330,26 @@ impl SpecSummary {
                 });
             }
         }
-        out.cascades = ok_cascades.unwrap_or_default();
-        out
+        ok_cascades.unwrap_or_default()
     }
 
     fn summarize_event(&self, spec: &Spec, eidx: usize) -> FlowSummary {
         let ev = &spec.events[eidx];
-        let mut out = empty_summary(ev.params.len());
+        let mut out = FlowSummary::default();
         for effects in &self.event_handlers[eidx] {
             out.absorb(&self.summarize_branch(spec, &ev.params, effects));
         }
         out
+    }
+
+    /// The call path along which a value passed as parameter `param` of `flow` reaches an
+    /// action or event of an external system (`Core.Fwd -> Vendor.Send`), if it does.
+    pub fn egress_path(&self, spec: &Spec, flow: Flow, param: usize) -> Option<String> {
+        let (base, param_count) = match flow {
+            Flow::Action(i) => (*self.egress.action_base.get(i)?, spec.actions.get(i)?.params.len()),
+            Flow::Event(i) => (*self.egress.event_base.get(i)?, spec.events.get(i)?.params.len()),
+        };
+        self.egress.path(base, param, param_count)
     }
 
     /// Cascades a branch makes on every path that completes it, in terms of the flow's
@@ -322,11 +380,15 @@ impl SpecSummary {
     /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
     /// parameter the caller passes something other than a row name for, nor one followed (in
     /// `stmts`) by a create or upsert of the referencing type, directly or in a callee: the new
-    /// row may point at the deleted one again.
+    /// row may point at the deleted one again. Inside a loop, "followed" means anywhere in a
+    /// loop body enclosing both: an insert before the cascade runs again in the next iteration,
+    /// after this iteration's cascade.
     pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
         let inserts = self.insert_sites(spec, stmts);
         let mut sites = self.cascade_sites_ignoring_inserts(spec, stmts);
-        sites.retain(|site| !inserts.iter().any(|(t, at)| *t == site.referencing && at.comes_after(&site.at)));
+        sites.retain(|site| {
+            !inserts.iter().any(|(t, at)| *t == site.referencing && (at.comes_after(&site.at) || at.shares_loop_with(&site.at)))
+        });
         sites
     }
 
@@ -401,7 +463,8 @@ pub(super) struct CascadeSite {
 ///   published when the branch completes, after its transactions commit.
 ///
 /// A `return` inside a `tx` gets the effects there, inside the `tx`: the language has no
-/// statement position after that commit, and a path must not skip them.
+/// statement position after that commit, and a path must not skip them. They really run after
+/// that commit, so checks that ask which `tx` a statement runs in use `effects_last` instead.
 ///
 /// Sema lists the body's own calls and spawns in the header lists too; those are already in
 /// the body at their real position.
@@ -433,7 +496,8 @@ impl BranchEffects {
     /// The body, then the header effects once at its end, outside every `tx`: for walkers that
     /// collect what a flow may do regardless of paths and must not see the effects inside a
     /// `tx` (lock order: a header call holds none of the branch's locks; dangling references:
-    /// a header call is no cascade of the delete's commit unit).
+    /// a header call is no cascade of the delete's commit unit; `CROSS_SYSTEM_TX`: a header call
+    /// runs after the commit; the summaries: a header spawn is not paired with a commit).
     pub fn effects_last(&self) -> &[Stmt] {
         &self.effects_last
     }
@@ -535,6 +599,9 @@ pub(super) struct PathPosition {
     /// true)`: a loop may run zero times, so its body is conditional like an `if` arm).
     /// `tx` blocks are not guards.
     guards: Vec<(SrcLoc, bool)>,
+    /// The enclosing loops (a subset of `guards`): statements in one loop body run in each
+    /// other's later iterations too.
+    loops: Vec<SrcLoc>,
     /// The statement's index in program (pre-)order.
     order: usize,
     /// How many `return`s come before it in program order: any of them may end the path first.
@@ -555,6 +622,12 @@ impl PathPosition {
         self.order > other.order
     }
 
+    /// Whether both statements are in the body of one loop (from the same walk), so each may
+    /// run after the other.
+    pub fn shares_loop_with(&self, other: &PathPosition) -> bool {
+        self.loops.iter().any(|l| other.loops.contains(l))
+    }
+
     /// Whether the statement runs on every path through the walked block.
     pub fn always_runs(&self) -> bool {
         self.guards.is_empty() && self.returns_before == 0
@@ -563,7 +636,7 @@ impl PathPosition {
 
 /// Visits every statement (nested ones included) in program order with its position.
 pub(super) fn walk_positions<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt, &PathPosition)) {
-    let mut at = PathPosition { guards: Vec::new(), order: 0, returns_before: 0 };
+    let mut at = PathPosition { guards: Vec::new(), loops: Vec::new(), order: 0, returns_before: 0 };
     walk_positions_from(stmts, &mut at, visit);
 }
 
@@ -576,7 +649,9 @@ fn walk_positions_from<'s>(stmts: &'s [Stmt], at: &mut PathPosition, visit: &mut
             StmtKind::Tx { body, .. } => walk_positions_from(body, at, visit),
             StmtKind::ForQuery { body, .. } => {
                 at.guards.push((st.loc, true));
+                at.loops.push(st.loc);
                 walk_positions_from(body, at, visit);
+                at.loops.pop();
                 at.guards.pop();
             }
             StmtKind::If { then_body, else_body, .. } => {
@@ -591,13 +666,9 @@ fn walk_positions_from<'s>(stmts: &'s [Stmt], at: &mut PathPosition, visit: &mut
     }
 }
 
-fn empty_summary(param_count: usize) -> FlowSummary {
-    FlowSummary { egress: vec![None; param_count], ..FlowSummary::default() }
-}
-
 /// An action or event, by index.
 #[derive(Clone, Copy)]
-enum Flow {
+pub(super) enum Flow {
     Action(usize),
     Event(usize),
 }
@@ -628,7 +699,7 @@ impl<'s> BodyScanner<'s> {
                 scope.insert(p._name.as_str(), RowRef::Param(i));
             }
         }
-        BodyScanner { summary, spec, params, scope, out: empty_summary(params.len()) }
+        BodyScanner { summary, spec, params, scope, out: FlowSummary::default() }
     }
 
     fn resource_idx(&self, name: &str) -> Option<usize> {
@@ -756,8 +827,6 @@ impl<'s> BodyScanner<'s> {
                 self.out.loose_spawns.push(e);
             }
         }
-        let external = self.spec.actions[cidx].system_idx.is_some_and(|s| is_external_system(self.spec, s));
-        self.note_egress(callee, args, external, &target.egress);
     }
 
     /// Records what the spawned event (and everything it calls and spawns) does later
@@ -780,28 +849,6 @@ impl<'s> BodyScanner<'s> {
         }
         for &e in &target.spawns {
             self.out.spawns.push(e);
-        }
-        let external = self.spec.events[eidx].system_idx.is_some_and(|s| is_external_system(self.spec, s));
-        self.note_egress(event_name, args, external, &target.egress);
-    }
-
-    /// Parameters of this flow whose values reach an external system through this call or
-    /// spawn: passed to an external target, or to an internal one that forwards them.
-    fn note_egress(&mut self, target: &str, args: &[Expr], external: bool, target_egress: &[Option<String>]) {
-        for (i, arg) in args.iter().enumerate() {
-            let path = if external {
-                target.to_string()
-            } else {
-                match target_egress.get(i) {
-                    Some(Some(path)) => format!("{} -> {}", target, path),
-                    _ => continue,
-                }
-            };
-            for (p, param) in self.params.iter().enumerate() {
-                if self.out.egress[p].is_none() && mentions_ident(arg, &param._name) {
-                    self.out.egress[p] = Some(path.clone());
-                }
-            }
         }
     }
 
@@ -840,6 +887,123 @@ impl<'s> BodyScanner<'s> {
             }
             _ => None,
         }
+    }
+}
+
+/// Where values passed in flow parameters reach an action or event of an external system
+/// (`PII_EGRESS`), with a shortest call path per parameter for the message.
+///
+/// Computed once, after the summaries settle, by a breadth-first search over (flow,
+/// parameter) nodes: a node is a source when the flow passes the parameter (in an argument
+/// expression mentioning it) to an external target, and forwards to the target's parameter
+/// node when it passes it to an internal one. Searching backwards from every source at once
+/// labels each node with its first hop on a shortest route. (Building the paths in the
+/// summary fixpoint instead never settled on a call cycle: every round prefixed one more hop.)
+#[derive(Default)]
+struct EgressRoutes {
+    /// The node of each action's first parameter (the others follow it).
+    action_base: Vec<usize>,
+    /// The node of each event's first parameter.
+    event_base: Vec<usize>,
+    /// Per node: the first hop of a shortest route to an external system, if any.
+    next_hop: Vec<Option<EgressHop>>,
+}
+
+#[derive(Clone)]
+struct EgressHop {
+    /// The action or event the value is passed to.
+    target: String,
+    /// The target's parameter node the value goes on from; `None` when the target is external.
+    then: Option<usize>,
+}
+
+impl EgressRoutes {
+    fn compute(spec: &Spec, summary: &SpecSummary) -> Self {
+        let mut routes = EgressRoutes::default();
+        let mut nodes = 0;
+        for act in &spec.actions {
+            routes.action_base.push(nodes);
+            nodes += act.params.len();
+        }
+        for ev in &spec.events {
+            routes.event_base.push(nodes);
+            nodes += ev.params.len();
+        }
+        let mut next_hop: Vec<Option<EgressHop>> = vec![None; nodes];
+        // Per node: the (node, target) pairs that pass their value on to it.
+        let mut forwarded_from: Vec<Vec<(usize, &String)>> = vec![Vec::new(); nodes];
+        let mut frontier = std::collections::VecDeque::new();
+        let flows = spec
+            .actions
+            .iter()
+            .zip(&routes.action_base)
+            .zip(&summary.action_branches)
+            .map(|((a, &base), branches)| (&a.params, base, branches))
+            .chain(spec.events.iter().zip(&routes.event_base).zip(&summary.event_handlers).map(|((e, &base), handlers)| (&e.params, base, handlers)));
+        for (params, base, branches) in flows {
+            for branch in branches {
+                walk(branch.effects_last(), &mut |st| {
+                    let (target, args) = match &st.kind {
+                        StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => (callee, args),
+                        StmtKind::Spawn { event_name, args, .. } => (event_name, args),
+                        _ => return,
+                    };
+                    let Some((target_base, target_params, target_system)) = routes.target_of(spec, st, target) else { return };
+                    let external = target_system.is_some_and(|s| is_external_system(spec, s));
+                    for (i, arg) in args.iter().enumerate() {
+                        for (p, _) in params.iter().enumerate().filter(|(_, param)| mentions_ident(arg, &param._name)) {
+                            let source = base + p;
+                            if external {
+                                if next_hop[source].is_none() {
+                                    next_hop[source] = Some(EgressHop { target: target.clone(), then: None });
+                                    frontier.push_back(source);
+                                }
+                            } else if i < target_params {
+                                forwarded_from[target_base + i].push((source, target));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        while let Some(node) = frontier.pop_front() {
+            for &(source, target) in &forwarded_from[node] {
+                if next_hop[source].is_none() {
+                    next_hop[source] = Some(EgressHop { target: target.clone(), then: Some(node) });
+                    frontier.push_back(source);
+                }
+            }
+        }
+        routes.next_hop = next_hop;
+        routes
+    }
+
+    /// The first parameter node, parameter count and system of the action or event a `call`
+    /// or `spawn` statement names.
+    fn target_of(&self, spec: &Spec, st: &Stmt, name: &str) -> Option<(usize, usize, Option<usize>)> {
+        if let StmtKind::Spawn { .. } = st.kind {
+            let i = spec.events.iter().position(|e| e.name == name)?;
+            Some((self.event_base[i], spec.events[i].params.len(), spec.events[i].system_idx))
+        } else {
+            let i = spec.actions.iter().position(|a| a.name == name)?;
+            Some((self.action_base[i], spec.actions[i].params.len(), spec.actions[i].system_idx))
+        }
+    }
+
+    /// The route from parameter `param` (of `param_count`) of the flow whose first parameter
+    /// node is `base`, as `A -> B -> External`.
+    fn path(&self, base: usize, param: usize, param_count: usize) -> Option<String> {
+        if param >= param_count {
+            return None;
+        }
+        let mut hops = Vec::new();
+        let mut node = Some(base + param);
+        while let Some(n) = node {
+            let hop = self.next_hop.get(n)?.as_ref()?;
+            hops.push(hop.target.as_str());
+            node = hop.then;
+        }
+        Some(hops.join(" -> "))
     }
 }
 

@@ -107,7 +107,7 @@ struct Verifier<'a> {
 /// source location, so `_filename` is not needed to place it.
 pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions) -> Vec<VerifyFinding> {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts);
+    let mut v = Verifier::new(spec, opts, None);
     v.run();
     v.collected
 }
@@ -117,8 +117,8 @@ pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions
 /// interrupted. Returns the findings so far and whether every check ran.
 pub fn verify_spec_collect_until(spec: &Spec, mut opts: VerifyOptions, deadline: std::time::Instant) -> (Vec<VerifyFinding>, bool) {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts);
-    v.deadline = Some(deadline);
+    // Summarizing the flows is bounded by the deadline too: `run` checks it before starting.
+    let mut v = Verifier::new(spec, opts, Some(deadline));
     v.run();
     (v.collected, !v.stopped_at_deadline)
 }
@@ -151,13 +151,15 @@ pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std:
 }
 
 impl<'a> Verifier<'a> {
-    fn new(spec: &'a Spec, opts: VerifyOptions) -> Self {
-        Self::with_summary(spec, opts, summary::SpecSummary::build(spec))
+    fn new(spec: &'a Spec, opts: VerifyOptions, deadline: Option<std::time::Instant>) -> Self {
+        let mut v = Self::with_summary(spec, opts, summary::SpecSummary::build(spec, deadline));
+        v.deadline = deadline;
+        v
     }
 
     /// A verifier for questions about rules only: it skips summarizing the flows.
     fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
-        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default()))
+        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default(), None))
     }
 
     fn with_summary(spec: &'a Spec, mut opts: VerifyOptions, summary: summary::SpecSummary) -> Self {
@@ -1378,12 +1380,16 @@ impl<'a> Verifier<'a> {
                     None => format!("on {}", br.category.as_str()),
                 };
                 // Header calls and spawns included: they run on every execution like body statements.
-                let stmts = summary.branch(aidx, bidx).stmts();
+                let effects = summary.branch(aidx, bidx);
+                let stmts = effects.stmts();
                 if stmts.is_empty() {
                     continue;
                 }
                 let flow_label = format!("{} :: {}", act_name, br_label);
                 let mut local_writes = Vec::new();
+                // The scan asks which `tx` a statement runs in, so it sees header effects after
+                // the body: at a `return` inside a `tx` they run once that `tx` has committed.
+                let scanned = effects.effects_last();
                 self.scan_flow_stmts(
                     &act_name,
                     Some(&br_label),
@@ -1391,8 +1397,8 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &self.row_var_bindings(&params, stmts),
-                    stmts,
+                    &self.row_var_bindings(&params, scanned),
+                    scanned,
                     None,
                     &[],
                     is_idem,
@@ -1453,12 +1459,15 @@ impl<'a> Verifier<'a> {
 
             for (hidx, h) in handlers.iter().enumerate() {
                 let h_label = format!("on {}", h.state_name);
-                let stmts = summary.handler(eidx, hidx).stmts();
+                let effects = summary.handler(eidx, hidx);
+                let stmts = effects.stmts();
                 if stmts.is_empty() {
                     continue;
                 }
                 let flow_label = format!("{} :: {}", ev_name, h_label);
                 let mut local_writes = Vec::new();
+                // Header effects after the body, outside every `tx` (as for actions above).
+                let scanned = effects.effects_last();
                 self.scan_flow_stmts(
                     &ev_name,
                     Some(&h_label),
@@ -1466,8 +1475,8 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &self.row_var_bindings(&params, stmts),
-                    stmts,
+                    &self.row_var_bindings(&params, scanned),
+                    scanned,
                     None,
                     &[],
                     is_idem,
@@ -3826,32 +3835,32 @@ impl<'a> Verifier<'a> {
 
     /// `PII_EGRESS`: a `pii` field value passed to an action or event of an external system,
     /// directly or through internal actions/events that forward the argument (see
-    /// `FlowSummary::egress`).
+    /// `SpecSummary::egress_path`).
     fn check_pii_egress(&mut self, subject: &str, branch: &str, params: &[ParamDecl], stmts: &[Stmt]) {
         let summary = std::rc::Rc::clone(&self.summary);
-        let mut sites: Vec<(&str, &[Expr], Option<usize>, Option<&summary::FlowSummary>, &[ParamDecl])> = Vec::new();
+        let mut sites: Vec<(&str, &[Expr], Option<usize>, summary::Flow, &[ParamDecl])> = Vec::new();
         walk_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                 if let Some(i) = self.spec.actions.iter().position(|a| a.name == *callee) {
                     let act = &self.spec.actions[i];
-                    sites.push((callee, args, act.system_idx, Some(&summary.actions[i]), &act.params));
+                    sites.push((callee, args, act.system_idx, summary::Flow::Action(i), &act.params));
                 }
             }
             StmtKind::Spawn { event_name, args, .. } => {
                 if let Some(i) = self.spec.events.iter().position(|e| e.name == *event_name) {
                     let ev = &self.spec.events[i];
-                    sites.push((event_name, args, ev.system_idx, Some(&summary.events[i]), &ev.params));
+                    sites.push((event_name, args, ev.system_idx, summary::Flow::Event(i), &ev.params));
                 }
             }
             _ => {}
         });
-        for (target, args, system, target_summary, target_params) in sites {
+        for (target, args, system, target_flow, target_params) in sites {
             let external = system.is_some_and(|s| summary::is_external_system(self.spec, s));
             for (i, arg) in args.iter().enumerate() {
                 let sink = if external {
                     target.to_string()
                 } else {
-                    match target_summary.and_then(|t| t.egress.get(i).cloned().flatten()) {
+                    match summary.egress_path(self.spec, target_flow, i) {
                         Some(path) => format!("{} -> {}", target, path),
                         None => continue,
                     }
@@ -4423,6 +4432,7 @@ impl<'a> Verifier<'a> {
         let mut run = ClassifyRun {
             param_rows: None,
             abstract_row_atoms: false,
+            debits_conclusive: true,
             permission_params: match owner {
                 FlowOwner::Action(aidx) if with_permission => self.params_mentioned_by_permissions(aidx, params.len()),
                 _ => vec![false; params.len()],
@@ -4438,15 +4448,25 @@ impl<'a> Verifier<'a> {
             // run per aliasing.
             if has_credit_candidate && !run.memo.all_settled() {
                 run.abstract_row_atoms = true;
+                run.debits_conclusive = false;
                 run.param_rows = Some(vec![0; params.len()]); // rebound per write (see `classify_assignment`)
                 let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
                 run.abstract_row_atoms = false;
-                for (ordinal, w) in writes.iter().enumerate() {
-                    if w.write == ArgWrite::Credit {
-                        run.memo.settled[ordinal] = Some(ArgWrite::Credit);
-                    }
-                }
+                run.debits_conclusive = true;
+                run.memo.settle_credits(&writes);
             }
+        }
+        // Credits that hold whichever rows the arguments are, but need what the relaxed run
+        // drops (e.g. a permission that reads a row's state): one run with symbolic rows proves
+        // them for every aliasing at once, instead of one query per aliasing. Its debits
+        // prove nothing (a concrete aliasing also knows which rows are apart, so it keeps more
+        // conditions), so they are left to the runs below.
+        if runs.len() > 1 && (run.memo.settled.is_empty() || !run.memo.all_settled()) && !self.out_of_time() {
+            run.debits_conclusive = false;
+            run.param_rows = None;
+            let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
+            run.debits_conclusive = true;
+            run.memo.settle_credits(&writes);
         }
         let mut combined: Option<Vec<RowWrite>> = None;
         for rows in runs {
@@ -4655,6 +4675,9 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Classifies the writes of `stmts` on `path`. Returns whether some path through the
+    /// block falls through to the statement after it (`false`: every path ended at a
+    /// `return`, so nothing it wrote or assumed carries on).
     #[allow(clippy::too_many_arguments)]
     fn classify_block(
         &mut self,
@@ -4665,27 +4688,15 @@ impl<'a> Verifier<'a> {
         path: &mut WritePath,
         run: &mut ClassifyRun,
         out: &mut Vec<RowWrite>,
-    ) {
+    ) -> bool {
         for st in stmts {
             match &st.kind {
                 StmtKind::Assume { cond } => path.assume(cond),
+                // The path ends: later statements of the block do not run on it.
+                StmtKind::Return { .. } => return false,
                 StmtKind::If { cond, then_body, else_body } => {
-                    // Each arm starts from the path before the `if` (the then-arm's writes are
-                    // set aside while the else-arm runs); afterwards either arm may have run, so
-                    // the path keeps both arms' writes. Done in place: copying the path per arm
-                    // made `written` grow threefold per `if`.
-                    let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
-                    path.assume(cond);
-                    self.classify_block(then_body, rows, params, env, path, run, out);
-                    path.conditions.truncate(conditions_before);
-                    let then_written = path.written.split_off(written_before);
-                    path.conditions.push((cond.clone(), false));
-                    self.classify_block(else_body, rows, params, env, path, run, out);
-                    path.conditions.truncate(conditions_before);
-                    for w in then_written {
-                        if !path.written[written_before..].contains(&w) {
-                            path.written.push(w);
-                        }
+                    if !self.classify_if(cond, then_body, else_body, rows, params, env, path, run, out) {
+                        return false;
                     }
                 }
                 StmtKind::Assign { target_name, field_name, value } => {
@@ -4694,31 +4705,40 @@ impl<'a> Verifier<'a> {
                         Some(write) => write,
                         None => {
                             let write = self.classify_assignment(rows, params, env, path, run, ordinal, target_name, field_name, value);
-                            if !run.abstract_row_atoms {
+                            if run.debits_conclusive {
                                 run.memo.record(ordinal, write);
                             }
                             write
                         }
                     };
                     out.push(RowWrite { row: target_name.clone(), write, loc: st.loc });
-                    path.written.push((target_name.clone(), field_name.clone()));
+                    path.written.extend(self.cells_written_by(st, rows));
                 }
                 StmtKind::Delete { target_name, by_key } => {
                     let row = if by_key.is_some() { format!("{} by(key)", target_name) } else { target_name.clone() };
                     run.memo.record(out.len(), ArgWrite::Debit);
                     out.push(RowWrite { row, write: ArgWrite::Debit, loc: st.loc });
-                    path.written.push((target_name.clone(), "state".to_string()));
+                    path.written.extend(self.cells_written_by(st, rows));
                 }
                 StmtKind::LetCall { var_name, callee, .. } => {
-                    path.written.extend(self.cells_written_by_call(st, rows));
+                    path.written.extend(self.cells_written_by(st, rows));
                     let returns = self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.clone());
                     let val = self.fresh_value_of(&returns.unwrap_or(ValueType::Int));
                     env.push(var_name, val);
                 }
                 // Conditions on what the callee writes no longer hold, and values reading it
                 // are not the pre-state's.
-                StmtKind::Call { .. } => path.written.extend(self.cells_written_by_call(st, rows)),
-                StmtKind::Query { var_name: Some(v), .. } | StmtKind::Create { var_name: Some(v), .. } | StmtKind::Upsert { var_name: Some(v), .. } => {
+                StmtKind::Call { .. } => path.written.extend(self.cells_written_by(st, rows)),
+                // Upserted and created rows are not debits (see README), but an upsert may
+                // update any existing row of its type.
+                StmtKind::Upsert { var_name, .. } => {
+                    path.written.extend(self.cells_written_by(st, rows));
+                    if let Some(v) = var_name {
+                        let val = self.fresh_row();
+                        env.push(v, val);
+                    }
+                }
+                StmtKind::Query { var_name: Some(v), .. } | StmtKind::Create { var_name: Some(v), .. } => {
                     let val = self.fresh_row();
                     env.push(v, val);
                 }
@@ -4727,27 +4747,93 @@ impl<'a> Verifier<'a> {
                     env.push(var_name, val);
                     // An earlier iteration may already have written what the body writes.
                     let mut loop_path = path.clone();
-                    walk_stmts(body, &mut |inner| match &inner.kind {
-                        StmtKind::Assign { target_name, field_name, .. } => {
-                            loop_path.written.push((target_name.clone(), field_name.clone()));
-                        }
-                        StmtKind::Call { .. } | StmtKind::LetCall { .. } => loop_path.written.extend(self.cells_written_by_call(inner, rows)),
-                        _ => {}
-                    });
+                    walk_stmts(body, &mut |inner| loop_path.written.extend(self.cells_written_by(inner, rows)));
+                    // The loop may run zero times or to its end, so it falls through even if
+                    // its body always returns; a returning iteration's writes are over-counted.
                     self.classify_block(body, rows, params, env, &mut loop_path, run, out);
                     path.written = loop_path.written;
                 }
-                StmtKind::Tx { body, .. } => self.classify_block(body, rows, params, env, path, run, out),
+                StmtKind::Tx { body, .. } => {
+                    if !self.classify_block(body, rows, params, env, path, run, out) {
+                        return false;
+                    }
+                }
                 _ => {}
             }
+        }
+        true
+    }
+
+    /// `classify_block` for an `if`; returns whether some arm falls through. Each arm starts
+    /// from the path before the `if` (the then-arm's writes are set aside while the else-arm
+    /// runs); afterwards the path keeps the writes of the arms that fall through, and when
+    /// only one arm does, its branch condition holds after the `if` too. An arm that returns
+    /// ends its paths: its writes (and the header calls placed before its `return`) do not
+    /// reach the statements after the `if`. Done in place: copying the path per arm made
+    /// `written` grow threefold per `if`.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_if(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        rows: &[(String, usize)],
+        params: &[ParamDecl],
+        env: &mut Env,
+        path: &mut WritePath,
+        run: &mut ClassifyRun,
+        out: &mut Vec<RowWrite>,
+    ) -> bool {
+        let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
+        path.assume(cond);
+        let then_falls_through = self.classify_block(then_body, rows, params, env, path, run, out);
+        path.conditions.truncate(conditions_before);
+        let then_written = path.written.split_off(written_before);
+        path.conditions.push((cond.clone(), false));
+        let else_falls_through = self.classify_block(else_body, rows, params, env, path, run, out);
+        path.conditions.truncate(conditions_before);
+        if !else_falls_through {
+            path.written.truncate(written_before);
+        }
+        if then_falls_through {
+            for w in then_written {
+                if !path.written[written_before..].contains(&w) {
+                    path.written.push(w);
+                }
+            }
+        }
+        match (then_falls_through, else_falls_through) {
+            (true, false) => path.assume(cond),
+            (false, true) => path.conditions.push((cond.clone(), false)),
+            _ => {}
+        }
+        then_falls_through || else_falls_through
+    }
+
+    /// The `(row, field)` cells a statement itself writes (not those of nested blocks), as
+    /// `path.written` records them: an assignment's cell, `state` of a deleted row (of every
+    /// row of the type for `delete R by(key)`, written `(R, state)`), the cells an upsert sets
+    /// on any row of its type (`(R, field)`, see `WrittenCells::alias`), and what a call may
+    /// write (`cells_written_by_call`).
+    fn cells_written_by(&self, st: &Stmt, rows: &[(String, usize)]) -> Vec<(String, String)> {
+        match &st.kind {
+            StmtKind::Assign { target_name, field_name, .. } => vec![(target_name.clone(), field_name.clone())],
+            StmtKind::Delete { target_name, .. } => vec![(target_name.clone(), "state".to_string())],
+            StmtKind::Upsert { res_name, fields, .. } => {
+                let mut cells = vec![(res_name.clone(), "state".to_string())];
+                cells.extend(fields.iter().map(|(field, _)| (res_name.clone(), field.clone())));
+                cells
+            }
+            StmtKind::Call { .. } | StmtKind::LetCall { .. } => self.cells_written_by_call(st, rows),
+            _ => Vec::new(),
         }
     }
 
     /// The `(row, field)` cells of the caller's rows a `call` statement may write (directly or
     /// through its callees; `state` for state changes and deletes): the cells of the row
     /// passed for a parameter the callee writes, and for rows the callee does not get from
-    /// this caller by name (rows it selects or that a `ref` points at), the cells of every
-    /// caller row of that type.
+    /// this caller by name (rows it selects or that a `ref` points at), the cells of any row of
+    /// that type (`(R, field)`, see `WrittenCells::alias`).
     fn cells_written_by_call(&self, call: &Stmt, rows: &[(String, usize)]) -> Vec<(String, String)> {
         let (StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. }) = &call.kind else { return Vec::new() };
         let Some(cidx) = self.spec.actions.iter().position(|a| a.name == *callee) else { return Vec::new() };
@@ -4766,14 +4852,9 @@ impl<'a> Verifier<'a> {
                 },
                 _ => None,
             };
-            match passed_row {
-                Some(name) => push_unique(&mut cells, (name, field)),
-                None => {
-                    for (name, _) in rows.iter().filter(|(_, t)| *t == ridx) {
-                        push_unique(&mut cells, (name.clone(), field.clone()));
-                    }
-                }
-            }
+            // A row the callee does not get by name may be any row of its type.
+            let row_name = passed_row.unwrap_or_else(|| self.spec.resources[ridx].name.clone());
+            push_unique(&mut cells, (row_name, field));
         }
         cells
     }
@@ -5414,6 +5495,10 @@ struct ClassifyRun {
     /// Assume the permissions with every atom that reads a row argument replaced by an
     /// unknown truth value: weaker, so only credits are conclusive (see `classify_row_writes`).
     abstract_row_atoms: bool,
+    /// Whether a debit this run finds is final (see `WriteMemo::settled`): not in the runs
+    /// that only try to settle credits early (relaxed permission, or symbolic rows ahead of
+    /// the concrete aliasings).
+    debits_conclusive: bool,
     /// Parameters the assumed permissions mention.
     permission_params: Vec<bool>,
     memo: WriteMemo,
@@ -5448,13 +5533,17 @@ struct WrittenCells<'r> {
     concrete_rows: bool,
 }
 
-/// The `(row, field)` cells `expr` reads as `row.field` (the cells `Verifier::expr_reads_field`
-/// finds).
+/// The `(row, field)` cells `expr` reads as `row.field`. `row` is the row variable read
+/// through, or the name of the row's resource when the row is reached another way (through a
+/// `ref` field, `c.acct.bonus`: some `Account` row): such a read may alias any written row of
+/// that type (see `WrittenCells::alias`).
 fn collect_field_reads<'e>(expr: &'e Expr, out: &mut Vec<(&'e str, &'e str)>) {
     match &expr.kind {
         ExprKind::Field { target, field, .. } => {
-            if let ExprKind::Ident { name, .. } = &target.kind {
-                out.push((name, field));
+            match (&target.kind, &target.ty) {
+                (ExprKind::Ident { name, .. }, _) => out.push((name, field)),
+                (_, ValueType::Resource { name, .. }) => out.push((name, field)),
+                _ => {}
             }
             collect_field_reads(target, out);
         }
@@ -5501,8 +5590,9 @@ impl WrittenCells<'_> {
         })
     }
 
-    /// `x` and `y` are row variables, or (for `delete R by(key)`) a resource name standing
-    /// for any row of it.
+    /// `x` and `y` are row variables, or a resource name standing for any row of it (written
+    /// by `delete R by(key)`, an upsert or a callee that selects its rows; read through a `ref`
+    /// field).
     fn alias(&self, spec: &Spec, x: &str, y: &str) -> RowAlias {
         if x == y {
             return RowAlias::Same;
@@ -5541,6 +5631,18 @@ impl WriteMemo {
         }
         if write == ArgWrite::Debit {
             self.settled[ordinal] = Some(ArgWrite::Debit);
+        }
+    }
+
+    /// Settles the credits of a run whose debits are inconclusive.
+    fn settle_credits(&mut self, writes: &[RowWrite]) {
+        if self.settled.len() < writes.len() {
+            self.settled.resize(writes.len(), None);
+        }
+        for (ordinal, w) in writes.iter().enumerate() {
+            if w.write == ArgWrite::Credit {
+                self.settled[ordinal] = Some(ArgWrite::Credit);
+            }
         }
     }
 

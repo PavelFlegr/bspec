@@ -1,0 +1,8 @@
+// `check` without --layer verifies the leaf views only, but sema-checks every layer view like
+// `load`: base writes a field that only the leaf's refinement adds.
+// expect: error resource 'A' has no field 'n'
+layer base
+resource A { states { X } }
+action G(a: A) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "t" locks(a) { a.n = 1 } } }
+layer leaf refines base
+refine resource A { n : int }

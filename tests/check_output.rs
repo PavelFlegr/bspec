@@ -413,3 +413,113 @@ fn findings_depending_on_different_leaf_system_lines_are_reported_per_view() {
     assert_eq!(stdout.matches("[PII_EGRESS]").count(), 2, "{stdout}");
     assert!(!stdout.contains("already reported"), "{stdout}");
 }
+
+/// Runs `check` on a one-file spec and asserts that `kind` is reported `per_view` times (once
+/// per leaf view, or once in all) without or with an "already reported" note.
+fn assert_dedupe(case: &str, src: &str, kind: &str, per_view: bool) {
+    let specs = TempSpecs::new(case, &[("s.bspec", src)]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    let expected = if per_view { 2 } else { 1 };
+    assert_eq!(stdout.matches(&format!("[{kind}]")).count(), expected, "{stdout}");
+    assert_eq!(stdout.contains("already reported"), !per_view, "{stdout}");
+}
+
+const TOCTOU_BASE: &str = "layer base\n\
+    system Core\n\
+    system Remote\n\
+    resource A { states { X, Y } initial X n : int }\n\
+    action Remote.Ping(k: int) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+    action Core.G(a: A) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+      on Ok { assume a.state == X call Remote.Ping(1) tx \"w\" locks(a) { a.n = 1 } } }\n";
+
+const MOVER: &str = "action Core.Mover(a: A) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+    on Ok { tx \"m\" locks(a) { a.state = Y } } }\n";
+
+/// Each leaf declares its own `Mover` that interleaves with the base flow `G`; deleting l1's
+/// fixes l1 only, but l2's TOCTOU used to count as already reported.
+#[test]
+fn toctou_caused_by_different_leaf_flows_is_reported_per_view() {
+    let src = format!("{TOCTOU_BASE}layer l1 refines base\n{MOVER}layer l2 refines base\n{MOVER}");
+    assert_dedupe("dedupe-toctou", &src, "TOCTOU_INTERLEAVING_BUG", true);
+}
+
+#[test]
+fn toctou_caused_by_a_shared_flow_is_reported_once() {
+    let src = format!("{TOCTOU_BASE}{MOVER}layer l1 refines base\nlayer l2 refines base\n");
+    assert_dedupe("dedupe-toctou-shared", &src, "TOCTOU_INTERLEAVING_BUG", false);
+}
+
+/// Each leaf adds its own writer of the cell the base flow `W1` writes.
+#[test]
+fn write_race_with_different_leaf_flows_is_reported_per_view() {
+    let writer = |name: &str| format!("action {name}(a: A) {{ on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok {{ a.n = 1 }} }}\n");
+    let src = format!(
+        "layer base\nresource A {{ states {{ X }} initial X n : int }}\n{}layer l1 refines base\n{}layer l2 refines base\n{}",
+        writer("W1"),
+        writer("W2"),
+        writer("W2")
+    );
+    let specs = TempSpecs::new("dedupe-race", &[("s.bspec", &src)]);
+    let (_, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(stdout.matches("[CONCURRENT_WRITE_RACE]").count(), 2, "{stdout}");
+}
+
+/// The base flow deletes accounts; each leaf adds its own `ref` from `Card` to `Account`.
+#[test]
+fn dangling_reference_through_different_leaf_refs_is_reported_per_view() {
+    let src = "layer base\n\
+        resource Account { states { Active } initial Active }\n\
+        resource Card { states { Active } initial Active }\n\
+        action Close(a: Account) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+          on Ok { tx \"C\" locks(a) { delete a } } }\n\
+        layer l1 refines base\n\
+        refine resource Card { acct : Account }\n\
+        layer l2 refines base\n\
+        refine resource Card { acct : Account }\n";
+    assert_dedupe("dedupe-dangling", src, "DANGLING_REFERENCE", true);
+}
+
+/// Each leaf marks the queried resource's field `pii` on its own.
+#[test]
+fn pii_egress_of_different_leaf_pii_marks_is_reported_per_view() {
+    let src = "layer root\n\
+        system Mailer\n\
+        resource U { states { X } email: key  k : int index (k) }\n\
+        action Mailer.Send(k: key) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+        action Notify(n: int) { on NotFound on ResourceUnavailable on Timeout\n\
+          on Ok { let u = query U by(k == n) call Mailer.Send(u.email) } }\n\
+        layer l1 refines root\n\
+        refine resource U { email: pii key }\n\
+        layer l2 refines root\n\
+        refine resource U { email: pii key }\n";
+    assert_dedupe("dedupe-pii", src, "PII_EGRESS", true);
+}
+
+const DEAD_BASE: &str = "layer base\n\
+    resource A { states { X } n : int }\n\
+    resource Z { states { X } m : int }\n\
+    action F(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }\n";
+
+/// The base permission is dead on its own; each leaf adds an unrelated rule. That used to make
+/// the context (every rule) differ per leaf, so the one base finding was printed per leaf.
+#[test]
+fn dead_permission_ignores_unrelated_leaf_rules() {
+    let src = format!(
+        "{DEAD_BASE}permission P on F(actor, a) {{ a.n > 1 and a.n < 0 }}\n\
+         layer l1 refines base\nrule u1 {{ forall z: Z => z.m > 0 }}\n\
+         layer l2 refines base\nrule u2 {{ forall z: Z => z.m > 0 }}\n"
+    );
+    assert_dedupe("dedupe-dead-unrelated", &src, "DEAD_PERMISSION", false);
+}
+
+/// Each leaf's own rule kills the base permission: one fix per leaf.
+#[test]
+fn dead_permission_caused_by_different_leaf_rules_is_reported_per_view() {
+    let src = format!(
+        "{DEAD_BASE}permission P on F(actor, a) {{ a.n > 1 }}\n\
+         layer l1 refines base\nrule u1 {{ forall a: A => a.n < 0 }}\n\
+         layer l2 refines base\nrule u2 {{ forall a: A => a.n < 0 }}\n"
+    );
+    assert_dedupe("dedupe-dead-leaf-rules", &src, "DEAD_PERMISSION", true);
+}

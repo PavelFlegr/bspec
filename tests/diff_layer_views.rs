@@ -163,3 +163,51 @@ fn system_line_changes_of_different_leaves_are_listed_per_view() {
     assert_eq!(stdout.matches("[BREAKING_WEAKENED_PII_EGRESS] (Vendor)").count(), 2, "{stdout}");
     assert!(stdout.contains("[layer l1]") && stdout.contains("[layer l2]"), "{stdout}");
 }
+
+/// An explicit `layer default` (no parent, the only layer) composes like the implicit one, so
+/// dropping that redundant line used to report `BREAKING_REMOVED_LAYER (default)`.
+#[test]
+fn dropping_an_explicit_default_layer_line_removes_no_layer() {
+    let explicit = format!("layer default\n{UNLAYERED}");
+    let (code, stdout, stderr) = diff("drop-default-line", &[], &explicit, UNLAYERED);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let (code, stdout, stderr) = diff("add-default-line", &[], UNLAYERED, &explicit);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    // A change is still found through the explicit line.
+    let (code, stdout, stderr) = diff("drop-default-and-action", &[], &explicit, "resource A { states { X } v: int }\n");
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_REMOVED_ACTION] (F)") && !stdout.contains("REMOVED_LAYER"), "{stdout}");
+}
+
+const THREE_LAYERS: &str = "layer base\n\
+    resource A { states { X } }\n\
+    layer l1 refines base\n\
+    layer l2 refines base\n\
+    action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n";
+
+const TWO_LAYERS: &str = "layer base\n\
+    resource A { states { X } }\n\
+    layer l1 refines base\n";
+
+/// `--layer l2` where only the old spec declares `l2` used to exit 2 ("unknown layer"); the
+/// layer was removed.
+#[test]
+fn layer_flag_naming_a_removed_layer_reports_its_removal() {
+    let (code, stdout, stderr) = diff("layer-removed", &["--layer", "l2"], THREE_LAYERS, TWO_LAYERS);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_REMOVED_LAYER] (l2)"), "{stdout}");
+}
+
+/// `--layer` naming a layer only the new spec declares compares it against the old view of its
+/// nearest ancestor (it used to exit 2).
+#[test]
+fn layer_flag_naming_a_new_layer_diffs_it_against_its_old_ancestor() {
+    let (code, stdout, stderr) = diff("layer-added", &["--layer", "l2"], TWO_LAYERS, THREE_LAYERS);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    // What the new layer adds is checked: a rule existing `Y` rows may violate.
+    let old = "layer base\nresource A { states { X, Y } }\nlayer l1 refines base\n";
+    let new = format!("{old}layer l2 refines base\nrule R {{ forall a: A => a.state == X }}\n");
+    let (code, stdout, stderr) = diff("layer-added-rule", &["--layer", "l2"], old, &new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_ADDED_RULE] (R)"), "{stdout}");
+}

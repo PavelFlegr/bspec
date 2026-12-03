@@ -155,6 +155,20 @@ fn explicit_layer_names(spec: &ast::Spec) -> Vec<String> {
     spec.layers.iter().filter(|l| !l.is_implicit).map(|l| l.name.clone()).collect()
 }
 
+/// The layers that tell a spec's views apart, for pairing views without `--layer`: none for an
+/// unlayered spec, and none for a spec whose only layer is an explicit `layer default` (with no
+/// parent), which composes exactly like the implicit `default` layer of an unlayered spec.
+/// Writing or dropping that redundant line removes no layer.
+fn layers_for_pairing(spec: &ast::Spec) -> Vec<String> {
+    let layers = explicit_layer_names(spec);
+    let lone_default = spec.layers.iter().all(|l| l.name == "default" && l.parent_name.is_none());
+    if lone_default {
+        Vec::new()
+    } else {
+        layers
+    }
+}
+
 /// One comparison `diff` makes: a view of the old spec against a view of the new one. `None`
 /// is the whole spec (an unlayered spec, or one with a single leaf).
 struct ViewPair {
@@ -181,7 +195,10 @@ struct ViewChange {
 }
 
 /// The view pairs to compare (and the old layers the new spec no longer has):
-/// - with `--layer`, only that layer's view (an unlayered side is compared as a whole);
+/// - with `--layer`, only that layer's view (an unlayered side is compared as a whole). When
+///   only the old spec declares the layer, it was removed (no views to compare); when only the
+///   new one does, its view is compared against the old view of its nearest ancestor the old
+///   spec has (the whole old spec if none, and it is a single view), like a new leaf below;
 /// - with an unlayered side, the whole of it against every leaf view of the other side, since
 ///   there is no layer to pair views by;
 /// - otherwise every layer of the old spec against the same layer of the new spec, so a
@@ -189,31 +206,11 @@ struct ViewChange {
 ///   against the old view of its nearest ancestor the old spec has, so what the new leaf
 ///   adds (a rule, say) is checked too.
 fn diff_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: Option<&str>) -> Result<(Vec<ViewPair>, Vec<String>), String> {
-    let old_layers = explicit_layer_names(old_spec);
-    let new_layers = explicit_layer_names(new_spec);
-    // The view of `layer` in a spec, or the whole spec when it has no layers.
-    let view_of = |layers: &[String], layer: &str| (!layers.is_empty()).then(|| layer.to_string());
-    // Leaf views of a spec; the whole spec when it has at most one leaf.
-    let leaf_views = |spec: &ast::Spec| -> Vec<Option<String>> {
-        match layers::leaf_layer_names(spec) {
-            leaves if leaves.len() > 1 => leaves.into_iter().map(Some).collect(),
-            _ => vec![None],
-        }
-    };
-
     if let Some(layer) = layer {
-        // Like `check --layer`: a layer neither spec declares is an error, also when both
-        // specs are unlayered (it used to compare the whole specs and exit 0).
-        let unknown_in = |layers: &[String]| !layers.iter().any(|l| l == layer);
-        if (old_layers.is_empty() && new_layers.is_empty()) || (!old_layers.is_empty() && unknown_in(&old_layers)) {
-            return Err(format!("layer error: unknown layer '{}'", layer));
-        }
-        if !new_layers.is_empty() && unknown_in(&new_layers) {
-            return Err(format!("layer error: unknown layer '{}'", layer));
-        }
-        let pair = ViewPair { old: view_of(&old_layers, layer), new: view_of(&new_layers, layer) };
-        return Ok((vec![pair], Vec::new()));
+        return single_layer_view_pairs(old_spec, new_spec, layer);
     }
+    let old_layers = layers_for_pairing(old_spec);
+    let new_layers = layers_for_pairing(new_spec);
 
     if old_layers.is_empty() {
         let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
@@ -240,6 +237,50 @@ fn diff_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: Option<&st
         }
     }
     Ok((pairs, removed_layers))
+}
+
+/// Leaf views of a spec; the whole spec (`None`) when it has at most one leaf.
+fn leaf_views(spec: &ast::Spec) -> Vec<Option<String>> {
+    match layers::leaf_layer_names(spec) {
+        leaves if leaves.len() > 1 => leaves.into_iter().map(Some).collect(),
+        _ => vec![None],
+    }
+}
+
+/// `diff_view_pairs` for `diff --layer <layer>`.
+fn single_layer_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: &str) -> Result<(Vec<ViewPair>, Vec<String>), String> {
+    let old_layers = explicit_layer_names(old_spec);
+    let new_layers = explicit_layer_names(new_spec);
+    let in_old = old_layers.iter().any(|l| l == layer);
+    let in_new = new_layers.iter().any(|l| l == layer);
+    // Like `check --layer`: a layer neither spec declares is an error, also when both specs
+    // are unlayered.
+    if !in_old && !in_new {
+        return Err(format!("layer error: unknown layer '{}'", layer));
+    }
+    // An unlayered side has a view of every layer: the whole spec.
+    let view_of = |layers: &[String]| (!layers.is_empty()).then(|| layer.to_string());
+    let old_has_view = in_old || old_layers.is_empty();
+    let new_has_view = in_new || new_layers.is_empty();
+    match (old_has_view, new_has_view) {
+        (true, true) => Ok((vec![ViewPair { old: view_of(&old_layers), new: view_of(&new_layers) }], Vec::new())),
+        // Only the old spec declares it: the layer and everything only it declared is gone.
+        (true, false) => Ok((Vec::new(), vec![layer.to_string()])),
+        // Only the new spec declares it: what it adds is checked against what the old spec
+        // promised at its nearest ancestor, as for a new leaf without `--layer`.
+        (false, _) => {
+            let old_view = match nearest_ancestor_in(new_spec, layer, &old_layers) {
+                Some(ancestor) => Some(Some(ancestor)),
+                None => match leaf_views(old_spec).as_slice() {
+                    [whole] => Some(whole.clone()),
+                    // Several leaves and none of them related: nothing old to break.
+                    _ => None,
+                },
+            };
+            let pairs = old_view.map(|old| ViewPair { old, new: Some(layer.to_string()) });
+            Ok((pairs.into_iter().collect(), Vec::new()))
+        }
+    }
 }
 
 /// The nearest proper ancestor of `layer` in `spec` that is one of `candidates`.
@@ -643,7 +684,8 @@ fn run_command() {
     }
 
     let views = check_views(&spec, target_layer.as_deref());
-    let resolved = resolve_views_or_exit(&paths[0], &spec, &views, target_layer.as_deref(), opts);
+    let inner_layers = if target_layer.is_none() { inner_layer_names(&spec) } else { Vec::new() };
+    let resolved = resolve_views_or_exit(&paths[0], &spec, &inner_layers, &views, target_layer.as_deref(), opts);
     let results: Vec<report::ViewResult> = views
         .iter()
         .zip(&resolved)
@@ -672,35 +714,63 @@ fn check_views(spec: &ast::Spec, target_layer: Option<&str>) -> Vec<Option<Strin
     }
 }
 
-/// Resolves and sema-checks each view of `spec`; on any error prints all of them (once each,
-/// since ancestor-layer errors repeat in every descendant view) and exits.
+/// The view of `layer` (see `layers::resolve_layers`), resolved and sema-checked.
+fn resolve_and_check_view(display_name: &str, spec: &ast::Spec, layer: Option<&str>) -> Result<ast::Spec, Vec<String>> {
+    let mut view_spec = spec.clone();
+    layers::resolve_layers(display_name, &mut view_spec, layer)?;
+    sema::sema_check(display_name, &mut view_spec)?;
+    Ok(view_spec)
+}
+
+/// The layers that are not leaves, each named once. `check` without `--layer` verifies only
+/// the leaf views, but resolves and sema-checks these views too, so that a spec is rejected
+/// for the same errors as by `load` (which stores every layer view).
+fn inner_layer_names(spec: &ast::Spec) -> Vec<String> {
+    let leaves = layers::leaf_layer_names(spec);
+    let mut inner: Vec<String> = Vec::new();
+    for layer in &spec.layers {
+        if !leaves.contains(&layer.name) && !inner.contains(&layer.name) {
+            inner.push(layer.name.clone());
+        }
+    }
+    inner
+}
+
+/// Resolves and sema-checks the views of the `inner_layers` (checked only) and each of
+/// `views` (returned for verification); on any error prints all of them (once each, since
+/// ancestor-layer errors repeat in every descendant view) and exits.
 fn resolve_views_or_exit(
     path: &str,
     spec: &ast::Spec,
+    inner_layers: &[String],
     views: &[Option<String>],
     target_layer: Option<&str>,
     opts: verify::VerifyOptions,
 ) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut add_errors = |view_errors: Vec<String>| {
+        for e in view_errors {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+    };
+    for layer in inner_layers {
+        let display_name = format!("{} [layer={}]", path, layer);
+        if let Err(view_errors) = resolve_and_check_view(&display_name, spec, Some(layer)) {
+            add_errors(view_errors);
+        }
+    }
     for view in views {
         let display_name = match view {
             Some(layer) => format!("{} [layer={}]", path, layer),
             None if spec.layers.len() > 1 => format!("{} [layers={}]", path, spec.layers.len()),
             None => path.to_string(),
         };
-        let mut view_spec = spec.clone();
-        let view_errors = layers::resolve_layers(&display_name, &mut view_spec, view.as_deref())
-            .and_then(|_| sema::sema_check(&display_name, &mut view_spec))
-            .err()
-            .unwrap_or_default();
-        if view_errors.is_empty() {
-            resolved.push((display_name, view_spec));
-        }
-        for e in view_errors {
-            if !errors.contains(&e) {
-                errors.push(e);
-            }
+        match resolve_and_check_view(&display_name, spec, view.as_deref()) {
+            Ok(view_spec) => resolved.push((display_name, view_spec)),
+            Err(view_errors) => add_errors(view_errors),
         }
     }
     if !errors.is_empty() {
