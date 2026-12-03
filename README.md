@@ -121,7 +121,9 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   neither loosening nor removal is breaking — but removing one of several alternative permissions
   can be a tightening. Names are not part of the contract: a renamed rule or permission with the
   same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
-  matches the child states a lower layer maps to it).
+  matches the child states that layers strictly below the comparison's layer map to it), so
+  moving an unchanged rule or permission to another layer, or a refined state to a deeper or
+  shallower layer, is compared like an edit of its text.
 - **Signatures**: removed resources, states, fields, actions, events, relations, groups and
   systems; changed parameter or field types; parameters that kept their names but moved
   (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;

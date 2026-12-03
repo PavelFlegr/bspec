@@ -488,17 +488,25 @@ fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>
 
 /// A new or changed rule may reject data that the old rules accepted. It is safe only when the
 /// old rules imply it; an unchanged rule (same text up to bound-variable names as some old rule
-/// of any name, so renames count, and nothing the text refers to changed meaning) is skipped.
+/// of any name, so renames count, and nothing the text refers to changed meaning, including
+/// the states its state comparisons match in this layer view) is skipped.
 fn diff_tightened_rules(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     for rule in &new.rules {
         let old_rule = old.rules.iter().find(|r| r.name == rule.name);
-        let text = canonical_text(&rule.body, &[]);
-        let same_text = old.rules.iter().any(|o| canonical_text(&o.body, &[]) == text);
-        if same_text && referenced_names_unchanged(old, new, &[&rule.body]) {
+        let same_text_as_old = |text_of: &dyn Fn(&Spec, &Expr) -> String| {
+            let text = text_of(new, &rule.body);
+            old.rules.iter().any(|o| text_of(old, &o.body) == text)
+        };
+        let same_syntax = same_text_as_old(&|_, body| canonical_text(Rendering::Syntax, body, &[]));
+        let same_meaning = same_text_as_old(&|spec, body| canonical_text(Rendering::Meaning(spec), body, &[]));
+        if same_meaning && referenced_names_unchanged(old, new, &[&rule.body]) {
             continue;
         }
         let (kind, what) = match old_rule {
-            _ if same_text => ("BREAKING_TIGHTENED_RULE", "means something else (a state, group or system it uses changed)"),
+            _ if same_syntax => (
+                "BREAKING_TIGHTENED_RULE",
+                "means something else (a state, group, system or layer it uses changed)",
+            ),
             None => ("BREAKING_ADDED_RULE", "is new"),
             Some(_) => ("BREAKING_TIGHTENED_RULE", "changed"),
         };
@@ -523,13 +531,13 @@ fn diff_tightened_permissions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChan
         }
         let old_perms = permissions_of(old, &old_action.name);
         let new_perms = permissions_of(new, &old_action.name);
-        let texts = |perms: &[&PermissionDecl]| {
-            let mut texts: Vec<String> = perms.iter().map(|p| permission_text(p)).collect();
+        let texts = |spec: &Spec, perms: &[&PermissionDecl]| {
+            let mut texts: Vec<String> = perms.iter().map(|p| permission_text(Rendering::Meaning(spec), p)).collect();
             texts.sort();
             texts
         };
         let new_bodies: Vec<&Expr> = new_perms.iter().map(|p| &p.body).collect();
-        if texts(&old_perms) == texts(&new_perms) && referenced_names_unchanged(old, new, &new_bodies) {
+        if texts(old, &old_perms) == texts(new, &new_perms) && referenced_names_unchanged(old, new, &new_bodies) {
             continue;
         }
         let reason = match permissions_imply(old, new, old_action, &old_perms, &new_perms) {
@@ -642,20 +650,42 @@ fn permissions_of<'s>(spec: &'s Spec, action_name: &str) -> Vec<&'s PermissionDe
     spec.permissions.iter().filter(|p| p.action_name == action_name).collect()
 }
 
-fn permission_text(perm: &PermissionDecl) -> String {
+fn permission_text(rendering: Rendering, perm: &PermissionDecl) -> String {
     let positional: Vec<(String, String)> =
         perm.param_names.iter().enumerate().map(|(i, n)| (n.clone(), format!("${i}"))).collect();
-    canonical_text(&perm.body, &positional)
+    canonical_text(rendering, &perm.body, &positional)
+}
+
+/// How `canonical_text` renders state constants.
+#[derive(Clone, Copy)]
+enum Rendering<'s> {
+    /// As written (`Frozen`): equal text means the same source.
+    Syntax,
+    /// With the states a comparison against the constant matches in the given resolved spec
+    /// (`Frozen[Frozen|Overdrawn]`). Which child states `x.state == Frozen` also matches depends
+    /// on the layer the comparison is written in and the layers the child states are declared
+    /// in, so moving a rule, permission or refined state to another layer changes this text.
+    Meaning(&'s Spec),
 }
 
 /// Source-like rendering of an expression that ignores locations, resolved indices, and the
 /// names of bound variables (`renames` maps them to positional placeholders), so equal text
-/// means the same predicate.
-fn canonical_text(e: &Expr, renames: &[(String, String)]) -> String {
-    let text = |e: &Expr| canonical_text(e, renames);
+/// (with `Rendering::Meaning`) means the same predicate.
+fn canonical_text(rendering: Rendering, e: &Expr, renames: &[(String, String)]) -> String {
+    let text = |e: &Expr| canonical_text(rendering, e, renames);
     match &e.kind {
         ExprKind::IntLit(n) => n.to_string(),
         ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::Ident { name, state_res_idx: Some(ridx), state_val_idx: Some(target), .. } => {
+            let Rendering::Meaning(spec) = rendering else { return name.clone() };
+            let res = &spec.resources[*ridx];
+            let mut matched: Vec<&str> = implication::states_matched_by(spec, *ridx, *target, e.origin_layer)
+                .into_iter()
+                .map(|s| res.states[s].as_str())
+                .collect();
+            matched.sort();
+            format!("{}[{}]", name, matched.join("|"))
+        }
         ExprKind::Ident { name, .. } => {
             renames.iter().rev().find(|(n, _)| n == name).map_or_else(|| name.clone(), |(_, r)| r.clone())
         }
@@ -669,7 +699,7 @@ fn canonical_text(e: &Expr, renames: &[(String, String)]) -> String {
             let placeholder = format!("$q{}", renames.len());
             inner.push((var_name.clone(), placeholder.clone()));
             let quantifier = if *is_forall { "forall" } else { "exists" };
-            format!("({} {}: {} => {})", quantifier, placeholder, res_name, canonical_text(body, &inner))
+            format!("({} {}: {} => {})", quantifier, placeholder, res_name, canonical_text(rendering, body, &inner))
         }
     }
 }

@@ -11,6 +11,15 @@ struct DiffRun {
 }
 
 fn run_diff(case: &str, old_src: &str, new_src: &str) -> DiffRun {
+    run_diff_with_args(case, &[], old_src, new_src)
+}
+
+/// `bspec-rs diff --layer <layer>`: compares only that layer view.
+fn run_diff_in_layer(case: &str, layer: &str, old_src: &str, new_src: &str) -> DiffRun {
+    run_diff_with_args(case, &["--layer", layer], old_src, new_src)
+}
+
+fn run_diff_with_args(case: &str, args: &[&str], old_src: &str, new_src: &str) -> DiffRun {
     let dir = std::env::temp_dir().join(format!("bspec-diff-{}-{}", std::process::id(), case));
     std::fs::create_dir_all(&dir).unwrap();
     let old_path: PathBuf = dir.join("old.bspec");
@@ -19,6 +28,7 @@ fn run_diff(case: &str, old_src: &str, new_src: &str) -> DiffRun {
     std::fs::write(&new_path, new_src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
         .arg("diff")
+        .args(args)
         .arg(&old_path)
         .arg(&new_path)
         .output()
@@ -419,4 +429,81 @@ fn changed_state_map_is_breaking() {
     let run = run_diff("state-map", &spec("Frozen"), &spec("Active"));
     assert_breaking(&run, &["[BREAKING_CHANGED_STATE_MAP] (Account.Overdrawn)", "[BREAKING_TIGHTENED_RULE] (NonNeg)"]);
     assert_not_breaking(&run_diff("state-map-same", &spec("Frozen"), &spec("Frozen")));
+}
+
+/// `x.state == Frozen` also matches `Overdrawn` (which maps to `Frozen`) only where the
+/// comparison is written in a layer strictly above the one declaring `Overdrawn`. `rule_layer`
+/// and `state_layer` place the rule and the refined state in `product` (top), `analysis` or
+/// `engineering` (bottom).
+fn layered_frozen_rule(rule_layer: &str, state_layer: &str) -> String {
+    let mut src = String::new();
+    for (layer, parent) in [("product", None), ("analysis", Some("product")), ("engineering", Some("analysis"))] {
+        match parent {
+            None => src.push_str(&format!("layer {layer}\n")),
+            Some(parent) => src.push_str(&format!("layer {layer} refines {parent}\n")),
+        }
+        if layer == "product" {
+            src.push_str("resource Account {\n    states { Active, Frozen }\n    initial Active\n    flagged : bool\n}\n");
+        }
+        if layer == state_layer {
+            src.push_str("refine resource Account {\n    states { Overdrawn }\n    map Overdrawn -> Frozen\n}\n");
+        }
+        if layer == rule_layer {
+            src.push_str("rule R { forall a: Account => a.state == Frozen -> a.flagged == true }\n");
+        }
+    }
+    src
+}
+
+#[test]
+fn moving_a_rule_or_a_child_state_across_layers_is_breaking() {
+    // Same rule text, but moved above the layer of `Overdrawn`: it now also constrains
+    // `Overdrawn` rows in the engineering view.
+    let run = run_diff_in_layer(
+        "rule-moved-up",
+        "engineering",
+        &layered_frozen_rule("engineering", "engineering"),
+        &layered_frozen_rule("analysis", "engineering"),
+    );
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (R)"]);
+    // Moving it down again only loosens.
+    assert_not_breaking(&run_diff_in_layer(
+        "rule-moved-down",
+        "engineering",
+        &layered_frozen_rule("analysis", "engineering"),
+        &layered_frozen_rule("engineering", "engineering"),
+    ));
+    // Same for moving the child state below the rule's layer.
+    let run = run_diff_in_layer(
+        "state-moved-down",
+        "engineering",
+        &layered_frozen_rule("analysis", "analysis"),
+        &layered_frozen_rule("analysis", "engineering"),
+    );
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (R)"]);
+    assert_not_breaking(&run_diff_in_layer(
+        "state-moved-up",
+        "engineering",
+        &layered_frozen_rule("analysis", "engineering"),
+        &layered_frozen_rule("analysis", "analysis"),
+    ));
+}
+
+#[test]
+fn moving_a_permission_below_a_child_state_is_breaking() {
+    // In `product` the permission admits `Overdrawn` accounts (a child of `Frozen` declared
+    // below it); written in `analysis` next to `Overdrawn`, it no longer does.
+    let spec = |product_perm: &str, analysis_perm: &str| {
+        format!(
+            "layer product\ngroup Staff\n\
+             resource Account {{ states {{ Active, Frozen }} initial Active  balance : int }}\n\
+             system Core\naction Core.Thaw(a: Account) {{ on Unauthorized on Ok }}\n{product_perm}\n\
+             layer analysis refines product\n\
+             refine resource Account {{\n    states {{ Overdrawn }}\n    map Overdrawn -> Frozen\n}}\n{analysis_perm}\n"
+        )
+    };
+    let perm = "permission P on Core.Thaw(actor, a) { a.state == Frozen }";
+    let run = run_diff_in_layer("perm-moved-down", "analysis", &spec(perm, ""), &spec("", perm));
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_PERMISSION] (Core.Thaw)"]);
+    assert_not_breaking(&run_diff_in_layer("perm-moved-up", "analysis", &spec("", perm), &spec(perm, "")));
 }
