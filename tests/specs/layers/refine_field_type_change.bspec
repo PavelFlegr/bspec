@@ -1,0 +1,6 @@
+// Redeclaring a field with a different type in `refine resource` used to be dropped silently.
+// expect: error field 'A.v' is already declared with a different type
+layer product
+resource A { states { X, Y } v: int }
+layer eng refines product
+refine resource A { v: bool }

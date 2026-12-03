@@ -1,0 +1,6 @@
+// A map for a state that already exists in the parent (so is not new) used to be ignored.
+// expect: error `map X`: 'A.X' already exists, so it is not a new state to map
+layer product
+resource A { states { X, Y } }
+layer eng refines product
+refine resource A { states { Z, X } map Z -> X map X -> Y }

@@ -1,0 +1,7 @@
+// A map in a refinement of a resource declared in the same layer has no parent state.
+// expect: error `map Q` has no parent state to map to: 'B' is declared in this layer ('eng')
+layer product
+resource A { states { X, Y } }
+layer eng refines product
+resource B { states { P } }
+refine resource B { states { Q } map Q -> P }

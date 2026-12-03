@@ -1,0 +1,6 @@
+// `refine resource` in a parent layer used to apply to a resource declared by a child.
+// expect: error unknown resource 'A' (not declared in layer 'product' or an ancestor)
+layer product
+refine resource A { states { Z } }
+layer eng refines product
+resource A { states { X, Y } }

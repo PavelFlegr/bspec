@@ -1,0 +1,7 @@
+// Delegating a new state upward can never satisfy UNMAPPED_REFINEMENT_STATE (the parent
+// would have to declare it); the message used to suggest it anyway.
+// expect: error must `map Suspended -> <parent_state>` to a state of an ancestor layer
+layer product
+resource A { states { X, Y } }
+layer eng refines product
+refine resource A { states { Suspended } }
