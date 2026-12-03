@@ -212,3 +212,15 @@ fn invariant_counterexample_shows_computed_cells_and_blames_the_breaking_write()
     assert!(stdout.contains("\"post\":{\"state\":\"Active\",\"balance\":"), "{stdout}");
     assert!(stdout.contains(",\"note\":1}}"), "{stdout}");
 }
+
+/// A flow writing a cell both under a row lock and without one used to be reported at its
+/// first (locked) write; the race comes from the unlocked one.
+#[test]
+fn write_race_points_at_the_unlocked_write() {
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/verify/write_race_located_at_unlocked_write.bspec");
+    let source = std::fs::read_to_string(&spec).unwrap();
+    let unlocked_line = source.lines().position(|l| l.contains("b.balance = 2")).unwrap() + 1;
+    let (_, stdout, _) = check(&[], &spec);
+    let race = stdout.lines().find(|l| l.starts_with("[CONCURRENT_WRITE_RACE]")).expect("race reported");
+    assert!(race.contains(&format!(".bspec:{}:", unlocked_line)), "{}", race);
+}

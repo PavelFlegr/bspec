@@ -8,6 +8,13 @@
 //! Computed once per spec as a fixpoint over the call/spawn graph: summaries only grow, so
 //! (mutually) recursive calls and spawn cycles terminate. Names are resolved flat per flow
 //! (sema forbids reusing a binding name within one flow).
+//!
+//! Also home of the two shared views of a flow every syntactic check should use instead of
+//! walking `Branch::body` itself:
+//! - `BranchEffects`: what one branch or handler runs, header `calls` / `spawns` included, so a
+//!   header-only effect cannot be overlooked by one check while the summaries count it;
+//! - `PathPosition` (`walk_positions`): whether a statement runs whenever another one does,
+//!   accounting for `if` guards, loops that may run zero times and earlier `return`s.
 
 use std::collections::HashMap;
 
@@ -109,6 +116,13 @@ pub(super) struct SpecSummary {
     /// Per action: the longest chain of downstream timeouts one execution waits for (see
     /// `critical_paths`).
     pub critical_paths: Vec<CriticalPath>,
+    /// Per action: the most transactions one execution commits, its callees' included (see
+    /// `sequential_txs`).
+    pub committed_txs: Vec<TxSequence>,
+    /// Per action, per branch: what the branch runs (see `BranchEffects`).
+    action_branches: Vec<Vec<BranchEffects>>,
+    /// Per event, per handler: what the handler runs.
+    event_handlers: Vec<Vec<BranchEffects>>,
 }
 
 impl SpecSummary {
@@ -117,18 +131,21 @@ impl SpecSummary {
             actions: spec.actions.iter().map(|a| empty_summary(a.params.len())).collect(),
             events: spec.events.iter().map(|e| empty_summary(e.params.len())).collect(),
             critical_paths: Vec::new(),
+            committed_txs: Vec::new(),
+            action_branches: spec.actions.iter().map(|a| action_branch_effects(a)).collect(),
+            event_handlers: spec.events.iter().map(|e| event_handler_effects(e)).collect(),
         };
         loop {
             let mut changed = false;
-            for (aidx, act) in spec.actions.iter().enumerate() {
-                let next = summary.summarize_action(spec, act);
+            for aidx in 0..spec.actions.len() {
+                let next = summary.summarize_action(spec, aidx);
                 if next != summary.actions[aidx] {
                     summary.actions[aidx] = next;
                     changed = true;
                 }
             }
-            for (eidx, ev) in spec.events.iter().enumerate() {
-                let next = summary.summarize_event(spec, ev);
+            for eidx in 0..spec.events.len() {
+                let next = summary.summarize_event(spec, eidx);
                 if next != summary.events[eidx] {
                     summary.events[eidx] = next;
                     changed = true;
@@ -138,8 +155,29 @@ impl SpecSummary {
                 break;
             }
         }
-        summary.critical_paths = critical_paths(spec);
+        summary.critical_paths = critical_paths(spec, &summary);
+        summary.committed_txs = committed_txs(spec, &summary);
         summary
+    }
+
+    /// What branch `bidx` of action `aidx` runs.
+    pub fn branch(&self, aidx: usize, bidx: usize) -> &BranchEffects {
+        &self.action_branches[aidx][bidx]
+    }
+
+    /// What handler `hidx` of event `eidx` runs.
+    pub fn handler(&self, eidx: usize, hidx: usize) -> &BranchEffects {
+        &self.event_handlers[eidx][hidx]
+    }
+
+    /// The statements each branch of the action runs (`BranchEffects::stmts`), in branch order.
+    pub fn branch_stmts(&self, aidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.action_branches[aidx].iter().map(BranchEffects::stmts)
+    }
+
+    /// The statements each handler of the event runs, in handler order.
+    pub fn handler_stmts(&self, eidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.event_handlers[eidx].iter().map(BranchEffects::stmts)
     }
 
     /// Whether a transaction body writes or creates rows, itself or through its callees.
@@ -161,65 +199,235 @@ impl SpecSummary {
         spec.actions.iter().position(|a| a.name == name).map(|i| &self.actions[i])
     }
 
-    /// The summary of one branch or handler body with the given header lists (which also
-    /// name the body's own calls and spawns; only the others count as header-only).
-    pub fn summarize_body(
-        &self,
-        spec: &Spec,
-        params: &[ParamDecl],
-        body: &[Stmt],
-        header_calls: &[String],
-        header_spawns: &[String],
-    ) -> FlowSummary {
+    /// The summary of one branch or handler (header effects included).
+    pub fn summarize_branch(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> FlowSummary {
         let mut scanner = BodyScanner::new(self, spec, params);
-        scanner.scan(body, TxContext::None);
-        let (body_calls, body_spawns) = body_call_and_spawn_names(body);
-        for callee in header_calls.iter().filter(|c| !body_calls.contains(c)) {
-            scanner.call(callee, &[], TxContext::None);
-        }
-        for event in header_spawns.iter().filter(|e| !body_spawns.contains(e)) {
-            // A header spawn is published when the branch completes, after its commits.
-            scanner.spawn(event, &[], TxContext::None);
-        }
+        scanner.scan(branch.stmts(), TxContext::None);
         scanner.out
     }
 
-    /// The flow-level header `calls` (on the action or event, not a branch) that no body makes.
-    fn summarize_flow_header(&self, spec: &Spec, params: &[ParamDecl], bodies: &[&[Stmt]], calls: &[String]) -> FlowSummary {
-        let mut scanner = BodyScanner::new(self, spec, params);
-        let body_calls: Vec<&String> = bodies.iter().flat_map(|b| body_call_and_spawn_names(b).0).collect();
-        for callee in calls.iter().filter(|c| !body_calls.contains(c)) {
-            scanner.call(callee, &[], TxContext::None);
-        }
-        scanner.out
-    }
-
-    fn summarize_action(&self, spec: &Spec, act: &ActionDecl) -> FlowSummary {
-        let bodies: Vec<&[Stmt]> = act.branches.iter().map(|b| b.body.as_slice()).collect();
-        let mut out = self.summarize_flow_header(spec, &act.params, &bodies, &act.calls);
+    fn summarize_action(&self, spec: &Spec, aidx: usize) -> FlowSummary {
+        let act = &spec.actions[aidx];
+        let mut out = empty_summary(act.params.len());
         let mut ok_cascades: Option<Vec<Cascade>> = None;
-        for br in &act.branches {
-            let branch = self.summarize_body(spec, &act.params, &br.body, &[], &br.spawns);
+        for (br, effects) in act.branches.iter().zip(&self.action_branches[aidx]) {
+            out.absorb(&self.summarize_branch(spec, &act.params, effects));
             if br.category == ErrorCategory::Ok {
-                let cascades = BodyScanner::new(self, spec, &act.params).unconditional_cascades(&br.body);
+                let cascades = self.unconditional_cascades(spec, &act.params, effects);
                 ok_cascades = Some(match ok_cascades {
                     None => cascades,
                     Some(both) => both.into_iter().filter(|c| cascades.contains(c)).collect(),
                 });
             }
-            out.absorb(&branch);
         }
         out.cascades = ok_cascades.unwrap_or_default();
         out
     }
 
-    fn summarize_event(&self, spec: &Spec, ev: &EventDecl) -> FlowSummary {
-        let bodies: Vec<&[Stmt]> = ev.handlers.iter().map(|h| h.body.as_slice()).collect();
-        let mut out = self.summarize_flow_header(spec, &ev.params, &bodies, &ev.calls);
-        for h in &ev.handlers {
-            out.absorb(&self.summarize_body(spec, &ev.params, &h.body, &h.calls, &h.spawns));
+    fn summarize_event(&self, spec: &Spec, eidx: usize) -> FlowSummary {
+        let ev = &spec.events[eidx];
+        let mut out = empty_summary(ev.params.len());
+        for effects in &self.event_handlers[eidx] {
+            out.absorb(&self.summarize_branch(spec, &ev.params, effects));
         }
         out
+    }
+
+    /// Cascades a branch makes on every path that completes it, in terms of the flow's
+    /// parameters. Header-only calls have no position in the branch, so they guarantee nothing.
+    fn unconditional_cascades(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> Vec<Cascade> {
+        let mut out = Vec::new();
+        for site in self.cascade_sites(spec, branch.body()).into_iter().filter(|c| c.at.always_runs()) {
+            let param = match &site.target {
+                None => None,
+                Some(name) => match params.iter().position(|p| p._name == *name && resource_type(&p.ty).is_some()) {
+                    Some(k) => Some(k),
+                    None => continue, // a row the flow found itself: callers cannot name it
+                },
+            };
+            push_unique(&mut out, Cascade { param, referencing: site.referencing, field: site.field });
+        }
+        out
+    }
+
+    /// Every cascade `stmts` make, with its position: loops that delete each row they visit
+    /// (`loop_cascade`), and calls to actions whose every `on Ok` branch cascades
+    /// unconditionally. A `try call` or a call to a `best_effort` action may fail without
+    /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
+    /// parameter the caller passes something other than a row name for.
+    pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
+        let mut sites = Vec::new();
+        walk_positions(stmts, &mut |st, at| match &st.kind {
+            StmtKind::ForQuery { .. } => {
+                if let Some(c) = loop_cascade(spec, st) {
+                    let target = c.target.map(str::to_string);
+                    sites.push(CascadeSite { target, referencing: c.referencing, field: c.field, at: at.clone() });
+                }
+            }
+            StmtKind::Call { callee, args, best_effort: false, .. } | StmtKind::LetCall { callee, args, best_effort: false, .. } => {
+                let Some(cidx) = spec.actions.iter().position(|a| a.name == *callee) else { return };
+                if spec.actions[cidx].best_effort {
+                    return;
+                }
+                for c in &self.actions[cidx].cascades {
+                    let target = match c.param {
+                        None => None,
+                        Some(i) => match args.get(i).map(|a| &a.kind) {
+                            Some(ExprKind::Ident { name, .. }) => Some(name.clone()),
+                            _ => continue,
+                        },
+                    };
+                    sites.push(CascadeSite { target, referencing: c.referencing, field: c.field, at: at.clone() });
+                }
+            }
+            _ => {}
+        });
+        sites
+    }
+}
+
+/// A cascade inside a block (see `SpecSummary::cascade_sites`): it deletes the `referencing`
+/// rows whose `ref` field `field` points at row `target` (every `referencing` row when
+/// `target` is `None`).
+pub(super) struct CascadeSite {
+    pub target: Option<String>,
+    pub referencing: usize,
+    pub field: usize,
+    pub at: PathPosition,
+}
+
+/// What one branch or handler runs, in execution order: its body statements, then the header
+/// effects no body statement makes, as the bare statements they stand for (README "Header
+/// calls and spawns"):
+/// - `call X` for each action-level header `calls X` that no branch body makes, in every
+///   `on Ok` branch (every branch when there is none); for an event, each event-level or
+///   handler-level header `calls X` its handler body does not make;
+/// - then `spawn X` for each header `spawns X` the body does not make: a header spawn is
+///   published when the branch completes, after its transactions commit.
+///
+/// Sema lists the body's own calls and spawns in the header lists too; those are already in
+/// the body at their real position.
+pub(super) struct BranchEffects {
+    stmts: Vec<Stmt>,
+    body_len: usize,
+}
+
+impl BranchEffects {
+    /// Everything the branch runs, header effects included: what checks walk.
+    pub fn stmts(&self) -> &[Stmt] {
+        &self.stmts
+    }
+
+    /// Only the body's own statements. Header effects have no position in the branch, so a
+    /// check that needs an effect to happen on every path (a cascade covering a delete) must
+    /// not rely on them.
+    pub fn body(&self) -> &[Stmt] {
+        &self.stmts[..self.body_len]
+    }
+
+    fn new(body: &[Stmt], header_calls: &[&String], header_spawns: &[&String], calls_loc: SrcLoc, spawns_loc: SrcLoc) -> Self {
+        let mut stmts = body.to_vec();
+        for callee in header_calls {
+            let kind = StmtKind::Call { callee: (*callee).clone(), args: Vec::new(), retries: 0, best_effort: false, has_arg_list: false };
+            stmts.push(Stmt { loc: calls_loc, kind });
+        }
+        for event_name in header_spawns {
+            let kind = StmtKind::Spawn { event_name: (*event_name).clone(), args: Vec::new(), has_arg_list: false };
+            stmts.push(Stmt { loc: spawns_loc, kind });
+        }
+        BranchEffects { stmts, body_len: body.len() }
+    }
+}
+
+fn action_branch_effects(act: &ActionDecl) -> Vec<BranchEffects> {
+    let made_by_some_body: Vec<&String> =
+        act.branches.iter().flat_map(|b| body_call_and_spawn_names(&b.body).0).collect();
+    let header_only_calls: Vec<&String> = act.calls.iter().filter(|c| !made_by_some_body.contains(c)).collect();
+    let has_ok_branch = act.branches.iter().any(|b| b.category == ErrorCategory::Ok);
+    act.branches
+        .iter()
+        .map(|br| {
+            let makes_header_calls = !has_ok_branch || br.category == ErrorCategory::Ok;
+            let calls: &[&String] = if makes_header_calls { &header_only_calls } else { &[] };
+            let body_spawns = body_call_and_spawn_names(&br.body).1;
+            let spawns: Vec<&String> = br.spawns.iter().filter(|e| !body_spawns.contains(e)).collect();
+            BranchEffects::new(&br.body, calls, &spawns, act.loc, br.loc)
+        })
+        .collect()
+}
+
+fn event_handler_effects(ev: &EventDecl) -> Vec<BranchEffects> {
+    let made_by_some_body: Vec<&String> = ev.handlers.iter().flat_map(|h| body_call_and_spawn_names(&h.body).0).collect();
+    let event_level: Vec<&String> = ev.calls.iter().filter(|c| !made_by_some_body.contains(c)).collect();
+    ev.handlers
+        .iter()
+        .map(|h| {
+            let (body_calls, body_spawns) = body_call_and_spawn_names(&h.body);
+            let mut calls = event_level.clone();
+            for c in h.calls.iter().filter(|c| !body_calls.contains(c)) {
+                push_unique(&mut calls, c);
+            }
+            let spawns: Vec<&String> = h.spawns.iter().filter(|e| !body_spawns.contains(e)).collect();
+            BranchEffects::new(&h.body, &calls, &spawns, h.loc, h.loc)
+        })
+        .collect()
+}
+
+/// Where a statement sits on the paths through the block it was walked from
+/// (`walk_positions`): what must happen for it to run.
+#[derive(Clone, Debug)]
+pub(super) struct PathPosition {
+    /// The enclosing `if` arms (`(if, true)` for the then-arm) and loop bodies (`(loop,
+    /// true)`: a loop may run zero times, so its body is conditional like an `if` arm).
+    /// `tx` blocks are not guards.
+    guards: Vec<(SrcLoc, bool)>,
+    /// The statement's index in program (pre-)order.
+    order: usize,
+    /// How many `return`s come before it in program order: any of them may end the path first.
+    returns_before: usize,
+}
+
+impl PathPosition {
+    /// Whether the statement here runs on every path on which the one at `other` runs: it
+    /// is under no guard `other` is not under, and it either comes first or no `return` lies
+    /// between them.
+    pub fn runs_whenever(&self, other: &PathPosition) -> bool {
+        other.guards.starts_with(&self.guards) && (self.order < other.order || self.returns_before == other.returns_before)
+    }
+
+    /// Whether the statement runs on every path through the walked block.
+    pub fn always_runs(&self) -> bool {
+        self.guards.is_empty() && self.returns_before == 0
+    }
+}
+
+/// Visits every statement (nested ones included) in program order with its position.
+pub(super) fn walk_positions<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt, &PathPosition)) {
+    let mut at = PathPosition { guards: Vec::new(), order: 0, returns_before: 0 };
+    walk_positions_from(stmts, &mut at, visit);
+}
+
+fn walk_positions_from<'s>(stmts: &'s [Stmt], at: &mut PathPosition, visit: &mut impl FnMut(&'s Stmt, &PathPosition)) {
+    for st in stmts {
+        visit(st, at);
+        at.order += 1;
+        match &st.kind {
+            StmtKind::Return { .. } => at.returns_before += 1,
+            StmtKind::Tx { body, .. } => walk_positions_from(body, at, visit),
+            StmtKind::ForQuery { body, .. } => {
+                at.guards.push((st.loc, true));
+                walk_positions_from(body, at, visit);
+                at.guards.pop();
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                for (arm, taken) in [(then_body, true), (else_body, false)] {
+                    at.guards.push((st.loc, taken));
+                    walk_positions_from(arm, at, visit);
+                    at.guards.pop();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -466,72 +674,12 @@ impl<'s> BodyScanner<'s> {
             _ => None,
         }
     }
-
-    /// Cascades the body makes whatever path it takes: loops at the top level (or in a
-    /// top-level `tx`) that delete each row they visit, unconditionally within the loop,
-    /// and unconditional calls to actions that cascade.
-    fn unconditional_cascades(&mut self, stmts: &'s [Stmt]) -> Vec<Cascade> {
-        let mut out = Vec::new();
-        for st in stmts {
-            // Bind names in order so later calls can resolve their arguments.
-            if let StmtKind::Query { .. } | StmtKind::Create { .. } | StmtKind::Upsert { .. } | StmtKind::LetCall { .. } = st.kind {
-                self.scan(std::slice::from_ref(st), TxContext::None);
-            }
-            match &st.kind {
-                StmtKind::Tx { body, .. } => {
-                    for c in self.unconditional_cascades(body) {
-                        push_unique(&mut out, c);
-                    }
-                }
-                StmtKind::ForQuery { .. } => {
-                    if let Some(c) = loop_cascade(self.spec, st) {
-                        let param = match c.target {
-                            None => Some(None),
-                            Some(name) => match self.scope.get(name) {
-                                Some(RowRef::Param(p)) => Some(Some(*p)),
-                                _ => None,
-                            },
-                        };
-                        if let Some(param) = param {
-                            push_unique(&mut out, Cascade { param, referencing: c.referencing, field: c.field });
-                        }
-                    }
-                }
-                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
-                    for c in self.callee_cascades(callee, args) {
-                        push_unique(&mut out, c);
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-
-    /// A callee's cascades in terms of this flow's parameters (cascades of rows the caller
-    /// did not pass as one of its parameters are dropped).
-    fn callee_cascades(&self, callee: &str, args: &[Expr]) -> Vec<Cascade> {
-        let Some(target) = self.summary.action_named(self.spec, callee) else { return Vec::new() };
-        target
-            .cascades
-            .iter()
-            .filter_map(|c| {
-                let param = match c.param {
-                    None => None,
-                    Some(i) => match args.get(i).and_then(|arg| self.arg_row(arg)) {
-                        Some(RowRef::Param(p)) => Some(p),
-                        _ => return None,
-                    },
-                };
-                Some(Cascade { param, ..*c })
-            })
-            .collect()
-    }
 }
 
 /// A loop that deletes every row it visits: `for c in query Card by(acct == a) { delete c }`
 /// (the rows referencing `a`) or an unfiltered `for c in query Card { delete c }` (all rows).
-/// The `delete` must not be under an `if` inside the loop.
+/// The `delete` must run on every iteration (not under an `if`, a nested loop or after a
+/// `return`). The loop itself may run zero times: then no row references the deleted one.
 pub(super) struct LoopCascade<'s> {
     /// The row name the filter compares the `ref` field with; `None` for an unfiltered loop.
     pub target: Option<&'s str>,
@@ -543,8 +691,9 @@ pub(super) struct LoopCascade<'s> {
 pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<'s>> {
     let StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } = &st.kind else { return None };
     let referencing = spec.resources.iter().position(|r| r.name == *res_name)?;
-    let deletes_each_row = has_unguarded(body, &mut |inner| {
-        matches!(&inner.kind, StmtKind::Delete { target_name, by_key: None } if target_name == var_name)
+    let mut deletes_each_row = false;
+    walk_positions(body, &mut |inner, at| {
+        deletes_each_row |= at.always_runs() && matches!(&inner.kind, StmtKind::Delete { target_name, by_key: None } if target_name == var_name);
     });
     if !deletes_each_row {
         return None;
@@ -561,18 +710,6 @@ pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<
         }
         _ => None,
     }
-}
-
-/// Whether some statement matching `pred` runs whenever `stmts` run: at the top level or in
-/// a `tx`, not under an `if` or in a nested loop.
-fn has_unguarded(stmts: &[Stmt], pred: &mut impl FnMut(&Stmt) -> bool) -> bool {
-    stmts.iter().any(|st| {
-        pred(st)
-            || match &st.kind {
-                StmtKind::Tx { body, .. } => has_unguarded(body, pred),
-                _ => false,
-            }
-    })
 }
 
 /// The longest chain of timeouts an action waits for, with its description.
@@ -596,44 +733,64 @@ impl CriticalPath {
 /// Per action, the worst-case time its branches wait on downstream calls: a call to an
 /// action with a timeout costs that timeout per attempt; a call to one without a timeout
 /// costs that action's own critical path per attempt (it waits for its callees). Branches
-/// of an `if` take the longer arm; loop bodies count once. Call cycles count zero.
-fn critical_paths(spec: &Spec) -> Vec<CriticalPath> {
-    let mut memo: Vec<Option<CriticalPath>> = vec![None; spec.actions.len()];
-    let mut on_stack = vec![false; spec.actions.len()];
+/// of an `if` take the longer arm; loop bodies count once. Call cycles count zero. Header
+/// `calls` count like the calls they stand for (see `BranchEffects`).
+fn critical_paths(spec: &Spec, summary: &SpecSummary) -> Vec<CriticalPath> {
+    let mut walk = CallGraphWalk::new(spec, summary);
     for aidx in 0..spec.actions.len() {
-        action_critical_path(spec, aidx, &mut memo, &mut on_stack);
+        action_critical_path(&mut walk, aidx);
     }
-    memo.into_iter().map(Option::unwrap_or_default).collect()
+    walk.critical.into_iter().map(Option::unwrap_or_default).collect()
 }
 
-fn action_critical_path(spec: &Spec, aidx: usize, memo: &mut [Option<CriticalPath>], on_stack: &mut [bool]) -> CriticalPath {
-    if let Some(done) = &memo[aidx] {
+/// Memoized depth-first walk over the call graph for the per-action results computed after
+/// the summaries (`critical_paths`, `committed_txs`). An action on the call stack counts as
+/// doing nothing (a call cycle).
+struct CallGraphWalk<'s> {
+    spec: &'s Spec,
+    summary: &'s SpecSummary,
+    critical: Vec<Option<CriticalPath>>,
+    txs: Vec<Option<TxSequence>>,
+    on_stack: Vec<bool>,
+}
+
+impl<'s> CallGraphWalk<'s> {
+    fn new(spec: &'s Spec, summary: &'s SpecSummary) -> Self {
+        let n = spec.actions.len();
+        CallGraphWalk { spec, summary, critical: vec![None; n], txs: (0..n).map(|_| None).collect(), on_stack: vec![false; n] }
+    }
+}
+
+fn action_critical_path(walk: &mut CallGraphWalk, aidx: usize) -> CriticalPath {
+    if let Some(done) = &walk.critical[aidx] {
         return done.clone();
     }
-    if on_stack[aidx] {
+    if walk.on_stack[aidx] {
         return CriticalPath::default();
     }
-    on_stack[aidx] = true;
+    walk.on_stack[aidx] = true;
     let mut worst = CriticalPath::default();
-    for br in &spec.actions[aidx].branches {
-        let path = body_critical_path(spec, &br.body, memo, on_stack);
+    let summary = walk.summary;
+    for stmts in summary.branch_stmts(aidx) {
+        let path = body_critical_path(walk, stmts);
         if path.ms > worst.ms {
             worst = path;
         }
     }
-    on_stack[aidx] = false;
-    memo[aidx] = Some(worst.clone());
+    walk.on_stack[aidx] = false;
+    walk.critical[aidx] = Some(worst.clone());
     worst
 }
 
-/// The critical path of one body (see `critical_paths`).
-pub(super) fn body_critical_path_of(spec: &Spec, summary: &SpecSummary, body: &[Stmt]) -> CriticalPath {
-    let mut memo: Vec<Option<CriticalPath>> = summary.critical_paths.iter().cloned().map(Some).collect();
-    let mut on_stack = vec![false; spec.actions.len()];
-    body_critical_path(spec, body, &mut memo, &mut on_stack)
+/// The critical path of one branch's statements (see `critical_paths`).
+pub(super) fn body_critical_path_of(spec: &Spec, summary: &SpecSummary, stmts: &[Stmt]) -> CriticalPath {
+    let mut walk = CallGraphWalk::new(spec, summary);
+    walk.critical = summary.critical_paths.iter().cloned().map(Some).collect();
+    body_critical_path(&mut walk, stmts)
 }
 
-fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPath>], on_stack: &mut [bool]) -> CriticalPath {
+fn body_critical_path(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> CriticalPath {
+    let spec = walk.spec;
     let mut total = CriticalPath::default();
     for st in stmts {
         match &st.kind {
@@ -647,7 +804,7 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
                         total.push(format!("{}({}ms{})", callee, tms, times));
                     }
                     None => {
-                        let inner = action_critical_path(spec, cidx, memo, on_stack);
+                        let inner = action_critical_path(walk, cidx);
                         if inner.ms > 0 {
                             total.ms = total.ms.saturating_add(inner.ms.saturating_mul(attempts));
                             // Named by its total only: nesting the callee's own chain would grow
@@ -658,14 +815,14 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
                 }
             }
             StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                let inner = body_critical_path(spec, body, memo, on_stack);
+                let inner = body_critical_path(walk, body);
                 total.ms = total.ms.saturating_add(inner.ms);
                 total.chain.extend(inner.chain);
                 total.chain.truncate(CriticalPath::MAX_LISTED);
             }
             StmtKind::If { then_body, else_body, .. } => {
-                let t = body_critical_path(spec, then_body, memo, on_stack);
-                let e = body_critical_path(spec, else_body, memo, on_stack);
+                let t = body_critical_path(walk, then_body);
+                let e = body_critical_path(walk, else_body);
                 let longer = if t.ms >= e.ms { t } else { e };
                 total.ms = total.ms.saturating_add(longer.ms);
                 total.chain.extend(longer.chain);
@@ -675,6 +832,113 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
         }
     }
     total
+}
+
+/// The transactions one execution path commits, in order (see `sequential_txs`).
+#[derive(Clone, Default, Debug)]
+pub(super) struct TxSequence {
+    /// How many transactions commit (saturating).
+    pub count: u64,
+    /// The first `MAX_LISTED` of their labels.
+    pub labels: Vec<String>,
+}
+
+impl TxSequence {
+    const MAX_LISTED: usize = 8;
+
+    fn push(&mut self, label: &str) {
+        self.count = self.count.saturating_add(1);
+        if self.labels.len() < Self::MAX_LISTED {
+            self.labels.push(label.to_string());
+        }
+    }
+
+    /// Appends another sequence, with `suffix` added to its labels.
+    fn append(&mut self, other: &TxSequence, suffix: &str) {
+        self.count = self.count.saturating_add(other.count);
+        for label in &other.labels {
+            if self.labels.len() == Self::MAX_LISTED {
+                break;
+            }
+            self.labels.push(format!("{}{}", label, suffix));
+        }
+    }
+
+    /// `a -> b -> c`, ending in `-> ...` when not every transaction is listed.
+    pub fn describe(&self) -> String {
+        let mut text = self.labels.join(" -> ");
+        if self.count > self.labels.len() as u64 {
+            text.push_str(" -> ...");
+        }
+        text
+    }
+}
+
+/// Per action, the most transactions one execution commits (see `sequential_txs`).
+fn committed_txs(spec: &Spec, summary: &SpecSummary) -> Vec<TxSequence> {
+    let mut walk = CallGraphWalk::new(spec, summary);
+    for aidx in 0..spec.actions.len() {
+        action_committed_txs(&mut walk, aidx);
+    }
+    walk.txs.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+fn action_committed_txs(walk: &mut CallGraphWalk, aidx: usize) -> TxSequence {
+    if let Some(done) = &walk.txs[aidx] {
+        return done.clone();
+    }
+    if walk.on_stack[aidx] {
+        return TxSequence::default();
+    }
+    walk.on_stack[aidx] = true;
+    let mut most = TxSequence::default();
+    let summary = walk.summary;
+    for stmts in summary.branch_stmts(aidx) {
+        let txs = txs_in(walk, stmts);
+        if txs.count > most.count {
+            most = txs;
+        }
+    }
+    walk.on_stack[aidx] = false;
+    walk.txs[aidx] = Some(most.clone());
+    most
+}
+
+/// The longest sequence of transactions one execution of `stmts` can commit: its own
+/// top-level `tx`s and those of the actions it calls outside a `tx` (a callee called inside a
+/// `tx` joins it). A loop body counts twice (it runs once per row); `if` takes the arm with
+/// more. Counted rather than listed, since nested loops double it per level; only the first
+/// few labels are kept for the message.
+pub(super) fn sequential_txs(spec: &Spec, summary: &SpecSummary, stmts: &[Stmt]) -> TxSequence {
+    let mut walk = CallGraphWalk::new(spec, summary);
+    walk.txs = summary.committed_txs.iter().cloned().map(Some).collect();
+    txs_in(&mut walk, stmts)
+}
+
+fn txs_in(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> TxSequence {
+    let mut seq = TxSequence::default();
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Tx { label, .. } => seq.push(label.as_deref().unwrap_or("tx")),
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                let Some(cidx) = walk.spec.actions.iter().position(|a| a.name == *callee) else { continue };
+                let inner = action_committed_txs(walk, cidx);
+                seq.append(&inner, &format!(" (in {})", callee));
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                let t = txs_in(walk, then_body);
+                let e = txs_in(walk, else_body);
+                seq.append(if t.count >= e.count { &t } else { &e }, "");
+            }
+            StmtKind::ForQuery { body, .. } => {
+                let once = txs_in(walk, body);
+                seq.append(&once, " (row 1)");
+                seq.append(&once, " (row 2)");
+            }
+            _ => {}
+        }
+    }
+    seq
 }
 
 /// Whether a system is outside the `InternalSystem` group (every system is, when the spec

@@ -1,0 +1,33 @@
+// The second transaction is committed by the callee Bump, called outside a tx.
+// expect: finding SPLIT_TX_IDEMPOTENCY_HAZARD
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Bump(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(a) {
+            a.balance = 5
+        }
+    }
+}
+action Pay(a: Account, b: Account, k: int) idempotent by(k) {
+    on DuplicateRequest
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" locks(a) {
+            a.balance = a.balance - 1
+        }
+        call Bump(b)
+    }
+}
