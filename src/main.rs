@@ -276,11 +276,19 @@ fn single_layer_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: &s
     if !in_old && !in_new {
         return Err(format!("layer error: unknown layer '{}'", layer));
     }
-    // An unlayered side has a view of every layer: the whole spec.
+    // An unlayered side has a view of every layer: the whole spec. A new unlayered spec has
+    // only its `default` layer, though: an old layer it lacks is removed, as without `--layer`.
     let view_of = |unlayered: bool| (!unlayered).then(|| layer.to_string());
     let old_has_view = in_old || old_unlayered;
-    let new_has_view = in_new || new_unlayered;
+    let new_has_view = in_new || (new_unlayered && layer == "default");
     match (old_has_view, new_has_view) {
+        // An unlayered old spec's `default` layer against a layered new spec that declares a
+        // `default` layer of its own: compared against every leaf view of the new spec, as
+        // when the new root has another name.
+        (true, true) if old_unlayered && !new_unlayered && layer == "default" => {
+            let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
+            Ok((pairs, Vec::new()))
+        }
         (true, true) => Ok((vec![ViewPair { old: view_of(old_unlayered), new: view_of(new_unlayered) }], Vec::new())),
         // An unlayered old spec's `default` layer: as without `--layer`, an unlayered spec has
         // no layers to remove, and is compared against every leaf view of the new spec.
@@ -288,6 +296,9 @@ fn single_layer_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: &s
             let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
             Ok((pairs, Vec::new()))
         }
+        // A new unlayered spec dropped the layer: as without `--layer`, it is removed, and
+        // its view is compared against the whole new spec.
+        (true, false) if new_unlayered => Ok((vec![ViewPair { old: view_of(old_unlayered), new: None }], vec![layer.to_string()])),
         // Only the old spec declares it: the layer and everything only it declared is gone.
         (true, false) => Ok((Vec::new(), vec![layer.to_string()])),
         // Only the new spec declares it: what it adds is checked against what the old spec

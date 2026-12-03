@@ -33,7 +33,8 @@ I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
 unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`). A
-layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER`; a layer only the new
+layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER` (also when the new spec
+is unlayered, as without `--layer`: its view is then also compared against the whole new spec); a layer only the new
 spec declares is compared against the old view of its nearest ancestor the old spec has (the
 whole old spec if it has none and is a single view). Without it: each layer of the old spec against the same layer of the new one, and each new leaf
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
@@ -43,7 +44,7 @@ an explicit `layer default` (with no parent) counts as unlayered, with and witho
 adding or dropping that line changes nothing. An unlayered spec has the layer `default`: it is
 not removed from a layered old spec by a new unlayered one, and `--layer default` from an
 unlayered old spec to a layered one compares it against every new leaf view (as without
-`--layer`). A
+`--layer`), also when the new root layer is itself named `default`. A
 change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a

@@ -219,9 +219,10 @@ const DEFAULT_AND_LEAF: &str = "layer default\n\
 
 /// A spec whose only layer is an explicit parentless `layer default` is an unlayered spec in
 /// every mode: dropping all layer lines (or all but `layer default`) removes only `leaf`, and
-/// `--layer leaf` compares the leaf view against the whole new spec either way. With the
-/// explicit line, `default` used to be reported removed and `--layer leaf` reported `leaf`
-/// removed instead of comparing.
+/// `--layer leaf` reports `leaf` removed and compares the leaf view against the whole new
+/// spec either way, like `diff` without `--layer`. With the explicit line, `default` used to be
+/// reported removed; `--layer leaf` used to report `leaf` removed only with the line, and
+/// without it (exit 0 for a leaf without other changes) only compared.
 #[test]
 fn explicit_lone_default_layer_is_unlayered_in_every_mode() {
     let lone_default = format!("layer default\n{UNLAYERED}");
@@ -235,7 +236,8 @@ fn explicit_lone_default_layer_is_unlayered_in_every_mode() {
         assert!(!stdout.contains("(default)"), "{stdout}");
         let (code, stdout, stderr) = diff(&format!("lone-default-leaf-{case}"), &["--layer", "leaf"], DEFAULT_AND_LEAF, new);
         assert_eq!(code, Some(1), "{stdout}{stderr}");
-        assert!(stdout.contains("[BREAKING_REMOVED_RESOURCE] (Card)") && !stdout.contains("REMOVED_LAYER"), "{stdout}");
+        assert!(stdout.contains("[BREAKING_REMOVED_RESOURCE] (Card)"), "{stdout}");
+        assert!(stdout.contains("[BREAKING_REMOVED_LAYER] (leaf)") && !stdout.contains("(default)"), "{stdout}");
     }
     // `--layer default` from an unlayered spec (with or without the line) to a layered one
     // compares it against the new leaf view, like `diff` without `--layer`; it used to report
@@ -244,5 +246,30 @@ fn explicit_lone_default_layer_is_unlayered_in_every_mode() {
     for (case, old) in [("plain", UNLAYERED), ("lone-default", lone_default.as_str())] {
         let (code, stdout, stderr) = diff(&format!("lone-default-flag-{case}"), &["--layer", "default"], old, layered);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
+    }
+}
+
+/// `--layer leaf` from a spec whose leaf adds nothing breaking to an unlayered new spec: the
+/// leaf layer is gone, as `diff` without `--layer` says. It used to exit 0.
+#[test]
+fn layer_flag_naming_a_layer_an_unlayered_new_spec_dropped_reports_it_removed() {
+    let old = "layer default\nresource A { states { On } x: int }\nlayer leaf refines default\nrule R { forall a: A => a.x >= 0 }\n";
+    let new = "resource A { states { On } x: int }\n";
+    let (code, stdout, stderr) = diff("dropped-leaf-flag", &["--layer", "leaf"], old, new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_REMOVED_LAYER] (leaf)"), "{stdout}");
+}
+
+/// `--layer default` from an unlayered spec to one whose root layer is named `default` (with a
+/// leaf below it) compares against every new leaf view, as when the root has another name. It
+/// used to compare only the new `default` view and miss the leaf's new rule.
+#[test]
+fn layer_default_from_unlayered_compares_every_leaf_whatever_the_root_is_named() {
+    let old = "resource A { states { On } x: int }\n";
+    for root in ["default", "base"] {
+        let new = format!("layer {root}\nresource A {{ states {{ On }} x: int }}\nlayer leaf refines {root}\nrule R {{ forall a: A => a.x >= 0 }}\n");
+        let (code, stdout, stderr) = diff(&format!("default-flag-root-{root}"), &["--layer", "default"], old, &new);
+        assert_eq!(code, Some(1), "{root}: {stdout}{stderr}");
+        assert!(stdout.contains("[BREAKING_ADDED_RULE] (R)"), "{root}: {stdout}");
     }
 }
