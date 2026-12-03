@@ -1,0 +1,24 @@
+// expect: no-finding INVARIANT_VIOLATION
+// Each iteration keeps every Item valid, so any number of iterations does (the N+1 tx is incidental).
+subsystem S
+layer test
+resource Item {
+    price : int
+    index (price)
+}
+rule NonNeg { forall i: Item => i.price >= 0 }
+action Reset(x: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" {
+            for i in query Item by(price) {
+                tx "One" locks(i) {
+                    i.price = 0
+                }
+            }
+        }
+    }
+}

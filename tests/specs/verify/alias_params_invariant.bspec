@@ -1,0 +1,23 @@
+// expect: finding INVARIANT_VIOLATION
+// Split(a, a) debits the same row twice: same-typed parameters may alias.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Split(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" locks(a, b) {
+            assume a.balance >= 10 and b.balance >= 10
+            a.balance = a.balance - 10
+            b.balance = b.balance - 10
+        }
+    }
+}

@@ -1854,19 +1854,6 @@ impl<'a> Verifier<'a> {
         found
     }
 
-    fn is_pure_single_res_expr(e: &Expr, var: &str) -> bool {
-        match &e.kind {
-            ExprKind::IntLit(_) | ExprKind::BoolLit(_) => true,
-            ExprKind::Ident { name, state_val_idx, .. } => name == var || state_val_idx.is_some(),
-            ExprKind::Field { target, .. } => Self::is_pure_single_res_expr(target, var),
-            ExprKind::Unary { operand, .. } => Self::is_pure_single_res_expr(operand, var),
-            ExprKind::Binary { lhs, rhs, .. } => {
-                Self::is_pure_single_res_expr(lhs, var) && Self::is_pure_single_res_expr(rhs, var)
-            }
-            _ => false,
-        }
-    }
-
     /* ---- Check 6: Multi-Step Concurrent Interleavings (TOCTOU) & Liveness (~>) ---- */
 
     fn verify_interleavings_and_liveness(&mut self) {

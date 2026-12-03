@@ -1,0 +1,30 @@
+// expect: ok
+// A guarded decrement keeps the balance valid on every iteration.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Item {
+    price : int
+    index (price)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Drain(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            assume a.balance >= 1
+            for i in query Item by(price) {
+                if a.balance >= 1 {
+                    a.balance = a.balance - 1
+                }
+            }
+        }
+    }
+}

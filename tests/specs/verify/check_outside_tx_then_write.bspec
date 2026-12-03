@@ -1,0 +1,22 @@
+// expect: finding INVARIANT_VIOLATION
+// The balance check runs before the lock; a concurrent flow can lower it in between.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Withdraw(a: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume amt > 0 and a.balance >= amt
+        tx "W" locks(a) {
+            a.balance = a.balance - amt
+        }
+    }
+}

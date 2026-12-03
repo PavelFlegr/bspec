@@ -1,0 +1,28 @@
+// expect: finding INVARIANT_VIOLATION
+// The loop body runs once per Item: the decrements accumulate.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Item {
+    price : int
+    index (price)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Drain(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            assume a.balance >= 1
+            for i in query Item by(price) {
+                a.balance = a.balance - 1
+            }
+        }
+    }
+}

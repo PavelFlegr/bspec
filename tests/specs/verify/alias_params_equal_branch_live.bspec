@@ -1,0 +1,25 @@
+// expect: no-finding DEAD_BRANCH
+// Two Account parameters may be the same row, so `a == b` is reachable.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Move(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" locks(a, b) {
+            if a == b {
+                a.balance = a.balance + 0
+            } else {
+                a.balance = a.balance - 1
+                b.balance = b.balance + 1
+            }
+        }
+    }
+}

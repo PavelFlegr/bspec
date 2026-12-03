@@ -38,6 +38,11 @@ cargo build --release
 - `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
 - `UNMAPPED_REFINEMENT_STATE`: checks that every new state added by a lower layer either maps to a parent state (`map Child -> Parent`) or is explicitly delegated upward.
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
+- `INVARIANT_VIOLATION`: unbounded check that every action branch and event handler, started from any state satisfying the rules, leaves every row satisfying them. Every `forall v: R => ...` conjunct of a rule is checked, including bodies that read other rows through `ref` fields; rules with `exists` or nested quantifiers are reported as `INCONCLUSIVE` when a flow changes their rows. The flow model:
+  - Parameters and other rows of the same type may be the same row (`f(a, a)`); exclude it with `assume a != b` where that matters.
+  - `for x in query R { ... }` runs any number of times: one iteration from any valid state must preserve the rules on its own.
+  - Values read before a row is locked are stale inside `tx locks(row)`: another flow may have changed the row in between (it still satisfies the rules). Check conditions inside the `tx` that writes, not before it.
+  - Relations, group membership and quantifiers in conditions are unknown but fixed within one state, so a duplicate run (idempotency) takes the same branch.
 
 ## Locking Semantics
 - `tx locks(a, b, ...)` acquires all listed rows atomically **in primary-key order** (an implementation of the spec must sort the rows by key before locking). Concurrent calls with swapped arguments therefore cannot deadlock against each other.

@@ -1,0 +1,22 @@
+// expect: ok
+// Checking and writing under the same lock is safe.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Withdraw(a: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" locks(a) {
+            assume amt > 0 and a.balance >= amt
+            a.balance = a.balance - amt
+        }
+    }
+}

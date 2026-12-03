@@ -1,0 +1,24 @@
+// expect: finding INVARIANT_VIOLATION
+// The check ran under an earlier lock; the row may change before the second tx locks it.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Withdraw(a: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Check" locks(a) {
+            assume amt > 0 and a.balance >= amt
+        }
+        tx "Debit" locks(a) {
+            a.balance = a.balance - amt
+        }
+    }
+}

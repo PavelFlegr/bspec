@@ -1,0 +1,21 @@
+// expect: finding INVARIANT_VIOLATION
+// A forall nested in a conjunction is still an invariant of every flow.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { true and (forall a: Account => a.balance >= 0) }
+action Burn(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(a) {
+            a.balance = a.balance - 1000
+        }
+    }
+}

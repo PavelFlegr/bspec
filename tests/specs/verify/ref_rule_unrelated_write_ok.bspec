@@ -1,0 +1,28 @@
+// expect: ok
+// Finish only changes t.state; the rule reading t.src.balance still holds.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+rule SrcCovered { forall t: Transfer => t.src.balance >= t.amount }
+action Finish(t: Transfer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(t) {
+            assume t.state == Pending
+            t.state = Done
+        }
+    }
+}

@@ -1,0 +1,25 @@
+// expect: no-finding NON_IDEMPOTENT_MUTATION
+// Group membership is the same on both runs, so the same branch is taken.
+subsystem S
+layer test
+group Vip
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    tier : int
+}
+action SetTier(o: Order, who: Actor) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(o) {
+            if who in Vip {
+                o.tier = 1
+            } else {
+                o.tier = 2
+            }
+        }
+    }
+}

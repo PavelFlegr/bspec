@@ -1,0 +1,21 @@
+// expect: finding INCONCLUSIVE
+// `exists` rules are not encoded by the flow checks: say so instead of passing silently.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule SomeFunded { exists a: Account => a.balance > 0 }
+action Drain(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+    }
+}

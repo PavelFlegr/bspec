@@ -1,0 +1,27 @@
+// expect: finding INVARIANT_VIOLATION
+// Burn breaks the Transfer rule through the t.src reference.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+rule SrcCovered { forall t: Transfer => t.src.balance >= t.amount }
+action Burn(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(a) {
+            a.balance = a.balance - 1000
+        }
+    }
+}

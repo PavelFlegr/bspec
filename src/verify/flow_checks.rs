@@ -1,7 +1,10 @@
 //! Checks built on symbolic flow execution (see `symexec`): unbounded invariant preservation,
 //! dead `if` branches, natural idempotency and the liveness transition graph.
 
-use super::symexec::{fmt_row_snapshot, fmt_value, state_name, val_equal, Flow, RowRule, SymExec, SymRow};
+use super::symexec::{
+    collect_read_types, fmt_row_snapshot, fmt_value, state_name, val_equal, Checkpoint, Flow, InvariantRule,
+    RuleCheck, SymExec, SymRow,
+};
 use super::{json_escape_str, Val, Verifier};
 use crate::ast::*;
 use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
@@ -36,19 +39,43 @@ struct PendingFinding {
 }
 
 impl<'a> Verifier<'a> {
-    /// Rules of the form `forall v: R => body(v)` whose body only reads `v`.
-    pub(super) fn row_rules(&self) -> Vec<RowRule> {
+    /// Every `forall v: R => body` conjunct of a rule (`rule X { A and B }` is `A` and `B`)
+    /// whose body has no nested quantifier: these are checked on every flow.
+    pub(super) fn invariant_rules(&self) -> Vec<InvariantRule> {
         let mut out = Vec::new();
         for rule in &self.spec.rules {
-            if let ExprKind::Quant { is_forall: true, var_name, res_idx: Some(ridx), body, .. } = &rule.body.kind {
-                if Self::is_pure_single_res_expr(body, var_name) {
-                    out.push(RowRule {
+            for conjunct in rule_conjuncts(&rule.body) {
+                if let Some((var, ridx, body)) = checkable_forall(conjunct) {
+                    let mut read_types = vec![ridx];
+                    collect_read_types(body, &mut read_types);
+                    out.push(InvariantRule {
                         name: rule.name.clone(),
-                        var: var_name.clone(),
-                        ridx: *ridx,
-                        body: (**body).clone(),
+                        var: var.to_string(),
+                        ridx,
+                        body: body.clone(),
+                        row_local: reads_only_own_fields(body, var),
+                        read_types,
                     });
                 }
+            }
+        }
+        out
+    }
+
+    /// `(rule index, types it reads)` for rules with a conjunct the flow checks cannot encode
+    /// (`exists`, nested quantifiers, quantifiers under `or`/`not`/`->`).
+    fn unencodable_rules(&self) -> Vec<(usize, Vec<usize>)> {
+        let mut out = Vec::new();
+        for (rule_idx, rule) in self.spec.rules.iter().enumerate() {
+            let mut read_types = Vec::new();
+            for conjunct in rule_conjuncts(&rule.body) {
+                // Quantifier-free conjuncts cannot read rows: no flow can change them.
+                if checkable_forall(conjunct).is_none() && contains_quantifier(conjunct) {
+                    collect_read_types(conjunct, &mut read_types);
+                }
+            }
+            if !read_types.is_empty() {
+                out.push((rule_idx, read_types));
             }
         }
         out
@@ -102,75 +129,83 @@ impl<'a> Verifier<'a> {
 
     /* ---- Check 5: Unbounded inductive invariant preservation ---- */
 
-    /// For every row a flow writes or creates: from any pre-state satisfying the row rules,
-    /// can the flow complete (all `assume`s hold on the taken path) and leave the row violating one?
+    /// From any pre-state satisfying the rules, can a flow complete (all `assume`s hold on the
+    /// taken path) and leave some row violating a rule? Loops are checked per iteration.
     pub(super) fn verify_inductive_invariants(&mut self) {
-        let rules = self.row_rules();
-        if rules.is_empty() {
+        let rules = self.invariant_rules();
+        let unencodable = self.unencodable_rules();
+        if rules.is_empty() && unencodable.is_empty() {
             return;
         }
         let mut findings = Vec::new();
+        let mut mutated_types = Vec::new();
         for flow in self.collect_flows() {
             let mut ex = SymExec::new(self, &rules);
+            ex.check_rules = true;
             ex.run(&flow);
+            mutated_types.extend(ex.mutated_types.iter().copied());
             if ex.saw_nonlinear {
                 self.nonlinear_seen.set(true);
                 continue;
             }
-            ex.assert_all_assumptions();
-            for row in 0..ex.rows.len() {
-                let Some(last_write) = ex.writes.iter().rev().find(|w| w.row == row).map(|w| w.loc) else {
-                    continue;
-                };
-                let ridx = ex.rows[row].ridx;
-                for rule in rules.iter().filter(|r| r.ridx == ridx) {
-                    let post_holds = ex.eval_rule_on_row(rule, row);
-                    ex.solver.push();
-                    ex.solver.assert(ex.rows[row].alive.clone());
-                    ex.solver.assert(BoolExpr::not(post_holds));
-                    let result = solve(&ex.solver);
-                    ex.solver.pop();
-                    match result {
-                        SatResult::Sat(m) => {
-                            findings.push(self.invariant_finding(&flow, rule, &ex, row, last_write, &m))
-                        }
-                        SatResult::Unknown => findings.push(inconclusive(&flow, last_write, "invariant preservation")),
-                        SatResult::Unsat => {}
-                    }
+            ex.check_rules_at_flow_end();
+            for check in &ex.rule_checks {
+                match &check.result {
+                    SatResult::Sat(m) => findings.push(self.invariant_finding(&flow, &rules[check.rule], &ex, check, m)),
+                    SatResult::Unknown => findings.push(inconclusive(&flow, check.loc, "invariant preservation")),
+                    SatResult::Unsat => {}
                 }
             }
         }
         self.report_pending(findings);
+
+        // Never pass a rule silently: say which ones these checks could not prove.
+        for (rule_idx, read_types) in unencodable {
+            if read_types.iter().any(|t| mutated_types.contains(t)) {
+                let rule = &self.spec.rules[rule_idx];
+                let message = format!(
+                    "Rule '{}' is not a conjunction of `forall v: R => ...` without nested quantifiers, so its preservation by the flows that change its rows was not proven.",
+                    rule.name
+                );
+                self.report("INCONCLUSIVE", &rule.name, None, rule.loc, &message, None);
+            }
+        }
     }
 
     fn invariant_finding(
         &self,
         flow: &Flow,
-        rule: &RowRule,
+        rule: &InvariantRule,
         ex: &SymExec,
-        row: usize,
-        loc: SrcLoc,
+        check: &RuleCheck,
         m: &Model,
     ) -> PendingFinding {
-        let sym_row = &ex.rows[row];
-        let res = &self.spec.resources[sym_row.ridx];
-        let (message, pre) = if sym_row.created {
-            (
-                format!(
-                    "Unbounded inductive check failed: '{}' can create a '{}' violating rule '{}'. Fix the initial values or add a guard (`assume` / `if`).",
-                    flow.subject, res.name, rule.name
-                ),
-                "null".to_string(),
-            )
-        } else {
-            (
-                format!(
-                    "Unbounded inductive check failed: '{}' can transition '{}' from a valid pre-state into a post-state violating rule '{}'. Add a guard (`assume` / `if`) or fix the mutation.",
-                    flow.subject, res.name, rule.name
-                ),
-                fmt_row_snapshot(m, res, &ex.pre_rows[row]),
-            )
+        let res = &self.spec.resources[check.row_at_check.ridx];
+        // `hit` is the flow row that was checked; `None` stands for a row the flow never bound.
+        let row_name = check.hit.map_or(check.row_at_check.name.as_str(), |h| ex.rows[h].name.as_str());
+        let created = check.hit.is_some_and(|h| ex.rows[h].created);
+        let loc = match check.checkpoint {
+            Checkpoint::FlowEnd => check
+                .hit
+                .and_then(|h| ex.writes.iter().rev().find(|w| w.row == h))
+                .map_or(check.loc, |w| w.loc),
+            Checkpoint::LoopIteration => check.loc,
         };
+        let message = match (check.checkpoint, created) {
+            (Checkpoint::LoopIteration, _) => format!(
+                "Unbounded inductive check failed: one iteration of the loop in '{}' can take '{}' from a state satisfying the rules into one violating rule '{}'. The body runs once per queried row, so it must preserve the rule on its own: add a guard (`assume` / `if`) inside the loop or fix the mutation.",
+                flow.subject, res.name, rule.name
+            ),
+            (Checkpoint::FlowEnd, true) => format!(
+                "Unbounded inductive check failed: '{}' can create a '{}' violating rule '{}'. Fix the initial values or add a guard (`assume` / `if`).",
+                flow.subject, res.name, rule.name
+            ),
+            (Checkpoint::FlowEnd, false) => format!(
+                "Unbounded inductive check failed: '{}' can transition '{}' from a valid pre-state into a post-state violating rule '{}'. Add a guard (`assume` / `if`) or fix the mutation.",
+                flow.subject, res.name, rule.name
+            ),
+        };
+        let pre = if created { "null".to_string() } else { fmt_row_snapshot(m, res, &check.row_before) };
         PendingFinding {
             kind: "INVARIANT_VIOLATION",
             subject: flow.subject.clone(),
@@ -181,9 +216,9 @@ impl<'a> Verifier<'a> {
                 "{{\"rule\":{},\"resource\":{},\"row\":{},\"pre\":{},\"post\":{}}}",
                 json_escape_str(&rule.name),
                 json_escape_str(&res.name),
-                json_escape_str(&sym_row.name),
+                json_escape_str(row_name),
                 pre,
-                fmt_row_snapshot(m, res, sym_row)
+                fmt_row_snapshot(m, res, &check.row_at_check)
             ),
         }
     }
@@ -192,7 +227,7 @@ impl<'a> Verifier<'a> {
 
     /// An `if` arm is dead when no valid pre-state satisfying the earlier `assume`s reaches it.
     pub(super) fn verify_dead_branches(&mut self) {
-        let rules = self.row_rules();
+        let rules = self.invariant_rules();
         let mut findings = Vec::new();
         for flow in self.collect_flows() {
             let mut ex = SymExec::new(self, &rules);
@@ -258,7 +293,7 @@ impl<'a> Verifier<'a> {
     /// Runs the body twice on the same rows and inputs; any written field or state that can
     /// differ between the first and the second run makes the flow non-idempotent.
     pub(super) fn check_flow_idempotency(&mut self, flow: &Flow) {
-        let rules = self.row_rules();
+        let rules = self.invariant_rules();
         let mut ex = SymExec::new(self, &rules);
         ex.run(flow);
         let after_first: Vec<SymRow> = ex.rows.clone();
@@ -338,7 +373,7 @@ impl<'a> Verifier<'a> {
         if watched.is_empty() {
             return edges;
         }
-        let rules = self.row_rules();
+        let rules = self.invariant_rules();
         for flow in self.collect_flows() {
             let mut ex = SymExec::new(self, &rules);
             ex.run(&flow);
@@ -386,5 +421,53 @@ fn row_value(row: &SymRow, field: Option<usize>) -> Option<Val> {
     match field {
         None => row.state.clone().map(Val::Int),
         Some(f) => row.fields.get(f).cloned(),
+    }
+}
+
+/// The top-level conjuncts of a rule body, without literal `true`s.
+fn rule_conjuncts(body: &Expr) -> Vec<&Expr> {
+    match &body.kind {
+        ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
+            let mut out = rule_conjuncts(lhs);
+            out.extend(rule_conjuncts(rhs));
+            out
+        }
+        ExprKind::BoolLit(true) => Vec::new(),
+        _ => vec![body],
+    }
+}
+
+/// `forall v: R => body` with no quantifier inside `body`, as `(v, R, body)`.
+fn checkable_forall(e: &Expr) -> Option<(&str, usize, &Expr)> {
+    match &e.kind {
+        ExprKind::Quant { is_forall: true, var_name, res_idx: Some(ridx), body, .. } if !contains_quantifier(body) => {
+            Some((var_name.as_str(), *ridx, body))
+        }
+        _ => None,
+    }
+}
+
+fn contains_quantifier(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Quant { .. } => true,
+        ExprKind::Field { target, .. } => contains_quantifier(target),
+        ExprKind::RelCall { arg0, arg1, .. } => contains_quantifier(arg0) || contains_quantifier(arg1),
+        ExprKind::InGroup { actor, .. } => contains_quantifier(actor),
+        ExprKind::Unary { operand, .. } => contains_quantifier(operand),
+        ExprKind::Binary { lhs, rhs, .. } => contains_quantifier(lhs) || contains_quantifier(rhs),
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => false,
+    }
+}
+
+/// Every field access in `e` is `var.field` (no reference is followed to another row).
+fn reads_only_own_fields(e: &Expr, var: &str) -> bool {
+    match &e.kind {
+        ExprKind::Field { target, .. } => matches!(&target.kind, ExprKind::Ident { name, .. } if name == var),
+        ExprKind::RelCall { arg0, arg1, .. } => reads_only_own_fields(arg0, var) && reads_only_own_fields(arg1, var),
+        ExprKind::InGroup { actor, .. } => reads_only_own_fields(actor, var),
+        ExprKind::Unary { operand, .. } => reads_only_own_fields(operand, var),
+        ExprKind::Binary { lhs, rhs, .. } => reads_only_own_fields(lhs, var) && reads_only_own_fields(rhs, var),
+        ExprKind::Quant { .. } => false,
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => true,
     }
 }
