@@ -332,11 +332,19 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
     let is_head = request.method == "HEAD";
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
+        // Served here, not by the DB thread: the page is static, so it must load while the
+        // DB is locked by another process or busy with a long task.
+        None if is_ui_page(&request) => Response { status: "200 OK", content_type: "text/html", body: UI_HTML.to_string() },
         None if request.method == "POST" && request.path == "/api/optimize" => optimize(request, jobs, verifier),
         None if request.method == "POST" && request.path == "/api/import" => import_spec(request, jobs, verifier),
         None => finish(run_on_db_thread(DbTask::Http(request), jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier),
     };
     write_response_by(&mut stream, &response, !is_head, Instant::now() + RESPONSE_DEADLINE);
+}
+
+/// Whether `request` asks for the studio page (HEAD is answered like GET).
+fn is_ui_page(request: &Request) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD") && matches!(request.path.as_str(), "/" | "/index.html")
 }
 
 fn finish(reply: Reply, verifier: &VerifyService) -> Response {
@@ -478,7 +486,6 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
             apply_write(request, db, state_cache)?
         };
         Ok::<_, String>(match routed {
-            Routed::Html(page) => Reply::Done(Response { status: "200 OK", content_type: "text/html", body: page }),
             Routed::State => Reply::State(state_cache.state(db, request.shown_layer.as_deref(), String::new())?),
             Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
             Routed::Conflict(msg) => Reply::Done(Response::error("409 Conflict", &msg)),
@@ -742,7 +749,6 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// What a routed request produced. Responses that carry the spec state are rendered by the
 /// caller, after a write's transaction has been checked and committed.
 enum Routed {
-    Html(String),
     /// The full state JSON.
     State,
     NotFound(String),
@@ -827,9 +833,6 @@ fn delete_member(db: &Db, kind: MemberKind, id: i64, references: Option<&SpecRef
 
 /// `references`: where the spec's references point before the request (for writes).
 fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&SpecReferences>) -> Result<Routed, String> {
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        return Ok(Routed::Html(UI_HTML.to_string()));
-    }
     if method == "GET" && path == "/api/state" {
         return Ok(Routed::State);
     }

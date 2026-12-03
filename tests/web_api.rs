@@ -605,6 +605,56 @@ fn head_responses_have_no_body_and_bad_ids_are_not_found() {
     assert_eq!(server.send_json("DELETE", "/api/rules/abc", "{}").0, 404);
 }
 
+/// Another process's connection holding an exclusive lock on a DB file until dropped.
+struct ExclusiveLock(*mut std::ffi::c_void);
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open(filename: *const std::ffi::c_char, db: *mut *mut std::ffi::c_void) -> i32;
+    fn sqlite3_exec(db: *mut std::ffi::c_void, sql: *const std::ffi::c_char, cb: usize, arg: usize, err: usize) -> i32;
+    fn sqlite3_close(db: *mut std::ffi::c_void) -> i32;
+}
+
+impl ExclusiveLock {
+    fn take(path: &std::path::Path) -> ExclusiveLock {
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: valid C strings; the handle is closed on drop.
+        unsafe {
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut handle), 0, "open the DB");
+            let lock = ExclusiveLock(handle);
+            assert_eq!(sqlite3_exec(handle, c"BEGIN EXCLUSIVE;".as_ptr(), 0, 0, 0), 0, "lock the DB");
+            lock
+        }
+    }
+}
+
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from sqlite3_open; closing rolls the transaction back.
+        unsafe { sqlite3_close(self.0) };
+    }
+}
+
+/// The studio page is static, so it loads at once even while another process holds the DB
+/// locked (it used to be served by the DB thread, inside a transaction: 503 after the
+/// lock timeout).
+#[test]
+fn the_page_loads_while_another_process_locks_the_db() {
+    let server = Server::start();
+    let _lock = ExclusiveLock::take(&server.db_path);
+    for target in ["/", "/index.html"] {
+        let started = std::time::Instant::now();
+        let (status, body) = server.send_raw(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", target, server.host()).as_bytes());
+        assert_eq!(status, 200, "{}: {}", target, body);
+        assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "{}: not the page", target);
+        // Well under the server's 5 s busy timeout, so the DB was not waited for.
+        assert!(started.elapsed() < Duration::from_secs(2), "{} took {:?}", target, started.elapsed());
+    }
+    let head = server.send_raw_full(format!("HEAD / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"), "{}", head);
+}
+
 /// Every state response carries a sequence number that grows with every write, so a client
 /// can drop a response overtaken by a later one.
 #[test]
