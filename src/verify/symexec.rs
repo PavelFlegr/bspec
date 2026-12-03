@@ -53,8 +53,31 @@ pub(super) struct InvariantRule {
     pub body: Expr,
     /// The body only reads `var`'s own fields, so it can be assumed on any single row's values.
     pub row_local: bool,
-    /// `ridx` plus every type the body reaches through references.
-    pub read_types: Vec<usize>,
+    /// `(type, cell)` for every cell the body reads, plus the existence of every read type: the
+    /// rule's truth on a row can only change when one of these changes.
+    pub read_cells: Vec<(usize, Cell)>,
+}
+
+impl InvariantRule {
+    pub fn new(name: &str, var: &str, ridx: usize, body: &Expr, row_local: bool) -> Self {
+        let mut read_cells = Vec::new();
+        collect_read_cells(body, &mut read_cells);
+        let mut read_types = vec![ridx];
+        for &(t, _) in &read_cells {
+            push_unique(&mut read_types, t);
+        }
+        for &t in &read_types {
+            if !read_cells.contains(&(t, Cell::Alive)) {
+                read_cells.push((t, Cell::Alive));
+            }
+        }
+        InvariantRule { name: name.to_string(), var: var.to_string(), ridx, body: body.clone(), row_local, read_cells }
+    }
+
+    /// Can a change of `cell` on a row of type `ridx` change whether the rule holds?
+    fn reads(&self, ridx: usize, cell: Cell) -> bool {
+        self.read_cells.contains(&(ridx, cell))
+    }
 }
 
 /// One executable body: an action branch or an event handler.
@@ -121,7 +144,15 @@ struct RowSlot {
     by_reference: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
-    last_write: Option<SrcLoc>,
+    /// Where each cell was last assigned or havocked, most recent last (for blame).
+    last_writes: Vec<(Cell, SrcLoc)>,
+}
+
+impl RowSlot {
+    fn note_write(&mut self, cell: Cell, loc: SrcLoc) {
+        self.last_writes.retain(|(c, _)| *c != cell);
+        self.last_writes.push((cell, loc));
+    }
 }
 
 /// A name for "one of these rows": `(slot, chosen)` pairs, exactly one of which is chosen.
@@ -188,29 +219,32 @@ enum Binding {
     Scalar(Val),
 }
 
-/// What changed since the last commit point and must be checked at the next one.
+/// What changed since the last commit point and must be checked at the next one. Kept per
+/// cell: a rule is only re-checked when a cell it reads changed (see `InvariantRule::reads`).
 #[derive(Clone, Default)]
 struct PendingChecks {
-    dirty_slots: Vec<usize>,
-    changed_types: Vec<usize>,
+    /// `(slot, cell)`: cells of bound rows the flow assigned or havocked.
+    dirty_cells: Vec<(usize, Cell)>,
+    /// `(type, cell)`: cells changed on some row of the type, bound or not.
+    changed_cells: Vec<(usize, Cell)>,
     /// Where the flow last assigned a cell (the location to blame for rows it changed indirectly).
     last_write: Option<SrcLoc>,
 }
 
 impl PendingChecks {
-    fn mark(&mut self, slot: Option<usize>, ridx: usize) {
+    fn mark(&mut self, slot: Option<usize>, ridx: usize, cell: Cell) {
         if let Some(s) = slot {
-            push_unique(&mut self.dirty_slots, s);
+            push_unique_pair(&mut self.dirty_cells, (s, cell));
         }
-        push_unique(&mut self.changed_types, ridx);
+        push_unique_pair(&mut self.changed_cells, (ridx, cell));
     }
 
     fn union(&mut self, other: &PendingChecks) {
-        for &s in &other.dirty_slots {
-            push_unique(&mut self.dirty_slots, s);
+        for &entry in &other.dirty_cells {
+            push_unique_pair(&mut self.dirty_cells, entry);
         }
-        for &t in &other.changed_types {
-            push_unique(&mut self.changed_types, t);
+        for &entry in &other.changed_cells {
+            push_unique_pair(&mut self.changed_cells, entry);
         }
         self.last_write = self.last_write.or(other.last_write);
     }
@@ -239,8 +273,15 @@ enum TypeWideChange {
 /// Identifies an environment read across a duplicate run: statement location, kind, occurrence.
 type EnvKey = (usize, usize, usize, &'static str, usize);
 
+/// A value cached outside the constraint store whose definition lives in the store.
+enum CachedDefinition {
+    Read((usize, Cell)),
+    HandleId(usize),
+}
+
 /// Undo point for everything a rule check allocates.
 struct ExecMark {
+    cache_log: usize,
     slots: usize,
     handles: usize,
     store: StoreMark,
@@ -309,11 +350,20 @@ pub(super) struct SymExec<'v, 'a> {
     change_counter: u64,
     /// Bumped by every rebase: every quantifier may have changed.
     generation: u64,
-    read_cache: HashMap<(usize, Cell, bool), (Vec<u64>, Val)>,
+    /// Per `(handle, cell)`: the option rows' values when the read was defined, and the read
+    /// value. Reused while the rows still hold the same values (current or pre-state alike).
+    read_cache: HashMap<(usize, Cell), (Vec<Val>, Val)>,
+    /// Cached values defined since the start, in order, so a rollback can forget the ones whose
+    /// defining formulas it drops (see `rollback`).
+    cache_log: Vec<CachedDefinition>,
     reference_handles: Vec<(usize, LinExpr, usize)>,
     next_label: Vec<i64>,
     next_stamp: u64,
     summaries: Option<Vec<BodyEffects>>,
+    /// Per type: whether some statement of the flow (or of a callee) may change its rows.
+    /// Rows of the other types keep their pre-state values within a transaction window.
+    /// `None` until analysed (see `analyse_changed_types`).
+    may_change_type: Option<Vec<bool>>,
 }
 
 impl<'v, 'a> SymExec<'v, 'a> {
@@ -354,15 +404,37 @@ impl<'v, 'a> SymExec<'v, 'a> {
             change_counter: 0,
             generation: 0,
             read_cache: HashMap::new(),
+            cache_log: Vec::new(),
             reference_handles: Vec::new(),
             next_label: vec![0; types],
             next_stamp: 0,
             summaries: None,
+            may_change_type: None,
         }
     }
 
+    /// Records which types `bodies` (run with `params` bound) may change; see `bind_reference`.
+    pub fn analyse_changed_types(&mut self, params: &[ParamDecl], bodies: &[&[Stmt]]) {
+        let spec = self.verifier.spec;
+        let summaries = self.summaries().to_vec();
+        let outer: Vec<(String, usize)> =
+            params.iter().filter_map(|p| Some((p._name.clone(), resource_type(&p.ty)?))).collect();
+        let mut may_change = vec![false; spec.resources.len()];
+        for body in bodies {
+            let effects = effects::loop_body_effects(spec, &summaries, outer.clone(), body);
+            for t in effects.type_cells.iter().map(|(t, _)| *t).chain(effects.created_types) {
+                may_change[t] = true;
+            }
+        }
+        self.may_change_type = Some(may_change);
+    }
+
     /// Binds the flow parameters and executes its body once (ending with its last commit).
+    /// Call `analyse_changed_types` first when a duplicate run will execute other bodies.
     pub fn run(&mut self, flow: &Flow) {
+        if self.may_change_type.is_none() {
+            self.analyse_changed_types(&flow.params, &[&flow.body]);
+        }
         for p in &flow.params {
             let binding = match resource_type(&p.ty) {
                 Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p._name, true)),
@@ -823,8 +895,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let unknown = self.store.fresh_like(&old);
                 let merged = self.store.ite(&when, unknown, old);
                 self.set_cell(slot, cell, merged, true);
+                self.slots[slot].note_write(cell, loc);
             }
-            self.slots[slot].last_write = Some(loc);
             let valid_after = self.row_local_rules_hold(slot);
             self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![when, valid_before]), valid_after));
         }
@@ -846,9 +918,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     let unknown = self.store.fresh_like(&old);
                     let merged = self.store.ite(&live, unknown, old);
                     self.set_cell(slot, cell, merged, true);
-                }
-                if loc.is_some() {
-                    self.slots[slot].last_write = loc;
+                    if let Some(loc) = loc {
+                        self.slots[slot].note_write(cell, loc);
+                    }
                 }
                 let valid_after = self.row_local_rules_hold(slot);
                 self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![live, valid_before]), valid_after));
@@ -936,7 +1008,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let merged = self.store.ite(&when, value, old);
             self.set_cell(slot, cell, merged, true);
-            self.slots[slot].last_write = Some(loc);
+            self.slots[slot].note_write(cell, loc);
             self.cell_writes.push(CellWrite { slot, cell, loc });
         }
         self.pending.last_write = Some(loc);
@@ -949,13 +1021,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
         s.cur.set(cell, value);
         s.stamp = stamp;
         let ridx = s.ridx;
-        self.pending.mark(dirty.then_some(slot), ridx);
+        self.pending.mark(dirty.then_some(slot), ridx, cell);
         self.observed_since_rebase = true;
     }
 
     fn note_type_changed(&mut self, ridx: usize, cell: Cell) {
         push_unique(&mut self.mutated_types, ridx);
-        self.pending.mark(None, ridx);
+        self.pending.mark(None, ridx, cell);
         self.change_counter += 1;
         self.cell_epochs.insert((ridx, cell), self.change_counter);
     }
@@ -1026,12 +1098,24 @@ impl<'v, 'a> SymExec<'v, 'a> {
 
     /// The row whose id is `id` (a reference value): one of the rows bound so far with that id,
     /// or another row.
+    ///
+    /// When the flow never changes rows of the type, earlier *reference* rows are not offered:
+    /// they hold their pre-state values like any other row, so treating two references as
+    /// distinct rows only forgets that equal ids read equal values (an over-approximation, sound
+    /// for every check). Without this, every rule assumption on a row adds a referenced row and
+    /// each later reference compares its id with all of them: the solver then has to decide
+    /// every pairwise id equality. Named rows (parameters, queries) stay options, so `t.src == a`
+    /// still makes `t.src.f` read `a.f`.
     fn bind_reference(&mut self, ridx: usize, id: LinExpr) -> usize {
         if let Some(&(_, _, h)) = self.reference_handles.iter().find(|(t, i, _)| *t == ridx && *i == id) {
             return h;
         }
+        let unchanged_type = self.may_change_type.as_ref().is_some_and(|m| !m[ridx]);
         let mut options = Vec::new();
         for slot in self.slots_of_type(ridx) {
+            if unchanged_type && self.slots[slot].by_reference {
+                continue;
+            }
             let same = BoolExpr::eq_lin(&id, &self.slots[slot].id);
             match same {
                 BoolExpr::True => {
@@ -1103,7 +1187,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             created: matches!(kind, SlotKind::Created),
             by_reference,
             initial: (pre, stamp),
-            last_write: None,
+            last_writes: Vec::new(),
         });
         self.assume_rules_on_pre(idx);
         if matches!(kind, SlotKind::Created) {
@@ -1215,12 +1299,16 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let rules = self.rules;
         for (rule_idx, rule) in rules.iter().enumerate() {
             if rule.row_local {
-                let dirty: Vec<usize> =
-                    pending.dirty_slots.iter().copied().filter(|&s| self.slots[s].ridx == rule.ridx).collect();
+                let mut dirty = Vec::new();
+                for &(slot, cell) in &pending.dirty_cells {
+                    if self.slots[slot].ridx == rule.ridx && rule.reads(rule.ridx, cell) {
+                        push_unique(&mut dirty, slot);
+                    }
+                }
                 for slot in dirty {
                     self.check_rule_on(rule_idx, Some(slot), checkpoint, guard, loc);
                 }
-            } else if rule.read_types.iter().any(|t| pending.changed_types.contains(t)) {
+            } else if pending.changed_cells.iter().any(|&(t, cell)| rule.reads(t, cell)) {
                 for slot in self.slots_of_type(rule.ridx) {
                     self.check_rule_on(rule_idx, Some(slot), checkpoint, guard, loc);
                 }
@@ -1245,13 +1333,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let s = &self.slots[checked];
         let goal = BoolExpr::and(vec![guard.clone(), s.cur.alive.clone(), BoolExpr::not(holds)]);
         let result = self.store.query(&self.assumptions, &[goal]);
-        // Blame the row's own last write, or (for a row changed through what it references)
-        // the flow's last write before this commit.
-        let dirty = slot.is_some_and(|s| self.pending.dirty_slots.contains(&s));
+        // Blame the last write to a cell of the row the rule reads, or (for a row changed
+        // through what it references) the flow's last write before this commit.
+        let own_write = slot.and_then(|s| self.last_relevant_write(rule, s));
         let loc = match checkpoint {
-            Checkpoint::Commit => if dirty { s.last_write } else { None }.or(self.pending.last_write).unwrap_or(loc),
+            Checkpoint::Commit => own_write.or(self.pending.last_write).unwrap_or(loc),
             Checkpoint::LoopIteration => loc,
         };
+        let s = &self.slots[checked];
         self.rule_checks.push(RuleCheck {
             rule: rule_idx,
             checkpoint,
@@ -1266,8 +1355,22 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.rollback(mark);
     }
 
+    /// The location of the most recent write, since the last commit point, to a cell of `slot`
+    /// that `rule` reads.
+    fn last_relevant_write(&self, rule: &InvariantRule, slot: usize) -> Option<SrcLoc> {
+        let ridx = self.slots[slot].ridx;
+        let dirty = |cell: Cell| self.pending.dirty_cells.contains(&(slot, cell));
+        self.slots[slot]
+            .last_writes
+            .iter()
+            .rev()
+            .find(|&&(cell, _)| rule.reads(ridx, cell) && dirty(cell))
+            .map(|&(_, loc)| loc)
+    }
+
     fn mark(&self) -> ExecMark {
         ExecMark {
+            cache_log: self.cache_log.len(),
             slots: self.slots.len(),
             handles: self.handles.len(),
             store: self.store.mark(),
@@ -1285,7 +1388,20 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.quantifier_values.truncate(mark.quantifier_values);
         self.reference_handles.truncate(mark.reference_handles);
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
-        self.read_cache.retain(|&(h, _, _), _| h < mark.handles);
+        // Values defined after the mark lost their definitions with the store rollback, even on
+        // handles that existed before it: using them again would read unconstrained variables.
+        for entry in self.cache_log.drain(mark.cache_log..) {
+            match entry {
+                CachedDefinition::Read(key) => {
+                    self.read_cache.remove(&key);
+                }
+                CachedDefinition::HandleId(h) => {
+                    if let Some(handle) = self.handles.get_mut(h) {
+                        handle.id = None;
+                    }
+                }
+            }
+        }
     }
 
     /* ---- Reads ---- */
@@ -1306,20 +1422,23 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if options.len() == 1 {
             return values_of(&self.slots[options[0].0]);
         }
-        let key = (handle, cell, pre);
-        let stamps: Vec<u64> = options.iter().map(|(s, _)| self.slots[*s].stamp).collect();
-        if let Some((cached_stamps, value)) = self.read_cache.get(&key) {
-            if *cached_stamps == stamps {
+        let candidates: Vec<(BoolExpr, Val)> =
+            options.iter().filter_map(|(s, chosen)| Some((chosen.clone(), values_of(&self.slots[*s])?))).collect();
+        let key = (handle, cell);
+        if let Some((cached_values, value)) = self.read_cache.get(&key) {
+            let unchanged = cached_values.len() == candidates.len()
+                && cached_values.iter().zip(&candidates).all(|(a, (_, b))| same_val(a, b));
+            if unchanged {
                 return Some(value.clone());
             }
         }
-        let candidates: Vec<(BoolExpr, Val)> =
-            options.iter().filter_map(|(s, chosen)| Some((chosen.clone(), values_of(&self.slots[*s])?))).collect();
         let value = self.store.fresh_like(&candidates.first()?.1);
         let formula =
             BoolExpr::and(candidates.iter().map(|(chosen, v)| BoolExpr::implies(chosen.clone(), val_equal(&value, v))).collect());
         self.store.define(&[&value], formula);
-        self.read_cache.insert(key, (stamps, value.clone()));
+        let values = candidates.into_iter().map(|(_, v)| v).collect();
+        self.read_cache.insert(key, (values, value.clone()));
+        self.cache_log.push(CachedDefinition::Read(key));
         Some(value)
     }
 
@@ -1343,6 +1462,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             id
         };
         self.handles[handle].id = Some(id.clone());
+        self.cache_log.push(CachedDefinition::HandleId(handle));
         id
     }
 
@@ -1649,6 +1769,12 @@ fn collect_idents(e: &Expr, out: &mut Vec<String>) {
 }
 
 fn push_unique(out: &mut Vec<usize>, item: usize) {
+    if !out.contains(&item) {
+        out.push(item);
+    }
+}
+
+fn push_unique_pair(out: &mut Vec<(usize, Cell)>, item: (usize, Cell)) {
     if !out.contains(&item) {
         out.push(item);
     }

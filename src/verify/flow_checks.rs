@@ -41,16 +41,8 @@ impl<'a> Verifier<'a> {
         for rule in &self.spec.rules {
             for conjunct in rule_conjuncts(&rule.body) {
                 if let Some((var, ridx, body)) = checkable_forall(conjunct) {
-                    let mut read_types = vec![ridx];
-                    collect_read_types(body, &mut read_types);
-                    out.push(InvariantRule {
-                        name: rule.name.clone(),
-                        var: var.to_string(),
-                        ridx,
-                        body: body.clone(),
-                        row_local: reads_only_own_fields(body, var),
-                        read_types,
-                    });
+                    let row_local = reads_only_own_fields(body, var);
+                    out.push(InvariantRule::new(&rule.name, var, ridx, body, row_local));
                 }
             }
         }
@@ -284,6 +276,11 @@ impl<'a> Verifier<'a> {
         let dispatch = self.event_dispatch(flow);
         let mut ex = SymExec::new(self, &rules);
         ex.model_concurrency = false;
+        let mut bodies: Vec<&[Stmt]> = vec![&flow.body];
+        if let Some(d) = &dispatch {
+            bodies.extend(d.handlers.iter().map(|(_, body)| body.as_slice()));
+        }
+        ex.analyse_changed_types(&flow.params, &bodies);
         ex.run(flow);
         let after_first: Vec<_> = (0..ex.slot_count()).map(|s| ex.slot_values(s).clone()).collect();
         let mut written: Vec<(usize, Cell, SrcLoc)> = Vec::new();

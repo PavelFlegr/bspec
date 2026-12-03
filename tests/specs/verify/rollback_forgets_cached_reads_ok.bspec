@@ -1,0 +1,39 @@
+// expect: ok
+// expect: no-finding INVARIANT_VIOLATION
+// A rule check reads `t.src` through the row cache after an earlier check rolled back the
+// definition of that cached value; it used to read an unconstrained value (pre == post shown).
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+    memo : int
+}
+resource Item {
+    price : int
+    index (price)
+}
+rule SrcCovered { forall t: Transfer => t.src.balance >= t.amount }
+action Fix(a: Account, t: Transfer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(t, a) {
+            for i in query Item by(price) {
+                t.memo = 1
+            }
+            if t.src == a {
+                t.amount = a.balance
+            }
+        }
+    }
+}
