@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use crate::ast::*;
 
@@ -30,6 +31,12 @@ pub fn compile_to_go(spec: &Spec, out_dir: &Path, pkg_name: &str) -> Result<GoCo
         fs::write(&p, content)
             .map_err(|e| format!("failed to write '{}': {}", p.display(), e))?;
         written.push(p.to_string_lossy().into_owned());
+    }
+
+    // Best-effort formatting with gofmt if available on PATH.
+    let go_files: Vec<&String> = written.iter().filter(|p| p.ends_with(".go")).collect();
+    if !go_files.is_empty() {
+        let _ = Command::new("gofmt").arg("-w").args(&go_files).status();
     }
 
     Ok(GoCodegenResult { files: written })
@@ -130,6 +137,35 @@ fn go_zero_val(ty: &ValueType) -> &'static str {
     }
 }
 
+fn go_zero_val_for_filter(ty: &ValueType) -> &'static str {
+    match ty {
+        ValueType::Int => "0",
+        ValueType::Bool => "false",
+        ValueType::Key
+        | ValueType::Actor
+        | ValueType::State { .. }
+        | ValueType::Resource { .. } => "\"\"",
+        ValueType::Unknown => "nil",
+    }
+}
+
+fn query_col_go_type(spec: &Spec, res_name: &str, col: &str) -> (String, &'static str) {
+    let res = spec.resources.iter().find(|r| r.name == res_name);
+    if col == "state" {
+        if res.is_some_and(|r| !r.states.is_empty()) {
+            return (format!("{}State", to_pascal(res_name)), "\"\"");
+        }
+        return ("string".to_string(), "\"\"");
+    }
+    if col == "id" {
+        return ("string".to_string(), "\"\"");
+    }
+    if let Some(f) = res.and_then(|r| r.fields.iter().find(|f| f.name == col)) {
+        return (go_type(&f.ty, false), go_zero_val_for_filter(&f.ty));
+    }
+    ("any".to_string(), "nil")
+}
+
 /* ==================== 1. go.mod ==================== */
 
 fn gen_go_mod(pkg: &str) -> String {
@@ -146,17 +182,21 @@ fn gen_schema_sql(spec: &Spec) -> String {
     for r in &spec.resources {
         let tbl = to_snake(&r.name);
         out.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n", tbl));
-        out.push_str("    id TEXT PRIMARY KEY");
+        let mut col_defs: Vec<(String, Option<&'static str>)> =
+            vec![("id TEXT PRIMARY KEY".to_string(), None)];
         if !r.states.is_empty() {
             let quoted: Vec<String> = r.states.iter().map(|s| format!("'{}'", s)).collect();
             let def = r
                 .initial_state
                 .as_deref()
                 .unwrap_or_else(|| r.states[0].as_str());
-            out.push_str(&format!(
-                ",\n    state TEXT NOT NULL DEFAULT '{}' CHECK (state IN ({}))",
-                def,
-                quoted.join(", ")
+            col_defs.push((
+                format!(
+                    "state TEXT NOT NULL DEFAULT '{}' CHECK (state IN ({}))",
+                    def,
+                    quoted.join(", ")
+                ),
+                None,
             ));
         }
         for f in &r.fields {
@@ -170,11 +210,24 @@ fn gen_schema_sql(spec: &Spec) -> String {
                 }
                 _ => "TEXT NOT NULL DEFAULT ''".to_string(),
             };
-            let pii_note = if f.is_pii { " -- PII / SENSITIVE" } else { "" };
-            out.push_str(&format!(",\n    {} {}{}", col, sql_ty, pii_note));
+            let pii_note = if f.is_pii {
+                Some("-- PII / SENSITIVE")
+            } else {
+                None
+            };
+            col_defs.push((format!("{} {}", col, sql_ty), pii_note));
         }
-        out.push_str(",\n    version BIGINT NOT NULL DEFAULT 0");
-        out.push_str("\n);\n");
+        col_defs.push(("version BIGINT NOT NULL DEFAULT 0".to_string(), None));
+
+        for (ci, (def, comment)) in col_defs.iter().enumerate() {
+            let comma = if ci + 1 < col_defs.len() { "," } else { "" };
+            if let Some(cmt) = comment {
+                out.push_str(&format!("    {}{} {}\n", def, comma, cmt));
+            } else {
+                out.push_str(&format!("    {}{}\n", def, comma));
+            }
+        }
+        out.push_str(");\n");
 
         for (ii, ix) in r.indexes.iter().enumerate() {
             let cols: Vec<String> = ix.columns.iter().map(|c| to_snake(c)).collect();
@@ -621,7 +674,17 @@ fn gen_ports_go(spec: &Spec, pkg: &str) -> String {
     for (rname, cols) in &query_sigs {
         let rp = to_pascal(rname);
         let mname = query_method_name(rname, cols);
-        out.push_str(&format!("\t{}(ctx context.Context) ([]*{}, error)\n", mname, rp));
+        let mut qparams = vec!["ctx context.Context".to_string()];
+        let mut seen_names = HashSet::new();
+        for (ci, col) in cols.iter().enumerate() {
+            let (ty, _) = query_col_go_type(spec, rname, col);
+            let mut pname = to_camel(col);
+            if !seen_names.insert(pname.clone()) {
+                pname = format!("{}{}", pname, ci + 1);
+            }
+            qparams.push(format!("{} {}", pname, ty));
+        }
+        out.push_str(&format!("\t{}({}) ([]*{}, error)\n", mname, qparams.join(", "), rp));
     }
     out.push_str("\tEnqueueOutbox(ctx context.Context, eventName string, payload any) error\n");
     out.push_str("}\n\n");
@@ -855,6 +918,7 @@ fn gen_service_go(spec: &Spec, pkg: &str) -> String {
                 &ok_br.body,
                 &mut var_types,
                 false,
+                false,
                 indent,
                 &mut out,
             );
@@ -944,6 +1008,7 @@ fn emit_go_stmts(
     stmts: &[Stmt],
     var_types: &mut Vec<(String, String, ValueType)>,
     in_tx: bool,
+    in_comp: bool,
     ind: &str,
     out: &mut String,
 ) {
@@ -1027,10 +1092,18 @@ fn emit_go_stmts(
                     if in_tx {
                         out.push_str(&format!("{}\t\treturn callRes.Err\n", ind));
                     } else {
-                        out.push_str(&format!(
-                            "{}\t\treturn {}Result{{Outcome: {}OutcomeResourceUnavailable, Err: callRes.Err}}\n",
-                            ind, a_pascal, a_pascal
-                        ));
+                        emit_go_call_failure_dispatch(
+                            spec,
+                            a_pascal,
+                            &cp,
+                            callee_act,
+                            ret_ty,
+                            branches,
+                            var_types,
+                            in_comp,
+                            &format!("{}\t\t", ind),
+                            out,
+                        );
                     }
                     out.push_str(&format!("{}\t}}\n", ind));
                 }
@@ -1059,10 +1132,18 @@ fn emit_go_stmts(
                     if in_tx {
                         out.push_str(&format!("{}\t\treturn callRes.Err\n", ind));
                     } else {
-                        out.push_str(&format!(
-                            "{}\t\treturn {}Result{{Outcome: {}OutcomeResourceUnavailable, Err: callRes.Err}}\n",
-                            ind, a_pascal, a_pascal
-                        ));
+                        emit_go_call_failure_dispatch(
+                            spec,
+                            a_pascal,
+                            &cp,
+                            callee_act,
+                            ret_ty,
+                            branches,
+                            var_types,
+                            in_comp,
+                            &format!("{}\t\t", ind),
+                            out,
+                        );
                     }
                     out.push_str(&format!("{}\t}}\n", ind));
                 }
@@ -1209,15 +1290,16 @@ fn emit_go_stmts(
                 var_name,
                 res_name,
                 filter_cols,
-                ..
+                filter_values,
             } => {
                 let mname = query_method_name(res_name, filter_cols);
+                let qargs = build_go_query_args(spec, res_name, filter_cols, filter_values, var_types);
                 if let Some(v) = var_name {
                     let gvar = to_camel(v);
                     if in_tx {
                         out.push_str(&format!(
-                            "{}rows_{}, err := tx.{}(ctx)\n{}if err != nil {{ return err }}\n{}var {} *{}\n{}if len(rows_{}) > 0 {{ {} = rows_{}[0] }}\n{}_ = {}\n",
-                            ind, gvar, mname, ind, ind, gvar, to_pascal(res_name), ind, gvar, gvar, gvar, ind, gvar
+                            "{}rows_{}, err := tx.{}({})\n{}if err != nil {{ return err }}\n{}var {} *{}\n{}if len(rows_{}) > 0 {{ {} = rows_{}[0] }}\n{}_ = {}\n",
+                            ind, gvar, mname, qargs, ind, ind, gvar, to_pascal(res_name), ind, gvar, gvar, gvar, ind, gvar
                         ));
                     } else {
                         out.push_str(&format!(
@@ -1240,15 +1322,16 @@ fn emit_go_stmts(
                 var_name,
                 res_name,
                 filter_cols,
+                filter_values,
                 body,
-                ..
             } => {
                 let mname = query_method_name(res_name, filter_cols);
+                let qargs = build_go_query_args(spec, res_name, filter_cols, filter_values, var_types);
                 let gvar = to_camel(var_name);
                 if in_tx {
                     out.push_str(&format!(
-                        "{}rows_{}, err := tx.{}(ctx)\n{}if err != nil {{ return err }}\n{}for _, {} := range rows_{} {{\n{}\t_ = {}\n",
-                        ind, gvar, mname, ind, ind, gvar, gvar, ind, gvar
+                        "{}rows_{}, err := tx.{}({})\n{}if err != nil {{ return err }}\n{}for _, {} := range rows_{} {{\n{}\t_ = {}\n",
+                        ind, gvar, mname, qargs, ind, ind, gvar, gvar, ind, gvar
                     ));
                 } else {
                     out.push_str(&format!(
@@ -1267,7 +1350,7 @@ fn emit_go_stmts(
                     },
                 ));
                 let inner_ind = format!("{}\t", ind);
-                emit_go_stmts(spec, a_pascal, ret_ty, branches, body, var_types, in_tx, &inner_ind, out);
+                emit_go_stmts(spec, a_pascal, ret_ty, branches, body, var_types, in_tx, in_comp, &inner_ind, out);
                 var_types.truncate(saved);
                 out.push_str(&format!("{}}}\n", ind));
             }
@@ -1280,14 +1363,14 @@ fn emit_go_stmts(
                 out.push_str(&format!("{}if {} {{\n", ind, c));
                 let inner_ind = format!("{}\t", ind);
                 let saved = var_types.len();
-                emit_go_stmts(spec, a_pascal, ret_ty, branches, then_body, var_types, in_tx, &inner_ind, out);
+                emit_go_stmts(spec, a_pascal, ret_ty, branches, then_body, var_types, in_tx, in_comp, &inner_ind, out);
                 var_types.truncate(saved);
                 if else_body.is_empty() {
                     out.push_str(&format!("{}}}\n", ind));
                 } else {
                     out.push_str(&format!("{}}} else {{\n", ind));
                     let saved2 = var_types.len();
-                    emit_go_stmts(spec, a_pascal, ret_ty, branches, else_body, var_types, in_tx, &inner_ind, out);
+                    emit_go_stmts(spec, a_pascal, ret_ty, branches, else_body, var_types, in_tx, in_comp, &inner_ind, out);
                     var_types.truncate(saved2);
                     out.push_str(&format!("{}}}\n", ind));
                 }
@@ -1317,7 +1400,7 @@ fn emit_go_stmts(
                         ));
                     }
                 }
-                emit_go_stmts(spec, a_pascal, ret_ty, branches, body, var_types, true, &inner_ind, out);
+                emit_go_stmts(spec, a_pascal, ret_ty, branches, body, var_types, true, in_comp, &inner_ind, out);
                 out.push_str(&format!("{}return nil\n{}}}); err != nil {{\n", inner_ind, ind));
                 if has_cc {
                     out.push_str(&format!(
@@ -1436,6 +1519,118 @@ fn emit_go_event_stmts(
             _ => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_go_call_failure_dispatch(
+    spec: &Spec,
+    a_pascal: &str,
+    callee_pascal: &str,
+    callee_act: Option<&ActionDecl>,
+    ret_ty: Option<&ValueType>,
+    caller_branches: &[Branch],
+    var_types: &[(String, String, ValueType)],
+    in_comp: bool,
+    ind: &str,
+    out: &mut String,
+) {
+    let mut matched: Vec<(&ErrorCategory, &Branch)> = Vec::new();
+    let mut seen_cats: HashSet<String> = HashSet::new();
+
+    if let Some(ca) = callee_act {
+        for cbr in &ca.branches {
+            let is_dispatchable = matches!(
+                cbr.category,
+                ErrorCategory::Timeout | ErrorCategory::Fault(_)
+            );
+            if !is_dispatchable {
+                continue;
+            }
+            let cname = cbr.category.as_str().to_string();
+            if !seen_cats.insert(cname) {
+                continue;
+            }
+            if let Some(caller_br) = caller_branches.iter().find(|b| b.category == cbr.category) {
+                matched.push((&cbr.category, caller_br));
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        out.push_str(&format!(
+            "{}return {}Result{{Outcome: {}OutcomeResourceUnavailable, Err: callRes.Err}}\n",
+            ind, a_pascal, a_pascal
+        ));
+        return;
+    }
+
+    out.push_str(&format!("{}switch callRes.Outcome {{\n", ind));
+    for (cat, caller_br) in matched {
+        let cat_pascal = to_pascal(cat.as_str());
+        out.push_str(&format!(
+            "{}case {}Outcome{}:\n",
+            ind, callee_pascal, cat_pascal
+        ));
+        if !in_comp && !caller_br.body.is_empty() {
+            let mut comp_vars = var_types.to_vec();
+            let comp_ind = format!("{}\t", ind);
+            emit_go_stmts(
+                spec,
+                a_pascal,
+                ret_ty,
+                caller_branches,
+                &caller_br.body,
+                &mut comp_vars,
+                false,
+                true,
+                &comp_ind,
+                out,
+            );
+        }
+        out.push_str(&format!(
+            "{}\treturn {}Result{{Outcome: {}Outcome{}, Err: callRes.Err}}\n",
+            ind, a_pascal, a_pascal, cat_pascal
+        ));
+    }
+    out.push_str(&format!(
+        "{}default:\n{}\treturn {}Result{{Outcome: {}OutcomeResourceUnavailable, Err: callRes.Err}}\n{}}}\n",
+        ind, ind, a_pascal, a_pascal, ind
+    ));
+}
+
+fn build_go_query_args(
+    spec: &Spec,
+    res_name: &str,
+    filter_cols: &[String],
+    filter_values: &[Option<Expr>],
+    var_types: &[(String, String, ValueType)],
+) -> String {
+    let mut parts = vec!["ctx".to_string()];
+    let res = spec.resources.iter().find(|r| r.name == res_name);
+    for (i, col) in filter_cols.iter().enumerate() {
+        if let Some(expr) = filter_values.get(i).and_then(|o| o.as_ref()) {
+            let mut v = emit_go_expr(expr, var_types, spec);
+            let is_ref_col = res
+                .and_then(|r| r.fields.iter().find(|f| f.name == *col))
+                .is_some_and(|f| matches!(f.ty, ValueType::Resource { .. }));
+            if is_ref_col {
+                let expr_is_res = matches!(expr.ty, ValueType::Resource { .. })
+                    || matches!(&expr.kind, ExprKind::Ident { name, .. } if var_types
+                        .iter()
+                        .rev()
+                        .find(|(n, _, _)| n == name)
+                        .is_some_and(|(_, _, ty)| matches!(ty, ValueType::Resource { .. })));
+                if expr_is_res {
+                    v = format!("{}.ID", v);
+                }
+            }
+            parts.push(v);
+        } else {
+            let (_, zero) = query_col_go_type(spec, res_name, col);
+            parts.push(zero.to_string());
+        }
+    }
+    parts.join(", ")
 }
 
 fn build_go_call_args(
