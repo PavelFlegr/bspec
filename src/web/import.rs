@@ -102,6 +102,7 @@ fn check_import(source: &str, deadline: Instant) -> Result<PreparedImport, NotPr
     let rejected = |message: String| NotPrepared::Rejected(message);
     let spec = db::parse_source(IMPORT_LABEL, source).map_err(rejected)?;
     reject_import_lines(&spec)?;
+    db::check_subsystem_lines(source).map_err(rejected)?;
     db::check_layer_count(&spec).map_err(rejected)?;
     for view in db::layer_views(&spec) {
         check_deadline(deadline)?;
@@ -196,6 +197,11 @@ mod tests {
         assert!(matches!(
             prepare_alone(&with_import, IMPORT_CHECK_BUDGET),
             Err(NotPrepared::Rejected(e)) if e.contains("import \"other.bspec\"")
+        ));
+        let subsystems_after_layers = "layer base\nsubsystem A\nresource R { states { A } initial A }\nlayer eng refines base\nsubsystem B\n";
+        assert!(matches!(
+            prepare_alone(subsystems_after_layers, IMPORT_CHECK_BUDGET),
+            Err(NotPrepared::Rejected(e)) if e.contains("not right before a `layer` line")
         ));
     }
 
