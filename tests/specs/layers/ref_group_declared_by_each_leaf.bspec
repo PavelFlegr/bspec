@@ -1,0 +1,12 @@
+// Each leaf declares its own `Staff` (in l2 under `Ops`): the one base reference would mean
+// a different group per leaf.
+// expect: error unknown group 'Staff': only a lower layer declares it
+layer base
+resource A { states { X } }
+permission P on G(actor, a) { actor in Staff }
+action G(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+layer l1 refines base
+group Staff
+layer l2 refines base
+group Ops
+group Staff in Ops

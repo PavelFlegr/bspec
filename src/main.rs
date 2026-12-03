@@ -643,7 +643,8 @@ fn run_command() {
     }
 
     let views = check_views(&spec, target_layer.as_deref());
-    let resolved = resolve_views_or_exit(&paths[0], &spec, &views, target_layer.as_deref(), opts);
+    let inner_layers = if target_layer.is_none() { inner_layer_names(&spec) } else { Vec::new() };
+    let resolved = resolve_views_or_exit(&paths[0], &spec, &inner_layers, &views, target_layer.as_deref(), opts);
     let results: Vec<report::ViewResult> = views
         .iter()
         .zip(&resolved)
@@ -672,35 +673,63 @@ fn check_views(spec: &ast::Spec, target_layer: Option<&str>) -> Vec<Option<Strin
     }
 }
 
-/// Resolves and sema-checks each view of `spec`; on any error prints all of them (once each,
-/// since ancestor-layer errors repeat in every descendant view) and exits.
+/// The view of `layer` (see `layers::resolve_layers`), resolved and sema-checked.
+fn resolve_and_check_view(display_name: &str, spec: &ast::Spec, layer: Option<&str>) -> Result<ast::Spec, Vec<String>> {
+    let mut view_spec = spec.clone();
+    layers::resolve_layers(display_name, &mut view_spec, layer)?;
+    sema::sema_check(display_name, &mut view_spec)?;
+    Ok(view_spec)
+}
+
+/// The layers that are not leaves, each named once. `check` without `--layer` verifies only
+/// the leaf views, but resolves and sema-checks these views too, so that a spec is rejected
+/// for the same errors as by `load` (which stores every layer view).
+fn inner_layer_names(spec: &ast::Spec) -> Vec<String> {
+    let leaves = layers::leaf_layer_names(spec);
+    let mut inner: Vec<String> = Vec::new();
+    for layer in &spec.layers {
+        if !leaves.contains(&layer.name) && !inner.contains(&layer.name) {
+            inner.push(layer.name.clone());
+        }
+    }
+    inner
+}
+
+/// Resolves and sema-checks the views of the `inner_layers` (checked only) and each of
+/// `views` (returned for verification); on any error prints all of them (once each, since
+/// ancestor-layer errors repeat in every descendant view) and exits.
 fn resolve_views_or_exit(
     path: &str,
     spec: &ast::Spec,
+    inner_layers: &[String],
     views: &[Option<String>],
     target_layer: Option<&str>,
     opts: verify::VerifyOptions,
 ) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut add_errors = |view_errors: Vec<String>| {
+        for e in view_errors {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+    };
+    for layer in inner_layers {
+        let display_name = format!("{} [layer={}]", path, layer);
+        if let Err(view_errors) = resolve_and_check_view(&display_name, spec, Some(layer)) {
+            add_errors(view_errors);
+        }
+    }
     for view in views {
         let display_name = match view {
             Some(layer) => format!("{} [layer={}]", path, layer),
             None if spec.layers.len() > 1 => format!("{} [layers={}]", path, spec.layers.len()),
             None => path.to_string(),
         };
-        let mut view_spec = spec.clone();
-        let view_errors = layers::resolve_layers(&display_name, &mut view_spec, view.as_deref())
-            .and_then(|_| sema::sema_check(&display_name, &mut view_spec))
-            .err()
-            .unwrap_or_default();
-        if view_errors.is_empty() {
-            resolved.push((display_name, view_spec));
-        }
-        for e in view_errors {
-            if !errors.contains(&e) {
-                errors.push(e);
-            }
+        match resolve_and_check_view(&display_name, spec, view.as_deref()) {
+            Ok(view_spec) => resolved.push((display_name, view_spec)),
+            Err(view_errors) => add_errors(view_errors),
         }
     }
     if !errors.is_empty() {

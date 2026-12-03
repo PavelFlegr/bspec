@@ -98,6 +98,7 @@ pub fn resolve_layers(
     let members = LayerMembers::new(spec, &layer_tree);
     canonicalize_layer_references(&names, spec, &members, &mut errors);
     canonicalize_flow_references(&names, spec, &members, &chain, &mut errors);
+    check_references_visible_to_writer(&names, spec, &layer_tree, &chain, &mut errors);
     // Built after canonicalization, so every declaration and reference has its final name.
     let declarations = DeclarationIndex::new(spec);
     for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
@@ -1354,6 +1355,254 @@ mod tests {
         }
         for (viewer, declared_in) in [(base, a), (a, a2), (a, b), (b, a), (a2, b), (other, base), (base, other)] {
             assert!(!tree.sees(viewer, declared_in), "{} does not see {}", viewer, declared_in);
+        }
+    }
+}
+
+/// The kinds of declaration a reference can name besides actions and events (those are
+/// resolved by `canonicalize_flow_references`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DeclKind {
+    ResourceType,
+    Group,
+    Relation,
+    System,
+}
+
+impl DeclKind {
+    /// How the kind is named in messages (like sema's "unknown ..." errors).
+    fn noun(self) -> &'static str {
+        match self {
+            DeclKind::ResourceType => "resource type",
+            DeclKind::Group => "group",
+            DeclKind::Relation => "relation",
+            DeclKind::System => "system",
+        }
+    }
+}
+
+/// A name written in layer `layer` that refers to a resource, group, relation or system.
+struct NameReference<'s> {
+    kind: DeclKind,
+    name: &'s str,
+    loc: SrcLoc,
+    layer: usize,
+}
+
+/// Collects the resource, group, relation and system names that the declarations of one
+/// layer refer to.
+struct ReferenceCollector<'s, 'c> {
+    /// The layers of the view: references written elsewhere are not collected.
+    chain: &'c [usize],
+    /// The layer of the declaration being collected.
+    layer: usize,
+    found: Vec<NameReference<'s>>,
+}
+
+impl<'s> ReferenceCollector<'s, '_> {
+    /// The collector for a declaration written in `layer`, if that layer is in the view.
+    fn written_in(&mut self, layer: usize) -> Option<&mut Self> {
+        self.layer = layer;
+        self.chain.contains(&layer).then_some(self)
+    }
+
+    fn add(&mut self, kind: DeclKind, name: &'s str, loc: SrcLoc) {
+        self.found.push(NameReference { kind, name, loc, layer: self.layer });
+    }
+
+    fn value_type(&mut self, ty: &'s ValueType, loc: SrcLoc) {
+        if let ValueType::Resource { name, .. } = ty {
+            self.add(DeclKind::ResourceType, name, loc);
+        }
+    }
+
+    fn params(&mut self, params: &'s [ParamDecl]) {
+        for p in params {
+            self.value_type(&p.ty, p.loc);
+        }
+    }
+
+    fn fields(&mut self, fields: &'s [FieldDecl]) {
+        for f in fields {
+            self.value_type(&f.ty, f.loc);
+        }
+    }
+
+    /// The owner of a qualified flow name (`Pay` in `action Pay.F`).
+    fn qualified_owner(&mut self, flow_name: &'s str, loc: SrcLoc) {
+        if let Some(system) = system_of(flow_name) {
+            self.add(DeclKind::System, system, loc);
+        }
+    }
+
+    fn expr(&mut self, expr: &'s Expr) {
+        match &expr.kind {
+            ExprKind::RelCall { name, arg0, arg1, .. } => {
+                self.add(DeclKind::Relation, name, expr.loc);
+                self.expr(arg0);
+                self.expr(arg1);
+            }
+            ExprKind::InGroup { actor, group_name, .. } => {
+                self.add(DeclKind::Group, group_name, expr.loc);
+                self.expr(actor);
+            }
+            ExprKind::Quant { res_name, body, .. } => {
+                self.add(DeclKind::ResourceType, res_name, expr.loc);
+                self.expr(body);
+            }
+            ExprKind::Field { target, .. } => self.expr(target),
+            ExprKind::Unary { operand, .. } => self.expr(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => {}
+        }
+    }
+
+    fn stmts(&mut self, body: &'s [Stmt]) {
+        for stmt in body {
+            match &stmt.kind {
+                StmtKind::LetCall { args, .. } | StmtKind::Call { args, .. } | StmtKind::Spawn { args, .. } => {
+                    args.iter().for_each(|a| self.expr(a));
+                }
+                StmtKind::Assign { value, .. } | StmtKind::Return { value } => self.expr(value),
+                StmtKind::Create { res_name, fields, .. } | StmtKind::Upsert { res_name, fields, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    fields.iter().for_each(|(_, v)| self.expr(v));
+                }
+                StmtKind::Delete { target_name, by_key } => {
+                    // `delete R by(key)` names a resource; `delete x` a row variable.
+                    if let Some(key) = by_key {
+                        self.add(DeclKind::ResourceType, target_name, stmt.loc);
+                        self.expr(key);
+                    }
+                }
+                StmtKind::Query { res_name, filter_values, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    filter_values.iter().flatten().for_each(|v| self.expr(v));
+                }
+                StmtKind::ForQuery { res_name, filter_values, body, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    filter_values.iter().flatten().for_each(|v| self.expr(v));
+                    self.stmts(body);
+                }
+                StmtKind::Assume { cond } => self.expr(cond),
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.expr(cond);
+                    self.stmts(then_body);
+                    self.stmts(else_body);
+                }
+                // A lock is a row variable or, naming a resource, its whole table; variables
+                // cannot be named like a resource type, so a resource name is a table lock.
+                StmtKind::Tx { locks, body, .. } => {
+                    locks.iter().for_each(|l| self.add(DeclKind::ResourceType, l, stmt.loc));
+                    self.stmts(body);
+                }
+            }
+        }
+    }
+}
+
+/// Every resource, group, relation and system name the declarations of the layers in `chain`
+/// refer to, each with the layer that wrote it.
+fn name_references_in_chain<'s>(spec: &'s Spec, chain: &[usize]) -> Vec<NameReference<'s>> {
+    let mut collector = ReferenceCollector { chain, layer: 0, found: Vec::new() };
+    for r in &spec.resources {
+        if let Some(c) = collector.written_in(r.layer_idx) {
+            c.fields(&r.fields);
+        }
+    }
+    for rr in &spec.refine_resources {
+        if let Some(c) = collector.written_in(rr.layer_idx) {
+            c.fields(&rr.added_fields);
+        }
+    }
+    for rel in &spec.relations {
+        if let Some(c) = collector.written_in(rel.layer_idx) {
+            c.value_type(&rel.left_type, rel.loc);
+            c.value_type(&rel.right_type, rel.loc);
+        }
+    }
+    for g in &spec.groups {
+        if let Some(c) = collector.written_in(g.layer_idx) {
+            g.parents.iter().for_each(|p| c.add(DeclKind::Group, p, g.loc));
+        }
+    }
+    for s in &spec.systems {
+        if let Some(c) = collector.written_in(s.layer_idx) {
+            s.groups.iter().for_each(|g| c.add(DeclKind::Group, g, s.loc));
+        }
+    }
+    for rule in &spec.rules {
+        if let Some(c) = collector.written_in(rule.layer_idx) {
+            c.expr(&rule.body);
+        }
+    }
+    for p in &spec.permissions {
+        if let Some(c) = collector.written_in(p.layer_idx) {
+            c.expr(&p.body);
+        }
+    }
+    for lv in &spec.liveness {
+        if let Some(c) = collector.written_in(lv.layer_idx) {
+            c.add(DeclKind::ResourceType, &lv.res_name, lv.loc);
+        }
+    }
+    for act in &spec.actions {
+        if let Some(c) = collector.written_in(act.layer_idx) {
+            c.qualified_owner(&act.name, act.loc);
+            c.params(&act.params);
+            if let Some(ty) = &act.return_type {
+                c.value_type(ty, act.loc);
+            }
+            act.branches.iter().for_each(|b| c.stmts(&b.body));
+        }
+    }
+    for ra in &spec.refine_actions {
+        if let Some(c) = collector.written_in(ra.layer_idx) {
+            ra.branches.iter().for_each(|b| c.stmts(&b.body));
+        }
+    }
+    for ev in &spec.events {
+        if let Some(c) = collector.written_in(ev.layer_idx) {
+            c.qualified_owner(&ev.name, ev.loc);
+            c.params(&ev.params);
+            ev.handlers.iter().for_each(|h| c.stmts(&h.body));
+        }
+    }
+    collector.found
+}
+
+/// A reference to a resource, group, relation or system means what it means in the layer that
+/// wrote it, like a flow reference (see `LayerMembers`): it must name a declaration of that
+/// layer or an ancestor. One that only a lower layer declares would mean something different in
+/// each leaf (or nothing in the writer's own view), so it is an error, reported the same in
+/// every view that contains the writer. A name nobody declares is left to sema's "unknown".
+fn check_references_visible_to_writer(names: &SourceNames, spec: &Spec, tree: &LayerTree, chain: &[usize], errors: &mut Vec<String>) {
+    let mut declared_in: HashMap<(DeclKind, &str), Vec<usize>> = HashMap::new();
+    let declarations = (spec.resources.iter().map(|r| (DeclKind::ResourceType, r.name.as_str(), r.layer_idx)))
+        .chain(spec.groups.iter().map(|g| (DeclKind::Group, g.name.as_str(), g.layer_idx)))
+        .chain(spec.relations.iter().map(|r| (DeclKind::Relation, r.name.as_str(), r.layer_idx)))
+        .chain(spec.systems.iter().map(|s| (DeclKind::System, s.name.as_str(), s.layer_idx)));
+    for (kind, name, layer) in declarations {
+        declared_in.entry((kind, name)).or_default().push(layer);
+    }
+    for reference in name_references_in_chain(spec, chain) {
+        // A name no layer declares (or a lock naming a row variable) is left to sema.
+        let Some(layers) = declared_in.get(&(reference.kind, reference.name)) else { continue };
+        let visible = layers.iter().any(|&d| tree.sees(reference.layer, d));
+        let declared_below = layers.iter().any(|&d| tree.sees(d, reference.layer));
+        if !visible && declared_below {
+            let error = format!(
+                "{}: semantic error: unknown {} '{}': only a lower layer declares it, and a layer can only refer to its own and its ancestors' declarations",
+                names.at(reference.loc),
+                reference.kind.noun(),
+                reference.name
+            );
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
         }
     }
 }

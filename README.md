@@ -42,7 +42,9 @@ about different declarations (each leaf removing its own `T`, tightening its own
 shared action, or adding a shared system to a group with its own `system` line) are listed per
 view, tagged with the view (`[layer l1]`).
 
-Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
+Without `--layer`, `check` verifies every leaf layer's view, and resolves and sema-checks the
+view of every other layer too (without verifying it), so it rejects a spec for the same errors as
+`load`. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
@@ -176,7 +178,12 @@ variable name:
   `permission P on F` (an unowned `F` or a `Pay.F` added by a leaf does not capture a base
   reference that meant `Vendor.F`), and a reference that only a lower layer's declaration would
   match is an error. A `refine action`'s header `calls`/`spawns` and body are resolved in the
-  refining layer, preferring the refined action's system. A header `calls`/`spawns` list names
+  refining layer, preferring the refined action's system. The same holds for references to
+  resources (parameter, field, return and relation types, `query`, `for`, `create`, `upsert`,
+  `delete R by(...)`, table locks, quantifiers, liveness properties), groups (`in G`, `system S in
+  G`, `group G in P`), relations and the system of a qualified name (`action Pay.F`): one that
+  only a lower layer declares is an error ("only a lower layer declares it"), in every view. A
+  header `calls`/`spawns` list names
   each action or event once, however it is spelled (`calls Core.Send, Send` is one call).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 
