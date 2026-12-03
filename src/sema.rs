@@ -593,9 +593,16 @@ impl LookupCtx {
     }
 }
 
+/// Deepest allowed nesting of `forall`/`exists`. The verifier instantiates each quantifier
+/// once per row in scope, so cost grows as scope^depth (8^4 rows at the largest scope);
+/// deeper nesting makes verification take minutes instead of failing fast.
+const MAX_QUANTIFIER_DEPTH: usize = 4;
+
 struct Scope {
     items: Vec<(String, ValueType)>,
     allow_permitted: bool,
+    /// Number of quantifiers enclosing the expression being checked.
+    quantifier_depth: usize,
 }
 
 impl Scope {
@@ -603,6 +610,7 @@ impl Scope {
         Self {
             items: Vec::new(),
             allow_permitted,
+            quantifier_depth: 0,
         }
     }
 
@@ -804,12 +812,17 @@ fn check_expr(
         }
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::Eq | BinaryOp::Neq => {
-                let lt = check_expr(names, ctx, sc, lhs, None, errors);
-                let hint = match lt {
-                    ValueType::State { res_idx } => Some(res_idx),
-                    _ => None,
+                // A bare state literal takes its resource from the other side, so check the
+                // other side first when the literal is on the left (`Active == a.state`).
+                let (lt, rt) = if is_unbound_name(ctx, sc, lhs) {
+                    let rt = check_expr(names, ctx, sc, rhs, None, errors);
+                    let lt = check_expr(names, ctx, sc, lhs, state_hint(&rt), errors);
+                    (lt, rt)
+                } else {
+                    let lt = check_expr(names, ctx, sc, lhs, None, errors);
+                    let rt = check_expr(names, ctx, sc, rhs, state_hint(&lt), errors);
+                    (lt, rt)
                 };
-                let rt = check_expr(names, ctx, sc, rhs, hint, errors);
                 if lt != ValueType::Unknown && rt != ValueType::Unknown && lt != rt {
                     errors.push(fmt_err(
                         names,
@@ -878,6 +891,18 @@ fn check_expr(
             body,
             ..
         } => {
+            if sc.quantifier_depth >= MAX_QUANTIFIER_DEPTH {
+                errors.push(fmt_err(
+                    names,
+                    loc,
+                    format!(
+                        "quantifiers nested too deeply (limit {}): verification cost grows exponentially with depth",
+                        MAX_QUANTIFIER_DEPTH
+                    ),
+                ));
+                // Report once per too-deep chain instead of once per extra level.
+                return ValueType::Unknown;
+            }
             if let Some(ridx) = ctx.resources.iter().position(|r| &r.name == res_name) {
                 *res_idx = Some(ridx);
                 let saved = sc.items.len();
@@ -888,7 +913,9 @@ fn check_expr(
                         res_idx: Some(ridx),
                     },
                 );
+                sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
+                sc.quantifier_depth -= 1;
                 sc.items.truncate(saved);
                 if bt != ValueType::Unknown && bt != ValueType::Bool {
                     errors.push(fmt_err(
@@ -910,6 +937,25 @@ fn check_expr(
     };
     expr.ty = ty.clone();
     ty
+}
+
+/// The resource whose state literals are valid next to a value of type `ty`.
+fn state_hint(ty: &ValueType) -> Option<usize> {
+    match ty {
+        ValueType::State { res_idx } => Some(*res_idx),
+        _ => None,
+    }
+}
+
+/// True for an identifier that is neither a variable in scope nor a system, i.e. one that
+/// can only be a state literal (whose resource may need a hint to be unambiguous).
+fn is_unbound_name(ctx: &LookupCtx, sc: &Scope, expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident { name, .. } => {
+            name != "permitted" && sc.lookup(name).is_none() && !ctx.systems.iter().any(|s| s == name)
+        }
+        _ => false,
+    }
 }
 
 /// True for integer expressions built only from literals, e.g. `3`, `-2`, `(4 + 1) * 2`.

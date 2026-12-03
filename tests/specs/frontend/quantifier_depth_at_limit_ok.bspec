@@ -1,0 +1,4 @@
+// Four nested quantifiers are still accepted.
+// expect: ok
+resource A { states { X } v: int }
+rule R { forall a0: A => forall a1: A => forall a2: A => forall a3: A => a0.v == a1.v or true }
