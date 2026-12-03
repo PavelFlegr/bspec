@@ -985,7 +985,10 @@ for (const [start, end] of [['function getLayerByName', '// One delegated handle
 /// The studio's system graph draws the edges layer resolution sees (the base layer's
 /// `calls F` goes to `Vendor.F`, not to the leaf's unowned `F`) through all 40 layers of the
 /// stack (it used to stop after 32), and its flow diagram keeps `on Timeout("")` and
-/// `on Timeout` apart, as layer resolution does.
+/// `on Timeout` apart, as layer resolution does. A `refine action` branch replaces the
+/// declared branch with the same outcome in the graph too: the leaf's `on Ok { }` drops the
+/// base's `call F`, so the leaf view has no `Pay.G -> Vendor.F` edge (it used to draw the
+/// calls of both branches).
 #[test]
 fn studio_graphs_follow_layer_resolution() {
     let server = Server::start();
@@ -1015,4 +1018,22 @@ console.log('flow', flow.innerHTML.includes('>on Timeout(&quot;&quot;)<'), flow.
     assert!(printed.contains("edge act:Pay.Caller act:Vendor.F\n"), "{}", printed);
     assert!(!printed.contains("edge act:Pay.Caller act:F\n"), "{}", printed);
     assert!(printed.contains("flow true true\n"), "{}", printed);
+
+    let refined = "layer base\ngroup InternalSystem\nsystem Pay in InternalSystem\nsystem Vendor\n\
+                   resource A { states { X } initial X }\n\
+                   action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Pay.G(a) } }\n\
+                   action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n\
+                   layer leaf refines base\nrefine action Pay.G { on Ok { } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(refined));
+    assert_eq!(status, 200, "{}", state);
+    let script = r#"
+for (const view of ['base', 'leaf']) {
+  renderSystemGraph(getLayerByName(view), {});
+  for (const e of GRAPH_SIM.edges) console.log(view, 'edge', e.from, e.to);
+}
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("base edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("leaf edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(printed.contains("leaf edge act:Vendor.F act:Pay.G\n"), "{}", printed);
 }
