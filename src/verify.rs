@@ -1566,11 +1566,6 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                     if let Some(target_act) = self.spec.actions.iter().find(|a| a.name == *callee) {
-                        let target_sys = target_act.system_idx;
-                        let target_sys_name = target_sys
-                            .and_then(|i| self.spec.systems.get(i))
-                            .map(|s| s.name.clone())
-                            .unwrap_or_default();
                         let target_is_idem = target_act.idempotent;
                         let target_idem_key = target_act.idempotency_key.clone();
                         let target_key_idx = target_idem_key
@@ -1578,7 +1573,18 @@ impl<'a> Verifier<'a> {
                             .and_then(|k| target_act.params.iter().position(|p| &p._name == k));
 
                         if let Some(tx_name) = active_tx {
-                            if owner_sys.is_some() && target_sys.is_some() && owner_sys != target_sys {
+                            // Also through the callee's own calls: the tx stays open meanwhile.
+                            let remote = self.reaches_cross_system_call(callee, owner_sys, false, &mut Vec::new());
+                            if let Some(path) = remote {
+                                let remote_name = path.rsplit(" -> ").next().unwrap_or(callee);
+                                let remote_sys_name = self
+                                    .spec
+                                    .actions
+                                    .iter()
+                                    .find(|a| a.name == remote_name)
+                                    .and_then(|a| a.system_idx)
+                                    .map(|i| self.spec.systems[i].name.clone())
+                                    .unwrap_or_default();
                                 self.report(
                                     "CROSS_SYSTEM_TX",
                                     subject,
@@ -1586,14 +1592,15 @@ impl<'a> Verifier<'a> {
                                     st.loc,
                                     &format!(
                                         "Cross-system call '{}' ({}) inside transaction '{}' of '{}'. Move remote calls outside `tx` or use an outbox `spawn`.",
-                                        callee, target_sys_name, tx_name, owner_sys_name
+                                        path, remote_sys_name, tx_name, owner_sys_name
                                     ),
                                     Some(format!(
-                                        "{{\"tx\":{},\"caller_system\":{},\"callee\":{},\"callee_system\":{}}}",
+                                        "{{\"tx\":{},\"caller_system\":{},\"callee\":{},\"call_path\":{},\"callee_system\":{}}}",
                                         json_escape_str(tx_name),
                                         json_escape_str(owner_sys_name),
                                         json_escape_str(callee),
-                                        json_escape_str(&target_sys_name)
+                                        json_escape_str(&path),
+                                        json_escape_str(&remote_sys_name)
                                     )),
                                 );
                             }
