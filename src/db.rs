@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -21,8 +22,6 @@ const SQLITE_NULL: c_int = 5;
 /// needs (`BUSY`), or a shared-cache table lock (`LOCKED`).
 const SQLITE_BUSY: c_int = 5;
 const SQLITE_LOCKED: c_int = 6;
-/// Appended to the message of an error caused by lock contention (see `is_contention`).
-const CONTENTION_TAG: &str = " [lock contention]";
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -309,6 +308,10 @@ pub enum BindVal<'a> {
 
 pub struct Db {
     handle: *mut Sqlite3,
+    /// Set when a statement failed because another connection held a lock it needed (see
+    /// `take_contention`). Kept beside the error rather than in its message: messages echo
+    /// user input, so a marker in the text could be forged by a request.
+    contention: Cell<bool>,
 }
 
 impl Drop for Db {
@@ -336,7 +339,7 @@ impl Db {
         let mut handle: *mut Sqlite3 = ptr::null_mut();
         let rc = unsafe { sqlite3_open(cpath.as_ptr(), &mut handle) };
         // Dropping the wrapper closes a handle that was allocated despite the error.
-        let db = Self { handle };
+        let db = Self { handle, contention: Cell::new(false) };
         if rc != SQLITE_OK {
             return Err(if handle.is_null() { "sqlite3_open failed".to_string() } else { db.last_error() });
         }
@@ -371,7 +374,8 @@ impl Db {
             } else {
                 let s = unsafe { CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
                 unsafe { sqlite3_free(errmsg as *mut c_void) };
-                tag_contention(s, rc)
+                self.note_contention(rc);
+                s
             };
             return Err(msg);
         }
@@ -380,7 +384,24 @@ impl Db {
 
     fn last_error(&self) -> String {
         let message = unsafe { CStr::from_ptr(sqlite3_errmsg(self.handle)) }.to_string_lossy().into_owned();
-        tag_contention(message, unsafe { sqlite3_errcode(self.handle) })
+        self.note_contention(unsafe { sqlite3_errcode(self.handle) });
+        message
+    }
+
+    /// Records that a statement failed with result code `code` if lock contention caused it.
+    fn note_contention(&self, code: c_int) {
+        if matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED) {
+            self.contention.set(true);
+        }
+    }
+
+    /// Whether a statement failed because another connection held a lock it needed (it gave
+    /// up after `busy_timeout`) since the last call; clears the record. Such a statement
+    /// changed nothing, so a caller that rolls back what it began may tell its client to
+    /// retry. Call it before a unit of work to forget older failures, and after it fails to
+    /// tell contention from other errors.
+    pub fn take_contention(&self) -> bool {
+        self.contention.replace(false)
     }
 
     pub fn execute(&self, sql: &str, params: &[BindVal<'_>]) -> Result<i64, String> {
@@ -1708,22 +1729,6 @@ fn push_owner_line(owner: &str, decl_name: &str, out: &mut String) {
 }
 
 /// An error if `spec` has more layers than the studio supports.
-/// Marks the message of an error with result code `code` if lock contention caused it.
-fn tag_contention(message: String, code: c_int) -> String {
-    if matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED) {
-        message + CONTENTION_TAG
-    } else {
-        message
-    }
-}
-
-/// Whether a DB error message says another connection held a lock the statement needed
-/// (it gave up after `busy_timeout`). Such a statement changed nothing, and the request it
-/// belongs to is rolled back, so retrying it later is safe.
-pub fn is_contention(message: &str) -> bool {
-    message.contains(CONTENTION_TAG)
-}
-
 pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
     let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
     if explicit_layers > MAX_LAYERS {
