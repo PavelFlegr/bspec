@@ -314,6 +314,7 @@ pub fn resolve_layers(
     spec.events.retain(|e| in_chain(e.layer_idx));
     spec.relations.retain(|r| in_chain(r.layer_idx));
     spec.groups.retain(|g| in_chain(g.layer_idx));
+    assign_qualified_owners(&names, spec, &chain, &mut errors);
     retain_visible_systems(spec, &chain);
 
     // 8. Compute `required_faults` for each action in `target_idx`.
@@ -433,8 +434,49 @@ fn check_map_sources(names: &SourceNames, rr: &RefineResourceDecl, errors: &mut 
     }
 }
 
-/// Keeps systems declared in the active chain (plus any that a visible action/event belongs
-/// to) and remaps the `system_idx` references accordingly.
+/// An action or event named `Sys.Name` belongs to system `Sys`, whatever `system` line
+/// precedes it; only unqualified names take the owner from the preceding `system` line.
+fn assign_qualified_owners(names: &SourceNames, spec: &mut Spec, chain: &[usize], errors: &mut Vec<String>) {
+    let systems = &spec.systems;
+    let owner_of = |decl_name: &str, loc: SrcLoc, errors: &mut Vec<String>| -> Option<Option<usize>> {
+        let (sys_name, _) = decl_name.split_once('.')?;
+        let found = systems
+            .iter()
+            .position(|s| s.name == sys_name && chain.contains(&s.layer_idx));
+        if found.is_none() {
+            errors.push(format!(
+                "{}: unknown system '{}' in '{}' (declare `system {}` in this layer or an ancestor)",
+                names.at(loc),
+                sys_name,
+                decl_name,
+                sys_name
+            ));
+        }
+        Some(found)
+    };
+    let mut action_owners = Vec::new();
+    for a in &spec.actions {
+        action_owners.push(owner_of(&a.name, a.loc, errors));
+    }
+    let mut event_owners = Vec::new();
+    for e in &spec.events {
+        event_owners.push(owner_of(&e.name, e.loc, errors));
+    }
+    for (a, owner) in spec.actions.iter_mut().zip(action_owners) {
+        if let Some(sidx) = owner {
+            a.system_idx = sidx;
+        }
+    }
+    for (e, owner) in spec.events.iter_mut().zip(event_owners) {
+        if let Some(sidx) = owner {
+            e.system_idx = sidx;
+        }
+    }
+}
+
+/// Keeps the per-layer system entries declared in the active chain (plus any that a visible
+/// action/event belongs to), merges entries with the same name into one actor whose groups
+/// are the union of the visible memberships, and remaps the `system_idx` references.
 fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
     let owner_of_visible = |sidx: usize| {
         spec.actions.iter().any(|a| a.system_idx == Some(sidx))
@@ -444,19 +486,27 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
         .map(|sidx| chain.contains(&spec.systems[sidx].layer_idx) || owner_of_visible(sidx))
         .collect();
 
-    let mut new_index = vec![None; spec.systems.len()];
-    let mut next = 0;
-    for (old, &kept) in keep.iter().enumerate() {
-        if kept {
-            new_index[old] = Some(next);
-            next += 1;
+    let old_systems = std::mem::take(&mut spec.systems);
+    let mut new_index = vec![None; old_systems.len()];
+    for (old, sys) in old_systems.into_iter().enumerate() {
+        if !keep[old] {
+            continue;
+        }
+        match spec.systems.iter().position(|s| s.name == sys.name) {
+            Some(merged) => {
+                for g in sys.groups {
+                    if !spec.systems[merged].groups.contains(&g) {
+                        spec.systems[merged].groups.push(g);
+                    }
+                }
+                new_index[old] = Some(merged);
+            }
+            None => {
+                new_index[old] = Some(spec.systems.len());
+                spec.systems.push(sys);
+            }
         }
     }
-    let mut old_idx = 0;
-    spec.systems.retain(|_| {
-        old_idx += 1;
-        keep[old_idx - 1]
-    });
     for a in &mut spec.actions {
         a.system_idx = a.system_idx.and_then(|s| new_index[s]);
     }

@@ -1,0 +1,4 @@
+// A qualified action name must name a declared system.
+// expect: error unknown system 'Nope' in 'Nope.Do'
+resource A { states { X } }
+action Nope.Do(a: A) { on Ok }
