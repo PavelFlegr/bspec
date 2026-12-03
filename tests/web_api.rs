@@ -263,3 +263,34 @@ fn import_refuses_specs_that_do_not_check() {
     let (_, state) = server.get_state();
     assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
 }
+
+/// A client that trickles bytes slowly enough to dodge any per-read timeout must still be
+/// cut off once the whole-request deadline passes, freeing its connection slot.
+#[test]
+fn slow_trickling_request_hits_the_request_deadline() {
+    let server = Server::start();
+    let mut slow = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let started = std::time::Instant::now();
+    let mut response = Vec::new();
+    for byte in b"GET /api/state HTTP/1.1\r\nX-Slow: ".iter().chain(std::iter::repeat(&b'a')) {
+        if slow.write_all(&[*byte]).is_err() {
+            break;
+        }
+        let mut buf = [0u8; 512];
+        match slow.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                break;
+            }
+            Err(_) => {} // nothing yet; keep trickling (one byte per ~1.1 s)
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(25), "slow request was never cut off");
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(14), "cut off too early: {:?}", elapsed);
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.is_empty() || text.contains(" 408 "), "{}", text);
+}

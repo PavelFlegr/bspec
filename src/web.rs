@@ -21,8 +21,12 @@ const UI_HTML: &str = include_str!("ui.html");
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Bounds how long a slow or idle client can hold its connection thread.
+/// Bounds each socket write, and each read of a request that is still within its deadline.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole request (headers and body) must arrive within this time. A per-read timeout
+/// alone lets a client trickle one byte every few seconds and hold a connection slot
+/// forever; enough such clients lock everyone else out (slowloris).
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_OPEN_CONNECTIONS: usize = 64;
 
 struct Request {
@@ -162,11 +166,12 @@ fn execute_request(request: &Request, db: &Db) -> Response {
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
 fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
 
     let header_end = loop {
-        let n = read_some(stream, &mut chunk)?;
+        let n = read_some(stream, &mut chunk, deadline)?;
         if n == 0 {
             if buf.is_empty() {
                 return Ok(None);
@@ -209,7 +214,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     let body_len = content_length(&headers)?;
 
     while body.len() < body_len {
-        let n = read_some(stream, &mut chunk)?;
+        let n = read_some(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Err(Response::error("400 Bad Request", "request body shorter than Content-Length"));
         }
@@ -226,12 +231,17 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     }))
 }
 
-fn read_some(stream: &mut TcpStream, chunk: &mut [u8]) -> Result<usize, Response> {
+/// One read that gives up at `deadline`, however the client paces its bytes.
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Result<usize, Response> {
+    let timed_out = || Response::error("408 Request Timeout", "timed out reading request");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timed_out());
+    }
+    let _ = stream.set_read_timeout(Some(remaining.min(SOCKET_TIMEOUT)));
     match stream.read(chunk) {
         Ok(n) => Ok(n),
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Err(Response::error("408 Request Timeout", "timed out reading request"))
-        }
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(timed_out()),
         Err(e) => Err(Response::error("400 Bad Request", &format!("read failed: {}", e))),
     }
 }
