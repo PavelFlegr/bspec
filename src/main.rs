@@ -334,6 +334,34 @@ fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewCh
     changes
 }
 
+/// The findings `optimize` compares before and after a rewrite.
+fn verify_for_optimize(label: &str, spec: &ast::Spec) -> Vec<verify::VerifyFinding> {
+    verify::verify_spec_collect(label, spec, verify::VerifyOptions { scope: 3, json_mode: false })
+}
+
+/// Checks an optimized spec and returns its findings. The rewrites are heuristics, so the
+/// result is refused (exit 1) if it fails semantic checks or changes what a flow does.
+fn check_rewritten_spec(label: &str, original: &ast::Spec, spec: &mut ast::Spec) -> Vec<verify::VerifyFinding> {
+    if let Err(errs) = sema::sema_check(label, spec) {
+        eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
+        for e in errs {
+            eprintln_lossy!("  {}", e);
+        }
+        process::exit(1);
+    }
+    // The verifier only sees what it reports; also refuse rewrites that change what a flow
+    // does (an effect dropped, reordered or moved to another row, a lost lock).
+    let problems = optimize::rewrite_problems(original, spec);
+    if !problems.is_empty() {
+        eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
+        for p in problems {
+            eprintln_lossy!("  {}", p);
+        }
+        process::exit(1);
+    }
+    verify_for_optimize(label, spec)
+}
+
 fn main() {
     // Every command parses and checks specs recursively; give it a stack deep enough for
     // the parser's maximum nesting (the web server's request handling inherits it too).
@@ -427,37 +455,25 @@ fn run_command() {
             }
             process::exit(EXIT_ERROR);
         }
-        let before = verify::verify_spec_collect(
-            &label,
-            &spec,
-            verify::VerifyOptions { scope: 3, json_mode: false },
-        );
         let original = spec.clone();
-        let changes = optimize::optimize_spec(&mut spec);
-        // The rewrites are heuristics: re-check sema and verify, and refuse the result if it
-        // broke the spec or introduced any finding the original did not have.
-        if let Err(errs) = sema::sema_check(&label, &mut spec) {
-            eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
-            for e in errs {
-                eprintln_lossy!("  {}", e);
-            }
-            process::exit(1);
-        }
-        // The verifier only sees what it reports; also refuse rewrites that change what a flow
-        // does (an effect dropped, reordered or moved to another row, a lost lock).
-        let problems = optimize::rewrite_problems(&original, &spec);
-        if !problems.is_empty() {
-            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
-            for p in problems {
-                eprintln_lossy!("  {}", p);
-            }
-            process::exit(1);
-        }
-        let after = verify::verify_spec_collect(
-            &label,
-            &spec,
-            verify::VerifyOptions { scope: 3, json_mode: false },
-        );
+        // Verifying the original does not depend on the rewrite: it runs on its own thread
+        // while the rewrite is made, checked and verified, so `optimize` takes about as long
+        // as one `check` instead of two.
+        let (before, changes, after) = std::thread::scope(|scope| {
+            let original_findings = std::thread::Builder::new()
+                .name("bspec-verify-original".to_string())
+                .stack_size(deep_stack::PIPELINE_STACK_BYTES)
+                .spawn_scoped(scope, || verify_for_optimize(&label, &original))
+                .expect("failed to spawn the verifier thread");
+            let changes = optimize::optimize_spec(&mut spec);
+            // An unchanged spec has the original's findings (compared by value, not by
+            // `changes`, in case a pass rewrites something without listing it).
+            let unchanged = changes.is_empty() && format!("{:?}", spec) == format!("{:?}", original);
+            let after = if unchanged { None } else { Some(check_rewritten_spec(&label, &original, &mut spec)) };
+            let before = original_findings.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let after = after.unwrap_or_else(|| before.clone());
+            (before, changes, after)
+        });
         let introduced = optimize::findings_introduced(&before, &after);
         if !introduced.is_empty() {
             eprintln_lossy!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());
