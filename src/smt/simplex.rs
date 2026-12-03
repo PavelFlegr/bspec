@@ -724,6 +724,10 @@ pub struct IncrementalLra {
     tableau: Tableau,
     /// Old bound values to restore on `backtrack`, newest last.
     undo: Vec<BoundUndo>,
+    /// Non-basic variables whose new bound their value may violate; `check` moves them all
+    /// into bounds in one pass over the rows (asserting a query's facts one by one would
+    /// otherwise pass over every row per fact).
+    pending_moves: Vec<usize>,
     broken: bool,
 }
 
@@ -784,7 +788,7 @@ impl IncrementalLra {
             upper_origin: vec![None; total_vars],
             stuck_row: None,
         };
-        Ok((Self { tableau, undo: Vec::new(), broken: false }, specs))
+        Ok((Self { tableau, undo: Vec::new(), pending_moves: Vec::new(), broken: false }, specs))
     }
 
     pub fn broken(&self) -> bool {
@@ -838,18 +842,61 @@ impl IncrementalLra {
                 return Some(core);
             }
         }
-        // A non-basic variable must stay within its bounds; basic ones are fixed by `check`.
-        if !t.is_basic[var] && (if upper { t.val[var] > value } else { t.val[var] < value }) && t.update_non_basic(var, value).is_err() {
-            self.broken = true;
+        // A non-basic variable must be within its bounds when `check` pivots; basic ones are
+        // what the pivoting fixes.
+        if !t.is_basic[var] && (if upper { t.val[var] > value } else { t.val[var] < value }) {
+            self.pending_moves.push(var);
         }
         None
+    }
+
+    /// Moves the non-basic variables of `pending_moves` into their current bounds and updates
+    /// every basic variable once for all of them.
+    fn move_pending_into_bounds(&mut self) -> Result<(), Overflow> {
+        let t = &mut self.tableau;
+        let mut delta: Vec<Option<Rat>> = Vec::new();
+        for var in self.pending_moves.drain(..) {
+            let current = t.val[var];
+            let mut target = current;
+            if let Some(lo) = t.lower[var] {
+                target = target.max(lo);
+            }
+            if let Some(hi) = t.upper[var] {
+                target = target.min(hi);
+            }
+            if target != current && !t.is_basic[var] {
+                if delta.is_empty() {
+                    delta = vec![None; t.total_vars];
+                }
+                let change = target.checked_sub(current)?;
+                delta[var] = Some(delta[var].map_or(Ok(change), |d| d.checked_add(change))?);
+                t.val[var] = target;
+            }
+        }
+        if delta.is_empty() {
+            return Ok(());
+        }
+        for b in 0..t.total_vars {
+            if !t.is_basic[b] {
+                continue;
+            }
+            let mut change = Rat::ZERO;
+            for &(n, coeff) in &t.rows[b] {
+                if let Some(d) = delta[n] {
+                    change = change.checked_add(coeff.checked_mul(d)?)?;
+                }
+            }
+            t.val[b] = t.val[b].checked_add(change)?;
+        }
+        Ok(())
     }
 
     /// Feasibility of the asserted bounds, warm-started from the current basis. Infeasibility
     /// is explained by the origins of the bounds involved (an irredundant set: see
     /// `Tableau::infeasibility_explanation`).
     pub fn check(&mut self, work: &mut usize) -> LraExplained {
-        if self.broken {
+        if self.broken || self.move_pending_into_bounds().is_err() {
+            self.broken = true;
             return LraExplained::Unknown;
         }
         self.tableau.stuck_row = None;
