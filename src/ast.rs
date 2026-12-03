@@ -452,6 +452,8 @@ pub struct ActionDecl {
     pub distributed_lock: Option<String>,
     pub best_effort: bool,
     pub timeout_ms: Option<u64>,
+    pub http_method: Option<String>,
+    pub http_path: Option<String>,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<ValueType>,
     /// Infrastructure faults explicitly declared on this action (or refined onto it).

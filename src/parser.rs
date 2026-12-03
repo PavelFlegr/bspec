@@ -1281,6 +1281,8 @@ impl<'a, 's> Parser<'a, 's> {
         let mut distributed_lock = None;
         let mut best_effort = false;
         let mut timeout_ms = None;
+        let mut http_method = None;
+        let mut http_path = None;
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
         loop {
@@ -1295,6 +1297,21 @@ impl<'a, 's> Parser<'a, 's> {
                 best_effort = true;
             } else if self.cur.kind == TokenKind::TimeoutKw {
                 timeout_ms = self.parse_optional_timeout_ms()?;
+            } else if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "http") {
+                self.advance();
+                let method = self.expect_ident()?.to_ascii_uppercase();
+                let ploc = self.cur.loc;
+                let path = match self.cur.kind.clone() {
+                    TokenKind::Str(v) => {
+                        self.advance();
+                        v
+                    }
+                    other => {
+                        return Err(self.err(ploc, format!("expected string HTTP path, got {:?}", other)));
+                    }
+                };
+                http_method = Some(method);
+                http_path = Some(path);
             } else if self.cur.kind == TokenKind::Faults {
                 declared_faults.extend(self.parse_optional_faults()?);
             } else if self.cur.kind == TokenKind::Calls {
@@ -1316,6 +1333,8 @@ impl<'a, 's> Parser<'a, 's> {
             distributed_lock,
             best_effort,
             timeout_ms,
+            http_method,
+            http_path,
             params,
             return_type,
             declared_faults: declared_faults.clone(),

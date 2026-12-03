@@ -6,6 +6,7 @@ mod deep_stack;
 mod diff;
 mod layers;
 mod lexer;
+mod openapi;
 mod optimize;
 mod parser;
 mod report;
@@ -25,7 +26,8 @@ use std::process;
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs compile  [--target go|rust] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
+    eprintln!("  bspec-rs compile        [--target go|rust] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
+    eprintln!("  bspec-rs import-openapi <spec.json|spec.yaml> --system <Name> [--out <file.bspec>]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
     eprintln!("  bspec-rs migrate  <old.bspec> <new.bspec> [--out <dir>]");
@@ -168,6 +170,44 @@ fn run_command() {
     if args.len() < 2 {
         print_usage();
         process::exit(2);
+    }
+
+    if args[1] == "import-openapi" {
+        let mut system_name: Option<String> = None;
+        let mut out_path: Option<String> = None;
+        let mut spec_path: Option<String> = None;
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--system" => system_name = Some(flag_value(&args, &mut i).to_string()),
+                "--out" => out_path = Some(flag_value(&args, &mut i).to_string()),
+                flag if flag.starts_with('-') => {
+                    usage_error(&format!("unknown import-openapi argument '{}'", flag))
+                }
+                p => spec_path = Some(p.to_string()),
+            }
+            i += 1;
+        }
+        let sp = spec_path.unwrap_or_else(|| usage_error("missing OpenAPI spec path"));
+        let sys = system_name.unwrap_or_else(|| usage_error("missing --system <Name>"));
+        match openapi::import_openapi_to_bspec(Path::new(&sp), &sys) {
+            Ok(bspec_src) => {
+                if let Some(op) = out_path {
+                    if let Err(e) = fs::write(&op, &bspec_src) {
+                        eprintln!("error: failed to write '{}': {}", op, e);
+                        process::exit(EXIT_ERROR);
+                    }
+                    println!("Imported {} -> {} (system={})", sp, op, sys);
+                } else {
+                    print!("{}", bspec_src);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(EXIT_ERROR);
+            }
+        }
+        return;
     }
 
     if args[1] == "compile" {

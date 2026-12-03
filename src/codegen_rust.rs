@@ -27,6 +27,8 @@ pub fn compile_to_rust(
         ("schema.sql".to_string(), gen_schema_sql(spec)),
         ("src/lib.rs".to_string(), gen_fused_lib_rs(spec, &crate_name)),
         ("src/main.rs".to_string(), gen_main_rs(spec, &crate_name)),
+        ("openapi.json".to_string(), gen_openapi_json(spec, &crate_name)),
+        ("docker-compose.yml".to_string(), gen_docker_compose_yml(spec, &crate_name)),
         ("Dockerfile".to_string(), gen_dockerfile(&crate_name)),
         (".dockerignore".to_string(), "target\n.git\n".to_string()),
         ("k8s.yaml".to_string(), gen_k8s_yaml(spec, &crate_name)),
@@ -205,10 +207,14 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          [dependencies]\n\
          tokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"time\", \"net\", \"signal\", \"sync\"] }}\n\
          tokio-postgres = \"0.7\"\n\
+         tokio-postgres-rustls = \"0.13\"\n\
          deadpool-postgres = \"0.15\"\n\
          lapin = \"4\"\n\
          hyper = {{ version = \"1\", features = [\"http1\", \"server\", \"client\"] }}\n\
          hyper-util = {{ version = \"0.1\", features = [\"tokio\", \"client-legacy\", \"http1\"] }}\n\
+         hyper-rustls = {{ version = \"0.27\", default-features = false, features = [\"ring\", \"http1\", \"webpki-roots\", \"native-tokio\"] }}\n\
+         rustls = {{ version = \"0.23\", default-features = false, features = [\"ring\", \"std\", \"tls12\"] }}\n\
+         webpki-roots = \"0.26\"\n\
          http-body-util = \"0.1\"\n\
          bytes = \"1\"\n\
          jsonwebtoken = {{ version = \"12\", features = [\"rust_crypto\"] }}\n\
@@ -395,13 +401,14 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          use http_body_util::{BodyExt, Full};\n\
          use hyper::body::Incoming;\n\
          use hyper::{Method, Request, Response, StatusCode};\n\
+         use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};\n\
          use hyper_util::client::legacy::connect::HttpConnector;\n\
          use hyper_util::client::legacy::Client;\n\
          use hyper_util::rt::TokioExecutor;\n\
          use jsonwebtoken::jwk::JwkSet;\n\
          use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};\n\
          use lapin::options::*;\n\
-         use lapin::types::FieldTable;\n\
+         use lapin::types::{AMQPValue, FieldTable, ShortString};\n\
          use lapin::{BasicProperties, Channel, ExchangeKind};\n\
          use tokio::sync::RwLock;\n\
          use tokio_postgres::types::ToSql;\n\n",
@@ -852,9 +859,9 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         crate_name
     ));
 
-    // Concrete Fused Runtime (zero trait indirection!)
+    // Concrete Fused Runtime (zero trait indirection, HTTP+HTTPS TLS via hyper-rustls!)
     out.push_str(
-        "pub type HttpClient = Client<HttpConnector, Full<Bytes>>;\n\n\
+        "pub type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;\n\n\
          pub struct Runtime {\n\
          \x20   pub pg: Pool,\n\
          \x20   pub amqp: Channel,\n\
@@ -869,12 +876,18 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          impl Runtime {\n\
          \x20   pub fn new(pg: Pool, amqp: Channel, amqp_exchange: String, urls: SystemUrls, oidc_cfg: OidcConfig) -> Self {\n\
          \x20       let mut conn = HttpConnector::new();\n\
+         \x20       conn.enforce_http(false);\n\
          \x20       conn.set_nodelay(true);\n\
          \x20       conn.set_keepalive(Some(Duration::from_secs(60)));\n\
+         \x20       let https = HttpsConnectorBuilder::new()\n\
+         \x20           .with_webpki_roots()\n\
+         \x20           .https_or_http()\n\
+         \x20           .enable_http1()\n\
+         \x20           .wrap_connector(conn);\n\
          \x20       let http = Client::builder(TokioExecutor::new())\n\
          \x20           .pool_idle_timeout(Duration::from_secs(90))\n\
          \x20           .pool_max_idle_per_host(64)\n\
-         \x20           .build(conn);\n\
+         \x20           .build(https);\n\
          \x20       let otlp_endpoint = std::env::var(\"OTEL_EXPORTER_OTLP_ENDPOINT\").ok().filter(|s| !s.is_empty());\n\
          \x20       Self { pg, amqp, amqp_exchange, http, urls, oidc: OidcVerifier::new(oidc_cfg), metrics: Metrics::default(), draining: AtomicBool::new(false), otlp_endpoint }\n\
          \x20   }\n\n\
@@ -902,17 +915,30 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20       let Ok(conn) = conn else { return false };\n\
          \x20       tokio::time::timeout(Duration::from_millis(500), conn.simple_query(\"SELECT 1\")).await.is_ok_and(|r| r.is_ok())\n\
          \x20   }\n\n\
-         \x20   /// Declares durable RabbitMQ topic exchange, per-event queues, and enables publisher confirms.\n\
+         \x20   /// Declares durable RabbitMQ topic exchange, DLX/DLQs, per-event queues, and enables publisher confirms.\n\
          \x20   pub async fn setup_amqp(&self) -> Result<(), lapin::Error> {\n\
          \x20       self.amqp.confirm_select(ConfirmSelectOptions::default()).await?;\n\
+         \x20       let dlx = format!(\"{}.dlx\", self.amqp_exchange);\n\
          \x20       self.amqp.exchange_declare(\n\
          \x20           self.amqp_exchange.as_str().into(),\n\
          \x20           ExchangeKind::Topic,\n\
          \x20           ExchangeDeclareOptions { durable: true, ..Default::default() },\n\
          \x20           FieldTable::default(),\n\
          \x20       ).await?;\n\
+         \x20       self.amqp.exchange_declare(\n\
+         \x20           dlx.as_str().into(),\n\
+         \x20           ExchangeKind::Direct,\n\
+         \x20           ExchangeDeclareOptions { durable: true, ..Default::default() },\n\
+         \x20           FieldTable::default(),\n\
+         \x20       ).await?;\n\
          \x20       for &ev in SPEC_EVENT_QUEUES {\n\
-         \x20           self.amqp.queue_declare(ev.into(), QueueDeclareOptions { durable: true, ..Default::default() }, FieldTable::default()).await?;\n\
+         \x20           let dlq = format!(\"{}.dlq\", ev);\n\
+         \x20           self.amqp.queue_declare(dlq.as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, FieldTable::default()).await?;\n\
+         \x20           self.amqp.queue_bind(dlq.as_str().into(), dlx.as_str().into(), ev.into(), QueueBindOptions::default(), FieldTable::default()).await?;\n\
+         \x20           let mut q_args = FieldTable::default();\n\
+         \x20           q_args.insert(ShortString::from(\"x-dead-letter-exchange\"), AMQPValue::LongString(dlx.clone().into()));\n\
+         \x20           q_args.insert(ShortString::from(\"x-dead-letter-routing-key\"), AMQPValue::LongString(ev.into()));\n\
+         \x20           self.amqp.queue_declare(ev.into(), QueueDeclareOptions { durable: true, ..Default::default() }, q_args).await?;\n\
          \x20           self.amqp.queue_bind(ev.into(), self.amqp_exchange.as_str().into(), ev.into(), QueueBindOptions::default(), FieldTable::default()).await?;\n\
          \x20       }\n\
          \x20       Ok(())\n\
@@ -1003,20 +1029,56 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             sig.join(", "),
             ap
         ));
-        let mut body_parts = Vec::new();
+        let http_method = act.http_method.as_deref().unwrap_or("POST");
+        let default_path = format!("/actions/{}", asn);
+        let http_path_tpl = act.http_path.as_deref().unwrap_or(&default_path);
+        let use_json_wire = act.http_path.is_some();
+
+        // Build URI substituting any `{param}` path placeholders
+        let mut uri_expr = format!("format!(\"{{}}{}\", self.urls.{})", http_path_tpl, url_field);
+        let mut path_params: HashSet<String> = HashSet::new();
         for p in &act.params {
-            let pn = to_snake(&p._name);
-            let val = match &p.ty {
-                ValueType::Resource { .. } => format!("{}.id", pn),
-                _ => pn.clone(),
-            };
-            body_parts.push(format!("{}={{{}}}", p._name, val));
+            let ph = format!("{{{}}}", p._name);
+            if http_path_tpl.contains(&ph) {
+                path_params.insert(p._name.clone());
+                let pn = to_snake(&p._name);
+                let val = if matches!(p.ty, ValueType::Resource { .. }) {
+                    format!("{}.id.as_str()", pn)
+                } else {
+                    format!("&format!(\"{{}}\", {})", pn)
+                };
+                uri_expr = format!("{}.replace(\"{}\", {})", uri_expr, ph, val);
+            }
         }
-        let payload_expr = if body_parts.is_empty() {
-            "Bytes::new()".to_string()
+
+        let body_params: Vec<&ParamDecl> = act
+            .params
+            .iter()
+            .filter(|p| !path_params.contains(&p._name))
+            .collect();
+
+        let (content_type, payload_expr) = if http_method == "GET" || http_method == "DELETE" || body_params.is_empty() {
+            ("application/json", "Bytes::new()".to_string())
+        } else if use_json_wire {
+            let mut kv_inits = Vec::new();
+            for p in &body_params {
+                let pn = to_snake(&p._name);
+                let v = if matches!(p.ty, ValueType::Resource { .. }) {
+                    format!("serde_json::json!({}.id)", pn)
+                } else {
+                    format!("serde_json::json!({})", pn)
+                };
+                kv_inits.push(format!("\"{}\": {}", p._name, v));
+            }
+            (
+                "application/json",
+                format!(
+                    "Bytes::from(serde_json::json!({{ {} }}).to_string())",
+                    kv_inits.join(", ")
+                ),
+            )
         } else {
-            let args_list: Vec<String> = act
-                .params
+            let args_list: Vec<String> = body_params
                 .iter()
                 .map(|p| {
                     let pn = to_snake(&p._name);
@@ -1027,13 +1089,15 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                     }
                 })
                 .collect();
-            let fmt_str = act
-                .params
+            let fmt_str = body_params
                 .iter()
                 .map(|p| format!("{}={{}}", p._name))
                 .collect::<Vec<_>>()
                 .join("&");
-            format!("Bytes::from(format!(\"{}\", {}))", fmt_str, args_list.join(", "))
+            (
+                "application/x-www-form-urlencoded",
+                format!("Bytes::from(format!(\"{}\", {}))", fmt_str, args_list.join(", ")),
+            )
         };
         let ret_none = if act.return_type.is_some() {
             ", value: None"
@@ -1061,13 +1125,13 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             .unwrap_or_else(|| format!("{}Outcome::ResourceUnavailable", ap));
 
         out.push_str(&format!(
-            "        let uri = format!(\"{{}}/actions/{}\", self.urls.{});\n\
-             \x20       let mut __rb = Request::builder().method(Method::POST).uri(uri).header(\"content-type\", \"application/x-www-form-urlencoded\");\n\
+            "        let uri = {};\n\
+             \x20       let mut __rb = Request::builder().method(\"{}\").uri(uri).header(\"content-type\", \"{}\");\n\
              \x20       if let Ok(__tp) = TRACEPARENT.try_with(|s| s.clone()) {{ __rb = __rb.header(\"traceparent\", __tp); }}\n\
              \x20       let Ok(req) = __rb.body(Full::new({})) else {{\n\
              \x20           return {}Result {{ outcome: {}Outcome::ResourceUnavailable{} }};\n\
              \x20       }};\n",
-            asn, url_field, payload_expr, ap, ap, ret_none
+            uri_expr, http_method, content_type, payload_expr, ap, ap, ret_none
         ));
         if let Some(tms) = act.timeout_ms {
             out.push_str(&format!(
@@ -1441,8 +1505,10 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                      \x20                               }}\n\
                      \x20                               Err(()) => {{\n\
                      \x20                                   rt.metrics.events_err.fetch_add(1, Ordering::Relaxed);\n\
-                     \x20                                   let _ = delivery.nack(BasicNackOptions {{ requeue: true, ..Default::default() }}).await;\n\
-                     \x20                                   tracing::warn!(event = \"{ev_name}\", id = %res_id, \"event_nacked_requeued\");\n\
+                     \x20                                   // Dead-letter poison pills once redelivered; transient first failures requeue\n\
+                     \x20                                   let requeue = !delivery.redelivered;\n\
+                     \x20                                   let _ = delivery.nack(BasicNackOptions {{ requeue, ..Default::default() }}).await;\n\
+                     \x20                                   tracing::warn!(event = \"{ev_name}\", id = %res_id, requeue = requeue, \"event_nacked\");\n\
                      \x20                               }}\n\
                      \x20                           }}\n\
                      \x20                       }} else {{\n\
@@ -1526,30 +1592,53 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   } else {\n\
          \x20       (req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string(), Vec::new())\n\
          \x20   };\n\
+         \x20   let wants_json = req.headers().get(\"accept\").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains(\"application/json\"))\n\
+         \x20       || req.headers().get(\"content-type\").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains(\"application/json\"));\n\
          \x20   let query = req.uri().query().unwrap_or(\"\").to_string();\n\
          \x20   let body_bytes = req.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();\n\
+         \x20   let json_body: Option<serde_json::Value> = if body_bytes.first() == Some(&b'{') { serde_json::from_slice(&body_bytes).ok() } else { None };\n\
          \x20   let form = std::str::from_utf8(&body_bytes).unwrap_or(\"\");\n\
-         \x20   let params = if !form.is_empty() { form } else { query.as_str() };\n\
+         \x20   let params = if json_body.is_none() && !form.is_empty() { form } else { query.as_str() };\n\
+         \x20   let get_param = |k: &str| -> String {\n\
+         \x20       if let Some(ref jb) = json_body {\n\
+         \x20           if let Some(v) = jb.get(k) {\n\
+         \x20               return match v {\n\
+         \x20                   serde_json::Value::String(s) => s.clone(),\n\
+         \x20                   other => other.to_string(),\n\
+         \x20               };\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       query_param(params, k).to_string()\n\
+         \x20   };\n\
          \x20   match path.as_str() {\n",
     );
 
     for act in &spec.actions {
         let asn = to_snake(&act.name);
-        out.push_str(&format!("        \"/actions/{}\" => {{\n", asn));
+        let match_pat = if let Some(ref hp) = act.http_path {
+            if !hp.contains('{') {
+                format!("\"/actions/{}\" | \"{}\"", asn, hp)
+            } else {
+                format!("\"/actions/{}\"", asn)
+            }
+        } else {
+            format!("\"/actions/{}\"", asn)
+        };
+        out.push_str(&format!("        {} => {{\n", match_pat));
         let mut call_args = vec!["&actor".to_string()];
         for p in &act.params {
             let pn = to_snake(&p._name);
             match &p.ty {
                 ValueType::Int => {
                     out.push_str(&format!(
-                        "            let {}: i64 = query_param(params, \"{}\").parse().unwrap_or(0);\n",
+                        "            let {}: i64 = get_param(\"{}\").parse().unwrap_or(0);\n",
                         pn, p._name
                     ));
                     call_args.push(pn);
                 }
                 ValueType::Bool => {
                     out.push_str(&format!(
-                        "            let {}: bool = query_param(params, \"{}\") == \"true\";\n",
+                        "            let {}: bool = get_param(\"{}\") == \"true\";\n",
                         pn, p._name
                     ));
                     call_args.push(pn);
@@ -1558,7 +1647,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                     let rp = to_pascal(rname);
                     let tbl = to_sql_ident(rname);
                     out.push_str(&format!(
-                        "            let __id_{} = query_param(params, \"{}\");\n\
+                        "            let __id_{} = get_param(\"{}\");\n\
                          \x20           let mut {} = match rt.pg.get().await {{\n\
                          \x20               Ok(c) => match c.prepare_cached(\"SELECT * FROM {} WHERE id = $1\").await {{\n\
                          \x20                   Ok(s) => match c.query_opt(&s, &[&__id_{}]).await {{\n\
@@ -1575,8 +1664,8 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                 }
                 _ => {
                     out.push_str(&format!(
-                        "            let {} = query_param(params, \"{}\");\n",
-                        pn, p._name
+                        "            let __s_{} = get_param(\"{}\");\n            let {} = __s_{}.as_str();\n",
+                        pn, p._name, pn, pn
                     ));
                     call_args.push(pn);
                 }
@@ -1592,7 +1681,8 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
              \x20           tracing::info!(trace_id = %trace_id, action = \"{}\", outcome = ?res.outcome, status = st.as_u16(), latency_us = us, \"action_completed\");\n\
              \x20           let end_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(start_ns);\n\
              \x20           rt.emit_otel_span(trace_id, span_id, \"{}\", start_ns, end_ns, st.as_u16());\n\
-             \x20           Ok(Response::builder().status(st).header(\"traceparent\", out_tp).body(Full::new(Bytes::from(format!(\"{{:?}}\", res.outcome)))).unwrap())\n\
+             \x20           let (ct, resp_body) = if wants_json {{ (\"application/json\", format!(\"{{{{\\\"outcome\\\":\\\"{{:?}}\\\"}}}}\", res.outcome)) }} else {{ (\"text/plain\", format!(\"{{:?}}\", res.outcome)) }};\n\
+             \x20           Ok(Response::builder().status(st).header(\"content-type\", ct).header(\"traceparent\", out_tp).body(Full::new(Bytes::from(resp_body))).unwrap())\n\
              \x20       }}\n",
             asn,
             call_args.join(", "),
@@ -1674,9 +1764,22 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   // Structured JSON technical logging (RUST_LOG=info by default)\n\
          \x20   let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(\"info\"));\n\
          \x20   fmt().json().with_env_filter(filter).with_target(false).init();\n\n\
+         \x20   let db_url = std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"postgres://postgres:postgres@127.0.0.1:5432/postgres\".to_string());\n\
          \x20   let mut pg_cfg = Config::new();\n\
-         \x20   pg_cfg.url = Some(std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"postgres://postgres:postgres@127.0.0.1:5432/postgres\".to_string()));\n\
-         \x20   let pg = pg_cfg.create_pool(Some(DpRuntime::Tokio1), NoTls)?;\n\n\
+         \x20   pg_cfg.url = Some(db_url.clone());\n\
+         \x20   if let Ok(max_sz) = std::env::var(\"PG_MAX_POOL_SIZE\").ok().and_then(|s| s.parse::<usize>().ok()).ok_or(()) {{\n\
+         \x20       pg_cfg.pool = Some(deadpool_postgres::PoolConfig::new(max_sz));\n\
+         \x20   }}\n\
+         \x20   let use_pg_tls = std::env::var(\"PG_TLS\").map(|v| v == \"true\" || v == \"1\").unwrap_or_else(|_| db_url.contains(\"sslmode=require\") || db_url.contains(\"sslmode=verify\"));\n\
+         \x20   let pg = if use_pg_tls {{\n\
+         \x20       let mut roots = rustls::RootCertStore::empty();\n\
+         \x20       roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());\n\
+         \x20       let tls_cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();\n\
+         \x20       let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);\n\
+         \x20       pg_cfg.create_pool(Some(DpRuntime::Tokio1), tls)?\n\
+         \x20   }} else {{\n\
+         \x20       pg_cfg.create_pool(Some(DpRuntime::Tokio1), NoTls)?\n\
+         \x20   }};\n\n\
          \x20   let amqp_url = std::env::var(\"RABBITMQ_URL\").unwrap_or_else(|_| \"amqp://guest:guest@127.0.0.1:5672/%2f\".to_string());\n\
          \x20   let amqp_conn = Connection::connect(&amqp_url, ConnectionProperties::default()).await?;\n\
          \x20   let amqp = amqp_conn.create_channel().await?;\n\
@@ -1750,7 +1853,133 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
     )
 }
 
-/* ==================== 5. Tuned Dockerfile & Kubernetes Manifest ==================== */
+/* ==================== 5. OpenAPI 3.1, docker-compose, Dockerfile & Kubernetes ==================== */
+
+fn gen_openapi_json(spec: &Spec, crate_name: &str) -> String {
+    let mut paths = serde_json::Map::new();
+    for act in &spec.actions {
+        let asn = to_snake(&act.name);
+        let method = act
+            .http_method
+            .as_deref()
+            .unwrap_or("POST")
+            .to_ascii_lowercase();
+        let path = act
+            .http_path
+            .clone()
+            .unwrap_or_else(|| format!("/actions/{}", asn));
+
+        let mut props = serde_json::Map::new();
+        for p in &act.params {
+            let jty = match p.ty {
+                ValueType::Int => "integer",
+                ValueType::Bool => "boolean",
+                _ => "string",
+            };
+            props.insert(p._name.clone(), serde_json::json!({ "type": jty }));
+        }
+
+        let mut responses = serde_json::Map::new();
+        responses.insert(
+            "200".to_string(),
+            serde_json::json!({ "description": "Ok" }),
+        );
+        for br in &act.branches {
+            let (code, desc) = match &br.category {
+                ErrorCategory::Unauthorized => ("403", "Unauthorized"),
+                ErrorCategory::NotFound => ("404", "NotFound"),
+                ErrorCategory::ConcurrencyConflict => ("409", "ConcurrencyConflict"),
+                ErrorCategory::DuplicateRequest => ("409", "DuplicateRequest"),
+                ErrorCategory::InvalidState | ErrorCategory::RuleViolation => ("422", "RuleViolation"),
+                ErrorCategory::Fault(f) => ("422", f.as_str()),
+                ErrorCategory::Timeout => ("504", "Timeout"),
+                ErrorCategory::ResourceUnavailable => ("503", "ResourceUnavailable"),
+                ErrorCategory::Ok => continue,
+            };
+            responses
+                .entry(code.to_string())
+                .or_insert_with(|| serde_json::json!({ "description": desc }));
+        }
+
+        let mut op = serde_json::json!({
+            "operationId": act.name,
+            "responses": responses,
+        });
+        if !props.is_empty() && method != "get" && method != "delete" {
+            op["requestBody"] = serde_json::json!({
+                "required": true,
+                "content": {
+                    "application/json": {
+                        "schema": { "type": "object", "properties": props }
+                    }
+                }
+            });
+        }
+
+        let entry = paths
+            .entry(path)
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(m) = entry.as_object_mut() {
+            m.insert(method, op);
+        }
+    }
+
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": crate_name,
+            "version": "1.0.0"
+        },
+        "paths": paths
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn gen_docker_compose_yml(_spec: &Spec, crate_name: &str) -> String {
+    format!(
+        "services:\n\
+         \x20 postgres:\n\
+         \x20   image: postgres:16-alpine\n\
+         \x20   environment:\n\
+         \x20     POSTGRES_USER: postgres\n\
+         \x20     POSTGRES_PASSWORD: postgres\n\
+         \x20     POSTGRES_DB: {crate_name}\n\
+         \x20   ports:\n\
+         \x20     - \"5432:5432\"\n\
+         \x20   volumes:\n\
+         \x20     - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro\n\
+         \x20   healthcheck:\n\
+         \x20     test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n\
+         \x20     interval: 2s\n\
+         \x20     timeout: 2s\n\
+         \x20     retries: 15\n\n\
+         \x20 rabbitmq:\n\
+         \x20   image: rabbitmq:4-management-alpine\n\
+         \x20   ports:\n\
+         \x20     - \"5672:5672\"\n\
+         \x20     - \"15672:15672\"\n\
+         \x20   healthcheck:\n\
+         \x20     test: [\"CMD\", \"rabbitmq-diagnostics\", \"-q\", \"ping\"]\n\
+         \x20     interval: 3s\n\
+         \x20     timeout: 3s\n\
+         \x20     retries: 15\n\n\
+         \x20 {crate_name}:\n\
+         \x20   build: .\n\
+         \x20   ports:\n\
+         \x20     - \"8080:8080\"\n\
+         \x20   environment:\n\
+         \x20     LISTEN_ADDR: 0.0.0.0:8080\n\
+         \x20     RUST_LOG: info\n\
+         \x20     DATABASE_URL: postgres://postgres:postgres@postgres:5432/{crate_name}\n\
+         \x20     RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/%2f\n\
+         \x20     OIDC_DEV_ALLOW_X_ACTOR: \"true\"\n\
+         \x20   depends_on:\n\
+         \x20     postgres:\n\
+         \x20       condition: service_healthy\n\
+         \x20     rabbitmq:\n\
+         \x20       condition: service_healthy\n"
+    )
+}
 
 fn gen_dockerfile(crate_name: &str) -> String {
     format!(
