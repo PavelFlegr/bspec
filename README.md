@@ -136,7 +136,11 @@ Every state response carries `server_id` and `state_seq`; `state_seq` grows when
 changes (a write that changes nothing, such as a `404` delete, keeps it), so a client can drop a
 response overtaken by a later one (same `server_id`, lower `state_seq`). The studio notices writes
 other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
-the next request sees the new spec and a new `state_seq`.
+the next request sees the new spec and a new `state_seq`. Each request is one SQLite transaction:
+a write takes the DB's write lock (`BEGIN IMMEDIATE`) before it looks for such commits, so its
+checks (references, layer structure, an import's `base_state_seq`, the spec an optimization was
+prepared from) and the write itself see the same spec, and another process's commit waits until
+the request ends; a read sees one DB version for its whole response.
 
 Each action, `refine action` and event in the state carries `"resolved":{"canonical_name","calls"}`,
 and each branch and state handler `"resolved":{"calls","spawns"}` (header lists and body
@@ -146,8 +150,8 @@ that adds declarations does not change them; references that do not resolve are 
 `resolved` is `null` for a layer whose rendering does not parse. For a `refine action`,
 `canonical_name` is the refined action's.
 
-Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
-retry; `422` means an import was refused because checking it exceeded its time budget (nothing
+Status codes for writes: `503` means the request was **not applied** (server busy, or another
+process held the DB's lock for more than 5 s) and is safe to retry; `422` means an import was refused because checking it exceeded its time budget (nothing
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
