@@ -1,0 +1,20 @@
+// Other Node rows can point at the deleted node through Node.parent.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Node {
+    states { Live }
+    initial Live
+    parent : ref Node
+}
+action Remove(n: Node) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(n) {
+            delete n
+        }
+    }
+}

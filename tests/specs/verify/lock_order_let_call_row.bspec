@@ -1,0 +1,46 @@
+// Pay locks Account then the Ledger row returned by a call; Audit locks them the other way.
+// expect: finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Ledger {
+    total : int
+}
+action FindLedger() -> Ledger {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let l = call FindLedger()
+        tx "A" locks(a) {
+            a.balance = a.balance + 1
+            tx "L" locks(l) {
+                l.total = l.total + 1
+            }
+        }
+    }
+}
+action Audit(a: Account, l: Ledger) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "L" locks(l) {
+            l.total = l.total + 0
+            tx "A2" locks(a) {
+                a.balance = a.balance + 0
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+// Deleting an Account row returned by a call leaves Card.acct dangling.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Live }
+    initial Live
+}
+resource Card {
+    states { Live }
+    initial Live
+    acct : ref Account
+}
+action Find(n: int) -> Account {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Remove(n: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let a = call Find(n)
+        tx "D" locks(a) {
+            delete a
+        }
+    }
+}

@@ -1,0 +1,36 @@
+// A row bound by `let r = call Find(n)` is an Account row: its write races with Set.
+// expect: finding CONCURRENT_WRITE_RACE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Find(n: int) -> Account {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Reset(n: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let r = call Find(n)
+        tx "R" locks(Account) {
+            r.balance = 0
+        }
+    }
+}
+action Set(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" {
+            a.balance = 5
+        }
+    }
+}

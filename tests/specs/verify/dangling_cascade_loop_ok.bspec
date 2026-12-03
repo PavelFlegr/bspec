@@ -1,0 +1,28 @@
+// Deleting every Card of the Account in the same tx (loop cascade) covers the Account delete.
+// expect: no-finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Live }
+    initial Live
+}
+resource Card {
+    states { Live }
+    initial Live
+    acct : ref Account
+    index (acct)
+}
+action Remove(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            delete a
+        }
+    }
+}

@@ -1,0 +1,30 @@
+// The partner row from `let b = call Partner(a)` is a second Account row locked under a.
+// expect: finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Partner(a: Account) -> Account {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let b = call Partner(a)
+        tx "A" locks(a) {
+            a.balance = a.balance - 1
+            tx "B" locks(b) {
+                b.balance = b.balance + 1
+            }
+        }
+    }
+}

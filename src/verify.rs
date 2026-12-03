@@ -1196,7 +1196,6 @@ impl<'a> Verifier<'a> {
                 };
                 let flow_label = format!("{} :: {}", act_name, br_label);
                 let mut local_writes = Vec::new();
-                let mut local_res = Vec::new();
                 self.scan_flow_stmts(
                     &act_name,
                     Some(&br_label),
@@ -1204,7 +1203,7 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &mut local_res,
+                    &self.row_var_bindings(&params, &br.body),
                     &br.body,
                     None,
                     &[],
@@ -1288,7 +1287,6 @@ impl<'a> Verifier<'a> {
                 let h_label = format!("on {}", h.state_name);
                 let flow_label = format!("{} :: {}", ev_name, h_label);
                 let mut local_writes = Vec::new();
-                let mut local_res = Vec::new();
                 self.scan_flow_stmts(
                     &ev_name,
                     Some(&h_label),
@@ -1296,7 +1294,7 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &mut local_res,
+                    &self.row_var_bindings(&params, &h.body),
                     &h.body,
                     None,
                     &[],
@@ -1447,7 +1445,7 @@ impl<'a> Verifier<'a> {
         owner_sys: Option<usize>,
         owner_sys_name: &str,
         params: &[ParamDecl],
-        local_res: &mut Vec<(String, String)>,
+        rows: &[(String, usize)],
         stmts: &[Stmt],
         active_tx: Option<&str>,
         active_locks: &[String],
@@ -1472,7 +1470,7 @@ impl<'a> Verifier<'a> {
                         owner_sys,
                         owner_sys_name,
                         params,
-                        local_res,
+                        rows,
                         body,
                         Some(tx_name),
                         &next_locks,
@@ -1487,11 +1485,11 @@ impl<'a> Verifier<'a> {
                     ..
                 } => {
                     self.scan_flow_stmts(
-                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
                         then_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                     self.scan_flow_stmts(
-                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
                         else_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
                 }
@@ -1634,21 +1632,7 @@ impl<'a> Verifier<'a> {
                     field_name,
                     value,
                 } => {
-                    let res_name = local_res
-                        .iter()
-                        .rev()
-                        .find(|(v, _)| v == target_name)
-                        .map(|(_, r)| r.clone())
-                        .or_else(|| {
-                            params
-                                .iter()
-                                .find(|p| p._name == *target_name)
-                                .and_then(|p| match &p.ty {
-                                    ValueType::Resource { name, .. } => Some(name.clone()),
-                                    _ => None,
-                                })
-                        })
-                        .unwrap_or_else(|| target_name.clone());
+                    let res_name = self.row_var_res_name(rows, target_name);
                     let is_rmw = Self::expr_reads_field(value, target_name, field_name);
                     let in_tx = active_tx.is_some();
                     let locked = in_tx && active_locks.iter().any(|l| l == target_name || l == &res_name);
@@ -1679,10 +1663,7 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
-                StmtKind::Create { var_name, res_name, .. } => {
-                    if let Some(v) = var_name {
-                        local_res.push((v.clone(), res_name.clone()));
-                    }
+                StmtKind::Create { res_name, .. } => {
                     let in_tx = active_tx.is_some();
                     if !in_tx {
                         self.report(
@@ -1717,10 +1698,7 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
-                StmtKind::Upsert { var_name, res_name, .. } => {
-                    if let Some(v) = var_name {
-                        local_res.push((v.clone(), res_name.clone()));
-                    }
+                StmtKind::Upsert { res_name, .. } => {
                     if active_tx.is_none() {
                         self.report(
                             "UNPROTECTED_MUTATION",
@@ -1742,21 +1720,7 @@ impl<'a> Verifier<'a> {
                     let res_name = if by_key.is_some() {
                         target_name.clone()
                     } else {
-                        local_res
-                            .iter()
-                            .rev()
-                            .find(|(v, _)| v == target_name)
-                            .map(|(_, r)| r.clone())
-                            .or_else(|| {
-                                params
-                                    .iter()
-                                    .find(|p| p._name == *target_name)
-                                    .and_then(|p| match &p.ty {
-                                        ValueType::Resource { name, .. } => Some(name.clone()),
-                                        _ => None,
-                                    })
-                            })
-                            .unwrap_or_else(|| target_name.clone())
+                        self.row_var_res_name(rows, target_name)
                     };
                     let in_tx = active_tx.is_some();
                     let locked = in_tx && active_locks.iter().any(|l| l == target_name || l == &res_name);
@@ -1786,27 +1750,23 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
-                StmtKind::Query { var_name, res_name, .. } => {
-                    if let Some(v) = var_name {
-                        local_res.push((v.clone(), res_name.clone()));
-                    }
-                }
-                StmtKind::ForQuery {
-                    var_name,
-                    res_name,
-                    body,
-                    ..
-                } => {
-                    let saved = local_res.len();
-                    local_res.push((var_name.clone(), res_name.clone()));
+                StmtKind::ForQuery { body, .. } => {
                     self.scan_flow_stmts(
-                        subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
+                        subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
                         body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
-                    local_res.truncate(saved);
                 }
-                StmtKind::Assume { .. } | StmtKind::Return { .. } => {}
+                StmtKind::Assume { .. } | StmtKind::Return { .. } | StmtKind::Query { .. } => {}
             }
+        }
+    }
+
+    /// The resource name of a row variable, or the name itself when it is not a row (a
+    /// resource type in `locks(Account)`/`delete Account by(k)`).
+    fn row_var_res_name(&self, rows: &[(String, usize)], name: &str) -> String {
+        match Self::row_var_res(rows, name) {
+            Some(ridx) => self.spec.resources[ridx].name.clone(),
+            None => name.to_string(),
         }
     }
 
@@ -2474,6 +2434,7 @@ impl<'a> Verifier<'a> {
             edge_flows: Vec::new(),
             same_type_nested: Vec::new(),
         };
+        let mut lock_walk = LockWalk::default();
 
         // Collect all flows (actions + events)
         let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
@@ -2504,9 +2465,25 @@ impl<'a> Verifier<'a> {
             let flow_label = format!("{} :: {}", subject, branch_label);
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
-            let mut local_res: Vec<(String, usize)> = Vec::new();
-            let mut call_stack = vec![subject.clone()];
-            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut call_stack, &mut locks);
+            let rows = self.row_var_bindings(params, body);
+            let mut events = Vec::new();
+            lock_walk.call_stack = vec![subject.clone()];
+            self.collect_lock_events(&rows, body, &[], &mut lock_walk, &mut events);
+            for ev in events {
+                let label = format!("{}{}", flow_label, ev.via);
+                match ev.kind {
+                    LockEventKind::Order(from, to) => {
+                        if !locks.adj[from].contains(&to) {
+                            locks.adj[from].push(to);
+                            locks.edge_flows.push((from, to, label, ev.loc));
+                        }
+                    }
+                    LockEventKind::SameTypeNested(ridx) => locks.same_type_nested.push((ridx, label, ev.loc)),
+                    LockEventKind::Unresolved(name) => {
+                        self.report_inconclusive(subject, Some(branch_label), ev.loc, &format!("lock-order (unresolved lock '{}')", name))
+                    }
+                }
+            }
 
             // 8b. Dual-write / missing transactional outbox check
             let has_tx_write = Self::stmts_have_tx_write(body);
@@ -2533,8 +2510,7 @@ impl<'a> Verifier<'a> {
             }
 
             // 8c. Dangling foreign-key reference check on `delete`
-            let mut local_res2: Vec<(String, usize)> = Vec::new();
-            self.check_dangling_deletes(subject, branch_label, params, &mut local_res2, body);
+            self.check_dangling_deletes(subject, branch_label, &rows, body);
         }
 
         // Detect cycles in the global lock-acquisition graph
@@ -2686,126 +2662,133 @@ impl<'a> Verifier<'a> {
         });
     }
 
-    fn resolve_lock_res_idx(
-        &self,
-        lock_name: &str,
-        params: &[ParamDecl],
-        local_res: &[(String, usize)],
-    ) -> Option<usize> {
-        if let Some((_, ridx)) = local_res.iter().rev().find(|(v, _)| v == lock_name) {
-            return Some(*ridx);
-        }
-        if let Some(p) = params.iter().find(|p| p._name == lock_name) {
-            if let ValueType::Resource {
-                res_idx: Some(ridx),
-                ..
-            } = p.ty
-            {
-                return Some(ridx);
-            }
-        }
-        self.spec.resources.iter().position(|r| r.name == lock_name)
+    /// The resource of a row variable bound in a flow (parameter, query, loop, create, upsert or
+    /// resource-returning `let x = call`), as listed by `row_var_bindings`.
+    fn row_var_res(rows: &[(String, usize)], name: &str) -> Option<usize> {
+        rows.iter().rev().find(|(v, _)| v == name).map(|&(_, ridx)| ridx)
     }
 
-    /// `outer_locks` holds `(resource, lock variable)` for every row locked by enclosing `tx`s.
-    /// `call_stack` lists the flow and the actions being followed through calls (cycle guard).
-    #[allow(clippy::too_many_arguments)]
-    fn collect_lock_edges(
+    /// Resolves a `locks(...)` name: a row variable, else a whole resource type. Sema guarantees
+    /// one of them, so `None` only for a lock the verifier cannot model.
+    fn resolve_lock(&self, rows: &[(String, usize)], name: &str) -> Option<HeldLock> {
+        if let Some(res) = Self::row_var_res(rows, name) {
+            return Some(HeldLock { res, row: Some(name.to_string()) });
+        }
+        let res = self.spec.resources.iter().position(|r| r.name == name)?;
+        Some(HeldLock { res, row: None })
+    }
+
+    /// Lock events of `stmts` given the locks enclosing `tx`s already hold. `rows` maps the
+    /// flow's row variables to their resource.
+    fn collect_lock_events(
         &self,
-        flow_label: &str,
-        params: &[ParamDecl],
-        local_res: &mut Vec<(String, usize)>,
+        rows: &[(String, usize)],
         stmts: &[Stmt],
-        outer_locks: &[(usize, String)],
-        call_stack: &mut Vec<String>,
-        graph: &mut LockGraph,
+        held: &[HeldLock],
+        walk: &mut LockWalk,
+        out: &mut Vec<LockEvent>,
     ) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Create { var_name: Some(v), res_name, .. }
-                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
-                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((v.clone(), ridx));
-                    }
-                }
                 StmtKind::Tx { locks, body, .. } => {
-                    let mut cur_held = outer_locks.to_vec();
-                    for l in locks {
-                        let Some(ridx) = self.resolve_lock_res_idx(l, params, local_res) else { continue };
-                        for (prev, prev_var) in outer_locks {
-                            // Rows of one type listed in a single `locks(...)` are acquired in key
-                            // order; only a row taken while an enclosing tx holds another is unordered.
-                            if *prev == ridx && prev_var != l {
-                                graph.same_type_nested.push((ridx, flow_label.to_string(), st.loc));
+                    let mut now_held = held.to_vec();
+                    for name in locks {
+                        let Some(lock) = self.resolve_lock(rows, name) else {
+                            out.push(LockEvent { kind: LockEventKind::Unresolved(name.clone()), via: String::new(), loc: st.loc });
+                            continue;
+                        };
+                        // A row of a type whose whole table is already locked is already held.
+                        if now_held.iter().any(|h| h.res == lock.res && h.row.is_none()) || now_held.contains(&lock) {
+                            continue;
+                        }
+                        // Rows of one type listed in a single `locks(...)` are acquired in key
+                        // order; only a row (or the table) taken while an enclosing tx holds
+                        // another row of that type is acquired in caller-chosen order.
+                        if held.iter().any(|h| h.res == lock.res && h.row != lock.row) {
+                            out.push(LockEvent { kind: LockEventKind::SameTypeNested(lock.res), via: String::new(), loc: st.loc });
+                        }
+                        let mut ordered_after: Vec<usize> = Vec::new();
+                        for h in &now_held {
+                            if h.res != lock.res && !ordered_after.contains(&h.res) {
+                                ordered_after.push(h.res);
+                                out.push(LockEvent { kind: LockEventKind::Order(h.res, lock.res), via: String::new(), loc: st.loc });
                             }
                         }
-                        for (prev, _) in &cur_held {
-                            if *prev != ridx && !graph.adj[*prev].contains(&ridx) {
-                                graph.adj[*prev].push(ridx);
-                                graph.edge_flows.push((*prev, ridx, flow_label.to_string(), st.loc));
-                            }
-                        }
-                        if !cur_held.iter().any(|(_, v)| v == l) {
-                            cur_held.push((ridx, l.clone()));
-                        }
+                        now_held.push(lock);
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, call_stack, graph);
+                    self.collect_lock_events(rows, body, &now_held, walk, out);
                 }
-                StmtKind::If { then_body, else_body, .. } => {
-                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, call_stack, graph);
-                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, call_stack, graph);
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } if !held.is_empty() => {
+                    out.extend(self.callee_lock_events(callee, args, held, walk));
                 }
-                StmtKind::ForQuery { var_name, res_name, body, .. } => {
-                    let saved = local_res.len();
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((var_name.clone(), ridx));
+                _ => {
+                    for block in nested_blocks(st) {
+                        self.collect_lock_events(rows, block, held, walk, out);
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, call_stack, graph);
-                    local_res.truncate(saved);
                 }
-                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } if !outer_locks.is_empty() => {
-                    self.collect_callee_lock_edges(flow_label, callee, args, outer_locks, call_stack, graph);
-                }
-                _ => {}
             }
         }
     }
 
-    /// A call made inside a `tx` keeps the caller's row locks held while the callee runs, so
-    /// every lock the callee (transitively) takes is ordered after them. Held rows passed as
+    /// A call made inside a `tx` keeps the caller's locks held while the callee runs, so every
+    /// lock the callee (transitively) takes is ordered after them. Held rows passed as
     /// arguments are renamed to the callee's parameter (re-locking the same row is no
-    /// conflict); the others get names no callee variable can have.
-    fn collect_callee_lock_edges(
-        &self,
-        flow_label: &str,
-        callee: &str,
-        args: &[Expr],
-        held: &[(usize, String)],
-        call_stack: &mut Vec<String>,
-        graph: &mut LockGraph,
-    ) {
-        let Some(callee_act) = self.spec.actions.iter().find(|a| a.name == callee) else { return };
-        if call_stack.iter().any(|c| c == callee) {
-            return; // Call cycle: reported as ACTION_CALL_CYCLE; its locks were already followed.
+    /// conflict); the others get a name no callee variable can have.
+    ///
+    /// The result depends only on the callee and the renamed held set, so it is memoized:
+    /// without that, a chain of actions that each call the next twice is exponential.
+    fn callee_lock_events(&self, callee: &str, args: &[Expr], held: &[HeldLock], walk: &mut LockWalk) -> Vec<LockEvent> {
+        let Some(callee_act) = self.spec.actions.iter().find(|a| a.name == callee) else { return Vec::new() };
+        if walk.call_stack.iter().any(|c| c == callee) {
+            // Call cycle: reported as ACTION_CALL_CYCLE; its locks are being followed already.
+            walk.cut_by_cycle = true;
+            return Vec::new();
         }
-        let held_in_callee: Vec<(usize, String)> = held
+        let mut held_in_callee: Vec<HeldLock> = held
             .iter()
-            .map(|(ridx, var)| {
-                let passed_as = args.iter().zip(&callee_act.params).find_map(|(arg, param)| match &arg.kind {
-                    ExprKind::Ident { name, .. } if name == var => Some(param._name.clone()),
-                    _ => None,
+            .map(|h| {
+                let row = h.row.as_ref().map(|var| {
+                    args.iter()
+                        .zip(&callee_act.params)
+                        .find_map(|(arg, param)| match &arg.kind {
+                            ExprKind::Ident { name, .. } if name == var => Some(param._name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "<caller row>".to_string())
                 });
-                (*ridx, passed_as.unwrap_or_else(|| format!("{}::{}", call_stack.len(), var)))
+                HeldLock { res: h.res, row }
             })
             .collect();
-        let callee_label = format!("{} -> {}", flow_label, callee);
-        call_stack.push(callee.to_string());
-        for br in callee_act.branches.iter().filter(|b| !b.body.is_empty()) {
-            let mut callee_locals = Vec::new();
-            self.collect_lock_edges(&callee_label, &callee_act.params, &mut callee_locals, &br.body, &held_in_callee, call_stack, graph);
+        held_in_callee.sort();
+        held_in_callee.dedup();
+        let key = (callee.to_string(), held_in_callee);
+        if let Some(events) = walk.memo.get(&key) {
+            return events.clone();
         }
-        call_stack.pop();
+
+        let outer_cut = std::mem::replace(&mut walk.cut_by_cycle, false);
+        walk.call_stack.push(callee.to_string());
+        let mut raw = Vec::new();
+        for br in callee_act.branches.iter().filter(|b| !b.body.is_empty()) {
+            let rows = self.row_var_bindings(&callee_act.params, &br.body);
+            self.collect_lock_events(&rows, &br.body, &key.1, walk, &mut raw);
+        }
+        walk.call_stack.pop();
+
+        // One witness per edge / nested type is enough for the report and keeps summaries small.
+        let mut events: Vec<LockEvent> = Vec::new();
+        for mut ev in raw {
+            if !events.iter().any(|e| e.kind == ev.kind) {
+                ev.via = format!(" -> {}{}", callee, ev.via);
+                events.push(ev);
+            }
+        }
+        // A summary cut short by a call cycle depends on the call stack; do not reuse it.
+        if !walk.cut_by_cycle {
+            walk.memo.insert(key, events.clone());
+        }
+        walk.cut_by_cycle |= outer_cut;
+        events
     }
 
     /// Whether some assignment, create, upsert or delete runs inside a `tx`.
@@ -2839,88 +2822,66 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_dangling_deletes(
-        &mut self,
-        subject: &str,
-        branch: &str,
-        params: &[ParamDecl],
-        local_res: &mut Vec<(String, usize)>,
-        stmts: &[Stmt],
-    ) {
+    /// Every commit unit of the flow (one `tx`, or one `delete` outside any `tx`) must not
+    /// leave a `ref` field pointing at a row it deletes.
+    fn check_dangling_deletes(&mut self, subject: &str, branch: &str, rows: &[(String, usize)], stmts: &[Stmt]) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Create { var_name: Some(v), res_name, .. }
-                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
-                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((v.clone(), ridx));
-                    }
-                }
                 StmtKind::Tx { body, .. } => {
-                    let mut deleted_in_tx: Vec<(usize, SrcLoc)> = Vec::new();
-                    self.collect_deleted_res_in_block(params, local_res, body, &mut deleted_in_tx);
-                    self.report_dangling_refs(subject, branch, &deleted_in_tx);
+                    let mut sites = Vec::new();
+                    self.collect_delete_sites(rows, body, &mut Vec::new(), &mut sites);
+                    self.report_dangling_refs(subject, branch, &sites);
                 }
                 StmtKind::Delete { .. } => {
                     // A delete outside any `tx` commits on its own.
-                    let mut deleted: Vec<(usize, SrcLoc)> = Vec::new();
-                    self.collect_deleted_res_in_block(params, local_res, std::slice::from_ref(st), &mut deleted);
-                    self.report_dangling_refs(subject, branch, &deleted);
+                    let mut sites = Vec::new();
+                    self.collect_delete_sites(rows, std::slice::from_ref(st), &mut Vec::new(), &mut sites);
+                    self.report_dangling_refs(subject, branch, &sites);
                 }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    self.check_dangling_deletes(subject, branch, params, local_res, then_body);
-                    self.check_dangling_deletes(subject, branch, params, local_res, else_body);
-                }
-                StmtKind::ForQuery {
-                    var_name,
-                    res_name,
-                    body,
-                    ..
-                } => {
-                    let saved = local_res.len();
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((var_name.clone(), ridx));
+                _ => {
+                    for block in nested_blocks(st) {
+                        self.check_dangling_deletes(subject, branch, rows, block);
                     }
-                    self.check_dangling_deletes(subject, branch, params, local_res, body);
-                    local_res.truncate(saved);
                 }
-                _ => {}
             }
         }
     }
 
-    /// Reports `ref` fields of other resources left dangling by deleting `deleted` rows in one commit.
-    fn report_dangling_refs(&mut self, subject: &str, branch: &str, deleted: &[(usize, SrcLoc)]) {
-        for &(del_ridx, dloc) in deleted {
-            let del_name = self.spec.resources[del_ridx].name.clone();
-            // Check if any OTHER resource holds a `ref <del_name>` field and is not deleted in the same commit
+    /// Reports `ref` fields left dangling by the deletes of one commit unit. A delete of the
+    /// referencing rows covers a delete only if it runs whenever that delete runs (its `if`
+    /// guards are a prefix of the delete's) and, for a self-reference, is another statement:
+    /// deleting a row never removes the other rows of its type that point at it.
+    fn report_dangling_refs(&mut self, subject: &str, branch: &str, sites: &[DeleteSite]) {
+        for (i, site) in sites.iter().enumerate() {
+            let del_name = self.spec.resources[site.res].name.clone();
             let mut dangling: Vec<(String, String)> = Vec::new();
             for (other_idx, other_r) in self.spec.resources.iter().enumerate() {
-                if other_idx == del_ridx {
-                    continue;
-                }
-                if deleted.iter().any(|(d, _)| *d == other_idx) {
+                let covered = sites.iter().enumerate().any(|(j, other)| {
+                    j != i && other.res == other_idx && site.guards.starts_with(&other.guards)
+                });
+                if covered {
                     continue;
                 }
                 for f in &other_r.fields {
-                    if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == del_ridx) {
+                    if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == site.res) {
                         dangling.push((other_r.name.clone(), f.name.clone()));
                     }
                 }
             }
             for (other_name, fname) in dangling {
+                let fix = if other_name == del_name {
+                    format!("Delete or detach the other '{}' rows that point at it in the same `tx`.", other_name)
+                } else {
+                    format!("Also delete or detach '{}' in the same `tx`.", other_name)
+                };
                 self.report(
                     "DANGLING_REFERENCE",
                     subject,
                     Some(branch),
-                    dloc,
+                    site.loc,
                     &format!(
-                        "Deleting '{}' can leave dangling reference '{}.{}'. Also delete or detach '{}' in the same `tx`.",
-                        del_name, other_name, fname, other_name
+                        "Deleting '{}' can leave dangling reference '{}.{}'. {}",
+                        del_name, other_name, fname, fix
                     ),
                     Some(format!(
                         "{{\"deleted\":{},\"referencing_resource\":{},\"referencing_field\":{}}}",
@@ -2933,57 +2894,39 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_deleted_res_in_block(
+    /// Every `delete` in `stmts` with the `if` arms it is nested in. Loops do not count as
+    /// guards: `for c in query Card by(acct == a) { delete c }` is how a cascade is written.
+    fn collect_delete_sites(
         &self,
-        params: &[ParamDecl],
-        local_res: &mut Vec<(String, usize)>,
+        rows: &[(String, usize)],
         stmts: &[Stmt],
-        out: &mut Vec<(usize, SrcLoc)>,
+        guards: &mut Vec<(SrcLoc, bool)>,
+        out: &mut Vec<DeleteSite>,
     ) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Create { var_name: Some(v), res_name, .. }
-                | StmtKind::Upsert { var_name: Some(v), res_name, .. }
-                | StmtKind::Query { var_name: Some(v), res_name, .. } => {
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((v.clone(), ridx));
-                    }
-                }
                 StmtKind::Delete { target_name, by_key } => {
-                    let ridx = if by_key.is_some() {
+                    let res = if by_key.is_some() {
                         self.spec.resources.iter().position(|r| r.name == *target_name)
                     } else {
-                        self.resolve_lock_res_idx(target_name, params, local_res)
+                        Self::row_var_res(rows, target_name)
                     };
-                    if let Some(ri) = ridx {
-                        out.push((ri, st.loc));
+                    if let Some(res) = res {
+                        out.push(DeleteSite { res, loc: st.loc, guards: guards.clone() });
                     }
                 }
-                StmtKind::Tx { body, .. } => {
-                    self.collect_deleted_res_in_block(params, local_res, body, out);
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    self.collect_deleted_res_in_block(params, local_res, then_body, out);
-                    self.collect_deleted_res_in_block(params, local_res, else_body, out);
-                }
-                StmtKind::ForQuery {
-                    var_name,
-                    res_name,
-                    body,
-                    ..
-                } => {
-                    let saved = local_res.len();
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        local_res.push((var_name.clone(), ridx));
+                StmtKind::If { then_body, else_body, .. } => {
+                    for (arm, taken) in [(then_body, true), (else_body, false)] {
+                        guards.push((st.loc, taken));
+                        self.collect_delete_sites(rows, arm, guards, out);
+                        guards.pop();
                     }
-                    self.collect_deleted_res_in_block(params, local_res, body, out);
-                    local_res.truncate(saved);
                 }
-                _ => {}
+                _ => {
+                    for block in nested_blocks(st) {
+                        self.collect_delete_sites(rows, block, guards, out);
+                    }
+                }
             }
         }
     }
@@ -3926,6 +3869,49 @@ struct LockGraph {
     edge_flows: Vec<(usize, usize, String, SrcLoc)>,
     /// `(resource, flow, loc)`: a second row of the same type locked inside an enclosing tx.
     same_type_nested: Vec<(usize, String, SrcLoc)>,
+}
+
+/// A `delete` inside one commit unit and the `(if, arm)` guards it runs under.
+struct DeleteSite {
+    res: usize,
+    loc: SrcLoc,
+    guards: Vec<(SrcLoc, bool)>,
+}
+
+/// One lock held by an enclosing `tx`: a row variable, or the whole table when `row` is `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct HeldLock {
+    res: usize,
+    row: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum LockEventKind {
+    /// A lock of the second resource is taken while one of the first is held.
+    Order(usize, usize),
+    /// A row (or the table) of this resource is taken while another row of it is held.
+    SameTypeNested(usize),
+    /// A `locks(...)` name the verifier could not resolve (never silently skipped).
+    Unresolved(String),
+}
+
+/// A lock acquisition seen in a flow; `via` is the call path (` -> A -> B`) it was reached through.
+#[derive(Clone)]
+struct LockEvent {
+    kind: LockEventKind,
+    via: String,
+    loc: SrcLoc,
+}
+
+/// Traversal state for lock-order collection, shared across all flows.
+#[derive(Default)]
+struct LockWalk {
+    /// The flow and the actions being followed through calls (cycle guard).
+    call_stack: Vec<String>,
+    /// Lock events of a callee entered with a given held set (see `callee_lock_events`).
+    memo: std::collections::HashMap<(String, Vec<HeldLock>), Vec<LockEvent>>,
+    /// Set when the current summary was cut short by a call cycle.
+    cut_by_cycle: bool,
 }
 
 /// Program-order state for the TOCTOU scan: state checks made before the first remote call.
