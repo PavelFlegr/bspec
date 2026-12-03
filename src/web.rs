@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -10,34 +10,51 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Spec;
 use crate::db::{self, BindVal, Db};
-use crate::layers;
 use crate::optimize;
 use crate::parser;
-use crate::sema;
 use crate::validate;
-use crate::verify::{self, json_escape_str, VerifyFinding, VerifyOptions};
+use crate::verify::{json_escape_str, VerifyFinding};
+
+mod verifier;
+use verifier::{LayerReport, SourceVersion, VerifyService};
 
 const UI_HTML: &str = include_str!("ui.html");
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Bounds each socket write, and each read of a request that is still within its deadline.
+/// Bounds each socket read and write within the request and response deadlines.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// The whole request (headers and body) must arrive within this time. A per-read timeout
 /// alone lets a client trickle one byte every few seconds and hold a connection slot
 /// forever; enough such clients lock everyone else out (slowloris).
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+/// The same for the response: a client that reads a large response a few bytes at a time
+/// is cut off after this long, freeing its connection slot.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_OPEN_CONNECTIONS: usize = 64;
 /// Largest `.bspec` source accepted by /api/import (the request body may be larger
 /// because of JSON escaping).
 const MAX_IMPORT_SOURCE_BYTES: usize = 1024 * 1024;
-/// How long a connection waits for the DB thread before answering 503. Requests run one
-/// at a time, so a slow verification would otherwise leave every caller hanging.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request waits for the DB thread to start it. A request still queued after
+/// this is withdrawn and answered 503: it never runs, so retrying it is safe.
+const QUEUE_WAIT: Duration = Duration::from_secs(30);
+/// How long a connection waits for a request the DB thread has started. A started write
+/// may commit at any moment, so after this the answer is 504 "result unknown", never 503.
+const RUNNING_REQUEST_WAIT: Duration = Duration::from_secs(120);
+/// How long a state response waits for the verification of the layer the client shows;
+/// after that the layer is reported as "pending" and the client asks again.
+const VERIFY_WAIT: Duration = Duration::from_secs(5);
+/// Findings of the shown layer included in a state response (`finding_count` has the total).
+const MAX_FINDINGS_PER_RESPONSE: usize = 50;
+/// Total verification time `/api/optimize` may spend checking that a rewrite adds no
+/// findings; a spec too large for that is not optimized.
+const OPTIMIZE_VERIFY_BUDGET: Duration = Duration::from_secs(20);
 
 struct Request {
     method: String,
     path: String,
+    /// The `layer` query parameter: the layer whose verification details the client shows.
+    shown_layer: Option<String>,
     /// Header names are lower-cased; values are trimmed.
     headers: Vec<(String, String)>,
     body: String,
@@ -65,11 +82,25 @@ impl Response {
     }
 }
 
-/// A parsed request, when it was queued, and the channel its connection thread waits on.
+/// What the DB thread produced for a request. Spec state is finished (verification added)
+/// by the connection thread, so the DB thread never waits for the verifier: a write
+/// commits and is answered without re-verifying anything.
+enum Reply {
+    Done(Response),
+    State(StateReply),
+}
+
+/// Lifecycle of a queued request, shared by its connection and the DB thread. Exactly one
+/// side wins the transition out of `QUEUED`, so a request the connection gave up on can
+/// never run, and one that started is never reported as "not applied".
+const QUEUED: u8 = 0;
+const STARTED: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
 struct DbJob {
     request: Request,
-    queued_at: Instant,
-    reply: mpsc::Sender<Response>,
+    lifecycle: Arc<AtomicU8>,
+    reply: mpsc::Sender<Reply>,
 }
 
 pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
@@ -86,17 +117,16 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     // but the SQLite handle is single-threaded: every request is executed here, in order.
     let (job_sender, job_receiver) = mpsc::channel::<DbJob>();
     let allowed_hosts = Arc::new(allowed_host_headers(bound_port));
-    thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts));
+    let verifier = VerifyService::start();
+    thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts, verifier));
 
-    let mut verify_cache = VerifyCache::default();
+    let mut state_cache = StateCache::default();
     for job in job_receiver {
-        // The caller already got a 503 for a job that waited this long; running it now
-        // would apply a write the client believes failed.
-        if job.queued_at.elapsed() >= REPLY_TIMEOUT {
-            continue;
+        if job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            continue; // withdrawn: its client was told it did not run
         }
-        let response = execute_request(&job.request, &db, &mut verify_cache);
-        let _ = job.reply.send(response);
+        let reply = execute_request(&job.request, &db, &mut state_cache);
+        let _ = job.reply.send(reply);
     }
     Ok(())
 }
@@ -114,7 +144,12 @@ fn allowed_host_headers(port: u16) -> Vec<String> {
     hosts
 }
 
-fn accept_connections(listener: TcpListener, jobs: mpsc::Sender<DbJob>, allowed_hosts: Arc<Vec<String>>) {
+fn accept_connections(
+    listener: TcpListener,
+    jobs: mpsc::Sender<DbJob>,
+    allowed_hosts: Arc<Vec<String>>,
+    verifier: VerifyService,
+) {
     let open_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -125,24 +160,25 @@ fn accept_connections(listener: TcpListener, jobs: mpsc::Sender<DbJob>, allowed_
             }
         };
         if open_connections.load(Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
-            let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-            write_response(&mut stream, &Response::error("503 Service Unavailable", "too many open connections"));
+            // Written on the accept thread, so it must not wait on a slow client.
+            let busy = Response::error("503 Service Unavailable", "too many open connections");
+            write_response_by(&mut stream, &busy, Instant::now() + Duration::from_secs(1));
             continue;
         }
         open_connections.fetch_add(1, Ordering::SeqCst);
         let jobs = jobs.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
         let open_connections = Arc::clone(&open_connections);
+        let verifier = verifier.clone();
         thread::spawn(move || {
-            handle_connection(stream, &jobs, &allowed_hosts);
+            handle_connection(stream, &jobs, &allowed_hosts, &verifier);
             open_connections.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
 
-fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_hosts: &[String]) {
+fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_hosts: &[String], verifier: &VerifyService) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let request = match read_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -153,48 +189,71 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
     };
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
-        None => {
-            let (reply_sender, reply_receiver) = mpsc::channel();
-            let job = DbJob { request, queued_at: Instant::now(), reply: reply_sender };
-            if jobs.send(job).is_err() {
-                return;
-            }
-            match reply_receiver.recv_timeout(REPLY_TIMEOUT) {
-                Ok(response) => response,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    Response::error("503 Service Unavailable", "server is busy; try again later")
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Response::error("500 Internal Server Error", "request handler failed")
-                }
-            }
-        }
+        None => match run_on_db_thread(request, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
+            Reply::Done(response) => response,
+            Reply::State(state) => state.finish(verifier),
+        },
     };
     write_response(&mut stream, &response);
 }
 
-/// Runs one request against the DB; a panic in verification must not take the server down.
-fn execute_request(request: &Request, db: &Db, verify_cache: &mut VerifyCache) -> Response {
+/// Queues `request` for the DB thread and waits for its reply, keeping the contract that a
+/// 503 means "not applied, retry" and anything after the request started is its real
+/// result (or a 504 that never invites a blind retry).
+fn run_on_db_thread(request: Request, jobs: &mpsc::Sender<DbJob>, queue_wait: Duration, running_wait: Duration) -> Reply {
+    let lifecycle = Arc::new(AtomicU8::new(QUEUED));
+    let (reply_sender, reply_receiver) = mpsc::channel();
+    let job = DbJob { request, lifecycle: Arc::clone(&lifecycle), reply: reply_sender };
+    if jobs.send(job).is_err() {
+        return Reply::Done(Response::error("500 Internal Server Error", "request handler is gone"));
+    }
+    let handler_failed = || Reply::Done(Response::error("500 Internal Server Error", "request handler failed"));
+    match reply_receiver.recv_timeout(queue_wait) {
+        Ok(reply) => return reply,
+        Err(mpsc::RecvTimeoutError::Disconnected) => return handler_failed(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+    if lifecycle.compare_exchange(QUEUED, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        return Reply::Done(Response::error(
+            "503 Service Unavailable",
+            "server is busy; the request was not applied, try again later",
+        ));
+    }
+    match reply_receiver.recv_timeout(running_wait) {
+        Ok(reply) => reply,
+        Err(mpsc::RecvTimeoutError::Disconnected) => handler_failed(),
+        Err(mpsc::RecvTimeoutError::Timeout) => Reply::Done(Response::error(
+            "504 Gateway Timeout",
+            "the request was accepted but is still running, so its result is unknown; reload the spec to see whether it was applied before repeating it",
+        )),
+    }
+}
+
+/// Runs one request against the DB; a panic in a handler must not take the server down.
+fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> Reply {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let routed = if request.method == "GET" || request.method == "HEAD" {
             route(&request.method, &request.path, &request.body, db)?
         } else {
+            state_cache.forget_snapshot();
             apply_write(request, db)?
         };
         Ok::<_, String>(match routed {
-            Routed::Html(page) => Response { status: "200 OK", content_type: "text/html", body: page },
-            Routed::State => state_response(db, verify_cache, "")?,
-            Routed::StateWith(extra_members) => state_response(db, verify_cache, &extra_members)?,
-            Routed::NotFound(msg) => Response::error("404 Not Found", &msg),
+            Routed::Html(page) => Reply::Done(Response { status: "200 OK", content_type: "text/html", body: page }),
+            Routed::State => Reply::State(state_cache.state(db, request.shown_layer.as_deref(), String::new())?),
+            Routed::StateWith(extra_members) => {
+                Reply::State(state_cache.state(db, request.shown_layer.as_deref(), extra_members)?)
+            }
+            Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
         })
     }));
     match outcome {
-        Ok(Ok(response)) => response,
-        Ok(Err(msg)) => Response::error("400 Bad Request", &msg),
+        Ok(Ok(reply)) => reply,
+        Ok(Err(msg)) => Reply::Done(Response::error("400 Bad Request", &msg)),
         Err(_) => {
             // The panic may have interrupted a transaction; never leave one open.
             let _ = db.exec("ROLLBACK;");
-            Response::error("500 Internal Server Error", "internal error while handling request")
+            Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"))
         }
     }
 }
@@ -221,17 +280,6 @@ fn apply_write(request: &Request, db: &Db) -> Result<Routed, String> {
 
 fn check_structure(source: &str) -> Result<(), String> {
     db::check_layer_views("db.bspec", || db::parse_source("db.bspec", source), db::ViewCheck::Structure)
-}
-
-fn state_response(db: &Db, verify_cache: &mut VerifyCache, extra_members: &str) -> Result<Response, String> {
-    let mut body = build_state_json(db, verify_cache)?;
-    if !extra_members.is_empty() {
-        body.pop(); // the closing '}'
-        body.push(',');
-        body.push_str(extra_members);
-        body.push('}');
-    }
-    Ok(Response { status: "200 OK", content_type: "application/json", body })
 }
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
@@ -268,7 +316,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Err(Response::error("400 Bad Request", "malformed request line"));
     };
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let mut headers = Vec::new();
     for line in lines {
@@ -296,6 +344,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     Ok(Some(Request {
         method: method.to_string(),
         path: path.to_string(),
+        shown_layer: query_param(query, "layer"),
         headers,
         body,
     }))
@@ -374,22 +423,79 @@ fn reject_non_local_request(request: &Request, allowed_hosts: &[String]) -> Opti
     None
 }
 
+/// The percent-decoded value of `name` in a URL query string (`a=1&layer=x`).
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| percent_decode(value))
+}
+
+/// Decodes `%XX` escapes and `+`; malformed escapes are kept as they are.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes.get(i + 1..i + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[i], escaped) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b'+', _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) {
+    write_response_by(stream, response, Instant::now() + RESPONSE_DEADLINE);
+}
+
+/// Writes the response, giving up at `deadline`: per-write timeouts alone let a client that
+/// reads a few bytes at a time hold its connection slot for as long as it likes.
 /// Every response forbids framing: the studio's buttons replace or reset the whole DB, so
 /// a page that framed it could trick a user into clicking them (clickjacking).
-fn write_response(stream: &mut TcpStream, response: &Response) {
+fn write_response_by(stream: &mut TcpStream, response: &Response, deadline: Instant) {
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         response.status,
         response.content_type,
         response.body.len()
     );
-    let result = stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(response.body.as_bytes()))
+    let result = write_all_by(stream, head.as_bytes(), deadline)
+        .and_then(|_| write_all_by(stream, response.body.as_bytes(), deadline))
         .and_then(|_| stream.flush());
     if let Err(e) = result {
         eprintln!("http write error: {}", e);
+        let _ = stream.shutdown(Shutdown::Both);
     }
+}
+
+fn write_all_by(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "response deadline passed"));
+        }
+        stream.set_write_timeout(Some(remaining.min(SOCKET_TIMEOUT)))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "connection closed")),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -835,10 +941,12 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
 }
 
 /// Optimizes the DB spec and keeps the rewrite only if every layer still parses, resolves
-/// and passes sema, and no layer gains a finding it did not have before.
+/// and passes sema, and no layer gains a finding it did not have before. All of that must
+/// be verified within `OPTIMIZE_VERIFY_BUDGET`, or the spec is left as it is.
 fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
+    let deadline = Instant::now() + OPTIMIZE_VERIFY_BUDGET;
     let original_src = db.render_all_bspec()?;
-    let before = verify_all_layers(db, &original_src).map_err(|e| format!("cannot optimize: {}", e))?;
+    let before = verify_all_layers(db, &original_src, deadline).map_err(|e| format!("cannot optimize: {}", e))?;
     let mut spec = Spec::default();
     parser::parse_into_spec("db.bspec", &original_src, &mut spec)?;
     let changes = optimize::optimize_spec(&mut spec);
@@ -847,7 +955,7 @@ fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
     }
     db.replace_from_spec_if(&spec, || {
         let optimized_src = db.render_all_bspec()?;
-        let after = verify_all_layers(db, &optimized_src).map_err(|e| format!("optimization rejected: {}", e))?;
+        let after = verify_all_layers(db, &optimized_src, deadline).map_err(|e| format!("optimization rejected: {}", e))?;
         for (layer, after_findings) in &after {
             let before_findings = before
                 .iter()
@@ -865,149 +973,189 @@ fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
     Ok(changes)
 }
 
-/// Findings per layer; an error if any layer fails to parse, resolve or pass sema.
-fn verify_all_layers(db: &Db, all_src: &str) -> Result<Vec<(String, Vec<VerifyFinding>)>, String> {
+/// Findings per layer; an error if any layer fails to parse, resolve or pass sema, or the
+/// verification does not finish by `deadline`.
+fn verify_all_layers(db: &Db, all_src: &str, deadline: Instant) -> Result<Vec<(String, Vec<VerifyFinding>)>, String> {
     let mut per_layer = Vec::new();
     for layer in db.load_layers()? {
-        let report = verify_layer_from_source(all_src, &layer.name);
-        if let Some(err) = report.errors.first() {
-            return Err(format!("layer '{}' has errors: {}", layer.name, err));
-        }
-        per_layer.push((layer.name, report.findings));
+        let findings = verifier::all_findings_by(all_src, &layer.name, deadline)?;
+        per_layer.push((layer.name, findings));
     }
     Ok(per_layer)
 }
 
-/* ---- Live Verification + Full State Serialization ---- */
+/* ---- Full State Serialization ---- */
 
+/// The spec state as last read from the DB, without verification results.
 #[derive(Clone)]
-struct LayerVerifyReport {
-    ok: bool,
-    elapsed_ms: f64,
-    errors: Vec<String>,
-    findings: Vec<VerifyFinding>,
+struct SpecSnapshot {
+    version: SourceVersion,
+    /// Each layer's JSON object without its closing brace; `"verify"` is appended last.
+    open_layer_objects: Arc<Vec<String>>,
+    /// The members after `"layers"` (`,"systems":[...],...`), without the closing brace.
+    other_members: Arc<String>,
 }
 
-fn verify_layer_from_source(all_src: &str, layer_name: &str) -> LayerVerifyReport {
-    let start = Instant::now();
-    let mut spec = Spec::default();
-    if let Err(e) = parser::parse_into_spec(layer_name, all_src, &mut spec) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: vec![e],
-            findings: Vec::new(),
-        };
-    }
-    if let Err(errs) = layers::resolve_layers(layer_name, &mut spec, Some(layer_name)) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: errs,
-            findings: Vec::new(),
-        };
-    }
-    if let Err(errs) = sema::sema_check(layer_name, &mut spec) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: errs,
-            findings: Vec::new(),
-        };
-    }
-    let findings = verify::verify_spec_collect(
-        layer_name,
-        &spec,
-        VerifyOptions {
-            scope: 3,
-            json_mode: false,
-        },
-    );
-    LayerVerifyReport {
-        ok: findings.is_empty(),
-        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        errors: Vec::new(),
-        findings,
-    }
-}
-
-/// Verification reports for the spec as last rendered. Every state response used to
-/// re-parse and re-verify every layer on the single DB thread, so with many layers even a
-/// GET took seconds and held up all other requests. Reports depend only on the rendered
-/// source, so they stay valid until a write changes it; comparing the whole source (not
-/// a hash) makes a stale hit impossible.
+/// The DB thread's last state snapshot. Rendering a large spec's state takes seconds and
+/// only requests other than GET/HEAD can change the DB, so reads reuse the snapshot until
+/// such a request arrives.
 #[derive(Default)]
-struct VerifyCache {
-    source: String,
-    reports: HashMap<String, LayerVerifyReport>,
+struct StateCache {
+    snapshot: Option<SpecSnapshot>,
+    /// Kept across writes so an unchanged source keeps its generation (and cached reports).
+    latest_version: Option<SourceVersion>,
 }
 
-impl VerifyCache {
-    fn report(&mut self, all_src: &str, layer_name: &str) -> LayerVerifyReport {
-        if self.source != all_src {
-            self.source = all_src.to_string();
-            self.reports.clear();
+impl StateCache {
+    fn forget_snapshot(&mut self) {
+        self.snapshot = None;
+    }
+
+    /// The state for a response; `extra_members` (`"key":value,...`) are added at the top level.
+    fn state(&mut self, db: &Db, requested_layer: Option<&str>, extra_members: String) -> Result<StateReply, String> {
+        let snapshot = match &self.snapshot {
+            Some(snapshot) => snapshot.clone(),
+            None => {
+                let snapshot = self.read_snapshot(db)?;
+                self.snapshot = Some(snapshot.clone());
+                snapshot
+            }
+        };
+        let names = &snapshot.version.layer_names;
+        let shown_layer = requested_layer
+            .filter(|requested| names.iter().any(|name| name == requested))
+            .map(str::to_string)
+            .or_else(|| names.first().cloned());
+        Ok(StateReply { snapshot, extra_members, shown_layer })
+    }
+
+    fn read_snapshot(&mut self, db: &Db) -> Result<SpecSnapshot, String> {
+        let layers = db.load_layers()?;
+        let layer_sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
+        let open_layer_objects = layers
+            .iter()
+            .zip(&layer_sources)
+            .map(|(l, layer_src)| {
+                format!(
+                    "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{}",
+                    l.id,
+                    json_escape_str(&l.name),
+                    l.parent_name.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+                    json_escape_str(&l.subsystem),
+                    json_escape_str(layer_src)
+                )
+            })
+            .collect();
+        let layer_names = layers.into_iter().map(|l| l.name).collect();
+        Ok(SpecSnapshot {
+            version: self.version_of(layer_sources.concat(), layer_names),
+            open_layer_objects: Arc::new(open_layer_objects),
+            other_members: Arc::new(state_members_after_layers(db)?),
+        })
+    }
+
+    /// Numbers rendered sources for the verifier (see `SourceVersion`).
+    fn version_of(&mut self, source: String, layer_names: Vec<String>) -> SourceVersion {
+        if let Some(latest) = &self.latest_version {
+            if *latest.source == *source {
+                return latest.clone();
+            }
         }
-        self.reports
-            .entry(layer_name.to_string())
-            .or_insert_with(|| verify_layer_from_source(all_src, layer_name))
-            .clone()
+        let generation = self.latest_version.as_ref().map_or(1, |v| v.generation + 1);
+        let version = SourceVersion { generation, source: Arc::from(source), layer_names: Arc::new(layer_names) };
+        self.latest_version = Some(version.clone());
+        version
     }
 }
 
-fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, String> {
-    let layers = db.load_layers()?;
-    let layer_sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
-    let all_bspec = layer_sources.concat();
+/// A state response still waiting for verification results.
+struct StateReply {
+    snapshot: SpecSnapshot,
+    extra_members: String,
+    /// The layer whose verification details are included: the requested one if it exists,
+    /// else the first.
+    shown_layer: Option<String>,
+}
 
-    let mut out = String::from("{\"layers\":[");
-    for (i, (l, layer_src)) in layers.iter().zip(&layer_sources).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let report = verify_cache.report(&all_bspec, &l.name);
-
-        out.push_str(&format!(
-            "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{},\"verify\":{{",
-            l.id,
-            json_escape_str(&l.name),
-            match &l.parent_name {
-                Some(p) => json_escape_str(p),
-                None => "null".to_string(),
-            },
-            json_escape_str(&l.subsystem),
-            json_escape_str(&layer_src)
-        ));
-        out.push_str(&format!(
-            "\"ok\":{},\"elapsed_ms\":{:.2},\"errors\":[",
-            report.ok, report.elapsed_ms
-        ));
-        for (ei, err) in report.errors.iter().enumerate() {
-            if ei > 0 {
-                out.push(',');
+impl StateReply {
+    /// Adds verification: details for the shown layer (waiting up to `VERIFY_WAIT` for it)
+    /// and whatever is already known about the others. Other layers carry only a summary,
+    /// so a finding shared by many views is sent once rather than once per view.
+    fn finish(self, verifier: &VerifyService) -> Response {
+        let version = &self.snapshot.version;
+        let shown_report = self
+            .shown_layer
+            .as_deref()
+            .and_then(|layer| verifier.report_within(version, layer, VERIFY_WAIT));
+        let mut body = String::from("{\"layers\":[");
+        for (i, (name, object)) in version.layer_names.iter().zip(self.snapshot.open_layer_objects.iter()).enumerate() {
+            if i > 0 {
+                body.push(',');
             }
-            out.push_str(&json_escape_str(err));
-        }
-        out.push_str("],\"findings\":[");
-        for (fi, f) in report.findings.iter().enumerate() {
-            if fi > 0 {
-                out.push(',');
+            body.push_str(object);
+            body.push_str(",\"verify\":");
+            if self.shown_layer.as_deref() == Some(name.as_str()) {
+                body.push_str(&verify_json(shown_report.as_deref(), true));
+            } else {
+                body.push_str(&verify_json(verifier.cached_report(version, name).as_deref(), false));
             }
-            out.push_str(&format!(
-                "{{\"kind\":{},\"subject\":{},\"branch\":{},\"rule\":{},\"message\":{},\"counterexample\":{}}}",
-                json_escape_str(&f.kind),
-                json_escape_str(&f.subject),
-                f.branch.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
-                f.rule.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
-                json_escape_str(&f.message),
-                f.counterexample_json.as_deref().unwrap_or("null"),
-            ));
+            body.push('}');
         }
-        out.push_str("]}}");
+        body.push(']');
+        body.push_str(&self.snapshot.other_members);
+        if !self.extra_members.is_empty() {
+            body.push(',');
+            body.push_str(&self.extra_members);
+        }
+        body.push('}');
+        Response { status: "200 OK", content_type: "application/json", body }
     }
+}
 
+/// A layer's `"verify"` member. `status` is `verified`, `errors` (the view does not parse,
+/// resolve or pass sema), `budget_exceeded` (findings so far only) or `pending` (not
+/// verified yet; ask again). With `details`, errors and up to `MAX_FINDINGS_PER_RESPONSE`
+/// findings are listed; `finding_count` is the number of distinct findings.
+fn verify_json(report: Option<&LayerReport>, details: bool) -> String {
+    let Some(report) = report else {
+        return "{\"status\":\"pending\",\"ok\":null,\"elapsed_ms\":null,\"errors\":[],\"findings\":[],\"finding_count\":null,\"details\":false}".to_string();
+    };
+    let (errors, findings): (&[String], &[VerifyFinding]) = if details {
+        (&report.errors, &report.findings[..report.findings.len().min(MAX_FINDINGS_PER_RESPONSE)])
+    } else {
+        (&[], &[])
+    };
+    let errors_json: Vec<String> = errors.iter().map(|e| json_escape_str(e)).collect();
+    let findings_json: Vec<String> = findings.iter().map(finding_json).collect();
+    format!(
+        "{{\"status\":\"{}\",\"ok\":{},\"elapsed_ms\":{:.2},\"errors\":[{}],\"findings\":[{}],\"finding_count\":{},\"details\":{}}}",
+        report.status.as_str(),
+        report.ok(),
+        report.elapsed_ms,
+        errors_json.join(","),
+        findings_json.join(","),
+        report.finding_count,
+        details
+    )
+}
+
+fn finding_json(f: &VerifyFinding) -> String {
+    format!(
+        "{{\"kind\":{},\"subject\":{},\"branch\":{},\"rule\":{},\"message\":{},\"counterexample\":{}}}",
+        json_escape_str(&f.kind),
+        json_escape_str(&f.subject),
+        f.branch.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+        f.rule.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+        json_escape_str(&f.message),
+        f.counterexample_json.as_deref().unwrap_or("null"),
+    )
+}
+
+/// `,"systems":[...],...,"delegations":[...]`: every table of the state except layers.
+fn state_members_after_layers(db: &Db) -> Result<String, String> {
+    let mut out = String::new();
     // Systems
-    out.push_str("],\"systems\":[");
+    out.push_str(",\"systems\":[");
     let systems = db.query("SELECT id, layer_id, name, groups_csv FROM systems ORDER BY id", &[], |r| {
         (r.int(0), r.int(1), r.text(2), r.text(3))
     })?;
@@ -1215,7 +1363,7 @@ fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, S
         ));
     }
 
-    out.push_str("]}");
+    out.push(']');
     Ok(out)
 }
 
@@ -1431,5 +1579,126 @@ fn req_i64(m: &HashMap<String, JsonVal>, k: &str) -> Result<i64, String> {
     match m.get(k) {
         Some(JsonVal::Num(n)) => Ok(*n),
         _ => Err(format!("missing integer field '{}'", k)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            path: "/api/rules".to_string(),
+            shown_layer: None,
+            headers: Vec::new(),
+            body: String::new(),
+        }
+    }
+
+    fn status_of(reply: Reply) -> &'static str {
+        match reply {
+            Reply::Done(response) => response.status,
+            Reply::State(_) => "state",
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// A request still queued when its client gives up is withdrawn: it gets 503 and the
+    /// DB thread can no longer start it.
+    #[test]
+    fn a_withdrawn_request_never_runs() {
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let status = status_of(run_on_db_thread(request(), &jobs, SHORT, SHORT));
+        assert_eq!(status, "503 Service Unavailable");
+        let job = queue.recv().unwrap();
+        assert!(job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err());
+    }
+
+    /// A started request that outlives every wait is reported as 504 "result unknown",
+    /// never as the retryable 503, because it may still commit.
+    #[test]
+    fn a_started_request_is_never_answered_with_try_again() {
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let db_thread = thread::spawn(move || {
+            let job = queue.recv().unwrap();
+            assert!(job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+            thread::sleep(SHORT * 4);
+            let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
+        });
+        let reply = run_on_db_thread(request(), &jobs, SHORT, SHORT);
+        assert_eq!(status_of(reply), "504 Gateway Timeout");
+        db_thread.join().unwrap();
+
+        // Started but finished within the running wait: the client gets the real result.
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let db_thread = thread::spawn(move || {
+            let job = queue.recv().unwrap();
+            job.lifecycle.store(STARTED, Ordering::SeqCst);
+            thread::sleep(SHORT * 2);
+            let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
+        });
+        let reply = run_on_db_thread(request(), &jobs, SHORT, Duration::from_secs(10));
+        assert_eq!(status_of(reply), "200 OK");
+        db_thread.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+
+    /// Shrinks a socket buffer so a test can fill it quickly (Linux constants).
+    #[cfg(target_os = "linux")]
+    fn set_buffer_size(stream: &TcpStream, option: i32, bytes: i32) {
+        use std::os::fd::AsRawFd;
+        const SOL_SOCKET: i32 = 1;
+        let value = bytes;
+        let rc = unsafe { setsockopt(stream.as_raw_fd(), SOL_SOCKET, option, &value as *const i32 as *const _, 4) };
+        assert_eq!(rc, 0);
+    }
+
+    /// A client that never reads cannot hold the connection past the response deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_does_not_read_is_cut_off_at_the_deadline() {
+        const SO_SNDBUF: i32 = 7;
+        const SO_RCVBUF: i32 = 8;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_buffer_size(&client, SO_RCVBUF, 4096);
+        let (mut server_side, _) = listener.accept().unwrap();
+        set_buffer_size(&server_side, SO_SNDBUF, 4096);
+        let response = Response { status: "200 OK", content_type: "application/json", body: "x".repeat(8 * 1024 * 1024) };
+        let started = Instant::now();
+        write_response_by(&mut server_side, &response, started + Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(5), "{:?}", elapsed);
+        drop(client);
+    }
+
+    #[test]
+    fn query_parameters_are_decoded() {
+        assert_eq!(query_param("a=1&layer=eng%5Fx", "layer").as_deref(), Some("eng_x"));
+        assert_eq!(query_param("layer=a+b%zz", "layer").as_deref(), Some("a b%zz"));
+        assert_eq!(query_param("other=1", "layer"), None);
+    }
+
+    /// A spec stored by an older version may fail checks added since (e.g. new sema rules);
+    /// the studio must still serve it and show the errors.
+    #[test]
+    fn stored_specs_that_no_longer_check_are_shown_with_their_errors() {
+        let db = Db::open(":memory:").unwrap();
+        db.exec(
+            "INSERT INTO layers (id, name) VALUES (1, 'old');
+             INSERT INTO rules (layer_id, name, body) VALUES (1, 'R', 'forall x: Missing => true');",
+        )
+        .unwrap();
+        let mut cache = StateCache::default();
+        let state = cache.state(&db, None, String::new()).unwrap();
+        let body = state.finish(&VerifyService::start()).body;
+        assert!(body.contains("\"status\":\"errors\",\"ok\":false"), "{}", body);
+        assert!(body.contains("Missing"), "{}", body);
     }
 }

@@ -393,18 +393,82 @@ fn layer_count_and_import_size_are_capped() {
     assert_eq!(status, 400, "{}", body);
 }
 
+/// `"elapsed_ms"` of every layer, in order (`null` while a layer is not verified yet).
+fn verify_timings(state: &str) -> Vec<String> {
+    state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
+}
+
+/// Polls until every layer has been verified (the shown one on demand, the others in the
+/// background) and returns that state.
+fn state_when_all_verified(server: &Server, path: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let (status, state) = server.send_raw(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, server.host()).as_bytes());
+        assert_eq!(status, 200, "{}", state);
+        if !state.contains("\"status\":\"pending\"") {
+            return state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "layers stay pending: {}", state);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Verification results are reused until the spec changes, so repeated GETs do not
 /// re-verify (the cached report keeps its original timing).
 #[test]
 fn state_reads_reuse_cached_verification() {
     let server = Server::start();
-    let timings = |state: &str| -> Vec<String> {
-        state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
-    };
-    let first = timings(&server.get_state().1);
-    let second = timings(&server.get_state().1);
+    let first = verify_timings(&state_when_all_verified(&server, "/api/state"));
+    let second = verify_timings(&server.get_state().1);
     assert_eq!(first.len(), 3);
     assert_eq!(first, second);
+}
+
+/// Only the layer named by `?layer=` carries errors and findings; the others are summaries.
+#[test]
+fn state_details_only_the_requested_layer() {
+    let server = Server::start();
+    let state = state_when_all_verified(&server, "/api/state?layer=analysis");
+    let details: Vec<&str> = state.split("\"details\":").skip(1).map(|t| &t[..4]).collect();
+    assert_eq!(details, ["fals", "true", "fals"], "{}", state);
+    let state = state_when_all_verified(&server, "/api/state?layer=no_such_layer");
+    let details: Vec<&str> = state.split("\"details\":").skip(1).map(|t| &t[..4]).collect();
+    assert_eq!(details, ["true", "fals", "fals"], "unknown layers fall back to the first: {}", state);
+}
+
+/// A 64-layer spec whose every view has many findings: the state response must stay small
+/// (only the shown layer's findings, capped) and come back promptly.
+#[test]
+fn many_layers_with_many_findings_give_a_bounded_state() {
+    let server = Server::start();
+    let mut source = String::from("layer l0\\nresource R { states { A, B } initial A v: int }\\n");
+    for i in 0..40 {
+        // No NotFound/Unauthorized handling and an unguarded decrement: several findings each.
+        source.push_str(&format!("action Act{}(r: R) {{ on Ok {{ tx locks(r) {{ r.v = r.v - 1 }} }} }}\\n", i));
+    }
+    source.push_str("rule Pos { forall r: R => r.v >= 0 }\\n");
+    for i in 1..64 {
+        source.push_str(&format!("layer l{} refines l{}\\n", i, i - 1));
+    }
+    let started = std::time::Instant::now();
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", source));
+    assert_eq!(status, 200, "{}", body);
+    // Only the shown layer is waited for: the others may be left to verify on demand.
+    let state = loop {
+        let (status, state) = server.send_raw(format!("GET /api/state?layer=l63 HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+        assert_eq!(status, 200, "{}", state);
+        if state.split("\"name\":\"l63\"").nth(1).unwrap().contains("\"details\":true") {
+            break state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "l63 stays pending");
+    };
+    assert!(started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+
+    let shown = state.split("\"name\":\"l63\"").nth(1).unwrap();
+    let count: usize = shown.split("\"finding_count\":").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+    assert!(count > 50, "expected many findings, got {}", count);
+    assert_eq!(state.matches("\"kind\":").count(), 50, "only the shown layer's first 50 findings are sent");
+    assert!(state.len() < 200_000, "state is {} bytes", state.len());
 }
 
 #[test]

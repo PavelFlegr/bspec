@@ -34,11 +34,27 @@ fn print_usage() {
 /// so scripts can tell "the spec has problems" from "the check did not happen".
 const EXIT_ERROR: i32 = 2;
 
-/// Reports a command-line usage error and exits with `EXIT_ERROR`.
+/// Reports a command-line usage error and exits with `EXIT_ERROR`. For `check --json` the
+/// error is also printed as the usual JSON report on stdout (README contract), so a tool
+/// reading stdout never gets empty output.
 fn usage_error(msg: &str) -> ! {
     eprintln!("error: {}", msg);
     print_usage();
+    if check_json_requested() {
+        // The arguments did not parse, so no file, layer or scope was chosen: report the
+        // empty path and the default scope in the usual error-report shape.
+        const DEFAULT_SCOPE: usize = 3;
+        let errors = [format!("error: {}", msg)];
+        report::write_stdout_or_exit(&report::json_error_report("", None, DEFAULT_SCOPE, &errors), EXIT_ERROR);
+    }
     process::exit(EXIT_ERROR);
+}
+
+/// Whether the command line is `check ... --json ...`. Scans the raw arguments because a
+/// usage error can stop argument parsing before `--json` is reached.
+fn check_json_requested() -> bool {
+    let args: Vec<String> = env::args().skip(1).collect();
+    args.first().is_some_and(|cmd| cmd == "check") && args.iter().any(|a| a == "--json")
 }
 
 /// Reports errors that stopped `check` and exits with `EXIT_ERROR`. In `--json` mode they
@@ -391,8 +407,7 @@ fn run_command() {
     }
 
     if paths.is_empty() {
-        print_usage();
-        process::exit(2);
+        usage_error("no .bspec files given");
     }
 
     let mut spec = ast::Spec::default();
