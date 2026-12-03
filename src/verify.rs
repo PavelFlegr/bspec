@@ -1840,18 +1840,60 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The state `primary_var` is unconditionally left in when the handler finishes: the last
+    /// `primary_var.state = X` on the handler's straight-line path (top level or inside `tx`).
+    /// Transitions under `if` / `for` may not run, and an early `return` in a branch may skip
+    /// a later transition, so neither counts.
     fn find_state_transition(stmts: &[Stmt], primary_var: &str) -> Option<String> {
+        if Self::has_conditional_return(stmts) {
+            return None;
+        }
         let mut found = None;
-        walk_stmts(stmts, &mut |st| {
-            if let StmtKind::Assign { target_name, field_name, value } = &st.kind {
-                if found.is_none() && target_name == primary_var && field_name == "state" {
-                    if let ExprKind::Ident { name, .. } = &value.kind {
-                        found = Some(name.clone());
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assign { target_name, field_name, value } if target_name == primary_var && field_name == "state" => {
+                    found = match &value.kind {
+                        ExprKind::Ident { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                }
+                StmtKind::Tx { body, .. } => {
+                    if let Some(inner) = Self::find_state_transition(body, primary_var) {
+                        found = Some(inner);
+                    } else if Self::assigns_state_anywhere(body, primary_var) {
+                        found = None;
                     }
                 }
+                StmtKind::If { .. } | StmtKind::ForQuery { .. } => {
+                    // A conditional transition after the unconditional one may leave another state.
+                    if Self::assigns_state_anywhere(std::slice::from_ref(st), primary_var) {
+                        found = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn has_conditional_return(stmts: &[Stmt]) -> bool {
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::If { .. } | StmtKind::ForQuery { .. } = st.kind {
+                walk_stmts(std::slice::from_ref(st), &mut |inner| {
+                    found |= matches!(inner.kind, StmtKind::Return { .. })
+                });
             }
         });
         found
+    }
+
+    fn assigns_state_anywhere(stmts: &[Stmt], var: &str) -> bool {
+        let mut assigns = false;
+        walk_stmts(stmts, &mut |st| {
+            assigns |= matches!(&st.kind, StmtKind::Assign { target_name, field_name, .. } if target_name == var && field_name == "state")
+        });
+        assigns
     }
 
     fn is_pure_single_res_expr(e: &Expr, var: &str) -> bool {
