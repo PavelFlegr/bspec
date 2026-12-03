@@ -1,0 +1,34 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// Finish's header `calls Reopen` runs after its body and may put any order (o too) back to
+// Pending, so a duplicate counts again. The double run used to skip header-only calls.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Reopen(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+action Finish(o: Order) idempotent calls Reopen {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            assume o.state == Pending
+            o.count = o.count + 1
+            o.state = Done
+        }
+    }
+}

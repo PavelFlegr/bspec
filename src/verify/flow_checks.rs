@@ -68,36 +68,45 @@ impl<'a> Verifier<'a> {
         out
     }
 
-    /// Every non-empty action branch and event handler.
+    /// Every non-empty action branch and event handler, as the statements it runs: the body
+    /// plus the header's `calls X` and `spawns X` (`SpecSummary::branch`).
     pub(super) fn collect_flows(&self) -> Vec<Flow> {
         let mut flows = Vec::new();
-        for act in &self.spec.actions {
-            for br in act.branches.iter().filter(|b| !b.body.is_empty()) {
+        for (aidx, act) in self.spec.actions.iter().enumerate() {
+            for (bidx, br) in act.branches.iter().enumerate() {
+                let stmts = self.summary.branch(aidx, bidx).stmts();
+                if stmts.is_empty() {
+                    continue;
+                }
                 flows.push(Flow {
                     subject: act.name.clone(),
                     branch: Self::branch_label(br),
                     params: act.params.clone(),
                     entry_state: None,
-                    body: br.body.clone(),
+                    body: stmts.to_vec(),
                 });
             }
         }
-        for ev in &self.spec.events {
-            for h in ev.handlers.iter().filter(|h| !h.body.is_empty()) {
-                flows.push(Self::event_handler_flow(ev, h));
+        for (eidx, ev) in self.spec.events.iter().enumerate() {
+            for hidx in 0..ev.handlers.len() {
+                if !self.summary.handler(eidx, hidx).stmts().is_empty() {
+                    flows.push(self.event_handler_flow(eidx, hidx));
+                }
             }
         }
         flows
     }
 
-    pub(super) fn event_handler_flow(ev: &EventDecl, h: &EventHandler) -> Flow {
+    pub(super) fn event_handler_flow(&self, eidx: usize, hidx: usize) -> Flow {
+        let ev = &self.spec.events[eidx];
+        let h = &ev.handlers[hidx];
         let primary = Self::event_primary_param(ev).map(|(name, _)| name);
         Flow {
             subject: ev.name.clone(),
             branch: format!("on {}", h.state_name),
             params: ev.params.clone(),
             entry_state: primary.zip(h.state_idx),
-            body: h.body.clone(),
+            body: self.summary.handler(eidx, hidx).stmts().to_vec(),
         }
     }
 
@@ -397,12 +406,13 @@ impl<'a> Verifier<'a> {
 
     /// What a delivery of event `name` runs, per state of its primary row.
     fn dispatch_of_event(&self, name: &str) -> Option<EventDispatch> {
-        let ev = self.spec.events.iter().find(|e| e.name == name)?;
+        let eidx = self.spec.events.iter().position(|e| e.name == name)?;
+        let ev = &self.spec.events[eidx];
         let (primary, ridx) = Self::event_primary_param(ev)?;
         let mut handlers = Vec::new();
         for state in 0..self.spec.resources[ridx].states.len() {
-            if let Some(h) = ev.handlers.iter().find(|h| self.handler_receives(ev, ridx, h, state)) {
-                handlers.push((state, h.body.clone()));
+            if let Some(hidx) = ev.handlers.iter().position(|h| self.handler_receives(ev, ridx, h, state)) {
+                handlers.push((state, self.summary.handler(eidx, hidx).stmts().to_vec()));
             }
         }
         Some(EventDispatch { primary, handlers })

@@ -594,11 +594,16 @@ impl<'v, 'a> SymExec<'v, 'a> {
     pub fn run_spawned(&mut self, spawn: &SpawnedEvent, params: &[ParamDecl], dispatch: &EventDispatch) {
         self.start_run(false);
         let outer_bindings = self.bindings.len();
-        for (p, arg) in params.iter().zip(&spawn.args) {
-            let binding = match (resource_type(&p.ty), arg) {
+        for (idx, p) in params.iter().enumerate() {
+            let binding = match (resource_type(&p.ty), spawn.args.get(idx)) {
                 // A reference passed as the row argument.
-                (Some(ridx), Binding::Scalar(Val::Int(id))) => Binding::Row(self.resolve_reference(ridx, id.clone(), true)),
-                (_, binding) => binding.clone(),
+                (Some(ridx), Some(Binding::Scalar(Val::Int(id)))) => {
+                    Binding::Row(self.resolve_reference(ridx, id.clone(), true))
+                }
+                (_, Some(binding)) => binding.clone(),
+                // A header `spawns X` passes no arguments: the event may be about any row.
+                (Some(ridx), None) => Binding::Row(self.bind_existing_row(ridx, &p._name, true, &spawn.guard)),
+                (None, None) => Binding::Scalar(self.fresh_value(&p.ty)),
             };
             self.bindings.push((p._name.clone(), binding));
         }
@@ -1084,7 +1089,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// The call summaries, computed once per verification (every flow of every check uses them).
     fn summaries(&mut self) -> Rc<Vec<BodyEffects>> {
         let spec = self.verifier.spec;
-        Rc::clone(self.verifier.call_effects.get_or_init(|| Rc::new(effects::action_summaries(spec))))
+        let flows = &self.verifier.summary;
+        Rc::clone(self.verifier.call_effects.get_or_init(|| Rc::new(effects::action_summaries(spec, flows))))
     }
 
     /// A `call`: the callee is verified on its own (it preserves the rules from any valid

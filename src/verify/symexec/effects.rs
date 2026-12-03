@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use super::super::summary::SpecSummary;
 use crate::ast::*;
 
 /// One cell of a row.
@@ -74,12 +75,14 @@ impl BodyEffects {
 /// rows in those cells. Computed as a fixpoint, so (mutually) recursive calls are covered: an
 /// action is scanned again only when the summary of an action it calls grew (a worklist; a
 /// chain of n calls takes O(n) scans, not n rounds over every action).
-pub(super) fn action_summaries(spec: &Spec) -> Vec<BodyEffects> {
+///
+/// Branches are scanned as they run (`flows`): header `calls X` / `spawns X` included.
+pub(super) fn action_summaries(spec: &Spec, flows: &SpecSummary) -> Vec<BodyEffects> {
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); spec.actions.len()];
-    for (idx, action) in spec.actions.iter().enumerate() {
+    for idx in 0..spec.actions.len() {
         let mut callees = Vec::new();
-        for br in &action.branches {
-            collect_callees(spec, &br.body, &mut callees);
+        for stmts in flows.branch_stmts(idx) {
+            collect_callees(spec, stmts, &mut callees);
         }
         for callee in callees {
             if !callers[callee].contains(&idx) {
@@ -93,7 +96,7 @@ pub(super) fn action_summaries(spec: &Spec) -> Vec<BodyEffects> {
     let mut queued = vec![true; spec.actions.len()];
     while let Some(idx) = worklist.pop() {
         queued[idx] = false;
-        let effects = scan_action(spec, &summaries, idx);
+        let effects = scan_action(spec, flows, &summaries, idx);
         if effects.size() != summaries[idx].size() {
             summaries[idx] = effects;
             for &caller in &callers[idx] {
@@ -108,7 +111,7 @@ pub(super) fn action_summaries(spec: &Spec) -> Vec<BodyEffects> {
 }
 
 /// One action's effects, given the current summaries of the actions it calls.
-fn scan_action(spec: &Spec, summaries: &[BodyEffects], idx: usize) -> BodyEffects {
+fn scan_action(spec: &Spec, flows: &SpecSummary, summaries: &[BodyEffects], idx: usize) -> BodyEffects {
     let action = &spec.actions[idx];
     let mut scope: Vec<(String, Origin)> = Vec::new();
     for (i, p) in action.params.iter().enumerate() {
@@ -119,8 +122,8 @@ fn scan_action(spec: &Spec, summaries: &[BodyEffects], idx: usize) -> BodyEffect
     let mut effects = BodyEffects::default();
     let param_types = action.params.iter().map(|p| resource_type(&p.ty)).collect();
     let mut scanner = EffectScanner { spec, param_types, summaries, scope, out: &mut effects };
-    for br in &action.branches {
-        scanner.scan(&br.body);
+    for stmts in flows.branch_stmts(idx) {
+        scanner.scan(stmts);
     }
     effects
 }

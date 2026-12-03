@@ -1370,7 +1370,7 @@ impl<'a> Verifier<'a> {
                             branch: br_label.clone(),
                             params: params.clone(),
                             entry_state: None,
-                            body: br.body.clone(),
+                            body: stmts.to_vec(),
                         };
                         self.check_flow_idempotency(&flow);
                     }
@@ -1462,7 +1462,7 @@ impl<'a> Verifier<'a> {
                                 )),
                             ),
                             DispatchIdempotency::NotShown => {
-                                let flow = Self::event_handler_flow(&self.spec.events[eidx], h);
+                                let flow = self.event_handler_flow(eidx, hidx);
                                 self.check_flow_idempotency(&flow);
                             }
                         }

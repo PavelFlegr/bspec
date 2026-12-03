@@ -1,0 +1,28 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// idempotency_spawned_event_reopens with a header `spawns Reopen` (no arguments: any order,
+// o too) instead of a body spawn: delivered before the duplicate, like a body spawn.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Reopen(o: Order) idempotent {
+    on Pending
+    on Done {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending spawns Reopen {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            o.state = Done
+
+        }
+    }
+    on Done
+}
