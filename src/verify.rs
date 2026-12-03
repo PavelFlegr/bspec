@@ -1639,11 +1639,19 @@ impl<'a> Verifier<'a> {
                         local_res.push((v.clone(), res_name.clone()));
                     }
                 }
-                StmtKind::ForQuery { body, .. } => {
+                StmtKind::ForQuery {
+                    var_name,
+                    res_name,
+                    body,
+                    ..
+                } => {
+                    let saved = local_res.len();
+                    local_res.push((var_name.clone(), res_name.clone()));
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params, local_res,
                         body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
                     );
+                    local_res.truncate(saved);
                 }
                 StmtKind::Assume { .. } | StmtKind::Return { .. } => {}
             }
@@ -3140,6 +3148,19 @@ impl<'a> Verifier<'a> {
                     self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, adj, edge_flows);
                     self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, adj, edge_flows);
                 }
+                StmtKind::ForQuery {
+                    var_name,
+                    res_name,
+                    body,
+                    ..
+                } => {
+                    let saved = local_res.len();
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((var_name.clone(), ridx));
+                    }
+                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, adj, edge_flows);
+                    local_res.truncate(saved);
+                }
                 _ => {}
             }
         }
@@ -3269,6 +3290,19 @@ impl<'a> Verifier<'a> {
                     self.check_dangling_deletes(subject, branch, params, local_res, then_body);
                     self.check_dangling_deletes(subject, branch, params, local_res, else_body);
                 }
+                StmtKind::ForQuery {
+                    var_name,
+                    res_name,
+                    body,
+                    ..
+                } => {
+                    let saved = local_res.len();
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((var_name.clone(), ridx));
+                    }
+                    self.check_dangling_deletes(subject, branch, params, local_res, body);
+                    local_res.truncate(saved);
+                }
                 _ => {}
             }
         }
@@ -3310,6 +3344,19 @@ impl<'a> Verifier<'a> {
                 } => {
                     self.collect_deleted_res_in_block(params, local_res, then_body, out);
                     self.collect_deleted_res_in_block(params, local_res, else_body, out);
+                }
+                StmtKind::ForQuery {
+                    var_name,
+                    res_name,
+                    body,
+                    ..
+                } => {
+                    let saved = local_res.len();
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        local_res.push((var_name.clone(), ridx));
+                    }
+                    self.collect_deleted_res_in_block(params, local_res, body, out);
+                    local_res.truncate(saved);
                 }
                 _ => {}
             }
