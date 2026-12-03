@@ -143,11 +143,8 @@ struct Search {
     open_slots: Vec<usize>,
     /// Set by backtracking: `open_slots` may miss clauses, rescan them all.
     open_slots_stale: bool,
-    /// Scratch for `pick_decision`: per literal index, its occurrences in open problem clauses
-    /// (all zero between calls).
-    open_occurrences: Vec<u32>,
-    /// Literals with a nonzero count, each with the slot of the first open clause containing it.
-    decision_candidates: Vec<(i32, usize)>,
+    /// Per literal index: how many problem clauses contain it (a decision tie-break).
+    problem_occurrences: Vec<u32>,
     /// `watches[lit_index(l)]`: clauses watching literal `l` (visited when `l` becomes false).
     watches: Vec<Vec<Watcher>>,
     learned_count: usize,
@@ -221,8 +218,7 @@ impl Search {
             satisfied_hint: Vec::new(),
             open_slots: Vec::new(),
             open_slots_stale: true,
-            open_occurrences: vec![0; 2 * n],
-            decision_candidates: Vec::new(),
+            problem_occurrences: vec![0; 2 * n],
             watches: vec![Vec::new(); 2 * n],
             learned_count: 0,
             learned_limit: INITIAL_LEARNED_LIMIT,
@@ -259,6 +255,9 @@ impl Search {
                 0 => return SatResult::Unsat,
                 1 => units.push(lits[0]),
                 _ => {
+                    for &lit in &lits {
+                        self.problem_occurrences[lit_index(lit)] += 1;
+                    }
                     let id = self.attach_clause(lits, ClauseKind::Problem);
                     self.problem_clauses.push(id);
                     self.satisfied_hint.push(0);
@@ -727,8 +726,8 @@ impl Search {
 
     /// Picks a literal satisfying some unsatisfied problem clause: among all their unassigned
     /// literals, the most active variable; on ties (at the start of a search all activities are
-    /// zero) the literal satisfying the most open clauses, then one of the first open clause,
-    /// the highest variable there.
+    /// zero) the literal occurring in the most problem clauses, then one of the first open
+    /// clause, the highest variable there.
     ///
     /// Both tie-breaks make one decision settle as much as possible. A guard `!exists_r` shared
     /// by the clauses `!exists_r | atom_i` of 300 rules satisfies them all at once instead of
@@ -743,47 +742,48 @@ impl Search {
             std::mem::take(&mut self.open_slots)
         };
         let mut still_open = Vec::with_capacity(slots.len());
-        let mut candidates = std::mem::take(&mut self.decision_candidates);
+        let mut best: Option<(i32, f64, u32)> = None;
         for slot in slots {
             let hint = self.satisfied_hint[slot];
             if hint != 0 && self.value(hint) == Some(true) {
                 continue;
             }
             let lits = &self.clauses[self.problem_clauses[slot]].lits;
-            if let Some(&satisfied_by) = lits.iter().find(|&&lit| self.value(lit) == Some(true)) {
+            let mut candidate: Option<(i32, f64, u32)> = None;
+            let mut satisfied_by = 0;
+            for &lit in lits {
+                match self.value(lit) {
+                    Some(true) => {
+                        satisfied_by = lit;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        let key = (self.activity[var_of(lit)], self.problem_occurrences[lit_index(lit)]);
+                        let better = candidate.is_none_or(|(best_lit, best_act, best_count)| {
+                            key > (best_act, best_count) || (key == (best_act, best_count) && var_of(lit) > var_of(best_lit))
+                        });
+                        if better {
+                            candidate = Some((lit, key.0, key.1));
+                        }
+                    }
+                }
+            }
+            if satisfied_by != 0 {
                 self.satisfied_hint[slot] = satisfied_by;
                 continue;
             }
             still_open.push(slot);
-            for &lit in lits {
-                if self.value(lit).is_none() {
-                    let count = &mut self.open_occurrences[lit_index(lit)];
-                    if *count == 0 {
-                        candidates.push((lit, slot));
-                    }
-                    *count += 1;
+            // Across clauses only a strictly better key wins: ties stay with the first clause.
+            if let Some((lit, act, count)) = candidate {
+                if best.is_none_or(|(_, best_act, best_count)| (act, count) > (best_act, best_count)) {
+                    best = Some((lit, act, count));
                 }
             }
         }
         self.open_slots = still_open;
         self.open_slots_stale = false;
-
-        // Candidates are in order of first occurrence, so the earliest wins ties across clauses.
-        let mut best: Option<(i32, usize, f64, u32)> = None;
-        for &(lit, slot) in &candidates {
-            let (act, count) = (self.activity[var_of(lit)], self.open_occurrences[lit_index(lit)]);
-            let better = best.is_none_or(|(best_lit, best_slot, best_act, best_count)| {
-                (act, count) > (best_act, best_count)
-                    || ((act, count) == (best_act, best_count) && slot == best_slot && var_of(lit) > var_of(best_lit))
-            });
-            if better {
-                best = Some((lit, slot, act, count));
-            }
-            self.open_occurrences[lit_index(lit)] = 0;
-        }
-        candidates.clear();
-        self.decision_candidates = candidates;
-        best.map(|(lit, _, _, _)| lit)
+        best.map(|(lit, _, _)| lit)
     }
 
     /* ---- theory ---- */
