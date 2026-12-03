@@ -332,6 +332,7 @@ impl<'a, 's> Parser<'a, 's> {
                 layer_idx: self.current_layer,
                 groups,
                 group_idxs: Vec::new(),
+                redeclared_at: Vec::new(),
             });
             self.current_system = Some(idx);
         }

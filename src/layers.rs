@@ -974,6 +974,9 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
         }
         match spec.systems.iter().position(|s| s.name == sys.name) {
             Some(merged) => {
+                let merged_system = &mut spec.systems[merged];
+                merged_system.redeclared_at.push(sys.loc);
+                merged_system.redeclared_at.extend(sys.redeclared_at);
                 for g in sys.groups {
                     if !spec.systems[merged].groups.contains(&g) {
                         spec.systems[merged].groups.push(g);

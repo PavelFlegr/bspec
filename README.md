@@ -46,13 +46,21 @@ is found by each of those views but printed and counted once, in the first view 
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
 - the action, event, resource or liveness property the finding is about, with every `refine` and
-  `delegate` that changed it in that view, the resources of its parameters (with their
-  refinements), and the actions and events it calls or spawns (transitively). So a
-  `refine action F faults { Boom }` in each of two leaves gives one finding per leaf;
-- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`);
+  `delegate` that changed it in that view, the `system` lines of its owner (a leaf's own
+  `system Vendor in ...` line counts), the resources of its parameters (with their refinements),
+  every permission on the action (with the relations and groups it reads), and the actions and
+  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, or a
+  `permission P on F`, in each of two leaves gives one finding per leaf;
+- for a liveness property, every flow that may change its resource's state in that view (a
+  leaf's own action stranding rows breaks the property in that leaf only);
+- for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
+- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`), with
+  the relations and groups they read;
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
+  The set is computed once per distinct rule list, within a 3 s budget for the whole check;
+  past it, each view's contradiction is reported in that view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
