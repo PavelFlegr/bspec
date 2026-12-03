@@ -1,0 +1,36 @@
+// expect: finding LIVENESS_VIOLATION
+// FinishQueued only finishes jobs its query selects (state == Queued): a Stuck job has no way
+// out. Ignoring the filter invented a Stuck -> Done transition.
+subsystem S
+layer test
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+    index (state)
+}
+liveness L_JOB_FINISHES {
+    Job: Queued ~> Done
+}
+action StallJob(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Stall" locks(j) {
+            j.state = Stuck
+        }
+    }
+}
+action FinishQueued() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Fin" locks(Job) {
+            let j = query Job by(state == Queued)
+            j.state = Done
+        }
+    }
+}

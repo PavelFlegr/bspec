@@ -267,10 +267,11 @@ impl<'a> Verifier<'a> {
 
     /* ---- Check 4: Natural idempotency (no key) ---- */
 
-    /// Runs the flow twice back to back on the same rows and inputs (an event redelivery runs
-    /// the handler for the state the first run left); any written cell (field, state, or the
-    /// row's existence) that can differ between the first and the second run makes the flow
-    /// non-idempotent.
+    /// Runs the flow twice back to back on the same inputs (an event redelivery runs the
+    /// handler for the state the first run left; queries select again); any written cell
+    /// (field, state, or the row's existence) that can differ between the state after the
+    /// first run and what the second run committed makes the flow non-idempotent. The second
+    /// run may stop at a failing `assume`, keeping the transactions it committed before.
     pub(super) fn check_flow_idempotency(&mut self, flow: &Flow) {
         let rules = self.invariant_rules();
         let dispatch = self.event_dispatch(flow);
@@ -282,7 +283,11 @@ impl<'a> Verifier<'a> {
         }
         ex.analyse_changed_types(&flow.params, &bodies);
         ex.run(flow);
+        // The first run completes: all of its `assume`s hold.
+        let first_run_assumptions = ex.assumptions.len();
         let after_first: Vec<_> = (0..ex.slot_count()).map(|s| ex.slot_values(s).clone()).collect();
+        ex.run_again(flow, dispatch.as_ref());
+        // Cells either run wrote (the second run may write rows the first did not touch).
         let mut written: Vec<(usize, Cell, SrcLoc)> = Vec::new();
         for w in &ex.cell_writes {
             match written.iter_mut().find(|(s, c, _)| *s == w.slot && *c == w.cell) {
@@ -290,7 +295,6 @@ impl<'a> Verifier<'a> {
                 None => written.push((w.slot, w.cell, w.loc)),
             }
         }
-        ex.run_again(flow, dispatch.as_ref());
         if ex.saw_nonlinear {
             self.nonlinear_seen.set(true);
             return;
@@ -302,11 +306,14 @@ impl<'a> Verifier<'a> {
             if ex.slot_created(slot) {
                 continue;
             }
-            let (Some(once), Some(twice)) = (after_first[slot].get(cell), ex.slot_values(slot).get(cell)) else {
+            let once_values = after_first.get(slot).cloned().unwrap_or_else(|| ex.slot_values_before_run(slot));
+            let (Some(once), Some(twice)) = (once_values.get(cell), ex.committed_values(slot).get(cell)) else {
                 continue;
             };
+            let initial = ex.slot_pre_values(slot).get(cell);
             let differs = BoolExpr::not(val_equal(&once, &twice));
-            let m = match ex.query(ex.assumptions.len(), &[differs]) {
+            let shown: Vec<&Val> = [&once, &twice].into_iter().chain(initial.as_ref()).collect();
+            let m = match ex.query_mentioning(first_run_assumptions, &[differs], &shown) {
                 SatResult::Sat(m) => m,
                 SatResult::Unsat => continue,
                 SatResult::Unknown => {
@@ -325,7 +332,7 @@ impl<'a> Verifier<'a> {
                 (Cell::State, Val::Int(st)) => json_escape_str(&state_name(&m, res, st)),
                 _ => fmt_value(&m, val),
             };
-            let initial = ex.slot_pre_values(slot).get(cell).map(|v| show(&v)).unwrap_or_default();
+            let initial = initial.map(|v| show(&v)).unwrap_or_default();
             let target = format!("{}.{}", ex.slot_name(slot), cell_name);
             findings.push(PendingFinding {
                 kind: "NON_IDEMPOTENT_MUTATION",

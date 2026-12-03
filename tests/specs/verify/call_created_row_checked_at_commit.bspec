@@ -1,0 +1,42 @@
+// expect: finding INVARIANT_VIOLATION
+// A row created by a callee is valid when the call returns, not at the caller's commit: Outer
+// lowers the balance the new Transfer's rule reads after the call (used to pass as "some
+// untouched row" valid in the pre-state).
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+rule SrcCovered { forall t: Transfer => t.src.balance >= t.amount }
+action Make(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M" locks(a) {
+            create Transfer { src: a, amount: a.balance }
+        }
+    }
+}
+action Outer(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "O" locks(a) {
+            a.balance = a.balance + 100
+            call Make(a)
+            a.balance = a.balance - 100
+        }
+    }
+}

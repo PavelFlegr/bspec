@@ -1,0 +1,27 @@
+// expect: finding INVARIANT_VIOLATION
+// The path that returns outside any transaction commits a.balance - 100 there; a later
+// top-level tx (which other paths reach) must not drop that check.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if a.note == 1 {
+            a.balance = a.balance - 100
+            return 0
+        }
+        tx "T" locks(a) {
+            a.note = 2
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// expect: ok
+// Rows selected by `note == 0` and `note == 1` (column unchanged since) are different rows:
+// zeroing y cannot lower x below its checked balance.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    index (note)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W() {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            let x = query Account by(note == 0)
+            assume x.balance >= 1
+            let y = query Account by(note == 1)
+            y.balance = 0
+            x.balance = x.balance - 1
+        }
+    }
+}

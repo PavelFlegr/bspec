@@ -151,3 +151,24 @@ fn closed_stdout_exits_quietly() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(status.code(), Some(1), "{stderr}");
 }
+
+/// The counterexample of an invariant violation shows the values the flow computed for every
+/// cell of the row (not arbitrary values for cells the check did not need), and the finding
+/// points at the write that broke the rule, not the row's last write.
+#[test]
+fn invariant_counterexample_shows_computed_cells_and_blames_the_breaking_write() {
+    let src = "subsystem S\nlayer test\n\
+        resource Account {\n states { Active }\n initial Active\n balance : int\n note : int\n}\n\
+        rule NonNeg { forall a: Account => a.balance >= 0 }\n\
+        action W(a: Account) -> int {\n on NotFound\n on ConcurrencyConflict\n on ResourceUnavailable\n on Timeout\n on Ok {\n\
+          if a.note == 1 {\n a.balance = a.balance - 100\n return 0\n }\n a.note = 2\n }\n}\n";
+    let specs = TempSpecs::new("counterexample", &[("s.bspec", src)]);
+    let spec = specs.path("s.bspec");
+    let (code, stdout, _) = check(&[], &spec);
+    assert_eq!(code, Some(1), "{stdout}");
+    let finding = stdout.lines().find(|l| l.starts_with("[INVARIANT_VIOLATION]")).expect(&stdout);
+    // Line 17 is `a.balance = a.balance - 100`; line 20 (`a.note = 2`) did not break the rule.
+    assert!(finding.contains("s.bspec:17:"), "{stdout}");
+    assert!(stdout.contains("\"post\":{\"state\":\"Active\",\"balance\":"), "{stdout}");
+    assert!(stdout.contains(",\"note\":1}}"), "{stdout}");
+}

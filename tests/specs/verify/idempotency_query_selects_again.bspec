@@ -1,0 +1,23 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// The duplicate delivery queries again and claims the next free job (replaying the first
+// run's row hid it).
+subsystem S
+layer test
+resource Job {
+    states { Free, Taken }
+    initial Free
+    worker : int
+    index (worker)
+}
+action Claim(w: int) idempotent {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(Job) {
+            let j = query Job by(state == Free)
+            j.state = Taken
+            j.worker = w
+        }
+    }
+}

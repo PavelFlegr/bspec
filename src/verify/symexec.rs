@@ -162,6 +162,13 @@ struct RowSlot {
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
     last_writes: Vec<(Cell, SrcLoc)>,
+    /// Formulas known to hold on the row's values (the filter that selected it), wherever the
+    /// row is used: for ruling out aliases cheaply (`select_row`).
+    facts: Vec<BoolExpr>,
+    /// For a handle's own row when the handle may also be an earlier row: "the handle chose
+    /// this row". Other handles may only be this row where it holds; otherwise it would be a
+    /// row nobody selected, a duplicate of their own.
+    introduced_by: Option<BoolExpr>,
 }
 
 impl RowSlot {
@@ -293,6 +300,22 @@ enum TypeWideChange {
     Kill { ridx: usize, guard: BoolExpr },
 }
 
+/// The state of a duplicate run (idempotency check).
+struct DuplicateRun {
+    /// Some `assume` failed: the run stopped there.
+    stopped: BoolExpr,
+    /// Per slot, the values as of the last commit point the run reached.
+    committed: Vec<RowValues>,
+}
+
+/// `col == value` in a query's `by(...)`.
+struct QueryFilter {
+    ridx: usize,
+    cell: Cell,
+    value: Val,
+    expr: Expr,
+}
+
 /// Identifies an environment read across a duplicate run: statement location, kind, occurrence.
 type EnvKey = (usize, usize, usize, &'static str, usize);
 
@@ -395,6 +418,8 @@ pub(super) struct SymExec<'v, 'a> {
     next_step_id: u64,
     /// "The handle is a row of its own", per handle that may alias earlier rows.
     distinct_rows: Vec<BoolExpr>,
+    /// Set while executing a duplicate run (`run_again`).
+    duplicate_run: Option<DuplicateRun>,
 }
 
 impl<'v, 'a> SymExec<'v, 'a> {
@@ -445,6 +470,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             may_change_type: None,
             next_step_id: 0,
             distinct_rows: Vec::new(),
+            duplicate_run: None,
         }
     }
 
@@ -491,10 +517,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// Executes the flow a second time on the resulting state (a duplicate delivery),
-    /// re-reading the same rows and call results at the same statements. An event redelivery
-    /// runs the handler for the state the first run left (`dispatch`).
+    /// re-reading the same call results and loop rows at the same statements; queries select
+    /// again. An event redelivery runs the handler for the state the first run left
+    /// (`dispatch`). The second run may stop at any `assume` that fails: what it committed by
+    /// then stays (see `committed_values`).
     pub fn run_again(&mut self, flow: &Flow, dispatch: Option<&EventDispatch>) {
         self.start_run(true);
+        self.duplicate_run =
+            Some(DuplicateRun { stopped: BoolExpr::False, committed: self.slots.iter().map(|s| s.cur.clone()).collect() });
         let primary = dispatch.and_then(|d| self.lookup_row(&d.primary).map(|h| (d, h)));
         match primary {
             Some((dispatch, handle)) => {
@@ -515,6 +545,21 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.commit(&BoolExpr::True, end_loc(&flow.body));
     }
 
+    /// The row's values as the duplicate run left them: from its last commit point before an
+    /// `assume` failed (or the end of the flow).
+    pub fn committed_values(&self, slot: usize) -> RowValues {
+        match self.duplicate_run.as_ref().and_then(|run| run.committed.get(slot)) {
+            Some(values) => values.clone(),
+            None => self.slot_values_before_run(slot),
+        }
+    }
+
+    /// The row's values when the run that first bound it started: after the first run for
+    /// rows the duplicate run binds first.
+    pub fn slot_values_before_run(&self, slot: usize) -> RowValues {
+        self.slots[slot].initial.0.clone()
+    }
+
     fn start_run(&mut self, replaying: bool) {
         self.replaying = replaying;
         self.environment_occurrences.clear();
@@ -533,6 +578,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// Is `assume`s `[..assumptions_len]` and `goals` satisfiable?
     pub fn query(&self, assumptions_len: usize, goals: &[BoolExpr]) -> SatResult {
         self.store.query(&self.assumptions[..assumptions_len], goals)
+    }
+
+    /// `query`, with a model that also gives `shown` the values they have (for findings).
+    pub fn query_mentioning(&self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> SatResult {
+        self.store.query_mentioning(&self.assumptions[..assumptions_len], goals, shown)
     }
 
     pub fn slot_count(&self) -> usize {
@@ -584,6 +634,16 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn exec_stmt(&mut self, st: &Stmt, guard: &BoolExpr) {
         let guard = &self.path_guard(guard);
         match &st.kind {
+            StmtKind::Assume { cond } if self.duplicate_run.is_some() => {
+                // A failed `assume` stops the duplicate run; its earlier commits stay.
+                let holds = self.eval(cond).into_bool();
+                let stopped_before = self.duplicate_run.as_ref().map_or(BoolExpr::False, |run| run.stopped.clone());
+                let fails_here = BoolExpr::and(vec![guard.clone(), BoolExpr::not(holds)]);
+                let stopped = self.store.named(BoolExpr::or(vec![stopped_before, fails_here]));
+                if let Some(run) = &mut self.duplicate_run {
+                    run.stopped = stopped;
+                }
+            }
             StmtKind::Assume { cond } => {
                 self.handles_read = Some(Vec::new());
                 let holds = self.eval(cond).into_bool();
@@ -633,9 +693,16 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     self.delete_some_rows(ridx, guard);
                 }
             }
-            StmtKind::Query { var_name, res_name, .. } => {
+            StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
                 let (Some(v), Some(ridx)) = (var_name, self.resource_idx(res_name)) else { return };
-                let binding = self.environment(st.loc, "query", |ex| Binding::Row(ex.bind_existing_row(ridx, v, true)));
+                let filters = self.query_filters(ridx, filter_cols, filter_values);
+                let binding = if self.replaying {
+                    // A duplicate run selects again: the first run may have changed which rows
+                    // match (`claim the next free job` claims another one).
+                    Binding::Row(self.select_row(ridx, v, true, &filters))
+                } else {
+                    self.environment(st.loc, "query", |ex| Binding::Row(ex.select_row(ridx, v, true, &filters)))
+                };
                 self.bindings.push((v.clone(), binding));
             }
             StmtKind::Call { callee, args, .. } => self.apply_call_effects(callee, args, guard, st.loc),
@@ -650,7 +717,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             // Spawned events run later, in their own flows.
             StmtKind::Spawn { .. } => {}
-            StmtKind::Return { .. } => self.live = BoolExpr::False,
+            StmtKind::Return { .. } => {
+                if self.tx_depth == 0 {
+                    self.commit_returned_path(guard, st.loc);
+                }
+                self.live = BoolExpr::False;
+            }
             StmtKind::If { cond, then_body, else_body } => {
                 let holds = self.eval(cond).into_bool();
                 self.if_points.push(IfPoint {
@@ -687,9 +759,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     self.commit(guard, st.loc);
                 }
             }
-            StmtKind::ForQuery { var_name, res_name, body, .. } => {
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
-                self.exec_loop(st.loc, var_name, ridx, body, guard);
+                self.exec_loop(st.loc, var_name, ridx, (filter_cols, filter_values), body, guard);
             }
         }
     }
@@ -801,6 +873,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if self.model_concurrency && self.observed_since_rebase {
             self.commit(guard, loc);
             self.rebase();
+        } else if self.duplicate_run.is_some() {
+            // Writes made outside any transaction are committed by now.
+            self.record_duplicate_commit(guard);
         }
     }
 
@@ -814,7 +889,45 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if self.check_rules {
             self.check_pending_rules(Checkpoint::Commit, guard, loc);
         }
+        self.record_duplicate_commit(guard);
         self.pending = PendingChecks::default();
+    }
+
+    /// A `return` outside any transaction ends the flow on this path: its writes are final
+    /// now. Checked here, because a later top-level `tx` only commits the paths that reach it
+    /// and then reads fresh values for every row. (Pending state transitions stay pending:
+    /// later `assume`s do not apply to a returned path anyway.)
+    fn commit_returned_path(&mut self, guard: &BoolExpr, loc: SrcLoc) {
+        if self.check_rules {
+            self.check_pending_rules(Checkpoint::Commit, guard, loc);
+        }
+        self.record_duplicate_commit(guard);
+        self.pending = PendingChecks::default();
+    }
+
+    /// In a duplicate run, the current values become the committed ones where the commit is
+    /// reached (`guard`) and no `assume` stopped the run before it.
+    fn record_duplicate_commit(&mut self, guard: &BoolExpr) {
+        let Some(run) = &self.duplicate_run else { return };
+        let reached = BoolExpr::and(vec![guard.clone(), BoolExpr::not(run.stopped.clone())]);
+        let reached = self.store.named(reached);
+        for idx in 0..self.slots.len() {
+            let before = self.committed_values(idx);
+            let now = self.slots[idx].cur.clone();
+            let mut merged = before.clone();
+            for cell in now.cells() {
+                let (Some(a), Some(b)) = (now.get(cell), before.get(cell)) else { continue };
+                if !same_val(&a, &b) {
+                    merged.set(cell, self.store.ite(&reached, a, b));
+                }
+            }
+            let Some(run) = &mut self.duplicate_run else { return };
+            if idx < run.committed.len() {
+                run.committed[idx] = merged;
+            } else {
+                run.committed.push(merged);
+            }
+        }
     }
 
     /// Another flow may have run: every row now holds some values satisfying the rules
@@ -846,7 +959,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// satisfy the row-local rules only if it did at loop entry, and the invariant check proves
     /// that one iteration from such a state preserves every rule (the inductive step), so the
     /// post-loop state over-approximates every iteration count.
-    fn exec_loop(&mut self, loc: SrcLoc, var_name: &str, ridx: usize, body: &[Stmt], guard: &BoolExpr) {
+    fn exec_loop(
+        &mut self,
+        loc: SrcLoc,
+        var_name: &str,
+        ridx: usize,
+        (filter_cols, filter_values): (&[String], &[Option<Expr>]),
+        body: &[Stmt],
+        guard: &BoolExpr,
+    ) {
         let Binding::Scalar(Val::Bool(loop_runs)) =
             self.environment(loc, "loop runs", |ex| Binding::Scalar(Val::Bool(ex.store.fresh_bool())))
         else {
@@ -859,7 +980,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 ex.note_type_changed(t, Cell::Alive);
             }
             let outer_pending = std::mem::take(&mut ex.pending);
-            let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.bind_existing_row(ridx, var_name, true)));
+            let filters = ex.query_filters(ridx, filter_cols, filter_values);
+            let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.select_row(ridx, var_name, true, &filters)));
             ex.bindings.push((var_name.to_string(), row));
             ex.exec_block(body, body_guard);
             if ex.check_rules {
@@ -920,7 +1042,29 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         self.havoc_type_cells(&type_cells, guard, Some(loc));
         for &t in &summary.created_types {
-            self.note_type_changed(t, Cell::Alive);
+            self.bind_call_created_row(t, callee, loc);
+        }
+    }
+
+    /// A row the callee may have created. The callee is checked on its own, so the row
+    /// satisfies the rules right after the call, but not necessarily at the caller's commit:
+    /// the caller may still change rows the new row's rules read (`t.src.balance >=
+    /// t.amount` after lowering the source's balance). So it is a new row with unknown values
+    /// that satisfy the rules now, checked like a created row at the next commit point. It
+    /// stands for every row the callee creates of the type (each one is arbitrary alike),
+    /// and `let r = call X()` may return it.
+    fn bind_call_created_row(&mut self, ridx: usize, callee: &str, loc: SrcLoc) {
+        let name = format!("{} created by {}", self.verifier.spec.resources[ridx].name, callee);
+        let slot = self.new_slot(ridx, &name, SlotKind::CreatedByCall);
+        let created = BoolExpr::and(vec![self.live.clone(), self.store.fresh_bool()]);
+        let created = self.store.named(created);
+        self.set_cell(slot, Cell::Alive, Val::Bool(created.clone()), true);
+        self.slots[slot].note_write(Cell::Alive, loc);
+        self.note_type_changed(ridx, Cell::Alive);
+        let rules = self.rules;
+        for rule in rules.iter().filter(|r| r.ridx == ridx) {
+            let holds = self.rule_holds_on(rule, slot, false);
+            self.store.constrain(BoolExpr::implies(created.clone(), holds));
         }
     }
 
@@ -1116,16 +1260,47 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// A row that exists before the flow runs (or, for `upsert`, may not): any row of R, so
     /// either one of the rows bound so far or a new one.
     fn bind_existing_row(&mut self, ridx: usize, name: &str, require_alive: bool) -> usize {
-        let earlier = self.slots_of_type(ridx);
+        self.select_row(ridx, name, require_alive, &[])
+    }
+
+    /// Like `bind_existing_row`, for a row that satisfied `filters` when it was selected (a
+    /// query or loop `by(col == value)`). An earlier row whose known values contradict the
+    /// filters is not offered at all: two queries for `note == 0` and `note == 1` cannot
+    /// return the same unchanged row.
+    fn select_row(&mut self, ridx: usize, name: &str, require_alive: bool, filters: &[QueryFilter]) -> usize {
+        let mut earlier = Vec::new();
+        for slot in self.slots_of_type(ridx) {
+            let matches = self.filters_hold(slot, filters);
+            if !self.contradicts_known_facts(slot, &matches) {
+                earlier.push((slot, matches));
+            }
+        }
         let own = self.new_slot(ridx, name, SlotKind::Existing);
+        let own_matches = self.filters_hold(own, filters);
         if earlier.is_empty() {
+            self.store.constrain(own_matches.clone());
+            self.slots[own].facts.push(own_matches);
             return self.certain_handle(own);
         }
-        let mut options: Vec<(usize, BoolExpr)> = earlier.into_iter().map(|s| (s, self.store.fresh_bool())).collect();
-        options.push((own, self.store.fresh_bool()));
+        let mut options = Vec::new();
+        for (slot, matches) in earlier {
+            let chosen = self.store.fresh_bool();
+            self.store.constrain(BoolExpr::implies(chosen.clone(), matches));
+            // Another handle's own row is only a row at all where that handle chose it.
+            if let Some(introduced) = self.slots[slot].introduced_by.clone() {
+                self.store.constrain(BoolExpr::implies(chosen.clone(), introduced));
+            }
+            options.push((slot, chosen));
+        }
+        let own_chosen = self.store.fresh_bool();
+        self.store.constrain(BoolExpr::implies(own_chosen.clone(), own_matches.clone()));
+        // Facts of a handle's own row hold wherever the row is used (see `introduced_by`).
+        self.slots[own].facts.push(own_matches);
+        self.slots[own].introduced_by = Some(own_chosen.clone());
+        options.push((own, own_chosen.clone()));
         let chosen: Vec<BoolExpr> = options.iter().map(|(_, c)| c.clone()).collect();
         self.constrain_exactly_one(&chosen);
-        self.distinct_rows.push(chosen.last().expect("own option").clone());
+        self.distinct_rows.push(own_chosen);
         if require_alive {
             for (slot, chosen) in &options {
                 let alive = self.slots[*slot].cur.alive.clone();
@@ -1133,6 +1308,51 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
         }
         self.add_handle(ridx, options)
+    }
+
+    /// The `by(...)` filters of a query: `col == value` columns, values evaluated now.
+    fn query_filters(&mut self, ridx: usize, cols: &[String], values: &[Option<Expr>]) -> Vec<QueryFilter> {
+        let mut filters = Vec::new();
+        for (col, value) in cols.iter().zip(values) {
+            let (Some(value), Some(cell)) = (value, field_cell_of(self.verifier.spec, ridx, col)) else { continue };
+            filters.push(QueryFilter { ridx, cell, value: self.eval(value), expr: value.clone() });
+        }
+        filters
+    }
+
+    /// Does the row's current values satisfy every filter?
+    fn filters_hold(&mut self, slot: usize, filters: &[QueryFilter]) -> BoolExpr {
+        let mut holds = Vec::new();
+        for f in filters {
+            let Some(cell_value) = self.slots[slot].cur.get(f.cell) else { continue };
+            holds.push(match (&cell_value, &f.value) {
+                (Val::Int(cell_value), Val::Int(wanted)) if f.cell == Cell::State => {
+                    // A state filter also matches lower-layer states mapped to the wanted one.
+                    let column = Expr {
+                        loc: f.expr.loc,
+                        kind: ExprKind::IntLit(0),
+                        ty: ValueType::State { res_idx: f.ridx },
+                        origin_layer: f.expr.origin_layer,
+                    };
+                    self.verifier
+                        .eval_projected_state_eq(f.expr.origin_layer, &column, &f.expr, cell_value, wanted)
+                        .unwrap_or_else(|| BoolExpr::eq_lin(cell_value, wanted))
+                }
+                (a, b) => val_equal(a, b),
+            });
+        }
+        BoolExpr::and(holds)
+    }
+
+    /// Is `condition` on the row impossible given what is known about its values for sure (a
+    /// cheap check on a handful of formulas, not the whole flow)?
+    fn contradicts_known_facts(&self, slot: usize, condition: &BoolExpr) -> bool {
+        if matches!(condition, BoolExpr::True) || self.slots[slot].facts.is_empty() {
+            return matches!(condition, BoolExpr::False);
+        }
+        let mut formulas = self.slots[slot].facts.clone();
+        formulas.push(condition.clone());
+        matches!(self.store.solve_alone(formulas), SatResult::Unsat)
     }
 
     /// Exactly one of `choices` holds. Sequential encoding: `seen_i` = "one of the first i
@@ -1236,21 +1456,29 @@ impl<'v, 'a> SymExec<'v, 'a> {
             pre: pre.clone(),
             cur: pre.clone(),
             stamp,
-            created: matches!(kind, SlotKind::Created),
+            created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
             initial: (pre, stamp),
             last_writes: Vec::new(),
+            facts: Vec::new(),
+            introduced_by: None,
         });
-        self.assume_rules_on_pre(idx);
-        if matches!(kind, SlotKind::Created) {
-            let initial_state = self.verifier.spec.resources[ridx].initial_state_idx;
-            let slot = &mut self.slots[idx];
-            if let Some(initial) = initial_state {
-                slot.cur.state = Some(LinExpr::constant(initial as i64));
+        match kind {
+            SlotKind::Created => {
+                self.assume_rules_on_pre(idx);
+                let initial_state = self.verifier.spec.resources[ridx].initial_state_idx;
+                let slot = &mut self.slots[idx];
+                if let Some(initial) = initial_state {
+                    slot.cur.state = Some(LinExpr::constant(initial as i64));
+                }
+                slot.cur.alive = BoolExpr::False;
             }
-            slot.cur.alive = BoolExpr::False;
-        } else {
-            self.apply_type_wide_changes(idx);
+            // Arbitrary values, constrained by the caller (`bind_call_created_row`).
+            SlotKind::CreatedByCall => self.slots[idx].cur.alive = BoolExpr::False,
+            SlotKind::Existing | SlotKind::Reference(_) => {
+                self.assume_rules_on_pre(idx);
+                self.apply_type_wide_changes(idx);
+            }
         }
         let slot = &mut self.slots[idx];
         slot.initial = (slot.cur.clone(), slot.stamp);
@@ -1397,9 +1625,24 @@ impl<'v, 'a> SymExec<'v, 'a> {
         // easier search (a model of the narrowed question is a model of the question).
         let mut narrowed = self.distinct_rows.clone();
         narrowed.push(goal.clone());
-        let result = match self.store.query(&self.assumptions, &narrowed) {
-            SatResult::Sat(m) if !self.distinct_rows.is_empty() => SatResult::Sat(m),
-            _ => self.store.query(&self.assumptions, &[goal]),
+        let (goals, result) = match self.store.query(&self.assumptions, &narrowed) {
+            SatResult::Sat(m) => (narrowed, SatResult::Sat(m)),
+            exact if self.distinct_rows.is_empty() => (narrowed, exact),
+            _ => (vec![goal.clone()], self.store.query(&self.assumptions, &[goal])),
+        };
+        let result = match result {
+            SatResult::Sat(m) => {
+                // The question may not need every cell of the row: ask again, keeping what
+                // defines them, so the counterexample shows the values the flow computed.
+                let shown: Vec<Val> =
+                    s.pre.cells().into_iter().flat_map(|c| [s.pre.get(c), s.cur.get(c)]).flatten().collect();
+                let shown: Vec<&Val> = shown.iter().collect();
+                match self.store.query_mentioning(&self.assumptions, &goals, &shown) {
+                    full @ SatResult::Sat(_) => full,
+                    _ => SatResult::Sat(m),
+                }
+            }
+            other => other,
         };
         // Blame the last write to a cell of the row the rule reads, or (for a row changed
         // through what it references) the flow's last write before this commit.
@@ -1764,6 +2007,8 @@ enum SlotKind {
     /// A row that existed before the flow (or a row no handle denotes).
     Existing,
     Created,
+    /// A row a `call`ed action may have created (see `bind_call_created_row`).
+    CreatedByCall,
     /// The row a reference value points to, when it is none of the earlier rows.
     Reference(LinExpr),
 }
