@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
@@ -403,6 +404,20 @@ impl Db {
         }
         unsafe { sqlite3_finalize(stmt) };
         Ok(rows)
+    }
+
+    /// Runs `sql`, whose first column is a parent row's id, and groups the rows `f` reads by
+    /// that id, keeping their order. One query for all children instead of one per parent:
+    /// a spec with 19 500 actions made rendering run as many queries for their branches.
+    pub fn query_grouped<T, F>(&self, sql: &str, params: &[BindVal<'_>], mut f: F) -> Result<HashMap<i64, Vec<T>>, String>
+    where
+        F: FnMut(&Row) -> T,
+    {
+        let mut grouped: HashMap<i64, Vec<T>> = HashMap::new();
+        for (parent, item) in self.query(sql, params, |r| (r.int(0), f(r)))? {
+            grouped.entry(parent).or_default().push(item);
+        }
+        Ok(grouped)
     }
 
     fn prepare_and_bind(&self, sql: &str, params: &[BindVal<'_>]) -> Result<*mut Sqlite3Stmt, String> {
@@ -1458,6 +1473,11 @@ impl Db {
             &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
+        let mut branches_of = self.query_grouped(
+            &format!("SELECT b.action_id, b.category, b.subcode, b.spawns_csv, b.body_txt FROM action_branches b JOIN actions a ON a.id = b.action_id WHERE a.layer_id = ? AND {} ORDER BY b.sort_order, b.id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
+            |r| (r.text(1), r.opt_text(2), r.text(3), r.text(4)),
+        )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
             push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
@@ -1495,12 +1515,7 @@ impl Db {
             } else {
                 out.push_str(&format!("action {}({}){}{}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
             }
-            let branches = self.query(
-                "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
-                &[BindVal::Int(aid)],
-                |r| (r.text(0), r.opt_text(1), r.text(2), r.text(3)),
-            )?;
-            for (cat, sub, sp, body_txt) in branches {
+            for (cat, sub, sp, body_txt) in branches_of.remove(&aid).unwrap_or_default() {
                 out.push_str(&format!("    on {}", cat));
                 if let Some(sub) = sub {
                     out.push_str(&format!("({})", string_literal(&sub)));
@@ -1532,6 +1547,11 @@ impl Db {
             &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.opt_text(7)),
         )?;
+        let mut handlers_of = self.query_grouped(
+            &format!("SELECT h.event_id, h.state_name, h.calls_csv, h.spawns_csv, h.body_txt FROM event_handlers h JOIN events e ON e.id = h.event_id WHERE e.layer_id = ? AND {} ORDER BY h.sort_order, h.id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
+            |r| (r.text(1), r.text(2), r.text(3), r.text(4)),
+        )?;
         for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
             push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
@@ -1550,12 +1570,7 @@ impl Db {
             };
             let ser_clause = serialized_clause(&name, dlock.as_deref());
             out.push_str(&format!("event {}({}){}{}{} {{\n", name, params, idem_clause, ser_clause, calls_clause));
-            let handlers = self.query(
-                "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
-                &[BindVal::Int(eid)],
-                |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
-            )?;
-            for (st, cl, sp, body_txt) in handlers {
+            for (st, cl, sp, body_txt) in handlers_of.remove(&eid).unwrap_or_default() {
                 out.push_str(&format!("    on {}", st));
                 if !cl.trim().is_empty() {
                     out.push_str(&format!(" calls {}", cl.trim()));
@@ -1771,6 +1786,95 @@ pub fn check_views(label: &str, parsed: &Spec, views: &[Option<String>], depth: 
         }
     }
     Ok(())
+}
+
+/// The layer views of a parsed (unresolved) spec that fail layer resolution, each with its
+/// errors (formatted as `check_views` does), in the order of `views`.
+///
+/// Each view resolves only its own chain's `refine` and `delegate` declarations
+/// (`with_only_chain_refinements`): resolution matches every refinement in the spec
+/// against the actions its layer sees, so on 64 layers × 300 refined actions one view took
+/// 0.15 s however short its chain, and a write to the base layer affects all 64 views. The
+/// declarations left out are those of other layers, whose errors their own views report.
+/// The views are independent and checked on up to `available_parallelism` threads.
+pub fn failing_structure_views(label: &str, parsed: &Spec, views: &[String]) -> Vec<(String, String)> {
+    let check_one = |view: &String| {
+        let view_spec = with_only_chain_refinements(parsed, view);
+        check_views(label, view_spec.as_ref().unwrap_or(parsed), &[Some(view.clone())], ViewCheck::Structure).err()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(views.len());
+    if workers <= 1 {
+        return views.iter().filter_map(|view| check_one(view).map(|error| (view.clone(), error))).collect();
+    }
+    // Deepest views first: resolving one costs about the square of its chain length, so a
+    // deep view started last would finish long after the others.
+    let mut schedule: Vec<usize> = (0..views.len()).collect();
+    schedule.sort_by_key(|&index| std::cmp::Reverse(chain_length(parsed, &views[index])));
+    let next_view = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut failures = Vec::new();
+            loop {
+                let Some(&index) = schedule.get(next_view.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return failures };
+                let view = &views[index];
+                if let Some(error) = check_one(view) {
+                    failures.push((index, error));
+                }
+            }
+        };
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                // Resolution recurses over the spec's nesting: the same deep stack as any pipeline.
+                std::thread::Builder::new()
+                    .name("bspec-view-check".to_string())
+                    .stack_size(crate::deep_stack::PIPELINE_STACK_BYTES)
+                    .spawn_scoped(scope, worker)
+                    .expect("failed to spawn a view-check thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(index, error)| (views[index].clone(), error)).collect()
+}
+
+/// The number of layers in the chain of `view` (it and its ancestors), at most all layers.
+fn chain_length(parsed: &Spec, view: &str) -> usize {
+    let mut length = 0;
+    let mut current = Some(view);
+    while let Some(name) = current.filter(|_| length < parsed.layers.len()) {
+        length += 1;
+        current = parsed.layers.iter().find(|l| l.name == name).and_then(|l| l.parent_name.as_deref());
+    }
+    length
+}
+
+/// `parsed` without the `refine resource`, `refine action` and `delegate` declarations of
+/// layers outside the chain of `view` (the layer and its ancestors), which resolving the
+/// view would match against their own layers' declarations, only to drop them from the
+/// view. `None` if the chain cannot be followed (an unknown layer or a refinement cycle):
+/// resolving the whole spec reports why.
+fn with_only_chain_refinements(parsed: &Spec, view: &str) -> Option<Spec> {
+    let layer_index = |name: &str| parsed.layers.iter().position(|l| l.name == name);
+    let mut in_chain = vec![false; parsed.layers.len()];
+    let mut current = layer_index(view)?;
+    loop {
+        if std::mem::replace(&mut in_chain[current], true) {
+            return None; // a cycle
+        }
+        match &parsed.layers[current].parent_name {
+            None => break,
+            Some(parent) => current = layer_index(parent)?,
+        }
+    }
+    let mut spec = parsed.clone();
+    spec.refine_resources.retain(|r| in_chain[r.layer_idx]);
+    spec.refine_actions.retain(|a| in_chain[a.layer_idx]);
+    spec.delegates.retain(|d| in_chain[d.from_layer]);
+    Some(spec)
 }
 
 /// Parses rendered or imported source text into a fresh spec.
@@ -2298,6 +2402,42 @@ mod round_trip_tests {
             return Err(format!("outcome changed\n  before: {:?}\n  after:  {:?}\n--- rendered ---\n{}", original, after, rendered));
         }
         Ok(())
+    }
+
+    /// The structure check of writes resolves each view with only its own chain's
+    /// refinements (`failing_structure_views`). Over every spec of the test corpus, a view
+    /// that resolves in full also resolves that way, and a spec with any view failing in
+    /// full has a view failing that way too: no error is lost, only reported by the view of
+    /// the layer it is in.
+    #[test]
+    fn chain_only_resolution_loses_no_structure_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut specs = Vec::new();
+        collect_specs(&root.join("tests/specs"), &mut specs);
+        collect_specs(&root.join("examples"), &mut specs);
+        specs.sort();
+        let mismatches = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                let mut mismatches = Vec::new();
+                for path in &specs {
+                    let Ok(parsed) = parse_source("spec.bspec", &std::fs::read_to_string(path).unwrap()) else { continue };
+                    let views: Vec<String> = layer_views(&parsed).into_iter().flatten().collect();
+                    let full_failing: Vec<&String> = views
+                        .iter()
+                        .filter(|v| check_views("spec.bspec", &parsed, &[Some(v.to_string())], ViewCheck::Structure).is_err())
+                        .collect();
+                    let chain_failing: Vec<String> = failing_structure_views("spec.bspec", &parsed, &views).into_iter().map(|(v, _)| v).collect();
+                    if chain_failing.iter().any(|v| !full_failing.contains(&v)) || (!full_failing.is_empty() && chain_failing.is_empty()) {
+                        mismatches.push(format!("{}: full {:?}, chain-only {:?}", path.display(), full_failing, chain_failing));
+                    }
+                }
+                mismatches
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]

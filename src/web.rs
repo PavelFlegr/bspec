@@ -413,15 +413,27 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
 /// write renders the spec only once.
 fn apply_write(request: &Request, db: &Db, state_cache: &mut StateCache) -> Result<Routed, String> {
     let before = state_cache.snapshot(db)?;
+    // Forgotten while the write runs: a panic in it leaves the DB in an unknown state.
     state_cache.forget_snapshot();
-    let (routed, after) = db.in_transaction(|| {
+    let outcome = db.in_transaction(|| {
         let routed = route(&request.method, &request.path, &request.body, db)?;
-        let after = RenderedLayers::read(db)?;
-        structure::check_write(&before.rendered, &after)?;
+        let mut after = RenderedLayers::read(db)?;
+        structure::check_write(&before.rendered, &mut after)?;
         Ok((routed, after))
-    })?;
-    state_cache.snapshot = Some(state_cache.snapshot_of(db, after)?);
-    Ok(routed)
+    });
+    match outcome {
+        Ok((routed, after)) => {
+            state_cache.snapshot = Some(state_cache.snapshot_of(db, after)?);
+            Ok(routed)
+        }
+        Err(error) => {
+            // Rolled back, so the snapshot still shows the DB (and what is known about its
+            // views): the next write need not render the spec or resolve views again, and
+            // `state_seq` does not move for a write that changed nothing.
+            state_cache.snapshot = Some(before);
+            Err(error)
+        }
+    }
 }
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
@@ -1539,17 +1551,18 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
         &[],
         |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.int(5) != 0, r.text(6), r.text(7), r.text(8), r.text(9), r.text(10)),
     )?;
+    let branches_of = db.query_grouped(
+        "SELECT action_id, id, category, subcode, spawns_csv, body_txt FROM action_branches ORDER BY sort_order, id",
+        &[],
+        |r| (r.int(1), r.text(2), r.opt_text(3), r.text(4), r.text(5)),
+    )?;
     for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
             "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
             id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
         ));
-        let branches = db.query(
-            "SELECT id, category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
-            &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.opt_text(2), r.text(3), r.text(4)),
-        )?;
+        let branches = branches_of.get(id).map_or(&[][..], Vec::as_slice);
         for (bi, (bid, cat, sub, sp, body_txt)) in branches.iter().enumerate() {
             if bi > 0 { out.push(','); }
             out.push_str(&format!(
@@ -1567,17 +1580,18 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
         &[],
         |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
     )?;
+    let handlers_of = db.query_grouped(
+        "SELECT event_id, id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers ORDER BY sort_order, id",
+        &[],
+        |r| (r.int(1), r.text(2), r.text(3), r.text(4), r.text(5)),
+    )?;
     for (i, (id, lid, sys_name, name, is_idem, idem_key, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
             "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
             id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv)
         ));
-        let handlers = db.query(
-            "SELECT id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
-            &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
-        )?;
+        let handlers = handlers_of.get(id).map_or(&[][..], Vec::as_slice);
         for (hi, (hid, st, cl, sp, body_txt)) in handlers.iter().enumerate() {
             if hi > 0 { out.push(','); }
             out.push_str(&format!(

@@ -782,3 +782,16 @@ fn imports_based_on_an_old_spec_are_refused() {
     assert_eq!(status, 200, "{}", body);
     assert_eq!(member(&body, "overwritten_writes"), 0);
 }
+
+/// A refused write changes nothing, so it does not move `state_seq` either: the server keeps
+/// the state it had (and what it knows about it) instead of reading the spec again.
+#[test]
+fn refused_writes_leave_the_state_sequence_alone() {
+    let server = Server::start();
+    let seq = |state: &str| -> u64 { state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap() };
+    let (_, before) = server.get_state();
+    let (status, body) = server.send_json("POST", "/api/layers", "{\"name\":\"selfy\",\"parent_name\":\"selfy\"}");
+    assert_eq!(status, 400, "{}", body);
+    let (_, after) = server.get_state();
+    assert_eq!(seq(&after), seq(&before));
+}
