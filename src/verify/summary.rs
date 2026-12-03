@@ -16,7 +16,8 @@
 //! - `PathPosition` (`walk_positions`): whether a statement runs whenever another one does,
 //!   accounting for `if` guards, loops that may run zero times and earlier `return`s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use super::symexec::Cell;
 use crate::ast::*;
@@ -49,19 +50,19 @@ pub(super) struct Cascade {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(super) struct FlowSummary {
     /// Cells the flow writes before it returns: its own writes and those of its callees.
-    pub writes: Vec<(RowRef, Cell)>,
+    pub writes: UniqueList<(RowRef, Cell)>,
     /// Cells written later by the events it spawns (and their callees and spawns).
-    pub later_writes: Vec<(RowRef, Cell)>,
+    pub later_writes: UniqueList<(RowRef, Cell)>,
     /// Types the flow creates rows of before it returns.
-    pub creates: Vec<usize>,
+    pub creates: UniqueList<usize>,
     /// Types the events it spawns create rows of.
-    pub later_creates: Vec<usize>,
+    pub later_creates: UniqueList<usize>,
     /// Every event the flow spawns, directly or through callees and spawned events.
-    pub spawns: Vec<usize>,
+    pub spawns: UniqueList<usize>,
     /// Events published outside a transaction that writes (see `README`, `DUAL_WRITE_HAZARD`):
     /// spawned outside any `tx` or in a `tx` without writes, named only in a branch header,
     /// or published by a callee called outside a writing `tx`.
-    pub loose_spawns: Vec<usize>,
+    pub loose_spawns: UniqueList<usize>,
     /// Cascading deletes every `on Ok` branch makes unconditionally (directly or through an
     /// unconditional call).
     pub cascades: Vec<Cascade>,
@@ -83,24 +84,12 @@ impl FlowSummary {
     }
 
     fn absorb(&mut self, other: &FlowSummary) {
-        for w in &other.writes {
-            push_unique(&mut self.writes, *w);
-        }
-        for w in &other.later_writes {
-            push_unique(&mut self.later_writes, *w);
-        }
-        for &t in &other.creates {
-            push_unique(&mut self.creates, t);
-        }
-        for &t in &other.later_creates {
-            push_unique(&mut self.later_creates, t);
-        }
-        for &e in &other.spawns {
-            push_unique(&mut self.spawns, e);
-        }
-        for &e in &other.loose_spawns {
-            push_unique(&mut self.loose_spawns, e);
-        }
+        self.writes.extend(&other.writes);
+        self.later_writes.extend(&other.later_writes);
+        self.creates.extend(&other.creates);
+        self.later_creates.extend(&other.later_creates);
+        self.spawns.extend(&other.spawns);
+        self.loose_spawns.extend(&other.loose_spawns);
         for (mine, theirs) in self.egress.iter_mut().zip(&other.egress) {
             if mine.is_none() {
                 mine.clone_from(theirs);
@@ -469,7 +458,7 @@ impl<'s> BodyScanner<'s> {
     }
 
     fn write(&mut self, row: RowRef, cell: Cell) {
-        push_unique(&mut self.out.writes, (row, cell));
+        self.out.writes.push((row, cell));
     }
 
     fn scan(&mut self, stmts: &'s [Stmt], tx: TxContext) {
@@ -495,7 +484,7 @@ impl<'s> BodyScanner<'s> {
                 }
                 StmtKind::Create { var_name, res_name, .. } => {
                     if let Some(t) = self.resource_idx(res_name) {
-                        push_unique(&mut self.out.creates, t);
+                        self.out.creates.push(t);
                         if let Some(v) = var_name {
                             self.scope.insert(v, RowRef::Created(t));
                         }
@@ -505,7 +494,7 @@ impl<'s> BodyScanner<'s> {
                     if let Some(t) = self.resource_idx(res_name) {
                         // The upsert may update an existing row: any row of the type.
                         let row = RowRef::Selected(t);
-                        push_unique(&mut self.out.creates, t);
+                        self.out.creates.push(t);
                         self.write(row, Cell::State);
                         self.write(row, Cell::Alive);
                         for (fname, _) in fields {
@@ -572,21 +561,21 @@ impl<'s> BodyScanner<'s> {
         }
         for &(row, cell) in &target.later_writes {
             if let Some(mapped) = self.map_row(row, target_params, args) {
-                push_unique(&mut self.out.later_writes, (mapped, cell));
+                self.out.later_writes.push((mapped, cell));
             }
         }
         for &t in &target.creates {
-            push_unique(&mut self.out.creates, t);
+            self.out.creates.push(t);
         }
         for &t in &target.later_creates {
-            push_unique(&mut self.out.later_creates, t);
+            self.out.later_creates.push(t);
         }
         for &e in &target.spawns {
-            push_unique(&mut self.out.spawns, e);
+            self.out.spawns.push(e);
         }
         if tx != TxContext::Writing {
             for &e in &target.loose_spawns {
-                push_unique(&mut self.out.loose_spawns, e);
+                self.out.loose_spawns.push(e);
             }
         }
         let external = self.spec.actions[cidx].system_idx.is_some_and(|s| is_external_system(self.spec, s));
@@ -597,22 +586,22 @@ impl<'s> BodyScanner<'s> {
     /// (`args` empty for a header `spawns`).
     fn spawn(&mut self, event_name: &str, args: &[Expr], tx: TxContext) {
         let Some(eidx) = self.spec.events.iter().position(|e| e.name == event_name) else { return };
-        push_unique(&mut self.out.spawns, eidx);
+        self.out.spawns.push(eidx);
         if tx != TxContext::Writing {
-            push_unique(&mut self.out.loose_spawns, eidx);
+            self.out.loose_spawns.push(eidx);
         }
         let target = &self.summary.events[eidx];
         let target_params = &self.spec.events[eidx].params;
         for &(row, cell) in target.writes.iter().chain(&target.later_writes) {
             if let Some(mapped) = self.map_row(row, target_params, args) {
-                push_unique(&mut self.out.later_writes, (mapped, cell));
+                self.out.later_writes.push((mapped, cell));
             }
         }
         for &t in target.creates.iter().chain(&target.later_creates) {
-            push_unique(&mut self.out.later_creates, t);
+            self.out.later_creates.push(t);
         }
         for &e in &target.spawns {
-            push_unique(&mut self.out.spawns, e);
+            self.out.spawns.push(e);
         }
         let external = self.spec.events[eidx].system_idx.is_some_and(|s| is_external_system(self.spec, s));
         self.note_egress(event_name, args, external, &target.egress);
@@ -995,6 +984,91 @@ fn walk<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt)) {
     super::walk_stmts(stmts, visit)
 }
 
+/// A list without duplicates, in first-insertion order (so output stays deterministic), with
+/// O(1) membership tests: summaries of long call and spawn chains hold hundreds of entries and
+/// are merged into each other on every fixpoint round, which made `Vec::contains` quadratic.
+#[derive(Clone, Debug)]
+pub(super) struct UniqueList<T> {
+    items: Vec<T>,
+    members: HashSet<T, BuildHasherDefault<WordHasher>>,
+}
+
+impl<T> Default for UniqueList<T> {
+    fn default() -> Self {
+        Self { items: Vec::new(), members: HashSet::default() }
+    }
+}
+
+/// Multiply-rotate hasher for the small integer keys of `UniqueList` (FxHash's scheme): the
+/// default SipHash cost more than the quadratic scans it replaced. Not DoS-resistant, which
+/// does not matter for keys derived from a spec's own indices.
+#[derive(Default)]
+pub(super) struct WordHasher(u64);
+
+impl Hasher for WordHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl<T: Copy + Eq + Hash> UniqueList<T> {
+    /// Appends `item` unless already present.
+    pub fn push(&mut self, item: T) {
+        if self.members.insert(item) {
+            self.items.push(item);
+        }
+    }
+
+    pub fn extend<'a>(&mut self, items: impl IntoIterator<Item = &'a T>)
+    where
+        T: 'a,
+    {
+        for &item in items {
+            self.push(item);
+        }
+    }
+}
+
+/// Set equality, ignoring order. `SpecSummary::build` stops once no summary changes; with call
+/// or spawn cycles each round can list the same entries in a rotated order, so comparing orders
+/// never reached the fixpoint. The sets only grow, so comparing them always terminates, and the
+/// kept order (that of the round that last added an entry) is still deterministic.
+impl<T: Eq + Hash> PartialEq for UniqueList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items.len() == other.items.len() && self.items.iter().all(|item| other.members.contains(item))
+    }
+}
+
+impl<T> std::ops::Deref for UniqueList<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<'a, T> IntoIterator for &'a UniqueList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+/// For small local lists; summaries use `UniqueList`.
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if !list.contains(&item) {
         list.push(item);
