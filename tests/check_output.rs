@@ -611,3 +611,56 @@ fn reference_error_is_reported_once_with_the_writer_layer_message() {
     assert_eq!(stderr.lines().filter(|l| l.contains("semantic error")).count(), 1, "{stderr}");
     assert!(stderr.contains("unknown event 'E': only a lower layer declares it"), "{stderr}");
 }
+
+/// Each leaf puts the base's `system Pay` into `InternalSystem` with its own `system` line;
+/// that line is what makes the base rules contradict and the permission dead. Fixing leaf
+/// a's line does not fix b's, so both findings are reported in both views. They used to be
+/// merged into a's view: the dedupe context and the rule-core question ignored system lines.
+#[test]
+fn findings_caused_by_each_leafs_own_system_line_are_reported_per_view() {
+    let specs = TempSpecs::new("dedupe-system-lines", &[(
+        "s.bspec",
+        "layer base\n\
+         group InternalSystem\n\
+         system Pay\n\
+         resource Transfer { states { Pending } initiator : ref Actor amount : int }\n\
+         rule R1 { exists t: Transfer => t.initiator == Pay }\n\
+         rule R2 { forall t: Transfer => !(t.initiator in InternalSystem) }\n\
+         permission P on Go(actor, t) { actor == Pay and !(actor in InternalSystem) }\n\
+         action Go(t: Transfer) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+         layer a refines base\n\
+         system Pay in InternalSystem\n\
+         layer b refines base\n\
+         system Pay in InternalSystem\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[RULE_CONTRADICTION]").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("[DEAD_PERMISSION]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+}
+
+/// Leaf a's system line makes rule R1 kill the permission; leaf b kills it with its own rule
+/// Rb (R1 does not, Pay is not internal there). The core {R1} found in a's view was reused in
+/// b's, so b's own finding was merged into a's.
+#[test]
+fn dead_permission_core_is_not_reused_across_different_system_lines() {
+    let specs = TempSpecs::new("dedupe-dead-permission-core-system", &[(
+        "s.bspec",
+        "layer base\n\
+         group InternalSystem\n\
+         resource Transfer { states { Pending } initiator : ref Actor amount : int }\n\
+         rule R1 { forall t: Transfer => t.amount >= 0 or !(t.initiator in InternalSystem) }\n\
+         action Go(t: Transfer) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+         permission P on Go(actor, t) { t.amount < 0 and t.initiator == Pay }\n\
+         system Pay\n\
+         layer a refines base\n\
+         system Pay in InternalSystem\n\
+         layer b refines base\n\
+         rule Rb { forall t: Transfer => t.amount >= 0 }\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[DEAD_PERMISSION]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+}

@@ -77,14 +77,19 @@ same source declarations, i.e. one edit would fix both:
 - for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
 - the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`), with
   the relations and groups they read;
+- for every rule and permission in the context, what decides its meaning per view: the `system`
+  lines of the systems it names (`actor == Pay`), every system's lines if it tests group
+  membership (`x in G`), and the declaration and refinements (`map`s) of the resources whose
+  state literals it uses. So a base contradiction or dead permission that each leaf causes with
+  its own `system Pay in InternalSystem` line is reported once per leaf;
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
 - for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
   if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
 
-  A minimal set found in one view is reused by every later view that has all its rules (so the
-  views agree on it). They are computed within a budget of 4000 satisfiability checks for the
+  A minimal set found in one view is reused by every later view that has all its rules and
+  gives them the same meaning (so the views agree on it). They are computed within a budget of 4000 satisfiability checks for the
   whole check (a count, not a time limit, so the output does not depend on timing); past it,
   each view's finding is reported in that view.
 - for `DEAD_BRANCH`, `LIVENESS_VIOLATION`, `CONFUSED_DEPUTY`, `INVARIANT_VIOLATION`,
