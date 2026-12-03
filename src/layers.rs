@@ -1,6 +1,7 @@
 use crate::ast::*;
 
-/// Composes layers up to `target_layer` (or the deepest leaf layer if `None`),
+/// Composes layers up to `target_layer` (or the only leaf layer if `None`; several leaves
+/// are then an error, see `leaf_layer_names`),
 /// applies `refine resource` / `refine action`, validates `map state` and
 /// `delegate to` completeness, and computes per-action `required_env_faults`.
 pub fn resolve_layers(
@@ -29,7 +30,6 @@ pub fn resolve_layers(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let n_layers = spec.layers.len();
 
     // 2. Resolve target layer index (default: deepest leaf layer).
     let target_idx = if let Some(name) = target_layer_name {
@@ -41,17 +41,22 @@ pub fn resolve_layers(
             }
         }
     } else {
-        // Pick the deepest layer in the refinement chain.
-        let mut best_idx = 0;
-        let mut best_depth = 0;
-        for i in 0..n_layers {
-            let d = layer_depth(&spec.layers, i);
-            if d >= best_depth {
-                best_depth = d;
-                best_idx = i;
+        // Without a target there must be exactly one leaf view; picking one of several would
+        // silently leave the other leaves (and their ancestors' content) unverified.
+        let leaves = leaf_layer_indices(&spec.layers);
+        match leaves.as_slice() {
+            [only] => *only,
+            _ => {
+                let leaf_names: Vec<&str> = leaves.iter().map(|&i| spec.layers[i].name.as_str()).collect();
+                errors.push(format!(
+                    "{}: layer error: the spec has {} leaf layers ({}); choose one with --layer",
+                    names.fallback(),
+                    leaves.len(),
+                    leaf_names.join(", ")
+                ));
+                return Err(errors);
             }
         }
-        best_idx
     };
 
     // Build ordered chain from root -> ... -> target_idx.
@@ -605,16 +610,21 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
     }
 }
 
-fn layer_depth(layers: &[LayerDecl], mut idx: usize) -> usize {
-    let mut d = 0;
-    while let Some(p) = layers[idx].parent_idx {
-        d += 1;
-        idx = p;
-        if d > layers.len() {
-            break;
-        }
-    }
-    d
+/// Layers that no other layer refines, in declaration order.
+fn leaf_layer_indices(layers: &[LayerDecl]) -> Vec<usize> {
+    (0..layers.len())
+        .filter(|&i| !layers.iter().any(|l| l.parent_name.as_deref() == Some(layers[i].name.as_str())))
+        .collect()
+}
+
+/// Names of the leaf layers of a parsed (not yet resolved) spec. Every layer is an ancestor
+/// of some leaf, so verifying each leaf view checks every layer's declarations. A spec
+/// without `layer` lines has no names here and is verified as one view.
+pub fn leaf_layer_names(spec: &Spec) -> Vec<String> {
+    leaf_layer_indices(&spec.layers)
+        .into_iter()
+        .map(|i| spec.layers[i].name.clone())
+        .collect()
 }
 
 fn is_ancestor_or_same(layers: &[LayerDecl], mut child: usize, target: usize) -> bool {

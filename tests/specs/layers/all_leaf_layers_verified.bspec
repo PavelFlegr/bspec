@@ -1,0 +1,10 @@
+// Without --layer only the deepest/last leaf (ops) used to be verified, so the
+// contradiction in the sibling leaf analysis went unnoticed.
+// expect: finding RULE_CONTRADICTION
+// expect: no-finding INCONCLUSIVE
+layer product
+resource A { states { X, Y } v: int }
+layer analysis refines product
+rule BROKEN { forall a: A => a.v > 0 and a.v < 0 }
+layer ops refines product
+rule FINE { true }
