@@ -8,14 +8,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::ast::Spec;
 use crate::db::{self, BindVal, Db};
-use crate::optimize;
-use crate::parser;
+use crate::optimize::OptChange;
 use crate::validate;
 use crate::verify::{json_escape_str, VerifyFinding};
 
+mod optimization;
+mod structure;
 mod verifier;
+use optimization::{NotApplied, NotPrepared, PreparedOptimization};
+use structure::RenderedLayers;
 use verifier::{LayerReport, SourceVersion, VerifyService};
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -46,9 +48,6 @@ const RUNNING_REQUEST_WAIT: Duration = Duration::from_secs(120);
 const VERIFY_WAIT: Duration = Duration::from_secs(5);
 /// Findings of the shown layer included in a state response (`finding_count` has the total).
 const MAX_FINDINGS_PER_RESPONSE: usize = 50;
-/// Total verification time `/api/optimize` may spend checking that a rewrite adds no
-/// findings; a spec too large for that is not optimized.
-const OPTIMIZE_VERIFY_BUDGET: Duration = Duration::from_secs(20);
 
 struct Request {
     method: String,
@@ -88,6 +87,20 @@ impl Response {
 enum Reply {
     Done(Response),
     State(StateReply),
+    /// The current spec version (for `DbTask::CurrentVersion`).
+    Version(SourceVersion),
+}
+
+/// Work for the DB thread.
+enum DbTask {
+    /// An HTTP request routed against the DB.
+    Http(Request),
+    /// Read-only: the current rendered spec.
+    CurrentVersion,
+    /// Store an optimization prepared off the DB thread (`None`: nothing to change), if the
+    /// spec is still the one it was prepared from; answered with the state (`shown_layer` as
+    /// for a request) and the changes made.
+    ApplyOptimization { prepared: Option<Box<PreparedOptimization>>, shown_layer: Option<String> },
 }
 
 /// Lifecycle of a queued request, shared by its connection and the DB thread. Exactly one
@@ -98,7 +111,7 @@ const STARTED: u8 = 1;
 const WITHDRAWN: u8 = 2;
 
 struct DbJob {
-    request: Request,
+    task: DbTask,
     lifecycle: Arc<AtomicU8>,
     reply: mpsc::Sender<Reply>,
 }
@@ -125,7 +138,13 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
         if job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             continue; // withdrawn: its client was told it did not run
         }
-        let reply = execute_request(&job.request, &db, &mut state_cache);
+        let reply = match job.task {
+            DbTask::Http(request) => execute_request(&request, &db, &mut state_cache),
+            DbTask::CurrentVersion => current_version(&db, &mut state_cache),
+            DbTask::ApplyOptimization { prepared, shown_layer } => {
+                apply_optimization(&prepared, shown_layer.as_deref(), &db, &mut state_cache)
+            }
+        };
         let _ = job.reply.send(reply);
     }
     Ok(())
@@ -162,7 +181,7 @@ fn accept_connections(
         if open_connections.load(Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
             // Written on the accept thread, so it must not wait on a slow client.
             let busy = Response::error("503 Service Unavailable", "too many open connections");
-            write_response_by(&mut stream, &busy, Instant::now() + Duration::from_secs(1));
+            write_response_by(&mut stream, &busy, true, Instant::now() + Duration::from_secs(1));
             continue;
         }
         open_connections.fetch_add(1, Ordering::SeqCst);
@@ -187,23 +206,49 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
             return;
         }
     };
+    // A HEAD response has the headers a GET would have, but no body.
+    let is_head = request.method == "HEAD";
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
-        None => match run_on_db_thread(request, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
-            Reply::Done(response) => response,
-            Reply::State(state) => state.finish(verifier),
-        },
+        None if request.method == "POST" && request.path == "/api/optimize" => optimize(request, jobs, verifier),
+        None => finish(run_on_db_thread(DbTask::Http(request), jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier),
     };
-    write_response(&mut stream, &response);
+    write_response_by(&mut stream, &response, !is_head, Instant::now() + RESPONSE_DEADLINE);
+}
+
+fn finish(reply: Reply, verifier: &VerifyService) -> Response {
+    match reply {
+        Reply::Done(response) => response,
+        Reply::State(state) => state.finish(verifier),
+        Reply::Version(_) => Response::error("500 Internal Server Error", "unexpected reply"),
+    }
+}
+
+/// `/api/optimize`: prepared on this connection thread from a snapshot of the spec, then
+/// applied by the DB thread (see `optimization`), so other requests are not held up.
+fn optimize(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyService) -> Response {
+    let version = match run_on_db_thread(DbTask::CurrentVersion, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
+        Reply::Version(version) => version,
+        other => return finish(other, verifier),
+    };
+    let prepared = match optimization::prepare(&version.source, &version.layer_names) {
+        Ok(prepared) => prepared.map(Box::new),
+        Err(NotPrepared::Busy) => {
+            return Response::error("503 Service Unavailable", "another optimization is running; nothing was changed, try again later")
+        }
+        Err(NotPrepared::Rejected(message)) => return Response::error("400 Bad Request", &message),
+    };
+    let task = DbTask::ApplyOptimization { prepared, shown_layer: request.shown_layer };
+    finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
 }
 
 /// Queues `request` for the DB thread and waits for its reply, keeping the contract that a
 /// 503 means "not applied, retry" and anything after the request started is its real
 /// result (or a 504 that never invites a blind retry).
-fn run_on_db_thread(request: Request, jobs: &mpsc::Sender<DbJob>, queue_wait: Duration, running_wait: Duration) -> Reply {
+fn run_on_db_thread(task: DbTask, jobs: &mpsc::Sender<DbJob>, queue_wait: Duration, running_wait: Duration) -> Reply {
     let lifecycle = Arc::new(AtomicU8::new(QUEUED));
     let (reply_sender, reply_receiver) = mpsc::channel();
-    let job = DbJob { request, lifecycle: Arc::clone(&lifecycle), reply: reply_sender };
+    let job = DbJob { task, lifecycle: Arc::clone(&lifecycle), reply: reply_sender };
     if jobs.send(job).is_err() {
         return Reply::Done(Response::error("500 Internal Server Error", "request handler is gone"));
     }
@@ -233,18 +278,16 @@ fn run_on_db_thread(request: Request, jobs: &mpsc::Sender<DbJob>, queue_wait: Du
 fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> Reply {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let routed = if request.method == "GET" || request.method == "HEAD" {
-            route(&request.method, &request.path, &request.body, db)?
+            // HEAD is answered like GET; the connection thread leaves the body out.
+            route("GET", &request.path, &request.body, db)?
         } else {
-            state_cache.forget_snapshot();
-            apply_write(request, db)?
+            apply_write(request, db, state_cache)?
         };
         Ok::<_, String>(match routed {
             Routed::Html(page) => Reply::Done(Response { status: "200 OK", content_type: "text/html", body: page }),
             Routed::State => Reply::State(state_cache.state(db, request.shown_layer.as_deref(), String::new())?),
-            Routed::StateWith(extra_members) => {
-                Reply::State(state_cache.state(db, request.shown_layer.as_deref(), extra_members)?)
-            }
             Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
+            Routed::Conflict(msg) => Reply::Done(Response::error("409 Conflict", &msg)),
         })
     }));
     match outcome {
@@ -258,28 +301,24 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
     }
 }
 
-/// Runs a state-changing request in a transaction that is rolled back if the change leaves
-/// the spec unparsable or its layers unresolvable (e.g. a layer refining itself, or a
-/// `map` on a base resource). Such a write would break verification of every layer, not
-/// just report a finding. A DB that was already broken stays editable so it can be repaired.
-fn apply_write(request: &Request, db: &Db) -> Result<Routed, String> {
-    let source_before = db.render_all_bspec()?;
-    db.in_transaction(|| {
+/// Runs a state-changing request in a transaction that is rolled back if the change breaks
+/// the structure of a layer view (see `structure`). The spec as it was before is the one the
+/// last state snapshot rendered; the spec after the write becomes the next snapshot, so a
+/// write renders the spec only once.
+fn apply_write(request: &Request, db: &Db, state_cache: &mut StateCache) -> Result<Routed, String> {
+    let before = state_cache.snapshot(db)?;
+    state_cache.forget_snapshot();
+    let (routed, after) = db.in_transaction(|| {
         let routed = route(&request.method, &request.path, &request.body, db)?;
-        let source_after = db.render_all_bspec()?;
-        if source_after != source_before {
-            if let Err(e) = check_structure(&source_after) {
-                if check_structure(&source_before).is_ok() {
-                    return Err(format!("change rejected: the spec would no longer parse or resolve: {}", e));
-                }
-            }
+        let after = RenderedLayers::read(db)?;
+        // An import was already checked more thoroughly (every view through sema).
+        if request.path != "/api/import" {
+            structure::check_write(&before.rendered, &after)?;
         }
-        Ok(routed)
-    })
-}
-
-fn check_structure(source: &str) -> Result<(), String> {
-    db::check_layer_views("db.bspec", || db::parse_source("db.bspec", source), db::ViewCheck::Structure)
+        Ok((routed, after))
+    })?;
+    state_cache.snapshot = Some(state_cache.snapshot_of(db, after)?);
+    Ok(routed)
 }
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
@@ -458,22 +497,25 @@ fn percent_decode(text: &str) -> String {
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response) {
-    write_response_by(stream, response, Instant::now() + RESPONSE_DEADLINE);
+    write_response_by(stream, response, true, Instant::now() + RESPONSE_DEADLINE);
 }
 
 /// Writes the response, giving up at `deadline`: per-write timeouts alone let a client that
 /// reads a few bytes at a time hold its connection slot for as long as it likes.
 /// Every response forbids framing: the studio's buttons replace or reset the whole DB, so
 /// a page that framed it could trick a user into clicking them (clickjacking).
-fn write_response_by(stream: &mut TcpStream, response: &Response, deadline: Instant) {
+/// Without `with_body` (a HEAD request) the body is left out; `Content-Length` still gives
+/// its size, as for the GET.
+fn write_response_by(stream: &mut TcpStream, response: &Response, with_body: bool, deadline: Instant) {
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         response.status,
         response.content_type,
         response.body.len()
     );
+    let body: &[u8] = if with_body { response.body.as_bytes() } else { &[] };
     let result = write_all_by(stream, head.as_bytes(), deadline)
-        .and_then(|_| write_all_by(stream, response.body.as_bytes(), deadline))
+        .and_then(|_| write_all_by(stream, body, deadline))
         .and_then(|_| stream.flush());
     if let Err(e) = result {
         eprintln!("http write error: {}", e);
@@ -508,9 +550,18 @@ enum Routed {
     Html(String),
     /// The full state JSON.
     State,
-    /// The full state JSON plus extra top-level members (`"key":value,...`).
-    StateWith(String),
     NotFound(String),
+    /// The request conflicts with the current spec (409); nothing was changed.
+    Conflict(String),
+}
+
+/// The id in a resource path (`/api/rules/<id>`). Anything else names no resource: 404.
+fn path_id(text: &str) -> Option<i64> {
+    text.parse().ok()
+}
+
+fn no_such(what: &str) -> Routed {
+    Routed::NotFound(format!("no {} with that id", what))
 }
 
 /// `State` if the preceding UPDATE/DELETE by id hit a row, else 404.
@@ -520,6 +571,34 @@ fn changed_or_not_found(db: &Db) -> Routed {
     } else {
         Routed::State
     }
+}
+
+/// Deletes a system that owns no actions or events. Those are rendered under a `system X`
+/// line, which declares the system again: deleting it from under them would "succeed" while
+/// the system stayed (minus its groups). They must be deleted first.
+fn delete_system(db: &Db, id: i64) -> Result<Routed, String> {
+    let Some((layer_id, name)) = db
+        .query("SELECT layer_id, name FROM systems WHERE id = ?", &[BindVal::Int(id)], |r| (r.int(0), r.text(1)))?
+        .into_iter()
+        .next()
+    else {
+        return Ok(Routed::NotFound("no row with that id".to_string()));
+    };
+    let owned = db.query(
+        "SELECT (SELECT COUNT(*) FROM actions WHERE layer_id = ?1 AND TRIM(system_name) = ?2), \
+                (SELECT COUNT(*) FROM events WHERE layer_id = ?1 AND TRIM(system_name) = ?2)",
+        &[BindVal::Int(layer_id), BindVal::Text(&name)],
+        |r| (r.int(0), r.int(1)),
+    )?;
+    let (actions, events) = owned.first().copied().unwrap_or((0, 0));
+    if actions + events > 0 {
+        return Ok(Routed::Conflict(format!(
+            "system '{}' still owns {} action(s) and {} event(s) in this layer; delete them first",
+            name, actions, events
+        )));
+    }
+    db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
+    Ok(changed_or_not_found(db))
 }
 
 fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String> {
@@ -532,21 +611,6 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     if method == "POST" && path == "/api/reset" {
         db.reset_to_banking_example()?;
         return Ok(Routed::State);
-    }
-    if method == "POST" && path == "/api/optimize" {
-        let changes = optimize_db_verified(db)?;
-        let mut changes_json = String::from("\"opt_changes\":[");
-        for (i, c) in changes.iter().enumerate() {
-            if i > 0 { changes_json.push(','); }
-            changes_json.push_str(&format!(
-                "{{\"pass\":{},\"target\":{},\"description\":{}}}",
-                json_escape_str(&c.pass),
-                json_escape_str(&c.target),
-                json_escape_str(&c.description)
-            ));
-        }
-        changes_json.push(']');
-        return Ok(Routed::StateWith(changes_json));
     }
     if method == "POST" && path == "/api/import" {
         let obj = parse_json_object(body)?;
@@ -586,7 +650,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/layers/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid layer id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("layer")) };
         if method == "DELETE" {
             // Everything declared in the layer goes with it (ON DELETE CASCADE). Deleting a
             // layer that others refine is refused by the structure check of the write.
@@ -610,7 +674,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/rules/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid rule id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("rule")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
@@ -644,7 +708,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_states/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid state id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("state")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
@@ -677,7 +741,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_fields/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid field id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("field")) };
         if method == "DELETE" {
             db.execute("DELETE FROM resource_fields WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -701,7 +765,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_indexes/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid index id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("index")) };
         if method == "DELETE" {
             db.execute("DELETE FROM resource_indexes WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -723,10 +787,9 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/systems/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid system id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("system")) };
         if method == "DELETE" {
-            db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(changed_or_not_found(db));
+            return delete_system(db, id);
         }
     }
 
@@ -734,7 +797,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     if let Some(rest) = path.strip_prefix("/api/actions/") {
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let faults_csv = opt_str(&obj, "faults_csv").unwrap_or_default();
                 validate::identifier_list("faults_csv", &faults_csv)?;
@@ -747,7 +810,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/calls") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
                 validate::qualified_name_list("calls_csv", &calls_csv)?;
@@ -760,7 +823,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/return_type") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let return_type = opt_str(&obj, "return_type").unwrap_or_default();
                 validate::return_type(&return_type)?;
@@ -773,7 +836,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let val = match obj.get("idempotent") {
                     Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
@@ -821,7 +884,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/action_branches/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid branch id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("branch")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
@@ -842,7 +905,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     if let Some(rest) = path.strip_prefix("/api/events/") {
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid event id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("event")) };
                 let obj = parse_json_object(body)?;
                 let val = match obj.get("idempotent") {
                     Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
@@ -891,7 +954,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/event_handlers/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid event handler id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("event handler")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
@@ -931,7 +994,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/delegations/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid delegation id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("delegation")) };
         if method == "DELETE" {
             db.execute("DELETE FROM delegations WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -941,48 +1004,52 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     Ok(Routed::NotFound("not found".to_string()))
 }
 
-/// Optimizes the DB spec and keeps the rewrite only if every layer still parses, resolves
-/// and passes sema, and no layer gains a finding it did not have before. All of that must
-/// be verified within `OPTIMIZE_VERIFY_BUDGET`, or the spec is left as it is.
-fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
-    let deadline = Instant::now() + OPTIMIZE_VERIFY_BUDGET;
-    let original_src = db.render_all_bspec()?;
-    let before = verify_all_layers(db, &original_src, deadline).map_err(|e| format!("cannot optimize: {}", e))?;
-    let mut spec = Spec::default();
-    parser::parse_into_spec("db.bspec", &original_src, &mut spec)?;
-    let changes = optimize::optimize_spec(&mut spec);
-    if changes.is_empty() {
-        return Ok(changes);
+fn current_version(db: &Db, state_cache: &mut StateCache) -> Reply {
+    match state_cache.snapshot(db) {
+        Ok(snapshot) => Reply::Version(snapshot.version),
+        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
     }
-    db.replace_from_spec_if(&spec, || {
-        let optimized_src = db.render_all_bspec()?;
-        let after = verify_all_layers(db, &optimized_src, deadline).map_err(|e| format!("optimization rejected: {}", e))?;
-        for (layer, after_findings) in &after {
-            let before_findings = before
-                .iter()
-                .find(|(name, _)| name == layer)
-                .map_or(&[][..], |(_, findings)| findings.as_slice());
-            if let Some(f) = optimize::findings_introduced(before_findings, after_findings).first() {
-                return Err(format!(
-                    "optimization rejected: layer '{}' would gain [{}] {}: {}",
-                    layer, f.kind, f.subject, f.message
-                ));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(changes)
 }
 
-/// Findings per layer; an error if any layer fails to parse, resolve or pass sema, or the
-/// verification does not finish by `deadline`.
-fn verify_all_layers(db: &Db, all_src: &str, deadline: Instant) -> Result<Vec<(String, Vec<VerifyFinding>)>, String> {
-    let mut per_layer = Vec::new();
-    for layer in db.load_layers()? {
-        let findings = verifier::all_findings_by(all_src, &layer.name, deadline)?;
-        per_layer.push((layer.name, findings));
+/// Stores a prepared optimization (see `optimization::apply`) and answers with the state
+/// plus `"opt_changes"`.
+fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer: Option<&str>, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let changes: &[OptChange] = match prepared {
+        None => &[],
+        Some(prepared) => {
+            state_cache.forget_snapshot();
+            match optimization::apply(db, prepared) {
+                Ok(()) => &prepared.changes,
+                Err(NotApplied::SpecChanged) => {
+                    return Reply::Done(Response::error(
+                        "409 Conflict",
+                        "the spec changed while it was being optimized; nothing was changed, optimize again",
+                    ))
+                }
+                Err(NotApplied::Failed(e)) => return Reply::Done(Response::error("500 Internal Server Error", &e)),
+            }
+        }
+    };
+    match state_cache.state(db, shown_layer, opt_changes_json(changes)) {
+        Ok(state) => Reply::State(state),
+        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
     }
-    Ok(per_layer)
+}
+
+/// `"opt_changes":[{"pass","target","description"},...]`.
+fn opt_changes_json(changes: &[OptChange]) -> String {
+    let items: Vec<String> = changes
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"pass\":{},\"target\":{},\"description\":{}}}",
+                json_escape_str(&c.pass),
+                json_escape_str(&c.target),
+                json_escape_str(&c.description)
+            )
+        })
+        .collect();
+    format!("\"opt_changes\":[{}]", items.join(","))
 }
 
 /* ---- Full State Serialization ---- */
@@ -991,6 +1058,11 @@ fn verify_all_layers(db: &Db, all_src: &str, deadline: Instant) -> Result<Vec<(S
 #[derive(Clone)]
 struct SpecSnapshot {
     version: SourceVersion,
+    /// Increases with every snapshot this server takes, i.e. with every write. Responses
+    /// carry it (`"state_seq"`, with `"server_id"`) so a client can drop a response that was
+    /// overtaken by a later one, e.g. a poll started before a write but answered after it.
+    seq: u64,
+    rendered: Arc<RenderedLayers>,
     /// Each layer's JSON object without its closing brace; `"verify"` is appended last.
     open_layer_objects: Arc<Vec<String>>,
     /// The members after `"layers"` (`,"systems":[...],...`), without the closing brace.
@@ -1003,6 +1075,7 @@ struct SpecSnapshot {
 #[derive(Default)]
 struct StateCache {
     snapshot: Option<SpecSnapshot>,
+    snapshots_taken: u64,
     /// Kept across writes so an unchanged source keeps its generation (and cached reports).
     latest_version: Option<SourceVersion>,
 }
@@ -1012,16 +1085,19 @@ impl StateCache {
         self.snapshot = None;
     }
 
+    /// The current snapshot, read from the DB if a write invalidated it.
+    fn snapshot(&mut self, db: &Db) -> Result<SpecSnapshot, String> {
+        if let Some(snapshot) = &self.snapshot {
+            return Ok(snapshot.clone());
+        }
+        let snapshot = self.read_snapshot(db)?;
+        self.snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
     /// The state for a response; `extra_members` (`"key":value,...`) are added at the top level.
     fn state(&mut self, db: &Db, requested_layer: Option<&str>, extra_members: String) -> Result<StateReply, String> {
-        let snapshot = match &self.snapshot {
-            Some(snapshot) => snapshot.clone(),
-            None => {
-                let snapshot = self.read_snapshot(db)?;
-                self.snapshot = Some(snapshot.clone());
-                snapshot
-            }
-        };
+        let snapshot = self.snapshot(db)?;
         let names = &snapshot.version.layer_names;
         let shown_layer = requested_layer
             .filter(|requested| names.iter().any(|name| name == requested))
@@ -1031,11 +1107,16 @@ impl StateCache {
     }
 
     fn read_snapshot(&mut self, db: &Db) -> Result<SpecSnapshot, String> {
-        let layers = db.load_layers()?;
-        let layer_sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
-        let open_layer_objects = layers
+        let rendered = RenderedLayers::read(db)?;
+        self.snapshot_of(db, rendered)
+    }
+
+    /// The snapshot of the DB whose layers render as `rendered`.
+    fn snapshot_of(&mut self, db: &Db, rendered: RenderedLayers) -> Result<SpecSnapshot, String> {
+        let open_layer_objects = rendered
+            .layers
             .iter()
-            .zip(&layer_sources)
+            .zip(&rendered.sources)
             .map(|(l, layer_src)| {
                 format!(
                     "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{}",
@@ -1047,9 +1128,12 @@ impl StateCache {
                 )
             })
             .collect();
-        let layer_names = layers.into_iter().map(|l| l.name).collect();
+        let layer_names = rendered.layers.iter().map(|l| l.name.clone()).collect();
+        self.snapshots_taken += 1;
         Ok(SpecSnapshot {
-            version: self.version_of(layer_sources.concat(), layer_names),
+            seq: self.snapshots_taken,
+            version: self.version_of(rendered.source(), layer_names),
+            rendered: Arc::new(rendered),
             open_layer_objects: Arc::new(open_layer_objects),
             other_members: Arc::new(state_members_after_layers(db)?),
         })
@@ -1067,6 +1151,16 @@ impl StateCache {
         self.latest_version = Some(version.clone());
         version
     }
+}
+
+/// Distinguishes this server process from earlier ones, whose `state_seq` started over.
+fn server_instance_id() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        // Kept below 2^53 so JavaScript reads it exactly.
+        (nanos ^ ((std::process::id() as u64) << 40)) & ((1 << 53) - 1)
+    })
 }
 
 /// A state response still waiting for verification results.
@@ -1104,6 +1198,7 @@ impl StateReply {
         }
         body.push(']');
         body.push_str(&self.snapshot.other_members);
+        body.push_str(&format!(",\"server_id\":{},\"state_seq\":{}", server_instance_id(), self.snapshot.seq));
         if !self.extra_members.is_empty() {
             body.push(',');
             body.push_str(&self.extra_members);
@@ -1601,6 +1696,7 @@ mod tests {
         match reply {
             Reply::Done(response) => response.status,
             Reply::State(_) => "state",
+            Reply::Version(_) => "version",
         }
     }
 
@@ -1611,7 +1707,7 @@ mod tests {
     #[test]
     fn a_withdrawn_request_never_runs() {
         let (jobs, queue) = mpsc::channel::<DbJob>();
-        let status = status_of(run_on_db_thread(request(), &jobs, SHORT, SHORT));
+        let status = status_of(run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, SHORT));
         assert_eq!(status, "503 Service Unavailable");
         let job = queue.recv().unwrap();
         assert!(job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err());
@@ -1628,7 +1724,7 @@ mod tests {
             thread::sleep(SHORT * 4);
             let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
         });
-        let reply = run_on_db_thread(request(), &jobs, SHORT, SHORT);
+        let reply = run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, SHORT);
         assert_eq!(status_of(reply), "504 Gateway Timeout");
         db_thread.join().unwrap();
 
@@ -1640,7 +1736,7 @@ mod tests {
             thread::sleep(SHORT * 2);
             let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
         });
-        let reply = run_on_db_thread(request(), &jobs, SHORT, Duration::from_secs(10));
+        let reply = run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, Duration::from_secs(10));
         assert_eq!(status_of(reply), "200 OK");
         db_thread.join().unwrap();
     }
@@ -1673,7 +1769,7 @@ mod tests {
         set_buffer_size(&server_side, SO_SNDBUF, 4096);
         let response = Response { status: "200 OK", content_type: "application/json", body: "x".repeat(8 * 1024 * 1024) };
         let started = Instant::now();
-        write_response_by(&mut server_side, &response, started + Duration::from_millis(500));
+        write_response_by(&mut server_side, &response, true, started + Duration::from_millis(500));
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(5), "{:?}", elapsed);
         drop(client);

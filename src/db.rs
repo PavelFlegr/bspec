@@ -212,6 +212,27 @@ const SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
+/// Indexes on the columns rendering and cascading deletes look rows up by. Without them every
+/// per-resource or per-action query scans its whole table, and rendering a large spec (2560
+/// resources) took a second instead of a few milliseconds.
+const INDEXES: &[(&str, &str, &str)] = &[
+    ("systems_by_layer", "systems", "layer_id"),
+    ("groups_by_layer", "groups", "layer_id"),
+    ("resources_by_layer", "resources", "layer_id"),
+    ("resource_states_by_resource", "resource_states", "resource_id"),
+    ("resource_fields_by_resource", "resource_fields", "resource_id"),
+    ("resource_indexes_by_resource", "resource_indexes", "resource_id"),
+    ("relations_by_layer", "relations", "layer_id"),
+    ("rules_by_layer", "rules", "layer_id"),
+    ("liveness_rules_by_layer", "liveness_rules", "layer_id"),
+    ("permissions_by_layer", "permissions", "layer_id"),
+    ("actions_by_layer", "actions", "layer_id"),
+    ("action_branches_by_action", "action_branches", "action_id"),
+    ("events_by_layer", "events", "layer_id"),
+    ("event_handlers_by_event", "event_handlers", "event_id"),
+    ("delegations_by_layer", "delegations", "from_layer_id"),
+];
+
 /// `meta` key whose value is `pending` from the creation of a DB until the studio first
 /// starts on it (see `Db::seed_if_new`).
 const SEED_EXAMPLE_KEY: &str = "seed_example";
@@ -407,6 +428,9 @@ impl Db {
             } else {
                 self.exec(&create_table_sql(table, columns))?;
             }
+        }
+        for (index, table, column) in INDEXES {
+            self.exec(&format!("CREATE INDEX IF NOT EXISTS {} ON {} ({});", index, table, column))?;
         }
         if is_new_db {
             self.execute("INSERT INTO meta (key, value) VALUES (?, 'pending')", &[BindVal::Text(SEED_EXAMPLE_KEY)])?;
@@ -1540,16 +1564,22 @@ pub enum ViewCheck {
     Semantics,
 }
 
-/// Checks every layer view of a spec. `parse_fresh` must return a newly parsed spec on
-/// each call because layer resolution rewrites the spec it is given.
+/// Checks every layer view of a spec. `parse_fresh` returns the parsed spec.
 pub fn check_layer_views(
     label: &str,
     parse_fresh: impl Fn() -> Result<Spec, String>,
     depth: ViewCheck,
 ) -> Result<(), String> {
-    let views = layer_views(&parse_fresh()?);
+    let parsed = parse_fresh()?;
+    check_views(label, &parsed, &layer_views(&parsed), depth)
+}
+
+/// Checks the given views of a parsed (unresolved) spec; the first failing view's errors.
+/// Each view resolves its own copy, because layer resolution rewrites the spec it is given
+/// (copying is much cheaper than parsing again).
+pub fn check_views(label: &str, parsed: &Spec, views: &[Option<String>], depth: ViewCheck) -> Result<(), String> {
     for view in views {
-        let mut spec = parse_fresh()?;
+        let mut spec = parsed.clone();
         let mut errors = crate::layers::resolve_layers(label, &mut spec, view.as_deref()).err().unwrap_or_default();
         if errors.is_empty() && depth == ViewCheck::Semantics {
             errors = crate::sema::sema_check(label, &mut spec).err().unwrap_or_default();
