@@ -1,0 +1,26 @@
+// Ownership is a `holder: ref Actor` field; the permission never checks it.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    holder : ref Actor
+}
+relation member(Actor, Actor)
+permission P on Wipe(actor, a) { actor in Customer }
+action Wipe(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" locks(a) {
+            a.balance = 0
+        }
+    }
+}

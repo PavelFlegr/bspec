@@ -3515,13 +3515,20 @@ impl<'a> Verifier<'a> {
         out
     }
 
-    /// The solver could neither prove nor refute a check (search budget exhausted or integer
-    /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
     /// `CONFUSED_DEPUTY`: an action with effects whose permission lets a non-staff,
-    /// non-internal actor through while that actor holds no `Actor -> R` relation to ANY of the
-    /// action's `R` arguments. Checking per resource type (not per parameter) keeps actions like
-    /// `Transfer(src, dst)` clean: authority over `src` is what licenses touching `dst`.
-    /// Every argument gets its own symbolic row, so arguments never silently alias one another.
+    /// non-internal actor through while that actor has no authority over an argument row it
+    /// mutates. Authority is an `Actor -> R` relation, the row's `ref Actor` field naming the
+    /// actor, or an `Actor -> Actor` relation to that field's actor (e.g. a delegate).
+    ///
+    /// Per resource type `R`, which arguments need authority depends on what the action does:
+    /// - every argument it debits (any write other than `x.f = x.f + e`: overwrites, state
+    ///   changes, deletes) needs its own authority, since owning one row must not license
+    ///   draining another;
+    /// - when it only credits (`x.f = x.f + e`), authority over any one `R` argument suffices,
+    ///   which keeps `Transfer(src, dst)` guarded by `owner(actor, src)` clean;
+    /// - when it writes no `R` argument directly, all `R` arguments count as accessed.
+    ///
+    /// Types with no notion of ownership (no such relation or field) are skipped.
     fn verify_confused_deputy(&mut self) {
         let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
         let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
@@ -3536,6 +3543,7 @@ impl<'a> Verifier<'a> {
             if perms_for_act.is_empty() || !has_effects {
                 continue;
             }
+            let writes = self.arg_writes(aidx);
 
             let mut checked_types: Vec<usize> = Vec::new();
             for p in &params {
@@ -3544,86 +3552,142 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 checked_types.push(ridx);
-                let ownership_rels: Vec<usize> = (0..self.spec.relations.len())
-                    .filter(|&i| {
-                        let rel = &self.spec.relations[i];
-                        rel.left_type == ValueType::Actor
-                            && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
-                    })
-                    .collect();
-                if ownership_rels.is_empty() {
+                if !self.resource_has_ownership(ridx) {
                     continue;
                 }
-
-                // Try every way same-type arguments can coincide (distinct rows or aliases), as
-                // concrete rows the actor is unrelated to; concrete rows keep the SMT query small.
                 let typed_positions: Vec<usize> = (0..params.len())
                     .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
                     .collect();
-                let mut relevant = self.params_mentioned_by_permissions(aidx, params.len());
-                for &k in &typed_positions {
-                    relevant[k] = true;
-                }
-                let mut unrelated_access = SatResult::Unsat;
-                let assignments = self.param_row_assignments(&params, &relevant);
-                if assignments.is_none() {
-                    unrelated_access = SatResult::Unknown;
-                }
-                for rows in assignments.unwrap_or_default() {
-                    match self.unrelated_actor_permitted(&params, &perms_for_act, &ownership_rels, &typed_positions, &rows, staff_gidx, internal_gidx) {
-                        SatResult::Unsat => continue,
-                        other => {
-                            let is_sat = matches!(other, SatResult::Sat(_));
-                            unrelated_access = other;
-                            if is_sat {
-                                break;
-                            }
-                        }
-                    }
-                }
+                let debited: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] == ArgWrite::Debit).collect();
+                let written: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] != ArgWrite::None).collect();
+                // Each entry is one requirement: the actor must have authority over some row in it.
+                let requirements: Vec<Vec<usize>> = if !debited.is_empty() {
+                    debited.iter().map(|&k| vec![k]).collect()
+                } else if !written.is_empty() {
+                    vec![written]
+                } else {
+                    vec![typed_positions]
+                };
 
-                let typed_args: Vec<String> = params
-                    .iter()
-                    .filter(|a| matches!(a.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
-                    .map(|a| a._name.clone())
-                    .collect();
-                match unrelated_access {
-                    SatResult::Unknown => self.report_inconclusive(&act_name, None, act_loc, "confused-deputy"),
-                    SatResult::Unsat => {}
-                    SatResult::Sat(_) => {
-                        let args = typed_args.join("', '");
-                        let args_json: Vec<String> = typed_args.iter().map(|a| json_escape_str(a)).collect();
-                        self.report(
-                            "CONFUSED_DEPUTY",
-                            &act_name,
-                            None,
-                            act_loc,
-                            &format!(
-                                "Confused-deputy risk: a non-staff actor with no ownership/authorization relation to '{}' ({}) can invoke '{}' and mutate/access it.",
-                                args, rname, act_name
-                            ),
-                            Some(format!(
-                                "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
-                                json_escape_str(&act_name),
-                                args_json.join(","),
-                                json_escape_str(rname)
-                            )),
-                        );
+                let mut exposed_args: Vec<String> = Vec::new();
+                let mut undecided = false;
+                for unowned in &requirements {
+                    match self.unrelated_actor_permitted_any_aliasing(aidx, &params, &perms_for_act, ridx, unowned, staff_gidx, internal_gidx) {
+                        SatResult::Sat(_) => exposed_args.extend(unowned.iter().map(|&k| params[k]._name.clone())),
+                        SatResult::Unknown => undecided = true,
+                        SatResult::Unsat => {}
                     }
+                }
+                if !exposed_args.is_empty() {
+                    let args = exposed_args.join("', '");
+                    let args_json: Vec<String> = exposed_args.iter().map(|a| json_escape_str(a)).collect();
+                    self.report(
+                        "CONFUSED_DEPUTY",
+                        &act_name,
+                        None,
+                        act_loc,
+                        &format!(
+                            "Confused-deputy risk: a non-staff actor with no ownership/authorization over '{}' ({}) can invoke '{}' and mutate/access it.",
+                            args, rname, act_name
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
+                            json_escape_str(&act_name),
+                            args_json.join(","),
+                            json_escape_str(rname)
+                        )),
+                    );
+                } else if undecided {
+                    self.report_inconclusive(&act_name, None, act_loc, "confused-deputy");
                 }
             }
         }
     }
 
-    /// Can a non-staff, non-internal actor (slot 0) with no ownership relation to the checked
-    /// arguments (`typed_positions`, at rows `rows[k]`) pass any of the action's permissions?
+    /// Whether actors can own rows of the resource at all: an `Actor -> R` relation or a
+    /// `ref Actor` field.
+    fn resource_has_ownership(&self, ridx: usize) -> bool {
+        let has_owner_relation = self.spec.relations.iter().any(|rel| {
+            rel.left_type == ValueType::Actor && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+        });
+        has_owner_relation || self.spec.resources[ridx].fields.iter().any(|f| f.ty == ValueType::Actor)
+    }
+
+    /// How each argument of the action is written directly in its bodies (strongest write wins).
+    fn arg_writes(&self, action_idx: usize) -> Vec<ArgWrite> {
+        let act = &self.spec.actions[action_idx];
+        let mut writes = vec![ArgWrite::None; act.params.len()];
+        let mut record = |name: &str, write: ArgWrite| {
+            if let Some(k) = act.params.iter().position(|p| p._name == name) {
+                writes[k] = writes[k].max(write);
+            }
+        };
+        for br in &act.branches {
+            walk_stmts(&br.body, &mut |st| match &st.kind {
+                StmtKind::Assign { target_name, field_name, value } => {
+                    let write = if Self::is_field_increment(value, target_name, field_name) {
+                        ArgWrite::Credit
+                    } else {
+                        ArgWrite::Debit
+                    };
+                    record(target_name, write);
+                }
+                StmtKind::Delete { target_name, by_key: None } => record(target_name, ArgWrite::Debit),
+                _ => {}
+            });
+        }
+        writes
+    }
+
+    /// `var.field + e` or `e + var.field`: the write only adds to the row's current value.
+    fn is_field_increment(value: &Expr, var: &str, field: &str) -> bool {
+        let is_own_field = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Field { target, field: f, .. }
+                if f == field && matches!(&target.kind, ExprKind::Ident { name, .. } if name == var))
+        };
+        matches!(&value.kind, ExprKind::Binary { op: BinaryOp::Add, lhs, rhs } if is_own_field(lhs) || is_own_field(rhs))
+    }
+
+    /// `unrelated_actor_permitted` over every aliasing of the arguments that matter.
+    #[allow(clippy::too_many_arguments)]
+    fn unrelated_actor_permitted_any_aliasing(
+        &mut self,
+        action_idx: usize,
+        params: &[ParamDecl],
+        perms_for_act: &[usize],
+        ridx: usize,
+        unowned: &[usize],
+        staff_gidx: Option<usize>,
+        internal_gidx: Option<usize>,
+    ) -> SatResult {
+        // Same-type arguments may be distinct rows or aliases; concrete rows keep queries small.
+        let mut relevant = self.params_mentioned_by_permissions(action_idx, params.len());
+        for &k in unowned {
+            relevant[k] = true;
+        }
+        let Some(assignments) = self.param_row_assignments(params, &relevant) else {
+            return SatResult::Unknown;
+        };
+        let mut outcome = SatResult::Unsat;
+        for rows in assignments {
+            match self.unrelated_actor_permitted(params, perms_for_act, ridx, unowned, &rows, staff_gidx, internal_gidx) {
+                SatResult::Sat(m) => return SatResult::Sat(m),
+                SatResult::Unknown => outcome = SatResult::Unknown,
+                SatResult::Unsat => {}
+            }
+        }
+        outcome
+    }
+
+    /// Can a non-staff, non-internal actor (slot 0) without authority over any of the `unowned`
+    /// arguments (resource `ridx`, at rows `rows[k]`) pass any of the action's permissions?
     #[allow(clippy::too_many_arguments)]
     fn unrelated_actor_permitted(
         &mut self,
         params: &[ParamDecl],
         perms_for_act: &[usize],
-        ownership_rels: &[usize],
-        typed_positions: &[usize],
+        ridx: usize,
+        unowned: &[usize],
         rows: &[usize],
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
@@ -3635,10 +3699,9 @@ impl<'a> Verifier<'a> {
         if let Some(ig) = internal_gidx {
             self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
         }
-        for &rel_i in ownership_rels {
-            for &k in typed_positions {
-                self.solver.assert(BoolExpr::not(BoolExpr::Var(self.rel_holds[rel_i][0][rows[k]])));
-            }
+        for &k in unowned {
+            let no_authority = BoolExpr::not(self.actor_has_authority_over(0, ridx, rows[k]));
+            self.solver.assert(no_authority);
         }
         let mut arg_vals = Vec::with_capacity(params.len());
         for (k, ap) in params.iter().enumerate() {
@@ -3670,6 +3733,41 @@ impl<'a> Verifier<'a> {
         result
     }
 
+    /// Actor slot `actor` has authority over row `row` of resource `ridx`: some `Actor -> R`
+    /// relation holds, a `ref Actor` field of the row is the actor, or some `Actor -> Actor`
+    /// relation links the actor to such a field's actor.
+    fn actor_has_authority_over(&self, actor: usize, ridx: usize, row: usize) -> BoolExpr {
+        let mut grants = Vec::new();
+        for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+            if rel.left_type == ValueType::Actor
+                && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+            {
+                grants.push(BoolExpr::Var(self.rel_holds[rel_i][actor][row]));
+            }
+        }
+        for (fidx, field) in self.spec.resources[ridx].fields.iter().enumerate() {
+            if field.ty != ValueType::Actor {
+                continue;
+            }
+            let Val::Int(field_actor) = self.pre[ridx].fields[fidx][row].clone() else { continue };
+            grants.push(BoolExpr::eq_lin(&field_actor, &LinExpr::constant(actor as i64)));
+            for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+                if rel.left_type != ValueType::Actor || rel.right_type != ValueType::Actor {
+                    continue;
+                }
+                for other in 0..self.actor_count {
+                    grants.push(BoolExpr::and(vec![
+                        BoolExpr::eq_lin(&field_actor, &LinExpr::constant(other as i64)),
+                        BoolExpr::Var(self.rel_holds[rel_i][actor][other]),
+                    ]));
+                }
+            }
+        }
+        BoolExpr::or(grants)
+    }
+
+    /// The solver could neither prove nor refute a check (search budget exhausted or integer
+    /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
     fn report_inconclusive(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, check: &str) {
         self.report(
             "INCONCLUSIVE",
@@ -3822,6 +3920,16 @@ fn graph_path(adj: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> 
         }
     }
     None
+}
+
+/// How an action writes one of its arguments, ordered by severity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ArgWrite {
+    None,
+    /// Only `x.f = x.f + e`.
+    Credit,
+    /// Any other assignment, a state change, or a delete.
+    Debit,
 }
 
 /// Lock acquisition order across all flows.
