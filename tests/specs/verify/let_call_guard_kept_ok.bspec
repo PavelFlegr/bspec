@@ -1,0 +1,31 @@
+// expect: ok
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    limit : int
+}
+rule R_NON_NEGATIVE {
+    forall a: Account => a.balance >= 0
+}
+action GetCap() -> int {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Pay(a: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let cap = call GetCap()
+        tx "T" locks(a) {
+            assume amount <= cap
+            assume cap <= a.balance
+            a.balance = a.balance - amount
+        }
+    }
+}

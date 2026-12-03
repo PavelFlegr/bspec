@@ -1,0 +1,20 @@
+// expect: finding INVARIANT_VIOLATION
+import "layer_map_product.bspec"
+subsystem S
+layer eng refines product
+refine resource Account {
+    states { Verified }
+    map Verified -> Active
+}
+action Verify(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            a.state = Verified
+            a.balance = 0 - 5
+        }
+    }
+}

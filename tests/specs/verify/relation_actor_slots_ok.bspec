@@ -1,0 +1,22 @@
+// expect: no-finding DEAD_PERMISSION
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    handler : Actor
+}
+relation owner(Actor, Account)
+rule R_HANDLER_OWNS {
+    forall a: Account => owner(a.handler, a)
+}
+permission P on Sweep(actor, a) { actor == Core and a.handler == actor }
+action Sweep(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}

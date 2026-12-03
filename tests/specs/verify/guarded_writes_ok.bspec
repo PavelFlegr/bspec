@@ -1,0 +1,48 @@
+// expect: ok
+// Control: guarded create/assign, a lock list on two rows (key order), a sequential
+// non-nested lock, and an idempotent state set must all verify cleanly.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    limit : int
+}
+rule R_NON_NEGATIVE {
+    forall a: Account => a.balance >= 0
+}
+action Open(amount: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume amount >= 0
+        tx "T" {
+            let x = create Account { balance: amount, limit: 0 }
+        }
+    }
+}
+action Move(a: Account, b: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a, b) {
+            assume amount >= 0 and a.balance >= amount
+            a.balance = a.balance - amount
+            b.balance = b.balance + amount
+        }
+    }
+}
+action Freeze(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.balance > 100 { a.state = Frozen } else { a.limit = 0 }
+        }
+    }
+}

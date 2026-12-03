@@ -1,0 +1,38 @@
+// expect: finding TOCTOU_INTERLEAVING_BUG
+// The stale check is inside an `if` and the handler is an event: both used to be skipped.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Check(a: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+event Charge(a: Account, flag: bool) {
+    on Active {
+        if flag {
+            assume a.state == Active
+            call Check(a)
+            tx "Debit" locks(a) {
+                a.balance = a.balance - 1
+            }
+        }
+    }
+    on Frozen
+}

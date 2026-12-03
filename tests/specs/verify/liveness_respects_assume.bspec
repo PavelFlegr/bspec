@@ -1,0 +1,33 @@
+// expect: finding LIVENESS_VIOLATION
+subsystem S
+layer test
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+}
+liveness L_JOB_FINISHES {
+    Job: Queued ~> Done
+}
+action StallJob(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Stall" locks(j) {
+            j.state = Stuck
+        }
+    }
+}
+action FinishQueued(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Fin" locks(j) {
+            assume j.state == Queued
+            j.state = Done
+        }
+    }
+}

@@ -1,0 +1,31 @@
+// expect: finding DUAL_WRITE_HAZARD
+// expect: finding UNHANDLED_EDGE_CASE
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    index (balance)
+}
+resource Card {
+    states { On, Off }
+    initial On
+    owner : ref Account
+}
+event Closed(a: Account) {
+    on Active
+    on Frozen
+}
+action CloseAll(x: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        for a in query Account by(balance) {
+            tx "T" locks(a) {
+                delete a
+            }
+            spawn Closed(a)
+        }
+    }
+}

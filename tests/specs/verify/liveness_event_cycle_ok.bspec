@@ -1,0 +1,20 @@
+// expect: ok
+subsystem S
+layer test
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+}
+liveness L_JOB_FINISHES {
+    Job: Queued ~> Done
+}
+event Tick(j: Job) {
+    on Queued { tx "a" locks(j) { j.state = Stuck } }
+    on Stuck { tx "b" locks(j) { j.state = Queued } }
+    on Done
+}
+event Finish(j: Job) {
+    on Queued { tx "c" locks(j) { j.state = Done } }
+    on Stuck
+    on Done
+}
