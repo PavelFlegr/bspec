@@ -374,9 +374,11 @@ fn reject_non_local_request(request: &Request, allowed_hosts: &[String]) -> Opti
     None
 }
 
+/// Every response forbids framing: the studio's buttons replace or reset the whole DB, so
+/// a page that framed it could trick a user into clicking them (clickjacking).
 fn write_response(stream: &mut TcpStream, response: &Response) {
     let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         response.status,
         response.content_type,
         response.body.len()

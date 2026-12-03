@@ -406,3 +406,12 @@ fn state_reads_reuse_cached_verification() {
     assert_eq!(first.len(), 3);
     assert_eq!(first, second);
 }
+
+#[test]
+fn responses_forbid_framing() {
+    let server = Server::start();
+    let response = server.send_raw_full(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    let head = response.split("\r\n\r\n").next().unwrap();
+    assert!(head.contains("X-Frame-Options: DENY"), "{}", head);
+    assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'"), "{}", head);
+}
