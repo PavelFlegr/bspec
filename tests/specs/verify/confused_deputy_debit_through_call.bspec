@@ -1,0 +1,37 @@
+// src is debited by the callee Debit(src): the caller debits the unowned src.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Pull(actor, src, dst) { actor in Customer and owner(actor, dst) }
+action Pull(src: Account, dst: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Debit(src)
+        tx "Pull" locks(dst) {
+            dst.balance = dst.balance + 100
+        }
+    }
+}
+action Debit(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = a.balance - 100
+        }
+    }
+}

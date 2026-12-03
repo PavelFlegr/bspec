@@ -1,0 +1,27 @@
+// `delete Account by(key)` deletes a row the caller picks; no permission can check authority over it.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    k : int
+}
+relation owner(Actor, Account)
+permission P on Pull(actor, dst, key) { actor in Customer and owner(actor, dst) }
+action Pull(dst: Account, key: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        delete Account by(key)
+        tx "Pull" locks(dst) {
+            dst.balance = dst.balance + 100
+        }
+    }
+}

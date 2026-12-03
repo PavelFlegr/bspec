@@ -1,0 +1,26 @@
+// `src.balance + n` with an unconstrained n can decrease src: a debit of the unowned src.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Pull(actor, src, dst, n) { actor in Customer and owner(actor, dst) }
+action Pull(src: Account, dst: Account, n: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Pull" locks(src, dst) {
+            src.balance = src.balance + n
+            dst.balance = dst.balance + 100
+        }
+    }
+}

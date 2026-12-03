@@ -1,0 +1,31 @@
+// Rows selected by `query Account by(k == key)` are debited without any authority check.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    k : int
+}
+relation owner(Actor, Account)
+permission P on Pull(actor, dst, key) { actor in Customer and owner(actor, dst) }
+action Pull(dst: Account, key: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        for x in query Account by(k == key) {
+            tx "X" locks(x) {
+                x.balance = 0
+            }
+        }
+        tx "Pull" locks(dst) {
+            dst.balance = dst.balance + 100
+        }
+    }
+}

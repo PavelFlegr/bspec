@@ -3666,6 +3666,8 @@ impl<'a> Verifier<'a> {
     fn verify_confused_deputy(&mut self) {
         let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
         let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        // Computed on first use: specs without guarded effectful actions pay nothing.
+        let mut callee_writes: Option<Vec<Vec<ArgWrite>>> = None;
         for aidx in 0..self.spec.actions.len() {
             let act_name = self.spec.actions[aidx].name.clone();
             let act_loc = self.spec.actions[aidx].loc;
@@ -3677,7 +3679,14 @@ impl<'a> Verifier<'a> {
             if perms_for_act.is_empty() || !has_effects {
                 continue;
             }
-            let writes = self.arg_writes(aidx);
+            let callee_writes = match &callee_writes {
+                Some(w) => w,
+                None => callee_writes.insert(self.callee_arg_writes()),
+            };
+            let own_writes = self.classify_row_writes(aidx, true);
+            let writes = self.arg_writes(aidx, &own_writes, callee_writes);
+            let key_selected = self.key_selected_debits(aidx, &own_writes, callee_writes);
+            self.report_key_selected_debits(aidx, &params, &perms_for_act, &key_selected, staff_gidx, internal_gidx);
 
             let mut checked_types: Vec<usize> = Vec::new();
             for p in &params {
@@ -3738,6 +3747,48 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Reports key-selected debits (see `key_selected_debits`) of owned resources when some
+    /// non-staff, non-internal actor passes the action's permissions.
+    fn report_key_selected_debits(
+        &mut self,
+        action_idx: usize,
+        params: &[ParamDecl],
+        perms_for_act: &[usize],
+        debits: &[(usize, String, SrcLoc)],
+        staff_gidx: Option<usize>,
+        internal_gidx: Option<usize>,
+    ) {
+        let act_name = self.spec.actions[action_idx].name.clone();
+        let mut reported_types: Vec<usize> = Vec::new();
+        for (ridx, row, loc) in debits {
+            if reported_types.contains(ridx) || !self.resource_has_ownership(*ridx) {
+                continue;
+            }
+            reported_types.push(*ridx);
+            let rname = self.spec.resources[*ridx].name.clone();
+            match self.unrelated_actor_permitted_any_aliasing(action_idx, params, perms_for_act, *ridx, &[], staff_gidx, internal_gidx) {
+                SatResult::Sat(_) => self.report(
+                    "CONFUSED_DEPUTY",
+                    &act_name,
+                    None,
+                    *loc,
+                    &format!(
+                        "Confused-deputy risk: a non-staff actor can make '{}' debit '{}' rows it selects by value ('{}'). Permissions only relate the actor to parameter rows; take the row as a parameter and require authority over it in the permission.",
+                        act_name, rname, row
+                    ),
+                    Some(format!(
+                        "{{\"action\":{},\"row\":{},\"resource\":{},\"issue\":\"row selected by caller-supplied value, no authority check\"}}",
+                        json_escape_str(&act_name),
+                        json_escape_str(row),
+                        json_escape_str(&rname)
+                    )),
+                ),
+                SatResult::Unknown => self.report_inconclusive(&act_name, None, *loc, "confused-deputy"),
+                SatResult::Unsat => {}
+            }
+        }
+    }
+
     /// Whether actors can own rows of the resource at all: an `Actor -> R` relation or a
     /// `ref Actor` field.
     fn resource_has_ownership(&self, ridx: usize) -> bool {
@@ -3747,39 +3798,327 @@ impl<'a> Verifier<'a> {
         has_owner_relation || self.spec.resources[ridx].fields.iter().any(|f| f.ty == ValueType::Actor)
     }
 
-    /// How each argument of the action is written directly in its bodies (strongest write wins).
-    fn arg_writes(&self, action_idx: usize) -> Vec<ArgWrite> {
+    /// How each argument of the action is written: directly (`own_writes`, classified under the
+    /// action's permissions) or through the calls it is passed to (`callee_writes`).
+    fn arg_writes(&self, action_idx: usize, own_writes: &[RowWrite], callee_writes: &[Vec<ArgWrite>]) -> Vec<ArgWrite> {
         let act = &self.spec.actions[action_idx];
         let mut writes = vec![ArgWrite::None; act.params.len()];
-        let mut record = |name: &str, write: ArgWrite| {
-            if let Some(k) = act.params.iter().position(|p| p._name == name) {
-                writes[k] = writes[k].max(write);
+        for w in own_writes {
+            if let Some(k) = act.params.iter().position(|p| p._name == w.row) {
+                writes[k] = writes[k].max(w.write);
             }
-        };
-        for br in &act.branches {
-            walk_stmts(&br.body, &mut |st| match &st.kind {
-                StmtKind::Assign { target_name, field_name, value } => {
-                    let write = if Self::is_field_increment(value, target_name, field_name) {
-                        ArgWrite::Credit
-                    } else {
-                        ArgWrite::Debit
-                    };
-                    record(target_name, write);
-                }
-                StmtKind::Delete { target_name, by_key: None } => record(target_name, ArgWrite::Debit),
-                _ => {}
-            });
+        }
+        for (k, param) in act.params.iter().enumerate() {
+            for (callee, i, _) in self.calls_passing(action_idx, &param._name) {
+                writes[k] = writes[k].max(callee_writes[callee].get(i).copied().unwrap_or(ArgWrite::None));
+            }
         }
         writes
     }
 
-    /// `var.field + e` or `e + var.field`: the write only adds to the row's current value.
-    fn is_field_increment(value: &Expr, var: &str, field: &str) -> bool {
-        let is_own_field = |e: &Expr| {
-            matches!(&e.kind, ExprKind::Field { target, field: f, .. }
-                if f == field && matches!(&target.kind, ExprKind::Ident { name, .. } if name == var))
+    /// `(callee, argument position, loc)` for every call in the action that passes `var`.
+    fn calls_passing(&self, action_idx: usize, var: &str) -> Vec<(usize, usize, SrcLoc)> {
+        let mut passed = Vec::new();
+        for br in &self.spec.actions[action_idx].branches {
+            walk_stmts(&br.body, &mut |st| {
+                let (StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. }) = &st.kind else { return };
+                let Some(callee) = self.spec.actions.iter().position(|a| a.name == *callee) else { return };
+                for (i, arg) in args.iter().enumerate() {
+                    if matches!(&arg.kind, ExprKind::Ident { name, .. } if name == var) {
+                        passed.push((callee, i, st.loc));
+                    }
+                }
+            });
+        }
+        passed
+    }
+
+    /// Debits of rows the caller selects by value rather than passing as a parameter: rows bound
+    /// by `query`, `for ... in query` or `let x = call` (written directly or passed to a callee
+    /// that debits them), and `delete Res by(key)`. A permission can only relate the actor to
+    /// parameter rows, so nothing establishes the actor's authority over these.
+    fn key_selected_debits(&self, action_idx: usize, own_writes: &[RowWrite], callee_writes: &[Vec<ArgWrite>]) -> Vec<(usize, String, SrcLoc)> {
+        let act = &self.spec.actions[action_idx];
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let mut selected: Vec<(String, usize)> = Vec::new();
+        for br in &act.branches {
+            walk_stmts(&br.body, &mut |st| {
+                let bound = match &st.kind {
+                    StmtKind::Query { var_name: Some(v), res_name, .. } | StmtKind::ForQuery { var_name: v, res_name, .. } => {
+                        resource_named(res_name).map(|r| (v.clone(), r))
+                    }
+                    StmtKind::LetCall { var_name, callee, .. } => {
+                        match self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref()) {
+                            Some(ValueType::Resource { res_idx: Some(r), .. }) => Some((var_name.clone(), *r)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                selected.extend(bound);
+            });
+        }
+        let mut debits = Vec::new();
+        for w in own_writes.iter().filter(|w| w.write == ArgWrite::Debit) {
+            if let Some(&(_, ridx)) = selected.iter().find(|(v, _)| *v == w.row) {
+                debits.push((ridx, w.row.clone(), w.loc));
+            } else if let Some(res) = w.row.strip_suffix(" by(key)") {
+                debits.extend(resource_named(res).map(|ridx| (ridx, w.row.clone(), w.loc)));
+            }
+        }
+        for (var, ridx) in &selected {
+            for (callee, i, loc) in self.calls_passing(action_idx, var) {
+                if callee_writes[callee].get(i) == Some(&ArgWrite::Debit) {
+                    debits.push((*ridx, var.clone(), loc));
+                }
+            }
+        }
+        debits
+    }
+
+    /// Per-action argument writes including calls, without permissions (a callee's writes are
+    /// made on behalf of whoever called it), propagated through calls to a fixpoint.
+    fn callee_arg_writes(&mut self) -> Vec<Vec<ArgWrite>> {
+        let mut summaries: Vec<Vec<ArgWrite>> = Vec::with_capacity(self.spec.actions.len());
+        for aidx in 0..self.spec.actions.len() {
+            let params = &self.spec.actions[aidx].params;
+            let mut writes = vec![ArgWrite::None; params.len()];
+            for w in self.classify_row_writes(aidx, false) {
+                if let Some(k) = self.spec.actions[aidx].params.iter().position(|p| p._name == w.row) {
+                    writes[k] = writes[k].max(w.write);
+                }
+            }
+            summaries.push(writes);
+        }
+        propagate_param_summaries(self.spec, &mut summaries, |into, from| {
+            let joined = (*into).max(*from);
+            std::mem::replace(into, joined) != joined
+        });
+        summaries
+    }
+
+    /// Classifies every row write in the action's bodies. `x.f = v` is a credit only when
+    /// `v >= x.f` is provable from the rules, the conditions that dominate the write (assumes
+    /// before it and enclosing `if` guards) and, with `with_permission`, the action's
+    /// permissions; anything else, including an undecided proof, a state change or a delete,
+    /// is a debit. Conditions or values that read a field the path already wrote are not
+    /// evaluated on the pre-state: such conditions are dropped and such values are debits.
+    ///
+    /// Row parameters take concrete rows, one run per aliasing (symbolic rows make these
+    /// queries slow); a write is a credit only if it is one under every aliasing.
+    fn classify_row_writes(&mut self, action_idx: usize, with_permission: bool) -> Vec<RowWrite> {
+        let params = self.spec.actions[action_idx].params.clone();
+        // Only `x.f = <expression reading x.f>` can be a credit; without one, one run decides.
+        let mut has_credit_candidate = false;
+        for br in &self.spec.actions[action_idx].branches {
+            walk_stmts(&br.body, &mut |st| {
+                if let StmtKind::Assign { target_name, field_name, value } = &st.kind {
+                    has_credit_candidate |= Self::expr_reads_field(value, target_name, field_name);
+                }
+            });
+        }
+        let assignments = if has_credit_candidate {
+            self.param_row_assignments(&params, &vec![true; params.len()])
+        } else {
+            Some(vec![vec![0; params.len()]])
         };
-        matches!(&value.kind, ExprKind::Binary { op: BinaryOp::Add, lhs, rhs } if is_own_field(lhs) || is_own_field(rhs))
+        let mut combined: Option<Vec<RowWrite>> = None;
+        // Too many aliasings to enumerate: one symbolic run (slower, equally sound).
+        let runs: Vec<Option<Vec<usize>>> = match assignments {
+            Some(rows) => rows.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        for rows in runs {
+            let writes = self.classify_row_writes_at(action_idx, with_permission, rows.as_deref());
+            combined = Some(match combined {
+                None => writes,
+                Some(mut acc) => {
+                    for (a, w) in acc.iter_mut().zip(writes) {
+                        a.write = a.write.max(w.write);
+                    }
+                    acc
+                }
+            });
+        }
+        combined.unwrap_or_default()
+    }
+
+    /// One classification run with row parameter `k` at row `param_rows[k]` (symbolic if `None`).
+    fn classify_row_writes_at(&mut self, action_idx: usize, with_permission: bool, param_rows: Option<&[usize]>) -> Vec<RowWrite> {
+        let act = &self.spec.actions[action_idx];
+        let params = act.params.clone();
+        let branches: Vec<Vec<Stmt>> = act.branches.iter().map(|b| b.body.clone()).collect();
+        let perms: Vec<usize> = (0..self.spec.permissions.len())
+            .filter(|&i| self.spec.permissions[i].action_idx == Some(action_idx))
+            .collect();
+
+        self.solver.push();
+        let mut env = Env::new();
+        let actor = self.fresh_actor();
+        let mut arg_vals = Vec::with_capacity(params.len());
+        for (k, p) in params.iter().enumerate() {
+            let val = match (&p.ty, param_rows) {
+                (ValueType::Resource { .. }, Some(rows)) => Val::Int(LinExpr::constant(rows[k] as i64)),
+                _ => self.fresh_value_of(&p.ty),
+            };
+            env.push(&p._name, val.clone());
+            arg_vals.push(val);
+        }
+        if with_permission && !perms.is_empty() {
+            let mut any_permission = Vec::new();
+            for &pi in &perms {
+                let perm = &self.spec.permissions[pi];
+                let mut perm_env = Env::new();
+                perm_env.push(&perm.param_names[0], Val::Int(actor.clone()));
+                for (k, val) in arg_vals.iter().enumerate() {
+                    perm_env.push(&perm.param_names[k + 1], val.clone());
+                }
+                any_permission.push(self.eval_expr(&mut perm_env, &perm.body).into_bool());
+            }
+            self.solver.assert(BoolExpr::or(any_permission));
+        }
+        let mut out = Vec::new();
+        for body in &branches {
+            let rows = self.row_var_bindings(&params, body);
+            let mut path = WritePath::default();
+            self.classify_block(body, &rows, &mut env, &mut path, &mut out);
+        }
+        self.solver.pop();
+        out
+    }
+
+    fn classify_block(
+        &mut self,
+        stmts: &[Stmt],
+        rows: &[(String, usize)],
+        env: &mut Env,
+        path: &mut WritePath,
+        out: &mut Vec<RowWrite>,
+    ) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assume { cond } => path.conditions.push((cond.clone(), true)),
+                StmtKind::If { cond, then_body, else_body } => {
+                    for (arm, holds) in [(then_body, true), (else_body, false)] {
+                        let mut arm_path = path.clone();
+                        arm_path.conditions.push((cond.clone(), holds));
+                        self.classify_block(arm, rows, env, &mut arm_path, out);
+                        path.written.extend(arm_path.written);
+                    }
+                }
+                StmtKind::Assign { target_name, field_name, value } => {
+                    let write = self.classify_assignment(rows, env, path, target_name, field_name, value);
+                    out.push(RowWrite { row: target_name.clone(), write, loc: st.loc });
+                    path.written.push((target_name.clone(), field_name.clone()));
+                }
+                StmtKind::Delete { target_name, by_key } => {
+                    let row = if by_key.is_some() { format!("{} by(key)", target_name) } else { target_name.clone() };
+                    out.push(RowWrite { row, write: ArgWrite::Debit, loc: st.loc });
+                    path.written.push((target_name.clone(), "state".to_string()));
+                }
+                StmtKind::LetCall { var_name, callee, .. } => {
+                    let returns = self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.clone());
+                    let val = self.fresh_value_of(&returns.unwrap_or(ValueType::Int));
+                    env.push(var_name, val);
+                }
+                StmtKind::Query { var_name: Some(v), .. } | StmtKind::Create { var_name: Some(v), .. } | StmtKind::Upsert { var_name: Some(v), .. } => {
+                    let val = self.fresh_row();
+                    env.push(v, val);
+                }
+                StmtKind::ForQuery { var_name, body, .. } => {
+                    let val = self.fresh_row();
+                    env.push(var_name, val);
+                    // An earlier iteration may already have written what the body writes.
+                    let mut loop_path = path.clone();
+                    walk_stmts(body, &mut |inner| {
+                        if let StmtKind::Assign { target_name, field_name, .. } = &inner.kind {
+                            loop_path.written.push((target_name.clone(), field_name.clone()));
+                        }
+                    });
+                    self.classify_block(body, rows, env, &mut loop_path, out);
+                    path.written = loop_path.written;
+                }
+                StmtKind::Tx { body, .. } => self.classify_block(body, rows, env, path, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn classify_assignment(
+        &mut self,
+        rows: &[(String, usize)],
+        env: &mut Env,
+        path: &WritePath,
+        target: &str,
+        field: &str,
+        value: &Expr,
+    ) -> ArgWrite {
+        let Some(ridx) = Self::row_var_res(rows, target) else { return ArgWrite::Debit };
+        let Some(fidx) = self.spec.resources[ridx].fields.iter().position(|f| f.name == field) else {
+            return ArgWrite::Debit; // `.state`
+        };
+        let reads_other_written = path.written.iter().any(|(v, f)| !(v == target && f == field) && Self::expr_reads_field(value, v, f));
+        if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int
+            || !Self::expr_reads_field(value, target, field)
+            || reads_other_written
+        {
+            return ArgWrite::Debit;
+        }
+        let old_value = Expr {
+            loc: value.loc,
+            kind: ExprKind::Field {
+                target: Box::new(Expr {
+                    loc: value.loc,
+                    kind: ExprKind::Ident { name: target.to_string(), state_res_idx: None, state_val_idx: None, system_idx: None },
+                    ty: ValueType::Resource { name: self.spec.resources[ridx].name.clone(), res_idx: Some(ridx) },
+                    origin_layer: value.origin_layer,
+                }),
+                field: field.to_string(),
+                res_idx: Some(ridx),
+                field_idx: Some(fidx),
+            },
+            ty: ValueType::Int,
+            origin_layer: value.origin_layer,
+        };
+        self.solver.push();
+        for (cond, holds) in &path.conditions {
+            if path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f)) {
+                continue;
+            }
+            let c = self.eval_expr(env, cond).into_bool();
+            self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
+        }
+        let new = self.eval_expr(env, value).into_int();
+        let old = self.eval_expr(env, &old_value).into_int();
+        self.solver.assert(BoolExpr::lt(&new, &old));
+        let can_decrease = self.solver.check_sat();
+        self.solver.pop();
+        match can_decrease {
+            SatResult::Unsat => ArgWrite::Credit,
+            SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
+        }
+    }
+
+    fn fresh_actor(&mut self) -> LinExpr {
+        let v = self.solver.fresh_int();
+        Self::assert_domain(&mut self.solver, v, self.actor_count);
+        LinExpr::var(v)
+    }
+
+    fn fresh_row(&mut self) -> Val {
+        let v = self.solver.fresh_int();
+        Self::assert_domain(&mut self.solver, v, self.opts.scope);
+        Val::Int(LinExpr::var(v))
+    }
+
+    /// An unconstrained value of the type (rows and actors within their slot domains).
+    fn fresh_value_of(&mut self, ty: &ValueType) -> Val {
+        match ty {
+            ValueType::Bool => Val::Bool(BoolExpr::Var(self.solver.fresh_bool())),
+            ValueType::Resource { .. } => self.fresh_row(),
+            ValueType::Actor => Val::Int(self.fresh_actor()),
+            _ => Val::Int(LinExpr::var(self.solver.fresh_int())),
+        }
     }
 
     /// `unrelated_actor_permitted` over every aliasing of the arguments that matter.
@@ -4060,10 +4399,26 @@ fn graph_path(adj: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ArgWrite {
     None,
-    /// Only `x.f = x.f + e`.
+    /// Only `x.f = v` with `v >= x.f` provable (see `classify_row_writes`).
     Credit,
     /// Any other assignment, a state change, or a delete.
     Debit,
+}
+
+/// A write to a row variable (or `Res by(key)` for a keyed delete), classified for the
+/// confused-deputy check.
+struct RowWrite {
+    row: String,
+    write: ArgWrite,
+    loc: SrcLoc,
+}
+
+/// Path facts while classifying writes: dominating conditions (`(cond, holds)`) and the
+/// `(row, field)` pairs already written on the path.
+#[derive(Clone, Default)]
+struct WritePath {
+    conditions: Vec<(Expr, bool)>,
+    written: Vec<(String, String)>,
 }
 
 /// Lock acquisition order across all flows.
