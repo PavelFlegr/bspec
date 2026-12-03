@@ -12,12 +12,22 @@
 //! among aliasings.
 //! Flow `assume`s are never dropped (the caller passes them with the query).
 //!
+//! *Links* `same_id -> a == b` are constraints a query leaves out until a model breaks them:
+//! "two rows with equal ids hold equal values", for every pair of reference rows (quadratic in
+//! their number, and most pairs are distinct rows in the models the solver finds). Leaving a
+//! constraint out only adds models, so an UNSAT answer stands. A model is only returned once
+//! every link touching the query's variables holds: the query is widened to the dropped
+//! variables of such links that are defined by others (an id that is an `ite` of reference
+//! values), a link over kept variables is added when a model breaks it, and the other links can
+//! be made to hold by choosing dropped free variables (a distinct id, an equal value). A link
+//! touching no kept variable is part of what the query dropped, satisfiable on its own.
+//!
 //! Without this, every query re-solved the whole flow (every write of every branch), which made
 //! long `if`/`else` chains take minutes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::super::Val;
+use super::super::{Val, Verifier};
 use super::solving;
 use crate::smt::{BoolExpr, LinExpr, SatResult};
 
@@ -27,7 +37,24 @@ enum Var {
     Int(usize),
 }
 
+/// `same_id -> a == b` (see `ConstraintStore::link`).
+struct Link {
+    same_id: BoolExpr,
+    formula: BoolExpr,
+    /// `Var::index` of the variables of the ids, and of the two values.
+    id_vars: Vec<usize>,
+    value_vars: Vec<usize>,
+}
+
 impl Var {
+    fn from_index(index: usize) -> Self {
+        if index % 2 == 0 {
+            Var::Bool(index / 2)
+        } else {
+            Var::Int(index / 2)
+        }
+    }
+
     /// Dense index shared by both kinds (for vectors indexed by variable).
     fn index(self) -> usize {
         match self {
@@ -50,6 +77,7 @@ struct Item {
 pub(in crate::verify) struct StoreMark {
     items: usize,
     unions: usize,
+    links: usize,
 }
 
 #[derive(Default)]
@@ -57,6 +85,8 @@ pub(in crate::verify) struct ConstraintStore {
     bools: usize,
     ints: usize,
     items: Vec<Item>,
+    /// Constraints added to a query only when its model needs them (see the module doc).
+    links: Vec<Link>,
     /// Per `ite` output variable `v`: `(base, lo, hi)` with `base + lo <= v <= base + hi`,
     /// as stated by its definition (see `ite`).
     offsets: HashMap<usize, (LinExpr, i64, i64)>,
@@ -94,6 +124,25 @@ impl ConstraintStore {
         self.constrain(BoolExpr::ge(&v, &LinExpr::constant(0)));
         self.constrain(BoolExpr::le(&v, &LinExpr::constant(count as i64 - 1)));
         v
+    }
+
+    /// `same_id -> a == b`, included in a query only once a model needs it (see the module doc).
+    pub fn link(&mut self, same_id: BoolExpr, a: &Val, b: &Val) {
+        if matches!(same_id, BoolExpr::False) || same_val(a, b) {
+            return;
+        }
+        let indices = |vars: Vec<Var>| vars.into_iter().map(Var::index).collect::<Vec<usize>>();
+        let mut id_vars = Vec::new();
+        bool_vars(&same_id, &mut id_vars);
+        let mut value_vars = Vec::new();
+        val_vars(a, &mut value_vars);
+        val_vars(b, &mut value_vars);
+        let equal = match (a, b) {
+            (Val::Int(x), Val::Int(y)) => BoolExpr::eq_lin(x, y),
+            (x, y) => iff(x.clone().into_bool(), y.clone().into_bool()),
+        };
+        let formula = BoolExpr::implies(same_id.clone(), equal);
+        self.links.push(Link { same_id, formula, id_vars: indices(id_vars), value_vars: indices(value_vars) });
     }
 
     pub fn constrain(&mut self, formula: BoolExpr) {
@@ -212,13 +261,14 @@ impl ConstraintStore {
     }
 
     pub fn mark(&self) -> StoreMark {
-        StoreMark { items: self.items.len(), unions: self.components.undo_log.len() }
+        StoreMark { items: self.items.len(), unions: self.components.undo_log.len(), links: self.links.len() }
     }
 
     /// Drops every formula added since `mark` (variables are not reused, so none can clash).
     pub fn rollback(&mut self, mark: StoreMark) {
         self.items.truncate(mark.items);
         self.components.undo(mark.unions);
+        self.links.truncate(mark.links);
     }
 
     /// Is `assumptions && goals` satisfiable together with the relevant stored formulas?
@@ -256,17 +306,102 @@ impl ConstraintStore {
         for v in mentioned {
             val_vars(v, &mut seeds);
         }
-        let keep = self.relevant_items(&seeds, slice);
+        let (keep, kept_vars) = self.relevant_items_with_links(seeds, slice);
         let kept_formulas = self.items.iter().zip(&keep).filter(|(_, &k)| k).map(|(item, _)| &item.formula);
-        let formulas: Vec<BoolExpr> = kept_formulas.chain(mandatory.iter().copied()).cloned().collect();
-        solving::solve(formulas, self.bools, self.ints)
+        let mut formulas: Vec<BoolExpr> = kept_formulas.chain(mandatory.iter().copied()).cloned().collect();
+        // Links over kept variables only (see `relevant_items_with_links`), added as models
+        // break them.
+        let mut open_links: Vec<&Link> = self
+            .links
+            .iter()
+            .filter(|link| link.id_vars.iter().chain(&link.value_vars).all(|v| kept_vars.contains(v)))
+            .collect();
+        loop {
+            let model = match solving::solve(formulas.clone(), self.bools, self.ints) {
+                // `Conditions` slices only ever prove UNSAT, which needs no link.
+                SatResult::Sat(model) if slice == Slice::Connected => model,
+                other => return other,
+            };
+            // A broken link's pair of rows is the same row in this model: all of that pair's
+            // links are added at once (one round per cell would re-solve once per cell).
+            let broken_ids: Vec<&BoolExpr> = open_links
+                .iter()
+                .filter(|link| !Verifier::eval_model_bool(&model, &link.formula))
+                .map(|link| &link.same_id)
+                .collect();
+            if broken_ids.is_empty() {
+                return SatResult::Sat(model);
+            }
+            let (broken, holding): (Vec<&Link>, Vec<&Link>) =
+                open_links.into_iter().partition(|link| broken_ids.iter().any(|ids| same_bool(ids, &link.same_id)));
+            formulas.extend(broken.into_iter().map(|link| link.formula.clone()));
+            open_links = holding;
+        }
+    }
+
+    /// `relevant_items`, widened until no link touching the kept variables mentions a dropped
+    /// variable that other variables define (an id that is an `ite` of reference values): such
+    /// a variable is not free to make the link hold. The remaining links either lie entirely
+    /// within the kept variables or can be made to hold by choosing dropped free variables (a
+    /// distinct id, an equal value), like any dropped constraint.
+    fn relevant_items_with_links(&self, mut seeds: Vec<Var>, slice: Slice) -> (Vec<bool>, HashSet<usize>) {
+        loop {
+            let (keep, kept_vars) = self.relevant_items(&seeds, slice);
+            if slice == Slice::Conditions {
+                return (keep, kept_vars);
+            }
+            let before = seeds.len();
+            let mut reaches_kept = HashMap::new();
+            for link in &self.links {
+                let vars = || link.id_vars.iter().chain(&link.value_vars).copied();
+                if vars().any(|v| kept_vars.contains(&v)) {
+                    let bound = vars().filter(|&v| !kept_vars.contains(&v) && self.defined_by_kept(v, &kept_vars, &mut reaches_kept));
+                    seeds.extend(bound.map(Var::from_index).collect::<Vec<_>>());
+                }
+            }
+            if seeds.len() == before {
+                return (keep, kept_vars);
+            }
+        }
+    }
+
+    /// Does the definition of dropped variable `var` depend, through other definitions, on a
+    /// kept variable? Otherwise it is free, or a function of dropped free variables only, which
+    /// can be chosen to give it any value a link needs. `memo` caches the answers of one query.
+    /// Iterative: definition chains can be thousands deep (one `ite` per write).
+    fn defined_by_kept(&self, var: usize, kept_vars: &HashSet<usize>, memo: &mut HashMap<usize, bool>) -> bool {
+        let inputs = |v: usize| -> &[usize] {
+            match self.definition_of.get(v) {
+                Some(&item) if item < self.items.len() => &self.items[item].vars,
+                _ => &[],
+            }
+        };
+        // Depth-first, post-order: a variable is decided once all its inputs are.
+        let mut stack = vec![(var, false)];
+        while let Some((v, inputs_done)) = stack.pop() {
+            if memo.contains_key(&v) {
+                continue;
+            }
+            if inputs_done {
+                let reaches = inputs(v).iter().any(|&i| i != v && (kept_vars.contains(&i) || memo.get(&i) == Some(&true)));
+                memo.insert(v, reaches);
+                continue;
+            }
+            stack.push((v, true));
+            for &input in inputs(v) {
+                if input != v && !kept_vars.contains(&input) && !memo.contains_key(&input) {
+                    stack.push((input, false));
+                }
+            }
+        }
+        memo[&var]
     }
 
     /// The items a query needs. Constraints: those connected to the mandatory formulas through
     /// shared variables (following definitions in both directions, since constraining a
     /// defined variable constrains its inputs). Definitions: those whose outputs some kept
-    /// formula mentions.
-    fn relevant_items(&self, seeds: &[Var], slice: Slice) -> Vec<bool> {
+    /// formula mentions. Returns them with every variable they mention.
+    fn relevant_items(&self, seeds: &[Var], slice: Slice) -> (Vec<bool>, HashSet<usize>) {
         let mut needed: Vec<usize> = seeds.iter().map(|v| v.index()).collect();
         let mut keep = vec![false; self.items.len()];
         if slice == Slice::Connected {
@@ -282,7 +417,7 @@ impl ConstraintStore {
                 }
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         while let Some(v) = needed.pop() {
             if !seen.insert(v) {
                 continue;
@@ -297,7 +432,7 @@ impl ConstraintStore {
                 needed.extend(self.items[idx].vars.iter().copied());
             }
         }
-        keep
+        (keep, seen)
     }
 }
 

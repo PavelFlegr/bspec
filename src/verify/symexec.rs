@@ -159,16 +159,19 @@ struct RowSlot {
     /// Changes whenever `cur` or `pre` changes (keys the read cache and branch merges).
     stamp: u64,
     created: bool,
+    /// Bound through a reference value: its id is that value, and other reference rows of its
+    /// type with an equal id are copies of the same row (see `bind_reference`).
     by_reference: bool,
     /// The rules that read other rows were assumed on `pre` too (not only the row-local
     /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH`.
     pre_fully_assumed: bool,
-    /// A write or havoc through a handle may have changed the row (see `bind_reference`).
-    written_through_handle: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
     last_writes: Vec<(Cell, SrcLoc)>,
+    /// Cells a write through a handle changed since the window start (see
+    /// `match_earlier_copies_now`).
+    handle_written: Vec<Cell>,
     /// `(guard, formula)`: formulas known to hold on the row's values (the filter that selected
     /// it) wherever the row is used, provided the selecting statement ran (`guard`): for ruling
     /// out aliases cheaply (`select_row`).
@@ -178,9 +181,11 @@ struct RowSlot {
     /// kept apart so the common keyed query is ruled out without a solver call (a flow with
     /// thousands of `by(k == N)` queries compares every pair).
     known_constants: Vec<(BoolExpr, LinExpr, i64)>,
-    /// For a handle's own row when the handle may also be an earlier row: "the handle chose
-    /// this row". Other handles may only be this row where it holds; otherwise it would be a
-    /// row nobody selected, a duplicate of their own.
+    /// Where the slot is a row of its own (`None`: always). For a handle's own row when the
+    /// handle may also be an earlier row: "the handle chose this row"; for a reference row:
+    /// "the id is none of the rows the reference was compared with". Elsewhere the slot is a
+    /// phantom, a stale duplicate of another slot's row: other handles may only choose it, and
+    /// rule checks only look at it, where this holds.
     introduced_by: Option<BoolExpr>,
 }
 
@@ -188,6 +193,12 @@ impl RowSlot {
     fn note_write(&mut self, cell: Cell, loc: SrcLoc) {
         self.last_writes.retain(|(c, _)| *c != cell);
         self.last_writes.push((cell, loc));
+    }
+
+    fn note_handle_write(&mut self, cell: Cell) {
+        if !self.handle_written.contains(&cell) {
+            self.handle_written.push(cell);
+        }
     }
 }
 
@@ -343,6 +354,7 @@ type EnvKey = (usize, usize, usize, &'static str, usize);
 enum CachedDefinition {
     Read((usize, Cell)),
     HandleId(usize),
+    SameReferenceId((usize, usize)),
 }
 
 /// Undo point for everything a rule check allocates.
@@ -354,16 +366,17 @@ struct ExecMark {
     static_applications: usize,
     quantifier_values: usize,
     reference_handles: usize,
-    written_references: Vec<usize>,
 }
 
-/// Two reference rows of one type. `same_id` holds whenever their ids are equal and forces
-/// their values equal; one variable per pair, so the narrowed rule checks can rule all of a
-/// pair's congruences out with one fact (see `distinct_rows_goals`).
-struct CongruentPair {
-    earlier: usize,
-    later: usize,
-    same_id: BoolExpr,
+/// One row a write through a handle may change: an option of the handle, or a reference row
+/// that is a copy of an option's row (equal ids; see `write_targets`).
+#[derive(Clone)]
+pub(super) struct WriteTarget {
+    pub slot: usize,
+    /// The handle is this row (the option is chosen and, for a copy, the ids are equal).
+    pub chosen: BoolExpr,
+    /// Index of the option the target stands for (a copy shares its option's new values).
+    pub option: usize,
 }
 
 /// Relations and group membership never change during a flow: they are functions of their
@@ -434,18 +447,14 @@ pub(super) struct SymExec<'v, 'a> {
     /// Per `(handle, cell)`: the option rows' values when the read was defined, and the read
     /// value. Reused while the rows still hold the same values (current or pre-state alike).
     read_cache: HashMap<(usize, Cell), (Vec<Val>, Val)>,
+    /// Per pair of reference rows `(earlier, later)`: "their ids are equal", named once (it
+    /// guards every value one copies from the other).
+    same_reference_ids: HashMap<(usize, usize), BoolExpr>,
     /// Cached values defined since the start, in order, so a rollback can forget the ones whose
     /// defining formulas it drops (see `rollback`).
     cache_log: Vec<CachedDefinition>,
-    /// `(type, id, handle, written_references[type] when bound)`: the handle a reference value
-    /// resolves to, valid while no further reference row of the type was written.
-    reference_handles: Vec<(usize, LinExpr, usize, usize)>,
-    /// Per type: how many rows bound by reference were written through a handle.
-    written_references: Vec<usize>,
-    /// Rows bound by reference of the same type that may be the same row although no handle
-    /// chose between them (see `resolve_reference`): their values are kept equal under equal
-    /// ids (congruence).
-    congruent_references: Vec<CongruentPair>,
+    /// `(type, id, handle)`: the handle a reference value resolves to.
+    reference_handles: Vec<(usize, LinExpr, usize)>,
     next_label: Vec<i64>,
     next_stamp: u64,
     /// Per type: whether some statement of the flow (or of a callee) may change its rows.
@@ -505,10 +514,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             change_counter: 0,
             generation: 0,
             read_cache: HashMap::new(),
+            same_reference_ids: HashMap::new(),
             cache_log: Vec::new(),
             reference_handles: Vec::new(),
-            written_references: vec![0; types],
-            congruent_references: Vec::new(),
             next_label: vec![0; types],
             next_stamp: 0,
             may_change_type: None,
@@ -616,7 +624,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let binding = match (resource_type(&p.ty), spawn.args.get(idx)) {
                 // A reference passed as the row argument.
                 (Some(ridx), Some(Binding::Scalar(Val::Int(id)))) => {
-                    Binding::Row(self.resolve_reference(ridx, id.clone(), true))
+                    Binding::Row(self.bind_reference(ridx, id.clone()))
                 }
                 (_, Some(binding)) => binding.clone(),
                 // A header `spawns X` passes no arguments: the event may be about any row.
@@ -749,7 +757,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let name = var_name.clone().unwrap_or_else(|| format!("new {}", res_name));
                 let slot = self.new_slot(ridx, &name, SlotKind::Created);
                 let handle = self.certain_handle(slot);
-                self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True)], guard, st.loc);
+                self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::True), guard, st.loc);
                 self.apply_initializers(handle, fields, guard, st.loc);
                 self.bind_optional(var_name, Binding::Row(handle));
             }
@@ -766,8 +774,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             StmtKind::Delete { target_name, by_key: None } => {
                 if let Some(handle) = self.lookup_row(target_name) {
-                    let count = self.handles[handle].options.len();
-                    self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::False); count], guard, st.loc);
+                    self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::False), guard, st.loc);
                 }
             }
             StmtKind::Delete { target_name, by_key: Some(_) } => {
@@ -1035,16 +1042,23 @@ impl<'v, 'a> SymExec<'v, 'a> {
         for idx in 0..self.slots.len() {
             let mut values = self.fresh_values(self.slots[idx].ridx);
             values.alive = self.slots[idx].cur.alive.clone();
+            self.slots[idx].pre = values;
+        }
+        for idx in 0..self.slots.len() {
             let stamp = self.new_stamp();
             let slot = &mut self.slots[idx];
-            slot.pre = values.clone();
-            slot.cur = values;
+            slot.cur = slot.pre.clone();
             slot.stamp = stamp;
+            slot.handle_written.clear();
+        }
+        // Copies of one row got the same new values.
+        for idx in 0..self.slots.len() {
+            let cells = self.slots[idx].pre.cells();
+            self.link_to_earlier_copies(idx, &cells, true);
         }
         for idx in 0..self.slots.len() {
             self.assume_rules_on_pre(idx);
         }
-        self.keep_references_congruent(None, &[], true);
         // Rows not bound yet are arbitrary valid rows again.
         self.type_wide_changes.clear();
         self.generation += 1;
@@ -1174,18 +1188,26 @@ impl<'v, 'a> SymExec<'v, 'a> {
         // The havoc keeps the row-local rules together (constrained below) unless it may
         // revive a row; not each one on its own (see `proven_by_steps`).
         let keeps_row_local = !cells.contains(&Cell::Alive);
-        let step = self.begin_step(handle, cells, keeps_row_local);
-        for (slot, chosen) in self.handles[handle].options.clone() {
+        let targets = self.write_targets(handle);
+        let step = self.begin_step(ridx, &targets, cells, keeps_row_local);
+        // One unknown value per option: its copies get the same one.
+        let mut unknowns: Vec<Vec<Option<Val>>> = vec![vec![None; cells.len()]; self.handles[handle].options.len()];
+        for target in &targets {
+            let slot = target.slot;
             self.pending.note_change_without_step(slot, keeps_row_local);
-            self.note_written_through_handle(slot);
-            let when = BoolExpr::and(vec![chosen, self.live.clone()]);
+            let when = BoolExpr::and(vec![target.chosen.clone(), self.live.clone()]);
             let valid_before = self.row_local_rules_hold(slot);
-            for &cell in cells {
+            for (i, &cell) in cells.iter().enumerate() {
                 let Some(old) = self.slots[slot].cur.get(cell) else { continue };
-                let unknown = self.unknown_value(ridx, cell, &old);
+                let unknown = match &unknowns[target.option][i] {
+                    Some(v) => v.clone(),
+                    None => self.unknown_value(ridx, cell, &old),
+                };
+                unknowns[target.option][i] = Some(unknown.clone());
                 let merged = self.store.ite(&when, unknown, old);
                 self.set_cell(slot, cell, merged, true);
                 self.slots[slot].note_write(cell, loc);
+                self.slots[slot].note_handle_write(cell);
             }
             let valid_after = self.row_local_rules_hold(slot);
             self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![when, valid_before]), valid_after));
@@ -1222,7 +1244,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.note_type_changed(ridx, cell);
             }
             push_unique(&mut self.pending.type_havocs, ridx);
-            self.keep_references_congruent(Some(ridx), &cells, false);
+            // Each slot got its own unknown values; copies of one row must agree.
+            for slot in self.slots_of_type(ridx) {
+                self.link_to_earlier_copies(slot, &cells, false);
+            }
             self.type_wide_changes.push(TypeWideChange::Havoc { ridx, cells, guard: guard.clone() });
         }
     }
@@ -1235,7 +1260,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let alive = self.store.named(alive);
             self.set_cell(slot, Cell::Alive, Val::Bool(alive), false);
         }
-        self.keep_references_congruent(Some(ridx), &[Cell::Alive], false);
+        // Copies of one row are deleted together.
+        for slot in self.slots_of_type(ridx) {
+            self.link_to_earlier_copies(slot, &[Cell::Alive], false);
+        }
         self.note_type_changed(ridx, Cell::Alive);
         self.type_wide_changes.push(TypeWideChange::Kill { ridx, guard: guard.clone() });
     }
@@ -1246,17 +1274,20 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let ridx = self.handles[handle].ridx;
         if let (false, Some(initial)) = (self.replaying, self.verifier.spec.resources[ridx].initial_state_idx) {
             let no_match = self.store.fresh_bool();
-            let mut values = Vec::new();
-            for (slot, _) in self.handles[handle].options.clone() {
-                let cur = self.slots[slot].cur.clone();
-                let is_new = BoolExpr::or(vec![no_match.clone(), BoolExpr::not(cur.alive.clone())]);
-                let old_state = cur.state.clone().map_or(Val::Int(LinExpr::constant(0)), Val::Int);
-                values.push(self.store.ite(&is_new, Val::Int(LinExpr::constant(initial as i64)), old_state));
-            }
-            self.write(handle, Cell::State, values, guard, loc);
+            self.write_each(
+                handle,
+                Cell::State,
+                |ex, slot| {
+                    let cur = ex.slots[slot].cur.clone();
+                    let is_new = BoolExpr::or(vec![no_match.clone(), BoolExpr::not(cur.alive.clone())]);
+                    let old_state = cur.state.clone().map_or(Val::Int(LinExpr::constant(0)), Val::Int);
+                    ex.store.ite(&is_new, Val::Int(LinExpr::constant(initial as i64)), old_state)
+                },
+                guard,
+                loc,
+            );
         }
-        let count = self.handles[handle].options.len();
-        self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True); count], guard, loc);
+        self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::True), guard, loc);
         self.apply_initializers(handle, fields, guard, loc);
     }
 
@@ -1279,42 +1310,168 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// `r.n + 1` rather than to "whatever x reads, plus one", which keeps chains of writes
     /// through possibly-aliased handles easy for the solver.
     fn assign(&mut self, handle: usize, cell: Cell, value: &Expr, guard: &BoolExpr, loc: SrcLoc) {
-        let options: Vec<usize> = self.handles[handle].options.iter().map(|(s, _)| *s).collect();
-        let values = if options.len() == 1 {
-            vec![self.eval(value)]
-        } else {
-            options
-                .into_iter()
-                .map(|slot| {
-                    let saved = self.focus.replace((handle, slot));
-                    let v = self.eval(value);
-                    self.focus = saved;
-                    v
-                })
-                .collect()
-        };
-        self.write(handle, cell, values, guard, loc);
+        if self.handles[handle].options.len() == 1 {
+            let v = self.eval(value);
+            return self.write_each(handle, cell, |_, _| v.clone(), guard, loc);
+        }
+        self.write_each(
+            handle,
+            cell,
+            |ex, slot| {
+                let saved = ex.focus.replace((handle, slot));
+                let v = ex.eval(value);
+                ex.focus = saved;
+                v
+            },
+            guard,
+            loc,
+        );
     }
 
-    /// Stores `values[i]` into the cell of the handle's i-th possible row, where it is the row.
-    /// `guard` is the statement's path condition (for the write step).
-    fn write(&mut self, handle: usize, cell: Cell, values: Vec<Val>, guard: &BoolExpr, loc: SrcLoc) {
+    /// Stores `value_on(slot)` into the cell of every row the handle may be, where it is that
+    /// row, and the same value into the copies of that row (see `write_targets`): they hold
+    /// the same values wherever they are that row, and evaluating again through a copy's own
+    /// reference fields would bind new reference rows for nothing. `guard` is the statement's
+    /// path condition (for the write step).
+    fn write_each(
+        &mut self,
+        handle: usize,
+        cell: Cell,
+        mut value_on: impl FnMut(&mut Self, usize) -> Val,
+        guard: &BoolExpr,
+        loc: SrcLoc,
+    ) {
         let ridx = self.handles[handle].ridx;
+        let targets = self.write_targets(handle);
+        let options: Vec<usize> = self.handles[handle].options.iter().map(|(slot, _)| *slot).collect();
+        let option_values: Vec<Val> = options.into_iter().map(|slot| value_on(self, slot)).collect();
+        let values: Vec<Val> = targets.iter().map(|t| option_values[t.option].clone()).collect();
         // Deleting a row cannot make a rule fail (rules only constrain existing rows).
         let deletes = cell == Cell::Alive && values.iter().all(|v| matches!(v, Val::Bool(BoolExpr::False)));
-        let step = if deletes { None } else { self.begin_step(handle, &[cell], false) };
-        for ((slot, chosen), value) in self.handles[handle].options.clone().into_iter().zip(values.iter().cloned()) {
+        let step = if deletes { None } else { self.begin_step(ridx, &targets, &[cell], false) };
+        for (target, value) in targets.iter().zip(values.iter().cloned()) {
+            let slot = target.slot;
             let Some(old) = self.slots[slot].cur.get(cell) else { continue };
-            self.note_written_through_handle(slot);
-            let when = BoolExpr::and(vec![chosen, self.live.clone()]);
+            let when = BoolExpr::and(vec![target.chosen.clone(), self.live.clone()]);
             let merged = self.store.ite(&when, value, old);
             self.set_cell(slot, cell, merged, true);
             self.slots[slot].note_write(cell, loc);
+            self.slots[slot].note_handle_write(cell);
             self.cell_writes.push(CellWrite { slot, cell, loc });
         }
         self.finish_step(step, guard, Some((cell, &values)));
         self.pending.last_write = Some(loc);
         self.note_type_changed(ridx, cell);
+    }
+
+    /// The rows a write through the handle may change: its options, and for an option bound
+    /// by reference every other reference row of its type with an equal id. Such rows are
+    /// copies of one row (`bind_reference` keeps them apart for cheap reads), so a write to
+    /// one must reach all of them, or a later read through another copy would see the row's
+    /// old values.
+    pub(super) fn write_targets(&mut self, handle: usize) -> Vec<WriteTarget> {
+        let options = self.handles[handle].options.clone();
+        let mut targets: Vec<WriteTarget> = options
+            .iter()
+            .enumerate()
+            .map(|(option, (slot, chosen))| WriteTarget { slot: *slot, chosen: chosen.clone(), option })
+            .collect();
+        for (option, (slot, chosen)) in options.iter().enumerate() {
+            for copy in self.possible_copies(*slot) {
+                let same = self.same_reference_id(*slot, copy);
+                targets.push(WriteTarget { slot: copy, chosen: BoolExpr::and(vec![chosen.clone(), same]), option });
+            }
+        }
+        targets
+    }
+
+    /// The other reference rows of the slot's type that may be the same row (a reference row
+    /// only shares its row with other reference rows: see `bind_reference`).
+    fn possible_copies(&self, slot: usize) -> Vec<usize> {
+        let s = &self.slots[slot];
+        if !s.by_reference {
+            return Vec::new();
+        }
+        self.slots_of_type(s.ridx)
+            .into_iter()
+            .filter(|&other| other != slot && self.slots[other].by_reference)
+            .filter(|&other| !matches!(BoolExpr::eq_lin(&s.id, &self.slots[other].id), BoolExpr::False))
+            .collect()
+    }
+
+    /// Is the slot's current value of `cell` another expression than its window-start value?
+    fn changed_since_pre(&self, slot: usize, cell: Cell) -> bool {
+        let s = &self.slots[slot];
+        match (s.pre.get(cell), s.cur.get(cell)) {
+            (Some(pre), Some(cur)) => !same_val(&pre, &cur),
+            _ => true,
+        }
+    }
+
+    /// "Two reference rows are copies of one row": their ids are equal. Exactly that (not
+    /// merely implied by it): a write to one row must not reach a row with another id.
+    fn same_reference_id(&mut self, a: usize, b: usize) -> BoolExpr {
+        let key = (a.min(b), a.max(b));
+        if let Some(same) = self.same_reference_ids.get(&key) {
+            return same.clone();
+        }
+        let same = BoolExpr::eq_lin(&self.slots[a].id, &self.slots[b].id);
+        let same = self.store.named(same);
+        self.same_reference_ids.insert(key, same.clone());
+        self.cache_log.push(CachedDefinition::SameReferenceId(key));
+        same
+    }
+
+    /// "Where `slot` and an earlier reference row it may be a copy of have equal ids, their
+    /// `cells` are equal" (window-start values with `pre`, else current ones), for each such
+    /// row, as links (`ConstraintStore::link`): quadratic in the reference rows of a type, but
+    /// only the few pairs a model makes equal reach the solver. Stated after every change that
+    /// gave copies values of their own (allocation, rebase, type-wide changes); handle writes
+    /// reach every copy directly (`write_targets`).
+    fn link_to_earlier_copies(&mut self, slot: usize, cells: &[Cell], pre: bool) {
+        for other in self.possible_copies(slot).into_iter().filter(|&other| other < slot) {
+            self.link_to_earlier_copy(slot, other, cells, pre);
+        }
+    }
+
+    fn link_to_earlier_copy(&mut self, slot: usize, other: usize, cells: &[Cell], pre: bool) {
+        let (mine, theirs) = if pre {
+            (&self.slots[slot].pre, &self.slots[other].pre)
+        } else {
+            (&self.slots[slot].cur, &self.slots[other].cur)
+        };
+        let pairs: Vec<(Val, Val)> = cells.iter().filter_map(|&cell| Some((mine.get(cell)?, theirs.get(cell)?))).collect();
+        let same_id = BoolExpr::eq_lin(&self.slots[slot].id, &self.slots[other].id);
+        for (a, b) in pairs {
+            self.store.link(same_id.clone(), &a, &b);
+        }
+    }
+
+    /// A new reference row's current values, where it is a copy of an earlier reference row
+    /// (its window-start values are linked already): cells either changed since the window
+    /// start must agree. An earlier row written through a handle since then is copied exactly,
+    /// `ite(same_id, earlier, own)`: a link would require the new row's own replay of the
+    /// type-wide changes (valid, since it started valid) to equal a row the flow may have
+    /// broken. Rows changed by type-wide changes only (the same ones, from equal values) are
+    /// linked.
+    fn match_earlier_copies_now(&mut self, slot: usize) {
+        let cells = self.slots[slot].cur.cells();
+        for other in self.possible_copies(slot).into_iter().filter(|&other| other < slot) {
+            let changed: Vec<Cell> =
+                cells.iter().copied().filter(|&c| self.changed_since_pre(slot, c) || self.changed_since_pre(other, c)).collect();
+            if self.slots[other].handle_written.is_empty() {
+                self.link_to_earlier_copy(slot, other, &changed, false);
+                continue;
+            }
+            let same = self.same_reference_id(other, slot);
+            for cell in changed {
+                let (Some(theirs), Some(mine)) = (self.slots[other].cur.get(cell), self.slots[slot].cur.get(cell)) else {
+                    continue;
+                };
+                let value = self.store.ite(&same, theirs, mine);
+                self.slots[slot].cur.set(cell, value);
+            }
+        }
     }
 
     fn set_cell(&mut self, slot: usize, cell: Cell, value: Val, dirty: bool) {
@@ -1536,49 +1693,41 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// The row whose id is `id` (a reference value): one of the rows bound so far with that id,
-    /// or another row.
+    /// or a row of its own.
     ///
-    /// Earlier rows bound by reference themselves are only offered once a write through a
-    /// handle may have changed them: until then the new row is kept congruent with them
-    /// instead (equal ids, equal values: `add_reference_congruences`), which is exact but
-    /// leaves the reads plain values. Offering them, every rule assumption on a row adds a
-    /// referenced row and each later reference reads through a choice among all of them.
-    /// Forgetting the congruence would let `a.owner == b.owner` read two unrelated rows: extra
-    /// behaviour that hides dead branches and liveness traps, and reports rules broken by
-    /// copying a reference (`c.owner = b.owner`). Named rows (parameters,
-    /// queries) stay options, so `t.src == a` still makes `t.src.f` read `a.f`. When a
-    /// reference row is written later, the handles resolved before are not reused (see
-    /// `note_written_through_handle`): the next read compares with the written row, and
-    /// otherwise reads the same row as before.
+    /// Only rows bound otherwise (parameters, queries, created rows) are offered, so
+    /// `t.src == a` makes `t.src.f` read `a.f`. Earlier reference rows are not: offering them,
+    /// every rule assumption on a row adds a referenced row and each later reference would read
+    /// through a choice among all of them. A new reference row whose id equals an earlier
+    /// reference row's is a *copy* of that row instead: it starts with its values
+    /// (`link_to_earlier_copies`) and every write reaches all copies (`write_targets`).
+    /// Forgetting that would let `a.owner == b.owner` read two unrelated rows: extra behaviour
+    /// that hides dead branches and liveness traps, and reports rules broken by copying a
+    /// reference (`c.owner = b.owner`).
+    ///
+    /// The own row is only a row of its own where the id matches none of the offered rows
+    /// (`introduced_by`). Elsewhere it is a stale duplicate of the matching row (writes through
+    /// that row's handles do not reach it): it must never be chosen or checked there.
+    /// Rows bound later get labels distinct from every reference id (`new_slot`), so the
+    /// resolution stays valid for the rest of the flow.
     fn bind_reference(&mut self, ridx: usize, id: LinExpr) -> usize {
-        self.resolve_reference(ridx, id, false)
-    }
-
-    /// `bind_reference`; with `offer_every_row` for a handle kept as a binding (an event's
-    /// parameter), which later writes to reference rows cannot re-resolve.
-    fn resolve_reference(&mut self, ridx: usize, id: LinExpr, offer_every_row: bool) -> usize {
-        let written = self.written_references[ridx];
-        let cached = self.reference_handles.iter().rev().find(|(t, i, _, _)| *t == ridx && *i == id);
-        let mut own_before = None;
-        if let Some(&(_, _, h, written_then)) = cached {
-            if written_then == written && !offer_every_row {
-                return h;
-            }
-            // Read the same row as before when the id matches none of the rows offered now.
-            own_before = self.handles[h].options.last().map(|(slot, _)| *slot);
+        if let Some(&(_, _, h)) = self.reference_handles.iter().rev().find(|(t, i, _)| *t == ridx && *i == id) {
+            return h;
         }
         let mut options = Vec::new();
         for slot in self.slots_of_type(ridx) {
-            let s = &self.slots[slot];
-            // The previous resolution's own row is the fallback, added last.
-            if Some(slot) == own_before || (s.by_reference && !s.written_through_handle && !offer_every_row) {
+            if self.slots[slot].by_reference {
                 continue;
             }
             let same = BoolExpr::eq_lin(&id, &self.slots[slot].id);
+            let same = match &self.slots[slot].introduced_by {
+                Some(introduced) => BoolExpr::and(vec![same, introduced.clone()]),
+                None => same,
+            };
             match same {
                 BoolExpr::True => {
                     let h = self.certain_handle(slot);
-                    self.reference_handles.push((ridx, id, h, written));
+                    self.reference_handles.push((ridx, id, h));
                     return h;
                 }
                 BoolExpr::False => {}
@@ -1587,123 +1736,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         let none_of_them = BoolExpr::and(options.iter().map(|(_, c)| BoolExpr::not(c.clone())).collect());
         let none_of_them = self.store.named(none_of_them);
-        let own = match own_before {
-            Some(slot) => slot,
-            None => {
-                let name = format!("referenced {}", self.verifier.spec.resources[ridx].name);
-                self.new_slot(ridx, &name, SlotKind::Reference(id.clone()))
-            }
-        };
-        if own_before.is_some() {
-            // The fallback row was read (and assumed valid) before these rows were offered: one
-            // of them may be the same row, which then started the window with the same values.
-            // Without this a read switching to the written row would see unrelated values.
-            for (slot, same) in &options {
-                if self.slots[*slot].by_reference {
-                    let same_start = self.same_pre_values(*slot, own);
-                    self.store.constrain(BoolExpr::implies(same.clone(), same_start));
-                }
-            }
+        let name = format!("referenced {}", self.verifier.spec.resources[ridx].name);
+        let own = self.new_slot(ridx, &name, SlotKind::Reference(id.clone()));
+        if !matches!(none_of_them, BoolExpr::True) {
+            self.slots[own].introduced_by = Some(none_of_them.clone());
         }
         options.push((own, none_of_them));
         let h = self.add_handle(ridx, options);
-        self.reference_handles.push((ridx, id, h, written));
+        self.reference_handles.push((ridx, id, h));
         h
-    }
-
-    /// "The two slots' window-start values are equal", cell by cell.
-    fn same_pre_values(&self, a: usize, b: usize) -> BoolExpr {
-        let (a, b) = (&self.slots[a].pre, &self.slots[b].pre);
-        let equal = a.cells().into_iter().filter_map(|cell| Some(val_equal(&a.get(cell)?, &b.get(cell)?))).collect();
-        BoolExpr::and(equal)
-    }
-
-    /// "The listed cells are equal on both slots" (window-start or current values); cells
-    /// that are the same expression on both are left out.
-    fn same_cells(&self, a: usize, b: usize, cells: &[Cell], pre: bool) -> BoolExpr {
-        let values = |slot: usize| if pre { &self.slots[slot].pre } else { &self.slots[slot].cur };
-        let (a, b) = (values(a), values(b));
-        let mut equal = Vec::new();
-        for &cell in cells {
-            if let (Some(x), Some(y)) = (a.get(cell), b.get(cell)) {
-                if !same_val(&x, &y) {
-                    equal.push(val_equal(&x, &y));
-                }
-            }
-        }
-        BoolExpr::and(equal)
-    }
-
-    /// Congruence of two reference rows: equal ids mean the same row, hence equal values in
-    /// `cells` (window-start or current values).
-    fn constrain_congruent(&mut self, pair: usize, cells: &[Cell], pre: bool) {
-        let CongruentPair { earlier, later, ref same_id } = self.congruent_references[pair];
-        let equal = self.same_cells(earlier, later, cells, pre);
-        if !matches!(equal, BoolExpr::True) {
-            self.store.constrain(BoolExpr::implies(same_id.clone(), equal));
-        }
-    }
-
-    /// A new reference row may be any earlier reference row of its type that no handle wrote
-    /// (`resolve_reference` does not offer those): constrain it equal to each of them under
-    /// equal ids, now and after every later type-wide change (`keep_references_congruent`).
-    fn add_reference_congruences(&mut self, slot: usize) {
-        let ridx = self.slots[slot].ridx;
-        let cells = self.slots[slot].cur.cells();
-        for earlier in self.slots_of_type(ridx) {
-            let e = &self.slots[earlier];
-            if earlier == slot || !e.by_reference || e.written_through_handle {
-                continue;
-            }
-            // Only "equal ids -> same_id" is needed: same_id merely forces equal values, so
-            // the search may leave it true wherever the values can be equal anyway, instead
-            // of having to separate the ids.
-            let same_id = self.store.fresh_bool();
-            let ids_equal = BoolExpr::eq_lin(&self.slots[earlier].id, &self.slots[slot].id);
-            self.store.constrain(BoolExpr::implies(ids_equal, same_id.clone()));
-            self.congruent_references.push(CongruentPair { earlier, later: slot, same_id });
-            let pair = self.congruent_references.len() - 1;
-            self.constrain_congruent(pair, &cells, true);
-            // Current values that are still the window-start ones are equal already.
-            let changed: Vec<Cell> =
-                cells.iter().copied().filter(|&c| self.changed_since_pre(earlier, c) || self.changed_since_pre(slot, c)).collect();
-            self.constrain_congruent(pair, &changed, false);
-        }
-    }
-
-    /// Is the slot's current value of `cell` another expression than its window-start value?
-    fn changed_since_pre(&self, slot: usize, cell: Cell) -> bool {
-        let s = &self.slots[slot];
-        match (s.pre.get(cell), s.cur.get(cell)) {
-            (Some(pre), Some(cur)) => !same_val(&pre, &cur),
-            _ => true,
-        }
-    }
-
-    /// After a change to every row of type `ridx` (each slot got its own unknown values):
-    /// congruent reference rows that no handle wrote since still hold the same row's values.
-    /// With `pre`, after a rebase: every congruent pair gets the same window-start values.
-    fn keep_references_congruent(&mut self, ridx: Option<usize>, cells: &[Cell], pre: bool) {
-        for pair in 0..self.congruent_references.len() {
-            let CongruentPair { earlier: a, later: b, .. } = self.congruent_references[pair];
-            if ridx.is_some_and(|t| self.slots[a].ridx != t) {
-                continue;
-            }
-            if !pre && (self.slots[a].written_through_handle || self.slots[b].written_through_handle) {
-                continue;
-            }
-            let cells = if cells.is_empty() { self.slots[a].cur.cells() } else { cells.to_vec() };
-            self.constrain_congruent(pair, &cells, pre);
-        }
-    }
-
-    /// A write or havoc through a handle reached `slot` (where the handle is that row).
-    fn note_written_through_handle(&mut self, slot: usize) {
-        let s = &mut self.slots[slot];
-        if s.by_reference && !s.written_through_handle {
-            self.written_references[s.ridx] += 1;
-        }
-        s.written_through_handle = true;
     }
 
     fn certain_handle(&mut self, slot: usize) -> usize {
@@ -1756,9 +1797,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
             pre_fully_assumed: false,
-            written_through_handle: false,
             initial: (pre, stamp),
             last_writes: Vec::new(),
+            handle_written: Vec::new(),
             facts: Vec::new(),
             known_constants: Vec::new(),
             introduced_by: None,
@@ -1775,13 +1816,20 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             // Arbitrary values, constrained by the caller (`bind_call_created_row`).
             SlotKind::CreatedByCall => self.slots[idx].cur.alive = BoolExpr::False,
-            SlotKind::Existing | SlotKind::Reference(_) => {
+            SlotKind::Existing => {
                 self.assume_rules_on_pre(idx);
                 self.apply_type_wide_changes(idx);
             }
-        }
-        if by_reference {
-            self.add_reference_congruences(idx);
+            SlotKind::Reference(_) => {
+                // A copy of an earlier reference row has that row's values (see
+                // `bind_reference`): at the window start, and now (the earlier copy may have
+                // been written since).
+                let cells = self.slots[idx].pre.cells();
+                self.link_to_earlier_copies(idx, &cells, true);
+                self.assume_rules_on_pre(idx);
+                self.apply_type_wide_changes(idx);
+                self.match_earlier_copies_now(idx);
+            }
         }
         let slot = &mut self.slots[idx];
         slot.initial = (slot.cur.clone(), slot.stamp);
@@ -1994,7 +2042,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.assume_checked_rule_on_pre(rule, checked);
         let holds = self.rule_holds_on(rule, checked, false);
         let s = &self.slots[checked];
-        let goal = BoolExpr::and(vec![guard.clone(), s.cur.alive.clone(), BoolExpr::not(holds)]);
+        // A phantom slot (see `introduced_by`) is no row: only a row of its own can break a rule.
+        let exists = s.introduced_by.clone().unwrap_or(BoolExpr::True);
+        let goal = BoolExpr::and(vec![guard.clone(), exists, s.cur.alive.clone(), BoolExpr::not(holds)]);
         // Most violations need no aliasing: look for one among distinct rows first, a much
         // easier search (a model of the narrowed question is a model of the question).
         let decided = match mode {
@@ -2073,21 +2123,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
         const DISTINCT_ID_BASE: i64 = 1 << 40;
         let mut goals = self.distinct_rows.clone();
         let mut pinned: Vec<&LinExpr> = Vec::new();
-        for (_, id, _, _) in &self.reference_handles {
+        for (_, id, _) in &self.reference_handles {
             let single_variable = matches!(id.terms[..], [(_, 1)]) && id.constant == 0;
             if single_variable && !pinned.contains(&id) {
                 let value = LinExpr::constant(DISTINCT_ID_BASE + pinned.len() as i64);
                 goals.push(BoolExpr::eq_lin(id, &value));
                 pinned.push(id);
-            }
-        }
-        // Reference rows with distinct pinned ids are distinct rows: stated as facts, their
-        // congruences drop out of the narrowed question instead of leaving the solver to
-        // refute each one.
-        for pair in &self.congruent_references {
-            let (a, b) = (&self.slots[pair.earlier].id, &self.slots[pair.later].id);
-            if a != b && pinned.contains(&a) && pinned.contains(&b) {
-                goals.push(BoolExpr::not(pair.same_id.clone()));
             }
         }
         let unpinned = if pinned.is_empty() { Vec::new() } else { self.distinct_rows.clone() };
@@ -2116,7 +2157,6 @@ impl<'v, 'a> SymExec<'v, 'a> {
             static_applications: self.static_applications.len(),
             quantifier_values: self.quantifier_values.len(),
             reference_handles: self.reference_handles.len(),
-            written_references: self.written_references.clone(),
         }
     }
 
@@ -2127,8 +2167,6 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.static_applications.truncate(mark.static_applications);
         self.quantifier_values.truncate(mark.quantifier_values);
         self.reference_handles.truncate(mark.reference_handles);
-        self.written_references = mark.written_references;
-        self.congruent_references.retain(|pair| pair.later < mark.slots);
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
         // Values defined after the mark lost their definitions with the store rollback, even on
         // handles that existed before it: using them again would read unconstrained variables.
@@ -2141,6 +2179,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     if let Some(handle) = self.handles.get_mut(h) {
                         handle.id = None;
                     }
+                }
+                CachedDefinition::SameReferenceId(pair) => {
+                    self.same_reference_ids.remove(&pair);
                 }
             }
         }
@@ -2212,15 +2253,19 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// "Both handles denote the same row".
-    fn same_row(&self, a: usize, b: usize) -> BoolExpr {
+    fn same_row(&mut self, a: usize, b: usize) -> BoolExpr {
         if a == b {
             return BoolExpr::True;
         }
         let mut cases = Vec::new();
-        for (sa, ca) in &self.handles[a].options {
-            for (sb, cb) in &self.handles[b].options {
+        for (sa, ca) in self.handles[a].options.clone() {
+            for (sb, cb) in self.handles[b].options.clone() {
                 if sa == sb {
                     cases.push(BoolExpr::and(vec![ca.clone(), cb.clone()]));
+                } else if self.possible_copies(sa).contains(&sb) {
+                    // Two copies of one row (see `bind_reference`).
+                    let same = self.same_reference_id(sa, sb);
+                    cases.push(BoolExpr::and(vec![ca.clone(), cb.clone(), same]));
                 }
             }
         }

@@ -1,0 +1,72 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+// A self-referential rule (Boss: o.boss.limit >= o.limit) binds a chain of Owner reference rows,
+// every pair of which may be the same row. With their equalities stated eagerly every query was
+// solved over all pairs (1 s; fuzz spec s7 of this shape > 300 s); now only the pairs a model
+// makes equal reach the solver (links, see constraints.rs). Must stay well under 0.5 s.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    boss : ref Owner
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+    index (note)
+    index (balance)
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    dst : ref Account
+    amount : int
+    index (amount)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule Boss { forall o: Owner => o.boss.limit >= o.limit }
+rule DstNote { forall t: Transfer => t.dst.note <= t.src.note + 1 }
+action Dec(d: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+            assume d.balance >= 1
+            d.balance = d.balance - 1
+        }
+    }
+}
+action Bump(p: Owner) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(p) {
+            p.limit = p.limit + 0
+        }
+    }
+}
+action W(b: Account, o: Owner, u: Transfer, t: Transfer, a: Account, k: int) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Owner, Transfer) {
+            for x2 in query Account by(note == 2) {
+                o.boss = t.dst.owner
+            }
+        }
+    }
+}

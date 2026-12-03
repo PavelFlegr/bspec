@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{Cell, PendingChecks, RowValues, SymExec};
+use super::{Cell, PendingChecks, RowValues, SymExec, WriteTarget};
 use crate::ast::Expr;
 use crate::smt::BoolExpr;
 use crate::verify::Val;
@@ -51,8 +51,8 @@ pub(super) struct StepStart {
 }
 
 struct RowBeforeStep {
-    /// Index into the handle's options.
-    option: usize,
+    /// Index into the write's targets.
+    target: usize,
     slot: usize,
     chosen: BoolExpr,
     values: RowValues,
@@ -100,15 +100,21 @@ impl SymExec<'_, '_> {
             })
     }
 
-    /// Records the rule values on the handle's rows before a change of `cells`; `None` when no
-    /// rule needs a step. Created rows are skipped: they are always checked directly. With
-    /// `keeps_row_local`, the change is known to preserve the row-local rules (a havoc
-    /// constrained to), so only the other rules need a step.
-    pub(super) fn begin_step(&mut self, handle: usize, cells: &[Cell], keeps_row_local: bool) -> Option<StepStart> {
+    /// Records the rule values on the rows a write may change (`targets`, of type `ridx`)
+    /// before a change of `cells`; `None` when no rule needs a step. Created rows are skipped:
+    /// they are always checked directly. With `keeps_row_local`, the change is known to
+    /// preserve the row-local rules (a havoc constrained to), so only the other rules need a
+    /// step.
+    pub(super) fn begin_step(
+        &mut self,
+        ridx: usize,
+        targets: &[WriteTarget],
+        cells: &[Cell],
+        keeps_row_local: bool,
+    ) -> Option<StepStart> {
         if !self.check_rules {
             return None;
         }
-        let ridx = self.handles[handle].ridx;
         let rules: Vec<usize> = (0..self.rules.len())
             .filter(|&r| {
                 let rule = &self.rules[r];
@@ -122,25 +128,25 @@ impl SymExec<'_, '_> {
             return None;
         }
         let mut rows = Vec::new();
-        for (option, (slot, chosen)) in self.handles[handle].options.clone().into_iter().enumerate() {
+        for (target, WriteTarget { slot, chosen, .. }) in targets.iter().cloned().enumerate() {
             if self.slots[slot].created {
                 continue;
             }
             let values = self.slots[slot].cur.clone();
             let before = rules.iter().map(|&r| (r, self.invariant_on_values(r, slot, &values))).collect();
-            rows.push(RowBeforeStep { option, slot, chosen, values, before });
+            rows.push(RowBeforeStep { target, slot, chosen, values, before });
         }
         Some(StepStart { rows })
     }
 
     /// Ends a step begun by `begin_step`. `written` is the cell a write stored and its value
-    /// per option of the handle (`None` for havocs).
+    /// per target (`None` for havocs).
     pub(super) fn finish_step(&mut self, start: Option<StepStart>, guard: &BoolExpr, written: Option<(Cell, &[Val])>) {
         let Some(StepStart { rows }) = start else { return };
         for row in rows {
             let written_values = written.and_then(|(cell, values)| {
                 let mut after = row.values.clone();
-                after.set(cell, values.get(row.option)?.clone());
+                after.set(cell, values.get(row.target)?.clone());
                 Some(after)
             });
             let mut rules = Vec::new();
@@ -167,6 +173,8 @@ impl SymExec<'_, '_> {
     /// evaluated with the handle's reads taken from that row (as `assign` evaluates values).
     pub(super) fn focus_assumption(&mut self, cond: &Expr, guard: &BoolExpr, handles: &[usize]) {
         for &handle in handles {
+            // Not about copies of the handle's rows (`write_targets`): a step on a copy is
+            // proven without them, or the copy is checked directly.
             for (slot, chosen) in self.handles[handle].options.clone() {
                 let saved = self.focus.replace((handle, slot));
                 let holds = self.eval(cond).into_bool();

@@ -1,0 +1,36 @@
+// expect: finding DEAD_BRANCH
+// q == u.src == b, so q.balance = 5 sets b's balance and the if is dead. The phantom reference
+// row for u.src (a stale duplicate of b) could be chosen by the query, so the write went to the
+// copy and b.balance stayed unknown: the dead branch was missed.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    index (note)
+}
+resource Transfer {
+    states { Pending }
+    initial Pending
+    src : ref Account
+}
+rule R { forall t: Transfer => t.src.note >= 0 }
+action W(b: Account, u: Transfer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Transfer) {
+            assume u.src == b
+            let q = query Account by(note == 1)
+            assume q == u.src
+            q.balance = 5
+            if b.balance != 5 {
+                b.note = 7
+            }
+        }
+    }
+}

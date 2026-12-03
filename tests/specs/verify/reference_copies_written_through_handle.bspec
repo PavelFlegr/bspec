@@ -1,0 +1,36 @@
+// expect: finding INVARIANT_VIOLATION
+// u.src, u.dst and u.via are all b: three reference rows that are copies of one row. Writing b
+// reached only one copy, and u.src.balance read a stale copy (and every copy at once), so
+// copying the arbitrary k into b's balance passed. Writes now reach every copy.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+}
+resource Transfer {
+    states { Pending }
+    initial Pending
+    src : ref Account
+    dst : ref Account
+    via : ref Account
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule R { forall t: Transfer => t.src.note >= 0 and t.dst.note >= 0 and t.via.note >= 0 }
+action W(u: Transfer, b: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Transfer) {
+            assume u.src == b
+            assume u.dst == b
+            assume u.via == b
+            b.balance = k
+            b.balance = u.src.balance
+        }
+    }
+}
