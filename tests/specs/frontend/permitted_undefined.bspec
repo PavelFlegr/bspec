@@ -1,0 +1,3 @@
+// expect: error undefined identifier 'permitted'
+resource A { states { X } }
+rule R { permitted }

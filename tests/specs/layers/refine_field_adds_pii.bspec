@@ -1,0 +1,10 @@
+// `refine resource U { email: pii key }` over `email: key` used to drop the pii marking
+// silently, so the egress below went unreported (declaring it pii directly reports it).
+// expect: finding PII_EGRESS
+layer root
+system Mailer
+resource U { states { X } email: key }
+action Mailer.Send(k: key) { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines root
+refine resource U { email: pii key }
+action Notify(u: U) { on NotFound on ResourceUnavailable on Timeout on Ok { call Mailer.Send(u.email) } }

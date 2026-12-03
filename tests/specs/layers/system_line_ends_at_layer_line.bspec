@@ -1,0 +1,11 @@
+// A `system` line in layer 'a' used to own the unqualified actions of sibling layer 'b'
+// and drag the system (with its group 'G', unknown in 'b') into b's view.
+// expect: ok
+layer root
+resource A { states { X } }
+layer a refines root
+group G
+system S in G
+action Fa(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer b refines root
+action Fb(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }

@@ -1,0 +1,23 @@
+// A `let` rebinding the locked parameter used to pass for the locked row in race checks.
+// expect: error 'a' is already defined in this scope
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    k : int
+    index (k)
+}
+action Bump(a: Account, key: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(a) {
+            let a = query Account by(k == key)
+            a.balance = a.balance + 1
+        }
+    }
+}

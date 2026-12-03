@@ -1,0 +1,13 @@
+// The pii marking a child adds applies to the child's view only, and re-listing a pii
+// field without `pii` keeps it pii (a refinement cannot loosen it).
+// args: --layer root
+// expect: ok
+layer root
+system Mailer
+resource U { states { X } email: key }
+action Mailer.Send(k: key) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Notify(u: U) { on NotFound on ResourceUnavailable on Timeout on Ok { call Mailer.Send(u.email) } }
+layer eng refines root
+refine resource U { email: pii key }
+layer ops refines eng
+refine resource U { email: key }

@@ -1,0 +1,23 @@
+// Idempotency checks matched a `let o` against the event's own parameter 'o'.
+// expect: error 'o' is already defined in this scope
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+    k : int
+    index (k)
+}
+event Process(o: Order, key: int) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+        }
+        let o = query Order by(k == key)
+        tx "Q" locks(o) {
+            o.state = Done
+        }
+    }
+    on Done
+}

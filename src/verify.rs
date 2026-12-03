@@ -16,8 +16,8 @@ pub struct VerifyFinding {
     pub subject: String,
     pub branch: Option<String>,
     pub rule: Option<String>,
-    pub _line: usize,
-    pub _col: usize,
+    /// Where the finding is anchored; `loc.file` indexes `Spec::source_files`.
+    pub loc: SrcLoc,
     pub message: String,
     pub counterexample_json: Option<String>,
 }
@@ -76,7 +76,6 @@ impl Env {
 
 struct Verifier<'a> {
     spec: &'a Spec,
-    filename: &'a str,
     opts: VerifyOptions,
     actor_count: usize,
     solver: Solver,
@@ -85,32 +84,25 @@ struct Verifier<'a> {
     actor_in_group: Vec<Vec<usize>>,
     rel_holds: Vec<Vec<Vec<usize>>>,
 
-    finding_count: usize,
-    json_first: bool,
     /// Set when a non-linear product had to be approximated by an unknown value.
     nonlinear_seen: std::cell::Cell<bool>,
     /// Some liveness transition query came back Unknown (edge kept, result not proven).
     liveness_undecided: std::cell::Cell<bool>,
-    collect_only: bool,
     collected: Vec<VerifyFinding>,
 }
 
-pub fn verify_spec(filename: &str, spec: &Spec, mut opts: VerifyOptions) -> usize {
+/// Verifies a resolved, sema-checked spec and returns its findings. Printing them (text or
+/// JSON, deduplicated across layer views) is the caller's job; each finding carries its
+/// source location, so `_filename` is not needed to place it.
+pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions) -> Vec<VerifyFinding> {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(filename, spec, opts);
-    v.run()
-}
-
-pub fn verify_spec_collect(filename: &str, spec: &Spec, mut opts: VerifyOptions) -> Vec<VerifyFinding> {
-    opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(filename, spec, opts);
-    v.collect_only = true;
+    let mut v = Verifier::new(spec, opts);
     v.run();
     v.collected
 }
 
 impl<'a> Verifier<'a> {
-    fn new(filename: &'a str, spec: &'a Spec, opts: VerifyOptions) -> Self {
+    fn new(spec: &'a Spec, opts: VerifyOptions) -> Self {
         let mut solver = Solver::new();
         let scope = opts.scope;
         // Slots `0..scope` are generic actors; slots `scope..scope+systems.len()` are named systems.
@@ -171,18 +163,14 @@ impl<'a> Verifier<'a> {
 
         Self {
             spec,
-            filename,
             opts,
             actor_count,
             solver,
             pre,
             actor_in_group,
             rel_holds,
-            finding_count: 0,
-            json_first: true,
             nonlinear_seen: std::cell::Cell::new(false),
             liveness_undecided: std::cell::Cell::new(false),
-            collect_only: false,
             collected: Vec::new(),
         }
     }
@@ -237,40 +225,14 @@ impl<'a> Verifier<'a> {
         solver.assert(BoolExpr::le(&vx, &LinExpr::constant((count - 1) as i64)));
     }
 
-    fn run(&mut self) -> usize {
-        // Assert all global rules on state S.
-        for i in 0..self.spec.rules.len() {
-            let rule_expr = self.eval_rule(i);
+    fn run(&mut self) {
+        // Check 1: Rule satisfiability (a valid non-empty state exists). Checked before the
+        // rules become global assumptions, so a contradiction can be traced to a rule.
+        let rule_exprs: Vec<BoolExpr> = (0..self.spec.rules.len()).map(|i| self.eval_rule(i)).collect();
+        self.check_rules_satisfiable(&rule_exprs);
+        for rule_expr in rule_exprs {
             self.solver.assert(rule_expr);
         }
-
-        if !self.collect_only && self.opts.json_mode {
-            print!("{{\"file\":");
-            json_escape_print(self.filename);
-            println!(",\"scope\":{},\"findings\":[", self.opts.scope);
-        }
-
-        // Check 1: Rule satisfiability (a valid non-empty state exists).
-        self.solver.push();
-        for r in 0..self.spec.resources.len() {
-            let ex = self.pre[r].exists[0].clone();
-            self.solver.assert(ex);
-        }
-        match self.solver.check_sat() {
-            SatResult::Sat(_) => {}
-            SatResult::Unsat => self.report(
-                "RULE_CONTRADICTION",
-                "Rules",
-                None,
-                SrcLoc { line: 1, col: 1, file: 0 },
-                "Global rules are mutually contradictory: no valid non-empty state exists.",
-                None,
-            ),
-            SatResult::Unknown => {
-                self.report_inconclusive("Rules", None, SrcLoc { line: 1, col: 1, file: 0 }, "rule satisfiability")
-            }
-        }
-        self.solver.pop();
 
         // Check 2: Actions (required faults, Ok outcome, permission satisfiability, cross-system calls).
         for a in 0..self.spec.actions.len() {
@@ -318,25 +280,53 @@ impl<'a> Verifier<'a> {
                 None,
             );
         }
+    }
 
-        if !self.collect_only {
-            if self.opts.json_mode {
-                println!("\n],\"finding_count\":{}}}", self.finding_count);
-            } else if self.finding_count == 0 {
-                println!(
-                    "OK: {} verified cleanly (scope={}, rules={}, actions={}, events={})",
-                    self.filename,
-                    self.opts.scope,
-                    self.spec.rules.len(),
-                    self.spec.actions.len(),
-                    self.spec.events.len()
-                );
-            } else {
-                println!("FAILED: {} finding(s) in {}", self.finding_count, self.filename);
-            }
+    /// Checks that the rules admit a state with at least one row of every resource. On a
+    /// contradiction, reports it at the first rule that cannot hold together with the rules
+    /// declared before it (re-checking growing prefixes; only done when the rules conflict).
+    fn check_rules_satisfiable(&mut self, rule_exprs: &[BoolExpr]) {
+        let first_rule_loc = self.spec.rules.first().map_or(SrcLoc { line: 1, col: 1, file: 0 }, |r| r.loc);
+        self.solver.push();
+        for r in 0..self.spec.resources.len() {
+            let ex = self.pre[r].exists[0].clone();
+            self.solver.assert(ex);
         }
-
-        self.finding_count
+        self.solver.push();
+        for rule_expr in rule_exprs {
+            self.solver.assert(rule_expr.clone());
+        }
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        match result {
+            SatResult::Sat(_) => {}
+            SatResult::Unsat => {
+                let mut culprit = None;
+                for (i, rule_expr) in rule_exprs.iter().enumerate() {
+                    self.solver.assert(rule_expr.clone());
+                    if matches!(self.solver.check_sat(), SatResult::Unsat) {
+                        culprit = Some(i);
+                        break;
+                    }
+                }
+                let (loc, message) = match culprit {
+                    Some(i) => (
+                        self.spec.rules[i].loc,
+                        format!(
+                            "Global rules are mutually contradictory: no valid non-empty state exists once rule '{}' is added to the rules declared before it.",
+                            self.spec.rules[i].name
+                        ),
+                    ),
+                    None => (
+                        first_rule_loc,
+                        "Global rules are mutually contradictory: no valid non-empty state exists.".to_string(),
+                    ),
+                };
+                self.report("RULE_CONTRADICTION", "Rules", None, loc, &message, None);
+            }
+            SatResult::Unknown => self.report_inconclusive("Rules", None, first_rule_loc, "rule satisfiability"),
+        }
+        self.solver.pop();
     }
 
     fn eval_rule(&mut self, rule_idx: usize) -> BoolExpr {
@@ -3778,51 +3768,15 @@ impl<'a> Verifier<'a> {
         message: &str,
         counterexample_json: Option<String>,
     ) {
-        self.finding_count += 1;
-        if self.collect_only {
-            self.collected.push(VerifyFinding {
-                kind: kind.to_string(),
-                subject: subject.to_string(),
-                branch: branch.map(|s| s.to_string()),
-                rule: None,
-                _line: loc.line,
-                _col: loc.col,
-                message: message.to_string(),
-                counterexample_json,
-            });
-            return;
-        }
-
-        if self.opts.json_mode {
-            if !self.json_first {
-                println!(",");
-            }
-            self.json_first = false;
-            print!("  {{\"kind\":{},\"subject\":{},\"line\":{},\"col\":{},\"message\":{}",
-                json_escape_str(kind),
-                json_escape_str(subject),
-                loc.line,
-                loc.col,
-                json_escape_str(message)
-            );
-            if let Some(cx) = counterexample_json {
-                print!(",\"counterexample\":{}", cx);
-            }
-            print!("}}");
-            return;
-        }
-
-        // File 0 is the checked file (shown with its layer annotation); others are imports.
-        let file = match self.spec.source_files.get(loc.file) {
-            Some(imported) if loc.file > 0 => imported.as_str(),
-            _ => self.filename,
-        };
-        println!("[{}] {}:{}:{} ({})", kind, file, loc.line, loc.col, subject);
-        println!("  {}", message);
-        if let Some(cx) = counterexample_json {
-            println!("  Counterexample: {}", cx);
-        }
-        println!();
+        self.collected.push(VerifyFinding {
+            kind: kind.to_string(),
+            subject: subject.to_string(),
+            branch: branch.map(|s| s.to_string()),
+            rule: None,
+            loc,
+            message: message.to_string(),
+            counterexample_json,
+        });
     }
 }
 
@@ -3998,10 +3952,6 @@ pub fn json_escape_str(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn json_escape_print(s: &str) {
-    print!("{}", json_escape_str(s));
 }
 
 /// Upper bound on the argument aliasings one permission check enumerates (one SMT query

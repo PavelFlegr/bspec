@@ -1,0 +1,7 @@
+// Without a state context, the name still means the system.
+// expect: ok
+system Review
+group Staff
+resource Doc { states { Draft, Review } }
+permission P on Approve(actor, d) { actor == Review or Review == actor or actor in Staff }
+action Approve(d: Doc) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }

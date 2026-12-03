@@ -1,0 +1,3 @@
+// expect: error duplicate fault 'Boom' in action 'F'
+resource A { states { X } }
+action F(a: A) faults { Boom, Boom } { on NotFound on ResourceUnavailable on Timeout on Ok on Boom }

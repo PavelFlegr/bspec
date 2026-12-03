@@ -1,0 +1,4 @@
+// `permitted` was a reserved name with no meaning anywhere: it could not even be a parameter.
+// expect: ok
+resource A { states { X } }
+action F(a: A, permitted: bool) { on NotFound on ResourceUnavailable on Timeout on Ok { assume permitted } }

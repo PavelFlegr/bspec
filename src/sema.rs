@@ -79,6 +79,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     for rel in &mut spec.relations {
         resolve_type(names, rel.loc, &mut rel.left_type, &res_names, &mut errors);
         resolve_type(names, rel.loc, &mut rel.right_type, &res_names, &mut errors);
+        check_relation_param(names, rel, 1, &rel.left_type, &mut errors);
+        check_relation_param(names, rel, 2, &rel.right_type, &mut errors);
     }
 
     /* Resolve action & event parameter types + action return types + idempotency keys */
@@ -125,7 +127,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
 
     /* Check rules */
     for rule in &mut spec.rules {
-        let mut sc = Scope::new(false);
+        let mut sc = Scope::new();
         let ty = check_expr(names, &ctx, &mut sc, &mut rule.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
             errors.push(fmt_err(
@@ -211,7 +213,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             ));
             continue;
         }
-        let mut sc = Scope::new(false);
+        let mut sc = Scope::new();
         sc.push(&perm.param_names[0], ValueType::Actor);
         for (i, ty) in expected_params.iter().enumerate() {
             sc.push(&perm.param_names[i + 1], ty.clone());
@@ -260,9 +262,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         let ret_ty = act.return_type.clone();
         for br in &mut act.branches {
             if let Some(fname) = br.category.fault_name() {
-                if !act.required_faults.iter().any(|f| f == fname)
-                    && !act.declared_faults.iter().any(|f| f == fname)
-                {
+                let known = act.required_faults.iter().chain(&act.declared_faults).chain(&act.delegated_faults);
+                if !known.into_iter().any(|f| f == fname) {
                     errors.push(fmt_err(
                         names,
                         br.loc,
@@ -286,7 +287,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !br.body.is_empty() {
-                let mut sc = Scope::new(false);
+                let mut sc = Scope::new();
                 sc.push("actor", ValueType::Actor);
                 for p in &act.params {
                     sc.push(&p._name, p.ty.clone());
@@ -382,7 +383,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !h.body.is_empty() {
-                let mut sc = Scope::new(false);
+                let mut sc = Scope::new();
                 for p in &ev.params {
                     sc.push(&p._name, p.ty.clone());
                 }
@@ -494,7 +495,9 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
         );
     }
     for a in &spec.actions {
-        crate::layers::check_duplicate_branches(names, &format!("action '{}'", a.name), &a.branches, errors);
+        let owner = format!("action '{}'", a.name);
+        crate::layers::check_duplicate_branches(names, &owner, &a.branches, errors);
+        crate::layers::check_fault_list(names, &owner, a.loc, &a.declared_faults, errors);
     }
     for p in &spec.permissions {
         // Parameters carry no individual location; report them at the permission.
@@ -527,6 +530,33 @@ fn resolve_type(
             }
         }
     }
+}
+
+/// The verifier models a relation as a boolean matrix over row slots (resource parameters)
+/// and actor slots (`Actor`), so only those types can be relation parameters; an `int` or
+/// `bool` argument has no slot to index.
+fn check_relation_param(
+    names: &SourceNames,
+    rel: &RelationDecl,
+    position: usize,
+    ty: &ValueType,
+    errors: &mut Vec<String>,
+) {
+    let scalar_name = match ty {
+        ValueType::Int => "int",
+        ValueType::Bool => "bool",
+        ValueType::Key => "key",
+        // Unknown was already reported by `resolve_type`; State cannot be written as a type.
+        ValueType::Actor | ValueType::Resource { .. } | ValueType::Unknown | ValueType::State { .. } => return,
+    };
+    errors.push(fmt_err(
+        names,
+        rel.loc,
+        format!(
+            "relation '{}' parameter {} must be a resource type or Actor, not {}",
+            rel.name, position, scalar_name
+        ),
+    ));
 }
 
 fn compute_group_closure(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
@@ -631,22 +661,35 @@ const MAX_QUANTIFIER_DEPTH: usize = 4;
 
 struct Scope {
     items: Vec<(String, ValueType)>,
-    allow_permitted: bool,
     /// Number of quantifiers enclosing the expression being checked.
     quantifier_depth: usize,
 }
 
 impl Scope {
-    fn new(allow_permitted: bool) -> Self {
+    fn new() -> Self {
         Self {
             items: Vec::new(),
-            allow_permitted,
             quantifier_depth: 0,
         }
     }
 
     fn push(&mut self, name: &str, ty: ValueType) {
         self.items.push((name.to_string(), ty));
+    }
+
+    /// Binds a variable introduced by a statement or quantifier. Rebinding a name already in
+    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable) is an
+    /// error: the verifier tracks rows, locks and writes by variable name, so a shadowed
+    /// `a` inside `tx locks(a)` would pass for the locked row while naming another one.
+    fn bind(&mut self, names: &SourceNames, loc: SrcLoc, name: &str, ty: ValueType, errors: &mut Vec<String>) {
+        if self.lookup(name).is_some() {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("'{}' is already defined in this scope; use a different name instead of shadowing it", name),
+            ));
+        }
+        self.push(name, ty);
     }
 
     fn lookup(&self, name: &str) -> Option<&ValueType> {
@@ -676,31 +719,28 @@ fn check_expr(
             state_val_idx,
             system_idx,
         } => {
-            if name == "permitted" {
-                if !sc.allow_permitted {
-                    errors.push(fmt_err(
-                        names,
-                        loc,
-                        "'permitted' can only be used inside action guards".to_string(),
-                    ));
-                    ValueType::Unknown
-                } else {
-                    ValueType::Bool
-                }
-            } else if let Some(t) = sc.lookup(name) {
+            // Variables shadow everything. Where a state of a known resource is expected,
+            // its state literals come next: `d.state == Review` means the state even when a
+            // `system Review` exists (a system there would be a type error anyway).
+            let hinted_state = expected_state_res
+                .and_then(|ridx| ctx.resources[ridx].states.iter().position(|s| s == name).map(|sidx| (ridx, sidx)));
+            // The verifier reads these resolutions first, so clear any left by an earlier
+            // check of the same tree (`optimize` re-checks rewritten specs).
+            *state_res_idx = None;
+            *state_val_idx = None;
+            *system_idx = None;
+            if let Some(t) = sc.lookup(name) {
                 t.clone()
+            } else if let Some((ridx, sidx)) = hinted_state {
+                *state_res_idx = Some(ridx);
+                *state_val_idx = Some(sidx);
+                ValueType::State { res_idx: ridx }
             } else if let Some(sidx) = ctx.systems.iter().position(|s| s == name) {
                 *system_idx = Some(sidx);
                 ValueType::Actor
-            } else if let Some(ridx) = expected_state_res {
-                if let Some(sidx) = ctx.resources[ridx].states.iter().position(|s| s == name) {
-                    *state_res_idx = Some(ridx);
-                    *state_val_idx = Some(sidx);
-                    ValueType::State { res_idx: ridx }
-                } else {
-                    errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
-                    ValueType::Unknown
-                }
+            } else if expected_state_res.is_some() {
+                errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
+                ValueType::Unknown
             } else {
                 let mut found = Vec::new();
                 for (ridx, r) in ctx.resources.iter().enumerate() {
@@ -845,7 +885,7 @@ fn check_expr(
             BinaryOp::Eq | BinaryOp::Neq => {
                 // A bare state literal takes its resource from the other side, so check the
                 // other side first when the literal is on the left (`Active == a.state`).
-                let (lt, rt) = if is_unbound_name(ctx, sc, lhs) {
+                let (lt, rt) = if is_bare_name(sc, lhs) {
                     let rt = check_expr(names, ctx, sc, rhs, None, errors);
                     let lt = check_expr(names, ctx, sc, lhs, state_hint(&rt), errors);
                     (lt, rt)
@@ -937,12 +977,15 @@ fn check_expr(
             if let Some(ridx) = ctx.resources.iter().position(|r| &r.name == res_name) {
                 *res_idx = Some(ridx);
                 let saved = sc.items.len();
-                sc.push(
+                sc.bind(
+                    names,
+                    loc,
                     var_name,
                     ValueType::Resource {
                         name: res_name.clone(),
                         res_idx: Some(ridx),
                     },
+                    errors,
                 );
                 sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
@@ -978,13 +1021,12 @@ fn state_hint(ty: &ValueType) -> Option<usize> {
     }
 }
 
-/// True for an identifier that is neither a variable in scope nor a system, i.e. one that
-/// can only be a state literal (whose resource may need a hint to be unambiguous).
-fn is_unbound_name(ctx: &LookupCtx, sc: &Scope, expr: &Expr) -> bool {
+/// True for an identifier that is not a variable in scope, i.e. a state literal or a system
+/// name. A state literal takes its resource from the other side of a comparison, and that
+/// context also decides between a state and a system of the same name.
+fn is_bare_name(sc: &Scope, expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident { name, .. } => {
-            name != "permitted" && sc.lookup(name).is_none() && !ctx.systems.iter().any(|s| s == name)
-        }
+        ExprKind::Ident { name, .. } => sc.lookup(name).is_none(),
         _ => false,
     }
 }
@@ -1129,14 +1171,14 @@ fn check_stmt_list(
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                     match ret_ty {
-                        Some(rt) => sc.push(var_name, rt.clone()),
+                        Some(rt) => sc.bind(names, loc, var_name, rt.clone(), errors),
                         None => {
                             errors.push(fmt_err(
                                 names,
                                 loc,
                                 format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
                             ));
-                            sc.push(var_name, ValueType::Unknown);
+                            sc.bind(names, loc, var_name, ValueType::Unknown, errors);
                         }
                     }
                 } else {
@@ -1145,7 +1187,7 @@ fn check_stmt_list(
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
-                    sc.push(var_name, ValueType::Unknown);
+                    sc.bind(names, loc, var_name, ValueType::Unknown, errors);
                 }
             }
             StmtKind::Call { callee, args, has_arg_list, .. } => {
@@ -1263,12 +1305,15 @@ fn check_stmt_list(
                         }
                     }
                     if let Some(v) = var_name {
-                        sc.push(
+                        sc.bind(
+                            names,
+                            loc,
                             v,
                             ValueType::Resource {
                                 name: res_name.clone(),
                                 res_idx: Some(ridx),
                             },
+                            errors,
                         );
                     }
                 } else {
@@ -1278,7 +1323,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in create statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.push(v, ValueType::Unknown);
+                        sc.bind(names, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1317,12 +1362,15 @@ fn check_stmt_list(
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     check_query_filters(names, ctx, sc, "query", ridx, loc, filter_cols, filter_values, errors);
                     if let Some(v) = var_name {
-                        sc.push(
+                        sc.bind(
+                            names,
+                            loc,
                             v,
                             ValueType::Resource {
                                 name: res_name.clone(),
                                 res_idx: Some(ridx),
                             },
+                            errors,
                         );
                     }
                 } else {
@@ -1332,7 +1380,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in query statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.push(v, ValueType::Unknown);
+                        sc.bind(names, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1419,12 +1467,15 @@ fn check_stmt_list(
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     check_query_filters(names, ctx, sc, "for-query", ridx, loc, filter_cols, filter_values, errors);
                     let saved = sc.items.len();
-                    sc.push(
+                    sc.bind(
+                        names,
+                        loc,
                         var_name,
                         ValueType::Resource {
                             name: res_name.clone(),
                             res_idx: Some(ridx),
                         },
+                        errors,
                     );
                     check_stmt_block(
                         names, ctx, actions, events, expected_return, sc, body,

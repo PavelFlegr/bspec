@@ -1,0 +1,5 @@
+// `Rel(100, 0)` on an int relation used to index past the verifier's row slots.
+// expect: error relation 'Rel' parameter 1 must be a resource type or Actor, not int
+resource A { states { X } }
+relation Rel(int, int)
+rule R { Rel(100, 0) or true }
