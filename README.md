@@ -227,8 +227,10 @@ same, and every check sees it as the bare statement it stands for:
 
 A branch also completes at a `return`, so these statements run before every `return` too (once
 per path: a returned path does not reach the end). A `return` inside a `tx` gets them inside that
-`tx` for the path checks, since no statement can follow its commit there; lock order and
-dangling references see them after the body only (they hold none of the branch's locks).
+`tx` for the path checks, since no statement can follow its commit there. Checks that ask which
+`tx` a statement runs in see them after the body only, outside every `tx`, since they run after
+that commit and hold none of the branch's locks: lock order, dangling references,
+`CROSS_SYSTEM_TX`, and the transaction context of spawns (`DUAL_WRITE_HAZARD`).
 
 Such a call has no position in the branch, so it never counts as something that happens on
 every path (e.g. as the cascade covering a `delete`).

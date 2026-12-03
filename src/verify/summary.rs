@@ -211,7 +211,7 @@ impl SpecSummary {
                 };
                 let mut next = Vec::new();
                 for branch in branches {
-                    walk(branch.stmts(), &mut |st| match &st.kind {
+                    walk(branch.effects_last(), &mut |st| match &st.kind {
                         StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
                             next.extend(action_ids.get(callee.as_str()).map(|&i| Flow::Action(i)))
                         }
@@ -296,10 +296,13 @@ impl SpecSummary {
         spec.actions.iter().position(|a| a.name == name).map(|i| &self.actions[i])
     }
 
-    /// The summary of one branch or handler (header effects included).
+    /// The summary of one branch or handler (header effects included). Scans the header
+    /// effects after the body, outside every `tx` (`effects_last`): the facts are a union over
+    /// all paths, and a header call or spawn placed before a `return` inside a `tx` would
+    /// otherwise seem to join that `tx` (e.g. pair a spawn with a commit it runs after).
     pub fn summarize_branch(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> FlowSummary {
         let mut scanner = BodyScanner::new(self, spec, params);
-        scanner.scan(branch.stmts(), TxContext::None);
+        scanner.scan(branch.effects_last(), TxContext::None);
         scanner.out
     }
 
@@ -456,7 +459,8 @@ pub(super) struct CascadeSite {
 ///   published when the branch completes, after its transactions commit.
 ///
 /// A `return` inside a `tx` gets the effects there, inside the `tx`: the language has no
-/// statement position after that commit, and a path must not skip them.
+/// statement position after that commit, and a path must not skip them. They really run after
+/// that commit, so checks that ask which `tx` a statement runs in use `effects_last` instead.
 ///
 /// Sema lists the body's own calls and spawns in the header lists too; those are already in
 /// the body at their real position.
@@ -488,7 +492,8 @@ impl BranchEffects {
     /// The body, then the header effects once at its end, outside every `tx`: for walkers that
     /// collect what a flow may do regardless of paths and must not see the effects inside a
     /// `tx` (lock order: a header call holds none of the branch's locks; dangling references:
-    /// a header call is no cascade of the delete's commit unit).
+    /// a header call is no cascade of the delete's commit unit; `CROSS_SYSTEM_TX`: a header call
+    /// runs after the commit; the summaries: a header spawn is not paired with a commit).
     pub fn effects_last(&self) -> &[Stmt] {
         &self.effects_last
     }
@@ -922,7 +927,7 @@ impl EgressRoutes {
             .chain(spec.events.iter().zip(&routes.event_base).zip(&summary.event_handlers).map(|((e, &base), handlers)| (&e.params, base, handlers)));
         for (params, base, branches) in flows {
             for branch in branches {
-                walk(branch.stmts(), &mut |st| {
+                walk(branch.effects_last(), &mut |st| {
                     let (target, args) = match &st.kind {
                         StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => (callee, args),
                         StmtKind::Spawn { event_name, args, .. } => (event_name, args),

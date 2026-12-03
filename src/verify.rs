@@ -1380,12 +1380,16 @@ impl<'a> Verifier<'a> {
                     None => format!("on {}", br.category.as_str()),
                 };
                 // Header calls and spawns included: they run on every execution like body statements.
-                let stmts = summary.branch(aidx, bidx).stmts();
+                let effects = summary.branch(aidx, bidx);
+                let stmts = effects.stmts();
                 if stmts.is_empty() {
                     continue;
                 }
                 let flow_label = format!("{} :: {}", act_name, br_label);
                 let mut local_writes = Vec::new();
+                // The scan asks which `tx` a statement runs in, so it sees header effects after
+                // the body: at a `return` inside a `tx` they run once that `tx` has committed.
+                let scanned = effects.effects_last();
                 self.scan_flow_stmts(
                     &act_name,
                     Some(&br_label),
@@ -1393,8 +1397,8 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &self.row_var_bindings(&params, stmts),
-                    stmts,
+                    &self.row_var_bindings(&params, scanned),
+                    scanned,
                     None,
                     &[],
                     is_idem,
@@ -1455,12 +1459,15 @@ impl<'a> Verifier<'a> {
 
             for (hidx, h) in handlers.iter().enumerate() {
                 let h_label = format!("on {}", h.state_name);
-                let stmts = summary.handler(eidx, hidx).stmts();
+                let effects = summary.handler(eidx, hidx);
+                let stmts = effects.stmts();
                 if stmts.is_empty() {
                     continue;
                 }
                 let flow_label = format!("{} :: {}", ev_name, h_label);
                 let mut local_writes = Vec::new();
+                // Header effects after the body, outside every `tx` (as for actions above).
+                let scanned = effects.effects_last();
                 self.scan_flow_stmts(
                     &ev_name,
                     Some(&h_label),
@@ -1468,8 +1475,8 @@ impl<'a> Verifier<'a> {
                     owner_sys,
                     &owner_sys_name,
                     &params,
-                    &self.row_var_bindings(&params, stmts),
-                    stmts,
+                    &self.row_var_bindings(&params, scanned),
+                    scanned,
                     None,
                     &[],
                     is_idem,
