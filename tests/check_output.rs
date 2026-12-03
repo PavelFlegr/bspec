@@ -289,3 +289,17 @@ fn write_race_points_at_the_unlocked_write() {
     let race = stdout.lines().find(|l| l.starts_with("[CONCURRENT_WRITE_RACE]")).expect("race reported");
     assert!(race.contains(&format!(".bspec:{}:", unlocked_line)), "{}", race);
 }
+
+/// An undecided invariant check used to be dropped whenever any rule was violated at the same
+/// location, and its message did not say which rule it was about.
+#[test]
+fn undecided_rule_is_reported_beside_another_rules_violation() {
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/verify/inconclusive_other_rule_at_violation.bspec");
+    let source = std::fs::read_to_string(&spec).unwrap();
+    let write_line = source.lines().position(|l| l.contains("a.balance = k")).unwrap() + 1;
+    let (_, stdout, _) = check(&[], &spec);
+    let at_write = format!(".bspec:{}:", write_line);
+    let findings: Vec<&str> = stdout.split("\n\n").filter(|f| f.contains(&at_write)).collect();
+    assert!(findings.iter().any(|f| f.starts_with("[INVARIANT_VIOLATION]") && f.contains("rule 'NonNeg'")), "{stdout}");
+    assert!(findings.iter().any(|f| f.starts_with("[INCONCLUSIVE]") && f.contains("rule 'Big'")), "{stdout}");
+}

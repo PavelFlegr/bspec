@@ -10,6 +10,8 @@ use crate::ast::*;
 use crate::smt::{BoolExpr, LinExpr, Model, SatResult};
 
 /// A query the solver could not decide: reported instead of being read as SAT or UNSAT.
+/// `check` names what was undecided ("dead branch check", "invariant preservation check of
+/// rule 'R'").
 fn inconclusive(flow: &Flow, loc: SrcLoc, check: &str) -> PendingFinding {
     PendingFinding {
         kind: "INCONCLUSIVE",
@@ -17,7 +19,7 @@ fn inconclusive(flow: &Flow, loc: SrcLoc, check: &str) -> PendingFinding {
         branch: flow.branch.clone(),
         loc,
         message: format!(
-            "The SMT solver could not decide the {} check (search budget exhausted or integer arithmetic overflow); the result is unknown, not proven.",
+            "The SMT solver could not decide the {} (search budget exhausted or integer arithmetic overflow); the result is unknown, not proven.",
             check
         ),
         counterexample: "null".to_string(),
@@ -158,19 +160,27 @@ impl<'a> Verifier<'a> {
                 continue;
             }
             let mut violations = Vec::new();
-            let mut undecided = Vec::new();
+            let mut violated: Vec<(&str, SrcLoc)> = Vec::new();
+            let mut undecided: Vec<(&str, SrcLoc)> = Vec::new();
             for check in &ex.rule_checks {
+                let rule_name = rules[check.rule].name.as_str();
                 match &check.result {
-                    SatResult::Sat(m) => violations.push(self.invariant_finding(&flow, &rules[check.rule], check, m)),
-                    SatResult::Unknown => undecided.push(check.loc),
+                    SatResult::Sat(m) => {
+                        violations.push(self.invariant_finding(&flow, &rules[check.rule], check, m));
+                        violated.push((rule_name, check.loc));
+                    }
+                    SatResult::Unknown => undecided.push((rule_name, check.loc)),
                     SatResult::Unsat => {}
                 }
             }
-            // A location already shown to break a rule needs fixing anyway: an undecided
-            // check there adds nothing but noise.
-            undecided.retain(|loc| !violations.iter().any(|v| v.loc == *loc));
+            // A rule already shown broken at a location needs fixing there anyway: another
+            // undecided check of the same rule there adds nothing. An undecided check of a
+            // different rule stays: the violation says nothing about that rule.
+            undecided.retain(|key| !violated.contains(key));
             findings.extend(violations);
-            findings.extend(undecided.into_iter().map(|loc| inconclusive(&flow, loc, "invariant preservation")));
+            findings.extend(undecided.into_iter().map(|(rule_name, loc)| {
+                inconclusive(&flow, loc, &format!("invariant preservation check of rule '{}'", rule_name))
+            }));
         }
         self.report_pending(findings);
 
@@ -260,7 +270,7 @@ impl<'a> Verifier<'a> {
                 let then_live = arm_reachable(point.cond.clone());
                 let else_live = arm_reachable(BoolExpr::not(point.cond.clone()));
                 if undecided {
-                    findings.push(inconclusive(&flow, point.loc, "dead branch"));
+                    findings.push(inconclusive(&flow, point.loc, "dead branch check"));
                 }
                 if !then_live && !else_live {
                     // The whole `if` is unreachable; that is reported at the enclosing branch.
@@ -359,7 +369,7 @@ impl<'a> Verifier<'a> {
                 SatResult::Sat(m) => m,
                 SatResult::Unsat => continue,
                 SatResult::Unknown => {
-                    findings.push(inconclusive(flow, loc, "idempotency"));
+                    findings.push(inconclusive(flow, loc, "idempotency check"));
                     continue;
                 }
             };
