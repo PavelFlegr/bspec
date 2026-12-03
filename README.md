@@ -88,7 +88,8 @@ refused with `422` (too large or complex for the studio) and nothing is changed.
 another import is being checked; nothing was changed, retry later. An import replaces the whole
 spec. Other writes are served (and acknowledged) while it is checked, so a client can add
 `"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
-import on. If the spec was written since, the import is refused with `409` and nothing is changed;
+import on. If the spec was written since (also by another
+process, e.g. `load`), the import is refused with `409` and nothing is changed;
 the studio sends the state it filled the import dialog from. Without a base, the import replaces
 edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
 
@@ -113,8 +114,11 @@ budget, the checks are not started. A write cancels verification of the previous
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
 — poll again).
 
-Every state response carries `server_id` and `state_seq`; `state_seq` grows with every write, so a
-client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
+Every state response carries `server_id` and `state_seq`; `state_seq` grows whenever the state
+changes (a write that changes nothing, such as a `404` delete, keeps it), so a client can drop a
+response overtaken by a later one (same `server_id`, lower `state_seq`). The studio notices writes
+other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
+the next request sees the new spec and a new `state_seq`.
 
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `422` means an import was refused because checking it exceeded its time budget (nothing

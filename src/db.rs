@@ -316,7 +316,9 @@ impl Db {
     /// Opens (or creates) the DB at `path` and upgrades it to the current schema.
     pub fn open(path: &str) -> Result<Self, String> {
         let db = Self::connect(path)?;
-        db.exec("PRAGMA foreign_keys = ON;")?;
+        // Another process (`load` while the studio runs) may hold the file's lock for a
+        // moment; wait for it rather than failing the statement with SQLITE_BUSY.
+        db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         db.init_schema()?;
         Ok(db)
     }
@@ -645,6 +647,12 @@ impl Db {
             let _ = self.exec("ROLLBACK TO bspec_tx; RELEASE bspec_tx;");
         }
         result
+    }
+
+    /// SQLite's `PRAGMA data_version`: it differs from the value this connection read last
+    /// time if another connection (e.g. `bspec-rs load`) committed in between.
+    pub fn data_version(&self) -> Result<i64, String> {
+        Ok(self.query("PRAGMA data_version", &[], |r| r.int(0))?[0])
     }
 
     /// Rows changed by the last INSERT/UPDATE/DELETE (rows matched, for an UPDATE).

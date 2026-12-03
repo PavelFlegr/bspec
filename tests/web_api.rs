@@ -796,3 +796,51 @@ fn refused_writes_leave_the_state_sequence_alone() {
     let (_, after) = server.get_state();
     assert_eq!(seq(&after), seq(&before));
 }
+
+/// The `state_seq` member of a state response.
+fn state_seq(state: &str) -> u64 {
+    state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+}
+
+/// `bspec-rs load` into the DB of a running studio (another SQLite connection) is noticed:
+/// the studio shows the loaded spec, `state_seq` moves on, and an import based on the state
+/// shown before the load is refused instead of overwriting the loaded spec.
+#[test]
+fn specs_loaded_by_another_process_are_picked_up() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    let spec_path = server.db_path.with_extension("loaded.bspec");
+    std::fs::write(&spec_path, "layer outside\nresource Loaded { states { A } initial A }\n").unwrap();
+    let load = Command::new(env!("CARGO_BIN_EXE_bspec-rs")).arg("load").arg("--db").arg(&server.db_path).arg(&spec_path).output().expect("run load");
+    let _ = std::fs::remove_file(&spec_path);
+    assert!(load.status.success(), "{}", String::from_utf8_lossy(&load.stderr));
+
+    let (_, after) = server.get_state();
+    assert!(after.contains("\"name\":\"Loaded\"") && !after.contains("\"name\":\"Account\""), "{}", after);
+    assert!(state_seq(&after) > state_seq(&before), "{}", after);
+
+    let server_id = before.split("\"server_id\":").nth(1).unwrap().split([',', '}']).next().unwrap();
+    let json = import_json("layer stale\n");
+    let stale = format!("{},\"base_state_seq\":{},\"base_server_id\":{}}}", &json[..json.len() - 1], state_seq(&before), server_id);
+    let (status, body) = server.send_json("POST", "/api/import", &stale);
+    assert_eq!(status, 409, "{}", body);
+
+    // Writes go to the loaded spec's rows.
+    let layer = id_named(&after, "layers", "outside");
+    let (status, body) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer));
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("\"name\":\"Loaded\"") && body.contains("\"name\":\"Mine\""), "{}", body);
+}
+
+/// `state_seq` moves only when the state changes: a delete of a missing row or a request to
+/// an unknown path changes nothing.
+#[test]
+fn writes_that_change_nothing_keep_the_state_sequence() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    assert_eq!(server.send_json("DELETE", "/api/rules/999999", "{}").0, 404);
+    assert_eq!(server.send_json("POST", "/api/nothing", "{}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/rules/999999", "{\"name\":\"R\",\"body\":\"true\"}").0, 404);
+    let (_, after) = server.get_state();
+    assert_eq!(state_seq(&after), state_seq(&before));
+}

@@ -156,6 +156,9 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
 /// Runs one task on the DB thread. A panic in it must not take the server down: it is
 /// answered 500, and a transaction it may have left open is rolled back.
 fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
+    if let Err(e) = state_cache.notice_external_writes(db) {
+        return Reply::Done(Response::error("500 Internal Server Error", &e));
+    }
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| match task {
         DbTask::Http(request) => execute_request(&request, db, state_cache),
         DbTask::CurrentVersion => current_version(db, state_cache),
@@ -1214,8 +1217,9 @@ fn opt_changes_json(changes: &[OptChange]) -> String {
 #[derive(Clone)]
 struct SpecSnapshot {
     version: SourceVersion,
-    /// Increases with every snapshot this server takes, i.e. with every write. Responses
-    /// carry it (`"state_seq"`, with `"server_id"`) so a client can drop a response that was
+    /// Increases whenever the state differs from the previous snapshot's: with every write
+    /// that changes something, here or by another process (`load`). Responses carry it
+    /// (`"state_seq"`, with `"server_id"`) so a client can drop a response that was
     /// overtaken by a later one, e.g. a poll started before a write but answered after it.
     seq: u64,
     rendered: Arc<RenderedLayers>,
@@ -1225,20 +1229,39 @@ struct SpecSnapshot {
     other_members: Arc<String>,
 }
 
-/// The DB thread's last state snapshot. Rendering a large spec's state takes seconds and
-/// only requests other than GET/HEAD can change the DB, so reads reuse the snapshot until
-/// such a request arrives.
+/// The DB thread's last state snapshot. Rendering a large spec's state takes seconds, so
+/// reads reuse the snapshot until a request other than GET/HEAD arrives, or another process
+/// (`bspec-rs load`) commits to the DB file.
 #[derive(Default)]
 struct StateCache {
     snapshot: Option<SpecSnapshot>,
-    snapshots_taken: u64,
+    /// The `state_seq` of the latest snapshot.
+    seq: u64,
+    /// The state JSON parts the latest snapshot was taken with, to tell whether a new
+    /// snapshot shows anything new (else it keeps the `state_seq`).
+    latest_state: Option<(Arc<Vec<String>>, Arc<String>)>,
     /// Kept across writes so an unchanged source keeps its generation (and cached reports).
     latest_version: Option<SourceVersion>,
+    /// `PRAGMA data_version` when the DB was last looked at; it changes when another
+    /// connection commits.
+    seen_data_version: Option<i64>,
 }
 
 impl StateCache {
     fn forget_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    /// Drops the snapshot if another process committed to the DB since it was last looked
+    /// at: serving it would show a spec that is gone, check writes against it, and let an
+    /// import based on it pass the `base_state_seq` check.
+    fn notice_external_writes(&mut self, db: &Db) -> Result<(), String> {
+        let version = db.data_version()?;
+        if self.seen_data_version.is_some_and(|seen| seen != version) {
+            self.forget_snapshot();
+        }
+        self.seen_data_version = Some(version);
+        Ok(())
     }
 
     /// The current snapshot, read from the DB if a write invalidated it.
@@ -1285,14 +1308,29 @@ impl StateCache {
             })
             .collect();
         let layer_names = rendered.layers.iter().map(|l| l.name.clone()).collect();
-        self.snapshots_taken += 1;
+        let open_layer_objects = Arc::new(open_layer_objects);
+        let other_members = Arc::new(state_members_after_layers(db)?);
         Ok(SpecSnapshot {
-            seq: self.snapshots_taken,
+            seq: self.seq_for(&open_layer_objects, &other_members),
             version: self.version_of(rendered.source(), layer_names),
             rendered: Arc::new(rendered),
-            open_layer_objects: Arc::new(open_layer_objects),
-            other_members: Arc::new(state_members_after_layers(db)?),
+            open_layer_objects,
+            other_members,
         })
+    }
+
+    /// The `state_seq` of a snapshot with this state JSON: the latest one's if the state is
+    /// the same (a write that changed nothing, e.g. a 404 delete), else the next one.
+    fn seq_for(&mut self, open_layer_objects: &Arc<Vec<String>>, other_members: &Arc<String>) -> u64 {
+        let unchanged = self
+            .latest_state
+            .as_ref()
+            .is_some_and(|(layers, others)| layers == open_layer_objects && others == other_members);
+        if !unchanged {
+            self.seq += 1;
+            self.latest_state = Some((Arc::clone(open_layer_objects), Arc::clone(other_members)));
+        }
+        self.seq
     }
 
     /// Numbers rendered sources for the verifier (see `SourceVersion`).
