@@ -13,6 +13,7 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_TRANSIENT: isize = -1;
+const SQLITE_NULL: c_int = 5;
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -46,6 +47,7 @@ extern "C" {
     fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+    fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
     fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
@@ -56,10 +58,177 @@ extern "C" {
 /// cost of verifying grows with the square of the layer count.
 pub const MAX_LAYERS: usize = 64;
 
+/// The current schema as (table, column definitions), parents before children. Old DBs are
+/// upgraded to it on open (see `Db::init_schema`), so a column is added or changed here only.
+const SCHEMA: &[(&str, &str)] = &[
+    (
+        "layers",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         name        TEXT NOT NULL UNIQUE, \
+         parent_name TEXT, \
+         subsystem   TEXT NOT NULL DEFAULT 'Payments', \
+         sort_order  INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "systems",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         groups_csv  TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "groups",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         parents_csv TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "resources",
+        "id            INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name          TEXT NOT NULL, \
+         is_refinement INTEGER NOT NULL DEFAULT 0, \
+         initial_state TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "resource_states",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         mapped_to   TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "resource_fields",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         field_type  TEXT NOT NULL",
+    ),
+    (
+        "resource_indexes",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE, \
+         is_unique   INTEGER NOT NULL DEFAULT 0, \
+         columns_csv TEXT NOT NULL",
+    ),
+    (
+        "relations",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         left_type   TEXT NOT NULL, \
+         right_type  TEXT NOT NULL",
+    ),
+    (
+        "rules",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         body        TEXT NOT NULL",
+    ),
+    (
+        "liveness_rules",
+        "id            INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name          TEXT NOT NULL, \
+         res_name      TEXT NOT NULL, \
+         from_state    TEXT NOT NULL, \
+         targets_pipe  TEXT NOT NULL",
+    ),
+    (
+        "permissions",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         name        TEXT NOT NULL, \
+         action_name TEXT NOT NULL, \
+         params_csv  TEXT NOT NULL, \
+         body        TEXT NOT NULL",
+    ),
+    (
+        "actions",
+        "id               INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id         INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         system_name      TEXT NOT NULL DEFAULT '', \
+         name             TEXT NOT NULL, \
+         is_refinement    INTEGER NOT NULL DEFAULT 0, \
+         idempotent       INTEGER NOT NULL DEFAULT 0, \
+         idempotency_key  TEXT NOT NULL DEFAULT '', \
+         distributed_lock TEXT NOT NULL DEFAULT '', \
+         timeout_ms       INTEGER, \
+         best_effort      INTEGER NOT NULL DEFAULT 0, \
+         params_decl      TEXT NOT NULL DEFAULT '', \
+         return_type      TEXT NOT NULL DEFAULT '', \
+         faults_csv       TEXT NOT NULL DEFAULT '', \
+         calls_csv        TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "action_branches",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         action_id   INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE, \
+         sort_order  INTEGER NOT NULL DEFAULT 0, \
+         category    TEXT NOT NULL, \
+         subcode     TEXT NOT NULL DEFAULT '', \
+         spawns_csv  TEXT NOT NULL DEFAULT '', \
+         body_txt    TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "events",
+        "id              INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id        INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         system_name     TEXT NOT NULL DEFAULT '', \
+         name            TEXT NOT NULL, \
+         idempotent      INTEGER NOT NULL DEFAULT 0, \
+         idempotency_key TEXT NOT NULL DEFAULT '', \
+         distributed_lock TEXT NOT NULL DEFAULT '', \
+         params_decl     TEXT NOT NULL, \
+         calls_csv       TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "event_handlers",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, \
+         sort_order  INTEGER NOT NULL DEFAULT 0, \
+         state_name  TEXT NOT NULL, \
+         calls_csv   TEXT NOT NULL DEFAULT '', \
+         spawns_csv  TEXT NOT NULL DEFAULT '', \
+         body_txt    TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "delegations",
+        "id            INTEGER PRIMARY KEY AUTOINCREMENT, \
+         from_layer_id INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         target_layer  TEXT NOT NULL, \
+         item_kind     TEXT NOT NULL, \
+         item_name     TEXT NOT NULL, \
+         categories    TEXT NOT NULL DEFAULT ''",
+    ),
+];
+
+/// Stored-data format version, kept in `PRAGMA user_version`.
+/// 1: `actions.timeout_ms` is NULL when no timeout is declared (earlier versions stored 0,
+///    which made `timeout 0ms` indistinguishable from no timeout).
+const DATA_VERSION: i64 = 1;
+
+fn create_table_sql(table: &str, columns: &str) -> String {
+    format!("CREATE TABLE IF NOT EXISTS {} (\n    {}\n);", table, columns)
+}
+
+/// One row of `pragma_table_info`.
+struct ColumnInfo {
+    name: String,
+    decl_type: String,
+    not_null: bool,
+    /// The default as SQL text, e.g. `''` or `0`.
+    default_sql: Option<String>,
+    primary_key: bool,
+}
+
 pub enum BindVal<'a> {
     Int(i64),
     Text(&'a str),
     OptText(Option<&'a str>),
+    OptInt(Option<i64>),
 }
 
 pub struct Db {
@@ -75,25 +244,34 @@ impl Drop for Db {
 }
 
 impl Db {
+    /// Opens (or creates) the DB at `path` and upgrades it to the current schema.
     pub fn open(path: &str) -> Result<Self, String> {
+        let db = Self::connect(path)?;
+        db.exec("PRAGMA foreign_keys = ON;")?;
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    /// A plain connection, schema untouched.
+    fn connect(path: &str) -> Result<Self, String> {
         let cpath = CString::new(path).map_err(|_| "invalid db path".to_string())?;
         let mut handle: *mut Sqlite3 = ptr::null_mut();
         let rc = unsafe { sqlite3_open(cpath.as_ptr(), &mut handle) };
-        if rc != SQLITE_OK {
-            let msg = if handle.is_null() {
-                "sqlite3_open failed".to_string()
-            } else {
-                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(handle)) }
-                    .to_string_lossy()
-                    .into_owned();
-                unsafe { sqlite3_close(handle) };
-                s
-            };
-            return Err(msg);
-        }
+        // Dropping the wrapper closes a handle that was allocated despite the error.
         let db = Self { handle };
-        db.exec("PRAGMA foreign_keys = ON;")?;
-        db.init_schema()?;
+        if rc != SQLITE_OK {
+            return Err(if handle.is_null() { "sqlite3_open failed".to_string() } else { db.last_error() });
+        }
+        Ok(db)
+    }
+
+    /// A connection to an empty in-memory DB holding just the current schema: the reference
+    /// that `upgrade_table` compares an existing DB against.
+    fn open_schema_reference() -> Result<Self, String> {
+        let db = Self::connect(":memory:")?;
+        for (table, columns) in SCHEMA {
+            db.exec(&create_table_sql(table, columns))?;
+        }
         Ok(db)
     }
 
@@ -190,7 +368,8 @@ impl Db {
                         SQLITE_TRANSIENT,
                     )
                 },
-                BindVal::OptText(None) => unsafe { sqlite3_bind_null(stmt, idx) },
+                BindVal::OptInt(Some(v)) => unsafe { sqlite3_bind_int64(stmt, idx, *v) },
+                BindVal::OptText(None) | BindVal::OptInt(None) => unsafe { sqlite3_bind_null(stmt, idx) },
             };
             if brc != SQLITE_OK {
                 unsafe { sqlite3_finalize(stmt) };
@@ -200,158 +379,106 @@ impl Db {
         Ok(stmt)
     }
 
+    /// Creates missing tables and upgrades tables of DBs written by older versions:
+    /// `CREATE TABLE IF NOT EXISTS` leaves an existing table as it is, so every column the
+    /// current `SCHEMA` has and the table lacks is added with its default, and a table whose
+    /// column became nullable is rebuilt. Expected columns come from `SCHEMA` itself (via an
+    /// in-memory reference DB), so a new column needs no separate migration entry.
     fn init_schema(&self) -> Result<(), String> {
-        self.exec(
-            r#"
-            CREATE TABLE IF NOT EXISTS layers (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                name        TEXT NOT NULL UNIQUE,
-                parent_name TEXT,
-                subsystem   TEXT NOT NULL DEFAULT 'Payments',
-                sort_order  INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS systems (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                groups_csv  TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS groups (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                parents_csv TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS resources (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name          TEXT NOT NULL,
-                is_refinement INTEGER NOT NULL DEFAULT 0,
-                initial_state TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS resource_states (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                mapped_to   TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS resource_fields (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                field_type  TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS resource_indexes (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
-                is_unique   INTEGER NOT NULL DEFAULT 0,
-                columns_csv TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS relations (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                left_type   TEXT NOT NULL,
-                right_type  TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rules (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                body        TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS liveness_rules (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id      INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name          TEXT NOT NULL,
-                res_name      TEXT NOT NULL,
-                from_state    TEXT NOT NULL,
-                targets_pipe  TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS permissions (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                action_name TEXT NOT NULL,
-                params_csv  TEXT NOT NULL,
-                body        TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS actions (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id         INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                system_name      TEXT NOT NULL DEFAULT '',
-                name             TEXT NOT NULL,
-                is_refinement    INTEGER NOT NULL DEFAULT 0,
-                idempotent       INTEGER NOT NULL DEFAULT 0,
-                idempotency_key  TEXT NOT NULL DEFAULT '',
-                distributed_lock TEXT NOT NULL DEFAULT '',
-                timeout_ms       INTEGER NOT NULL DEFAULT 0,
-                best_effort      INTEGER NOT NULL DEFAULT 0,
-                params_decl      TEXT NOT NULL DEFAULT '',
-                return_type      TEXT NOT NULL DEFAULT '',
-                faults_csv       TEXT NOT NULL DEFAULT '',
-                calls_csv        TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS action_branches (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                action_id   INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
-                sort_order  INTEGER NOT NULL DEFAULT 0,
-                category    TEXT NOT NULL,
-                subcode     TEXT NOT NULL DEFAULT '',
-                spawns_csv  TEXT NOT NULL DEFAULT '',
-                body_txt    TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                layer_id        INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                system_name     TEXT NOT NULL DEFAULT '',
-                name            TEXT NOT NULL,
-                idempotent      INTEGER NOT NULL DEFAULT 0,
-                idempotency_key TEXT NOT NULL DEFAULT '',
-                distributed_lock TEXT NOT NULL DEFAULT '',
-                params_decl     TEXT NOT NULL,
-                calls_csv       TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS event_handlers (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-                sort_order  INTEGER NOT NULL DEFAULT 0,
-                state_name  TEXT NOT NULL,
-                calls_csv   TEXT NOT NULL DEFAULT '',
-                spawns_csv  TEXT NOT NULL DEFAULT '',
-                body_txt    TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS delegations (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                from_layer_id INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE,
-                target_layer  TEXT NOT NULL,
-                item_kind     TEXT NOT NULL,
-                item_name     TEXT NOT NULL,
-                categories    TEXT NOT NULL DEFAULT ''
-            );
-            "#,
-        )?;
-        self.add_missing_columns()
-    }
-
-    /// Upgrades databases created before a column existed: `CREATE TABLE IF NOT EXISTS`
-    /// leaves an old table untouched, so newer columns are added here.
-    fn add_missing_columns(&self) -> Result<(), String> {
-        const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
-            ("actions", "best_effort", "INTEGER NOT NULL DEFAULT 0"),
-            ("events", "distributed_lock", "TEXT NOT NULL DEFAULT ''"),
-        ];
-        for (table, column, declaration) in ADDED_COLUMNS {
-            let present = self.query(
-                &format!("SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?", table),
-                &[BindVal::Text(column)],
-                |r| r.int(0),
-            )?[0] > 0;
-            if !present {
-                self.exec(&format!("ALTER TABLE {} ADD COLUMN {} {};", table, column, declaration))?;
+        let is_new_db = !self.table_exists("layers")?;
+        let reference = Self::open_schema_reference()?;
+        for (table, columns) in SCHEMA {
+            if self.table_exists(table)? {
+                self.upgrade_table(table, columns, &reference.table_columns(table)?)
+                    .map_err(|e| format!("cannot upgrade table '{}' of this database: {}", table, e))?;
+            } else {
+                self.exec(&create_table_sql(table, columns))?;
             }
         }
+        let data_version = if is_new_db { DATA_VERSION } else { self.query("PRAGMA user_version", &[], |r| r.int(0))?[0] };
+        if data_version < 1 {
+            self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
+        }
+        self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
+    }
+
+    fn table_exists(&self, table: &str) -> Result<bool, String> {
+        let count = self.query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            &[BindVal::Text(table)],
+            |r| r.int(0),
+        )?[0];
+        Ok(count > 0)
+    }
+
+    fn table_columns(&self, table: &str) -> Result<Vec<ColumnInfo>, String> {
+        self.query(
+            "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid",
+            &[BindVal::Text(table)],
+            |r| ColumnInfo {
+                name: r.text(0),
+                decl_type: r.text(1),
+                not_null: r.int(2) != 0,
+                default_sql: r.opt_text(3),
+                primary_key: r.int(4) != 0,
+            },
+        )
+    }
+
+    fn upgrade_table(&self, table: &str, columns: &str, expected: &[ColumnInfo]) -> Result<(), String> {
+        let actual = self.table_columns(table)?;
+        let find = |name: &str| actual.iter().find(|c| c.name == name);
+        for column in expected {
+            if find(&column.name).is_none() {
+                self.add_column(table, column)?;
+            }
+        }
+        // SQLite cannot drop NOT NULL from a column in place.
+        let relaxed = expected.iter().any(|c| !c.not_null && find(&c.name).is_some_and(|old| old.not_null && !old.primary_key));
+        if relaxed {
+            self.rebuild_table(table, columns, expected)?;
+        }
         Ok(())
+    }
+
+    fn add_column(&self, table: &str, column: &ColumnInfo) -> Result<(), String> {
+        if column.primary_key {
+            return Err(format!("missing primary key column '{}'", column.name));
+        }
+        // Existing rows need a value: a NOT NULL column without a declared default gets
+        // the empty value of its type.
+        let default_sql = match (&column.default_sql, column.not_null) {
+            (Some(d), _) => format!(" DEFAULT {}", d),
+            (None, true) if column.decl_type.eq_ignore_ascii_case("INTEGER") => " DEFAULT 0".to_string(),
+            (None, true) => " DEFAULT ''".to_string(),
+            (None, false) => String::new(),
+        };
+        let not_null = if column.not_null { " NOT NULL" } else { "" };
+        self.exec(&format!(
+            "ALTER TABLE {} ADD COLUMN {} {}{}{};",
+            table, column.name, column.decl_type, not_null, default_sql
+        ))
+        .map_err(|e| format!("cannot add column '{}': {}", column.name, e))
+    }
+
+    /// Recreates `table` with the current definition, keeping its rows and ids (SQLite's
+    /// documented procedure for schema changes ALTER TABLE cannot make). Foreign keys are
+    /// off meanwhile so dropping the old table does not cascade into its child tables.
+    fn rebuild_table(&self, table: &str, columns: &str, expected: &[ColumnInfo]) -> Result<(), String> {
+        let column_list = expected.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        let staging = format!("{}__upgrade", table);
+        self.exec("PRAGMA foreign_keys = OFF;")?;
+        let result = self.in_transaction(|| {
+            self.exec(&create_table_sql(&staging, columns))?;
+            self.exec(&format!(
+                "INSERT INTO {staging} ({cols}) SELECT {cols} FROM {table}; DROP TABLE {table}; ALTER TABLE {staging} RENAME TO {table};",
+                staging = staging,
+                cols = column_list,
+                table = table
+            ))
+        });
+        self.exec("PRAGMA foreign_keys = ON;")?;
+        result
     }
 
     pub fn seed_if_empty(&self) -> Result<(), String> {
@@ -848,7 +975,8 @@ impl Db {
             let ccsv = act.calls.join(", ");
             let ikey = act.idempotency_key.as_deref().unwrap_or("");
             let dlock = act.distributed_lock.as_deref().unwrap_or("");
-            let tms = act.timeout_ms.unwrap_or(0) as i64;
+            // NULL means "no timeout declared"; `timeout 0ms` is stored as 0.
+            let timeout_ms = act.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
                 "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
@@ -858,7 +986,7 @@ impl Db {
                     BindVal::Int(if act.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
                     BindVal::Text(dlock),
-                    BindVal::Int(tms),
+                    BindVal::OptInt(timeout_ms),
                     BindVal::Int(if act.best_effort { 1 } else { 0 }),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
@@ -889,7 +1017,7 @@ impl Db {
             let ccsv = ra.calls.join(", ");
             let ikey = ra.idempotency_key.as_deref().unwrap_or("");
             let dlock = ra.distributed_lock.as_deref().unwrap_or("");
-            let tms = ra.timeout_ms.unwrap_or(0) as i64;
+            let timeout_ms = ra.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
                 "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, ?, '', '', ?, ?)",
                 &[
@@ -898,7 +1026,7 @@ impl Db {
                     BindVal::Int(if ra.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
                     BindVal::Text(dlock),
-                    BindVal::Int(tms),
+                    BindVal::OptInt(timeout_ms),
                     BindVal::Int(if ra.best_effort { 1 } else { 0 }),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
@@ -1182,7 +1310,7 @@ impl Db {
         let actions = self.query(
             "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
             if !sys_name.trim().is_empty() {
@@ -1199,10 +1327,9 @@ impl Db {
             };
             let ser_clause = serialized_clause(&name, &dlock);
             let best_effort_clause = if best_effort { " best_effort" } else { "" };
-            let to_clause = if timeout_ms > 0 {
-                format!(" timeout {}ms", timeout_ms)
-            } else {
-                String::new()
+            let to_clause = match timeout_ms {
+                Some(ms) => format!(" timeout {}ms", ms),
+                None => String::new(),
             };
             let ret_clause = if ret_ty.trim().is_empty() {
                 String::new()
@@ -1380,6 +1507,15 @@ pub struct Row {
 impl Row {
     pub fn int(&self, col: c_int) -> i64 {
         unsafe { sqlite3_column_int64(self.stmt, col) }
+    }
+
+    /// `None` for SQL NULL, which `int` would read as 0.
+    pub fn opt_int(&self, col: c_int) -> Option<i64> {
+        if unsafe { sqlite3_column_type(self.stmt, col) } == SQLITE_NULL {
+            None
+        } else {
+            Some(self.int(col))
+        }
     }
 
     /// Reads the full stored text. The length comes from `sqlite3_column_bytes` rather than
@@ -2008,6 +2144,117 @@ mod persistence_tests {
         let db = Db::open(":memory:").unwrap();
         let err = db.import_checked("typo.bspec", &spec, || parse_source("typo.bspec", source)).unwrap_err();
         assert!(err.contains("Typo"), "{}", err);
+    }
+
+    #[test]
+    fn zero_timeouts_survive_the_db() {
+        let source = "layer base\n\
+                      action Pay(x: int) timeout 0ms { on Ok }\n\
+                      action Slow(x: int) timeout 250ms { on Ok }\n\
+                      action Plain(x: int) { on Ok }\n\
+                      layer eng refines base\n\
+                      refine action Plain timeout 0ms { }\n";
+        let spec = parse_source("t.bspec", source).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("t.bspec", &spec, || parse_source("t.bspec", source)).unwrap();
+        let rendered = db.render_all_bspec().unwrap();
+        assert!(rendered.contains("action Pay(x: int) timeout 0ms {"), "{}", rendered);
+        assert!(rendered.contains("action Slow(x: int) timeout 250ms {"), "{}", rendered);
+        assert!(rendered.contains("action Plain(x: int) {"), "{}", rendered);
+        assert!(rendered.contains("refine action Plain timeout 0ms {"), "{}", rendered);
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("bspec-{}-{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Column names, types, NOT NULL flags and defaults of every table, for comparing schemas.
+    fn schema_shape(db: &Db) -> Vec<(String, Vec<(String, String, bool, Option<String>)>)> {
+        SCHEMA
+            .iter()
+            .map(|(table, _)| {
+                let mut columns: Vec<_> = db
+                    .table_columns(table)
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| (c.name, c.decl_type, c.not_null, c.default_sql))
+                    .collect();
+                columns.sort();
+                (table.to_string(), columns)
+            })
+            .collect()
+    }
+
+    /// DBs written by older versions (schemas copied from those commits) must open, show
+    /// their data, and accept new specs.
+    #[test]
+    fn databases_from_older_schemas_are_upgraded() {
+        for (commit, old_schema) in [
+            ("76fcec8", include_str!("../tests/db_schemas/76fcec8.sql")),
+            ("585be2b", include_str!("../tests/db_schemas/585be2b.sql")),
+        ] {
+            let path = temp_db_path(&format!("old-{}", commit));
+            {
+                let old = Db::connect(path.to_str().unwrap()).unwrap();
+                old.exec(old_schema).unwrap();
+                old.exec(
+                    "INSERT INTO layers (id, name) VALUES (1, 'base');
+                     INSERT INTO resources (layer_id, name, initial_state) VALUES (1, 'R', 'A');
+                     INSERT INTO resource_states (resource_id, name) VALUES (1, 'A');
+                     INSERT INTO actions (id, layer_id, name, params_decl) VALUES (1, 1, 'Pay', 'r: R');
+                     INSERT INTO action_branches (action_id, category) VALUES (1, 'Ok');
+                     INSERT INTO events (layer_id, name, params_decl) VALUES (1, 'Tick', 'r: R');
+                     INSERT INTO event_handlers (event_id, state_name) VALUES (1, 'A');",
+                )
+                .unwrap();
+            }
+            let db = Db::open(path.to_str().unwrap()).unwrap_or_else(|e| panic!("{}: {}", commit, e));
+            assert!(schema_shape(&db) == schema_shape(&Db::open(":memory:").unwrap()), "{}: schema differs", commit);
+            let rendered = db.render_all_bspec().unwrap();
+            assert!(rendered.contains("action Pay(r: R) {\n    on Ok\n}"), "{}:\n{}", commit, rendered);
+            assert!(rendered.contains("event Tick(r: R) {\n    on A\n}"), "{}:\n{}", commit, rendered);
+            let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/db_round_trip.bspec")).unwrap();
+            let spec = parse_source("rt.bspec", &source).unwrap();
+            db.import_checked("rt.bspec", &spec, || parse_source("rt.bspec", &source))
+                .unwrap_or_else(|e| panic!("{}: {}", commit, e));
+            drop(db);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Before data version 1, `timeout_ms` was NOT NULL and 0 meant "no timeout". Upgrading
+    /// rebuilds the table without losing rows (or cascading into branches) and maps 0 to NULL.
+    #[test]
+    fn stored_zero_timeouts_of_old_databases_mean_no_timeout() {
+        let path = temp_db_path("old-timeouts");
+        {
+            let old = Db::connect(path.to_str().unwrap()).unwrap();
+            old.exec("PRAGMA foreign_keys = ON;").unwrap();
+            for (table, columns) in SCHEMA {
+                let columns = columns.replace("timeout_ms       INTEGER,", "timeout_ms       INTEGER NOT NULL DEFAULT 0,");
+                old.exec(&create_table_sql(table, &columns)).unwrap();
+            }
+            old.exec(
+                "INSERT INTO layers (id, name) VALUES (1, 'base');
+                 INSERT INTO actions (id, layer_id, name, params_decl, timeout_ms) VALUES (1, 1, 'Plain', 'x: int', 0);
+                 INSERT INTO actions (id, layer_id, name, params_decl, timeout_ms) VALUES (2, 1, 'Slow', 'x: int', 250);
+                 INSERT INTO action_branches (action_id, category) VALUES (1, 'Ok'), (2, 'Ok');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let rendered = db.render_all_bspec().unwrap();
+        assert!(rendered.contains("action Plain(x: int) {\n    on Ok\n}"), "{}", rendered);
+        assert!(rendered.contains("action Slow(x: int) timeout 250ms {\n    on Ok\n}"), "{}", rendered);
+        db.execute("UPDATE actions SET timeout_ms = 0 WHERE id = 1", &[]).unwrap();
+        drop(db);
+        // Upgraded once: a later open keeps a real `timeout 0ms`.
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert!(db.render_all_bspec().unwrap().contains("action Plain(x: int) timeout 0ms {"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
