@@ -41,10 +41,11 @@ fn usage_error(msg: &str) -> ! {
     eprintln!("error: {}", msg);
     print_usage();
     if check_json_requested() {
-        println!(
-            "{{\"file\":null,\"scope\":null,\"errors\":[{}],\"findings\":[],\"finding_count\":0}}",
-            verify::json_escape_str(&format!("error: {}", msg))
-        );
+        // The arguments did not parse, so no file, layer or scope was chosen: report the
+        // empty path and the default scope in the usual error-report shape.
+        const DEFAULT_SCOPE: usize = 3;
+        let errors = [format!("error: {}", msg)];
+        report::write_stdout_or_exit(&report::json_error_report("", None, DEFAULT_SCOPE, &errors), EXIT_ERROR);
     }
     process::exit(EXIT_ERROR);
 }

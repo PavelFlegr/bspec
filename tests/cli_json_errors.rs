@@ -23,7 +23,7 @@ fn json_usage_errors_are_reported_on_stdout() {
         let (code, stdout) = check_stdout(args);
         assert_eq!(code, Some(2), "{:?}", args);
         let line = stdout.trim();
-        assert!(line.starts_with("{\"file\":null,\"scope\":null,\"errors\":[\"error: "), "{:?}: {:?}", args, stdout);
+        assert!(line.starts_with("{\"file\":\"\",\"layer\":null,\"scope\":3,\"errors\":[\"error: "), "{:?}: {:?}", args, stdout);
         assert!(line.ends_with("],\"findings\":[],\"finding_count\":0}"), "{:?}: {:?}", args, stdout);
     }
 }
