@@ -1,0 +1,248 @@
+// Real-world multi-system FX Payments & Conversion app specification
+// Exercises: groups, systems, PII fields, indexes, rules, liveness, permissions,
+// idempotent by(key), serialized("shedlock:..."), timeout, retries, best_effort / try call,
+// query, create, upsert, delete, tx locks(...), assume guards, if/else, and outbox events.
+
+subsystem FXPayments
+layer engineering
+
+group Customer
+group Staff
+group Compliance in Staff
+group InternalSystem
+group External
+
+system FXCore in InternalSystem
+system Ledger in InternalSystem
+system FraudService in InternalSystem
+system Broker in InternalSystem
+system NotificationService in External
+
+resource Account {
+    states { Active, Frozen, Closed }
+    initial Active
+
+    balance : int
+    iban    : pii key
+}
+
+resource AccountLimit {
+    states { Active }
+    initial Active
+
+    account   : ref Account
+    remaining : int
+
+    unique index (account)
+}
+
+resource Conversion {
+    states { Pending, Settled, Cancelled }
+    initial Pending
+
+    account : ref Account
+    amount  : int
+    req_id  : key
+
+    unique index (req_id)
+    index (account, state)
+}
+
+resource ConversionCancellation {
+    states { Pending }
+    initial Pending
+
+    conv_id    : key
+    retryCount : int
+
+    index (state)
+    unique index (conv_id)
+}
+
+relation owner(Actor, Account)
+
+rule R_BALANCE_NON_NEGATIVE {
+    forall a: Account => a.state == Active -> a.balance >= 0
+}
+
+rule R_LIMIT_NON_NEGATIVE {
+    forall l: AccountLimit => l.state == Active -> l.remaining >= 0
+}
+
+rule R_CONVERSION_POSITIVE {
+    forall c: Conversion => c.amount > 0
+}
+
+liveness L_CONVERSION_FINISHES {
+    Conversion: Pending ~> Settled | Cancelled
+}
+
+// ---- External / Downstream Systems ----
+
+system FraudService
+
+permission P_FRAUD_SIGN on FraudService.SignPayment(actor, acc, amount) {
+    actor == FXCore or actor in Compliance
+}
+
+action FraudService.SignPayment(acc: Account, amount: int) -> int idempotent best_effort timeout 3s faults { FraudTimeout } {
+    on Unauthorized
+    on NotFound
+    on FraudTimeout
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        return 10
+    }
+}
+
+system Broker
+
+permission P_BROKER_EXEC on Broker.ExecuteFX(actor, acc, amount, req_id) {
+    actor == FXCore
+}
+
+action Broker.ExecuteFX(acc: Account, amount: int, req_id: key) idempotent by(req_id) timeout 2s faults { BrokerRejected } {
+    on Unauthorized
+    on NotFound
+    on DuplicateRequest
+    on BrokerRejected
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+permission P_BROKER_CANCEL on Broker.CancelFX(actor, conv_id) {
+    actor == FXCore
+}
+
+action Broker.CancelFX(conv_id: key) idempotent timeout 2s {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system NotificationService
+
+permission P_PUSH on NotificationService.Push(actor, conv_id) {
+    actor == FXCore
+}
+
+action NotificationService.Push(conv_id: key) best_effort timeout 1s {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+// ---- Core FXPayments Service ----
+
+system FXCore
+
+event ConversionSettled(c: Conversion) idempotent {
+    on Pending {
+        tx "MarkSettled" locks(c) {
+            c.state = Settled
+        }
+    }
+    on Settled
+    on Cancelled
+}
+
+event CancelRequested(c: Conversion) idempotent {
+    on Pending {
+        tx "MarkCancelled" locks(c) {
+            c.state = Cancelled
+        }
+    }
+    on Settled
+    on Cancelled
+}
+
+permission P_CREATE_CONV on CreateConversion(actor, acc, amount, req_id) {
+    (actor in Customer and owner(actor, acc)) or actor in Staff
+}
+
+action CreateConversion(acc: Account, amount: int, req_id: key) idempotent by(req_id) timeout 15s faults { BrokerRejected } {
+    on Unauthorized
+    on NotFound
+    on InvalidState
+    on RuleViolation("insufficient_funds")
+    on ConcurrencyConflict
+    on DuplicateRequest
+    on BrokerRejected {
+        tx "RefundOnReject" locks(acc) {
+            assume acc.state == Active and amount >= 0
+            acc.balance = acc.balance + amount
+        }
+    }
+    on ResourceUnavailable
+    on Timeout {
+        tx "RefundOnTimeout" locks(acc) {
+            assume acc.state == Active and amount >= 0
+            acc.balance = acc.balance + amount
+        }
+    }
+    on Ok {
+        // Fail-open fraud check (latency still counts toward 15s timeout budget!)
+        let risk = try call FraudService.SignPayment(acc, amount)
+
+        if risk > 80 {
+            tx "FreezeRisky" locks(acc) {
+                acc.state = Frozen
+            }
+        } else {
+            tx "ReserveAndCreate" locks(AccountLimit, acc) {
+                assume acc.state == Active and amount > 0 and acc.balance >= amount
+                let lim = query AccountLimit by(account = acc)
+                assume lim.state == Active and lim.remaining >= amount
+                lim.remaining = lim.remaining - amount
+                acc.balance = acc.balance - amount
+                let conv = create Conversion { account: acc, amount: amount, req_id: req_id }
+                spawn ConversionSettled(conv)
+            }
+            call Broker.ExecuteFX(acc, amount, req_id) retries 1
+            try call NotificationService.Push(req_id)
+        }
+    }
+}
+
+permission P_CANCEL_CONV on CancelConversion(actor, conv, conv_id) {
+    actor in Staff
+}
+
+action CancelConversion(conv: Conversion, conv_id: key) timeout 10s {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "QueueCancelRetry" locks(ConversionCancellation) {
+            spawn CancelRequested(conv)
+        }
+    }
+    on Ok {
+        tx "InsertCancelRow" locks(ConversionCancellation) {
+            let row = upsert ConversionCancellation { conv_id: conv_id, retryCount: 0 }
+        }
+        call Broker.CancelFX(conv_id)
+        tx "CleanupCancel" locks(ConversionCancellation, conv) {
+            conv.state = Cancelled
+            delete ConversionCancellation by(conv_id)
+            spawn CancelRequested(conv)
+        }
+    }
+}
+
+action ScheduledCancelJob() serialized("shedlock:fx_cancel_job") timeout 10s {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "BumpRetry" locks(ConversionCancellation) {
+            let pending = query ConversionCancellation by(state)
+            pending.retryCount = pending.retryCount + 1
+        }
+    }
+}
