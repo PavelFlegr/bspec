@@ -410,10 +410,11 @@ fn import_spec(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifySe
 /// succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImportBase {
-    /// The client sent the `state_seq` (and `server_id`) of the spec it based the import on
+    /// The client sent the `state_seq` and `server_id` of the spec it based the import on
     /// (the studio: the one it pre-filled the import dialog from). If any write happened
-    /// since, the import is refused (409) rather than overwriting it.
-    ClientSaw { state_seq: u64, server_id: Option<u64> },
+    /// since, or the server restarted (its `state_seq` counts from 1 again), the import is
+    /// refused (409) rather than overwriting it.
+    ClientSaw { state_seq: u64, server_id: u64 },
     /// The client sent no base (an API client replacing the spec): the import replaces the
     /// spec whatever was written meanwhile, and the response counts those writes
     /// (`"overwritten_writes"`), the `state_seq` steps since checking started.
@@ -421,7 +422,7 @@ enum ImportBase {
 }
 
 /// The `.bspec` source of an import request body (`{"bspec": "...", "base_state_seq": n,
-/// "base_server_id": n}`, the last two optional) and the client's base, if it sent one.
+/// "base_server_id": n}`, the base optional but both or neither) and the client's base.
 fn import_request(body: &str) -> Result<(String, Option<ImportBase>), String> {
     let members = parse_json_object(body)?;
     let source = req_str(&members, "bspec")?;
@@ -433,13 +434,16 @@ fn import_request(body: &str) -> Result<(String, Option<ImportBase>), String> {
         Some(JsonVal::Num(n)) if *n >= 0 => Ok(Some(*n as u64)),
         Some(_) => Err(format!("'{}' must be a non-negative integer", key)),
     };
-    let server_id = optional_count("base_server_id")?;
-    let base = match optional_count("base_state_seq")? {
-        Some(state_seq) => Some(ImportBase::ClientSaw { state_seq, server_id }),
-        // A server id alone names no state to compare with; ignoring it would replace the
-        // spec unchecked while the client believes it asked for the check.
-        None if server_id.is_some() => return Err("'base_server_id' needs 'base_state_seq'".to_string()),
-        None => None,
+    // Both or neither: ignoring one would replace the spec unchecked (or checked against the
+    // wrong state) while the client believes it asked for the check.
+    let base = match (optional_count("base_state_seq")?, optional_count("base_server_id")?) {
+        (Some(state_seq), Some(server_id)) => Some(ImportBase::ClientSaw { state_seq, server_id }),
+        // A server id alone names no state to compare with.
+        (None, Some(_)) => return Err("'base_server_id' needs 'base_state_seq'".to_string()),
+        // A sequence number alone is ambiguous: after a restart the new server counts from 1
+        // again, so an old client's number could match a state it never saw.
+        (Some(_), None) => return Err("'base_state_seq' needs 'base_server_id'".to_string()),
+        (None, None) => None,
     };
     Ok((source, base))
 }
@@ -1288,8 +1292,7 @@ fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: Impo
     };
     let overwritten_writes = match base {
         ImportBase::ClientSaw { state_seq, server_id } => {
-            let same_server = server_id.is_none_or(|id| id == server_instance_id());
-            if !same_server || state_seq != current_seq {
+            if server_id != server_instance_id() || state_seq != current_seq {
                 return Reply::Done(Response::error(
                     "409 Conflict",
                     "the spec changed since you opened the import dialog; nothing was imported, reload and import again",
@@ -2205,10 +2208,10 @@ mod tests {
         assert_eq!(status_of(execute_request(&edit, &db, &mut cache)), "state");
         let has_edit = |db: &Db| db.render_all_bspec().unwrap().contains("Concurrent");
 
-        let stale = ImportBase::ClientSaw { state_seq: seq_at_check_start, server_id: Some(server_instance_id()) };
+        let stale = ImportBase::ClientSaw { state_seq: seq_at_check_start, server_id: server_instance_id() };
         assert_eq!(status_of(apply_import(&prepared, None, stale, &db, &mut cache)), "409 Conflict");
         assert!(has_edit(&db), "a refused import changed the spec");
-        let other_server = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: Some(server_instance_id() ^ 1) };
+        let other_server = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: server_instance_id() ^ 1 };
         assert_eq!(status_of(apply_import(&prepared, None, other_server, &db, &mut cache)), "409 Conflict");
 
         let Reply::State(state) = apply_import(&prepared, None, ImportBase::CheckStartedAt(seq_at_check_start), &db, &mut cache) else {
@@ -2217,7 +2220,7 @@ mod tests {
         assert_eq!(state.extra_members, "\"overwritten_writes\":1");
         assert!(!has_edit(&db));
 
-        let current = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: None };
+        let current = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: server_instance_id() };
         assert_eq!(status_of(apply_import(&prepared, None, current, &db, &mut cache)), "state");
     }
 
@@ -2387,8 +2390,8 @@ mod tests {
         assert_eq!(import_request("{\"bspec\":\"x\"}").unwrap(), ("x".to_string(), None));
         assert_eq!(
             import_request("{\"bspec\":\"x\",\"base_state_seq\":7,\"base_server_id\":9}").unwrap().1,
-            Some(ImportBase::ClientSaw { state_seq: 7, server_id: Some(9) })
+            Some(ImportBase::ClientSaw { state_seq: 7, server_id: 9 })
         );
-        assert!(import_request("{\"bspec\":\"x\",\"base_state_seq\":\"7\"}").is_err());
+        assert!(import_request("{\"bspec\":\"x\",\"base_state_seq\":\"7\",\"base_server_id\":9}").is_err());
     }
 }

@@ -126,9 +126,10 @@ requests are served meanwhile) within a 15 s wall-clock budget; a spec that take
 refused with `422` (too large or complex for the studio) and nothing is changed. `503` means
 another import is being checked; nothing was changed, retry later. An import replaces the whole
 spec. Other writes are served (and acknowledged) while it is checked, so a client can add
-`"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
-import on (`"base_server_id"` alone is a `400`). If the spec was written since (also by another
-process, e.g. `load`), the import is refused with `409` and nothing is changed;
+`"base_state_seq"` and `"base_server_id"`: the `state_seq` and `server_id` of the state it based the
+import on (either one alone is a `400`: a restarted server counts `state_seq` from 1 again). If
+the spec was written since (also by another process, e.g. `load`) or the server restarted, the
+import is refused with `409` and nothing is changed;
 the studio sends the state it filled the import dialog from. Without a base, the import replaces
 edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
 

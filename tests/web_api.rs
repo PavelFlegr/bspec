@@ -966,7 +966,8 @@ fn writes_that_change_nothing_keep_the_state_sequence() {
 
 /// A `refine action` has no return type in the language, so setting one is refused rather
 /// than stored and never rendered. Spawn lists accept qualified names like call lists do.
-/// An import base without `base_state_seq` names no state to compare with: refused.
+/// An import base without `base_state_seq` names no state to compare with, and one without
+/// `base_server_id` may match a restarted server's restarted sequence: both refused.
 #[test]
 fn edits_are_validated_like_the_language() {
     let server = Server::start();
@@ -993,6 +994,11 @@ fn edits_are_validated_like_the_language() {
     let (status, body) = server.send_json("POST", "/api/import", &format!("{},\"base_server_id\":1}}", &json[..json.len() - 1]));
     assert_eq!(status, 400, "{}", body);
     assert!(body.contains("'base_server_id' needs 'base_state_seq'"), "{}", body);
+    let (_, current) = server.get_state();
+    let seq_only = format!("{},\"base_state_seq\":{}}}", &json[..json.len() - 1], state_seq(&current));
+    let (status, body) = server.send_json("POST", "/api/import", &seq_only);
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("'base_state_seq' needs 'base_server_id'"), "{}", body);
 }
 
 /// Runs the studio's graph and flow-diagram code (`src/ui.html`) in node on a state and
