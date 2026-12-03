@@ -1,0 +1,49 @@
+// expect: no-finding NON_IDEMPOTENT_MUTATION
+// The `else` arm needs a.v < 0, which the rules forbid only through rows past the run's cap
+// on deep rows: the idempotency counterexample is confirmed under their rules and vanishes.
+subsystem S
+layer test
+resource T0 {
+    v : int
+    w : int
+    r0 : ref T1
+    r1 : ref T1
+    r2 : ref T1
+    r3 : ref T1
+    r4 : ref T1
+    r5 : ref T1
+}
+resource T1 {
+    v : int
+    r0 : ref T2
+    r1 : ref T2
+    r2 : ref T2
+    r3 : ref T2
+    r4 : ref T2
+    r5 : ref T2
+}
+resource T2 {
+    v : int
+    x : ref T3
+}
+resource T3 {
+    v : int
+}
+rule R0 { forall t: T0 => t.v >= t.r0.v + t.r1.v + t.r2.v + t.r3.v + t.r4.v + t.r5.v }
+rule R1 { forall t: T1 => t.v >= t.r0.v + t.r1.v + t.r2.v + t.r3.v + t.r4.v + t.r5.v }
+rule R2 { forall t: T2 => t.v >= t.x.v }
+rule R3 { forall t: T3 => t.v >= 0 }
+rule Q { forall t: T0 => t.w >= 0 }
+action W(a: T0) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.v < 0 {
+                a.w = a.w + 1
+            }
+        }
+    }
+}

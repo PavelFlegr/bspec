@@ -55,9 +55,13 @@ const MAX_ASSUMPTION_DEPTH: usize = 2;
 
 /// How many rows one run assumes reference-following rules on beyond `MAX_ASSUMPTION_DEPTH`.
 /// Rows fan out (three references per type, six types: 729 rows at the end of the chain), so
-/// past this the rules of further rows are only assumed when the flow reads them, and the run
-/// says so (`assumptions_cut`).
+/// past this the rules of further rows are only assumed when the flow reads them or a finding
+/// needs them (`confirm_finding`), and the run says so (`assumptions_cut`).
 const MAX_DEEP_ASSUMED_ROWS: usize = 32;
+
+/// How many more deep rows `confirm_finding` may assume rules on to confirm one finding:
+/// past them the check is reported as undecided rather than as a finding.
+const MAX_CONFIRMATION_ROWS: usize = 256;
 
 /// A `forall v: R => body(v)` conjunct of a rule. The body may read other rows through `ref`
 /// fields, relations and groups, but contains no nested quantifier.
@@ -175,6 +179,10 @@ struct RowSlot {
     /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH` until the flow reads them
     /// (`assume_rules_on_rows_read`).
     pre_fully_assumed: bool,
+    /// The run's cap on deep rows (`MAX_DEEP_ASSUMED_ROWS`) skipped the reference-following
+    /// rules of `pre`: a finding involving the row is confirmed with them first
+    /// (`confirm_finding`).
+    rules_cut: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
@@ -274,6 +282,9 @@ pub(super) struct RuleCheck {
     pub ridx: usize,
     pub row_name: String,
     pub created: bool,
+    /// `result` is `Unknown` because confirming a violation needed the rules of more rows
+    /// than `confirm_finding` may bind.
+    pub rules_cut: bool,
     /// The checked row at the start of its transaction window and at the checkpoint.
     pub before: RowValues,
     pub after: RowValues,
@@ -385,6 +396,7 @@ struct ExecMark {
     static_applications: usize,
     quantifier_values: usize,
     reference_handles: usize,
+    confirmed_rows: usize,
 }
 
 /// One row a write through a handle may change: an option of the handle, or a reference row
@@ -442,6 +454,10 @@ pub(super) struct SymExec<'v, 'a> {
     pub assumptions_cut: bool,
     /// Rows whose reference-following rules were assumed beyond `MAX_ASSUMPTION_DEPTH`.
     deep_assumed_rows: usize,
+    /// Deep rows `confirm_finding` may still assume rules on past `MAX_DEEP_ASSUMED_ROWS`.
+    confirmation_rows_left: usize,
+    /// The cut rows `confirm_finding` assumed the rules of, in order (undone by `rollback`).
+    confirmed_rows: Vec<usize>,
     type_wide_changes: Vec<TypeWideChange>,
     live: BoolExpr,
     pending: PendingChecks,
@@ -527,6 +543,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             saw_nonlinear: false,
             assumptions_cut: false,
             deep_assumed_rows: 0,
+            confirmation_rows_left: 0,
+            confirmed_rows: Vec::new(),
             type_wide_changes: Vec::new(),
             live: BoolExpr::True,
             pending: PendingChecks::default(),
@@ -712,6 +730,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// `query`, with a model that also gives `shown` the values they have (for findings).
     pub fn query_mentioning(&self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> SatResult {
         self.store.query_mentioning(&self.assumptions[..assumptions_len], goals, shown)
+    }
+
+    /// `query_mentioning` for a question whose SAT answer is reported as a finding: the model
+    /// is confirmed under the rules of the rows it involves (`confirm_finding`). The flag:
+    /// `Unknown` because confirming it needed too many rows.
+    pub fn query_finding(&mut self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> (SatResult, bool) {
+        let answer = self.query_mentioning(assumptions_len, goals, shown);
+        self.confirm_finding(assumptions_len, goals, shown, answer)
     }
 
     pub fn slot_count(&self) -> usize {
@@ -1946,6 +1972,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
             pre_fully_assumed: false,
+            rules_cut: false,
             initial: (pre, stamp),
             last_writes: Vec::new(),
             handle_written: Vec::new(),
@@ -2046,17 +2073,96 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let ridx = self.slots[slot].ridx;
         let mut follow_references = self.assumption_chain.len() < MAX_ASSUMPTION_DEPTH;
         let reads_references = self.rules.iter().any(|r| r.ridx == ridx && !r.row_local);
+        let mut cut = false;
         if !follow_references && reads_references && !self.assumption_chain.contains(&ridx) {
             // Binding rows here can take long: stop when the job's time is up.
-            if self.deep_assumed_rows < MAX_DEEP_ASSUMED_ROWS && !cancellation::should_stop() {
-                self.deep_assumed_rows += 1;
+            if self.may_assume_deep_row() {
                 follow_references = true;
             } else {
+                cut = true;
                 self.assumptions_cut = true;
             }
         }
         self.assume_rules_on_pre_where(slot, |rule| rule.row_local || follow_references);
         self.slots[slot].pre_fully_assumed = follow_references;
+        self.slots[slot].rules_cut = cut;
+    }
+
+    /// May one more row beyond `MAX_ASSUMPTION_DEPTH` have its reference-following rules
+    /// assumed? Counts the row if so.
+    fn may_assume_deep_row(&mut self) -> bool {
+        if cancellation::should_stop() {
+            return false;
+        }
+        if self.deep_assumed_rows < MAX_DEEP_ASSUMED_ROWS {
+            self.deep_assumed_rows += 1;
+            true
+        } else if self.confirmation_rows_left > 0 {
+            self.confirmation_rows_left -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A question whose SAT answer is a finding (a rule violation, a non-idempotent write) was
+    /// answered `first`. A model may rely on rows whose reference-following rules the deep-row
+    /// cap skipped (`rules_cut`): values no valid state has. So while the answer is SAT and
+    /// connected to such rows, their rules are assumed (binding the rows those reach, up to
+    /// `MAX_CONFIRMATION_ROWS` more deep rows) and the question asked again. Returns the
+    /// answer, and whether it is `Unknown` because the rows ran out (no finding is reported
+    /// then: it may be one no valid state allows).
+    fn confirm_finding(&mut self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val], first: SatResult) -> (SatResult, bool) {
+        let mut answer = first;
+        if !self.assumptions_cut {
+            return (answer, false);
+        }
+        self.confirmation_rows_left = MAX_CONFIRMATION_ROWS;
+        let mut gave_up = false;
+        while matches!(answer, SatResult::Sat(_)) {
+            let involved = self.cut_rows_involved(assumptions_len, goals, shown);
+            if involved.is_empty() {
+                break;
+            }
+            for slot in involved {
+                if self.may_assume_deep_row() {
+                    self.assume_reference_rules_on_pre(slot);
+                    self.confirmed_rows.push(slot);
+                } else {
+                    gave_up = true;
+                }
+            }
+            if gave_up {
+                answer = SatResult::Unknown;
+                break;
+            }
+            answer = self.store.query_mentioning(&self.assumptions[..assumptions_len], goals, shown);
+        }
+        self.confirmation_rows_left = 0;
+        (answer, gave_up)
+    }
+
+    /// The rows whose rules the deep-row cap skipped that share a component with the question
+    /// (any other row's rules cannot change its answer: the question's formulas never mention
+    /// their variables, directly or through stored formulas).
+    fn cut_rows_involved(&self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> Vec<usize> {
+        if !self.slots.iter().any(|s| s.rules_cut) {
+            return Vec::new();
+        }
+        let question: Vec<&BoolExpr> = self.assumptions[..assumptions_len].iter().chain(goals).collect();
+        let roots = self.store.components_of(&question, shown);
+        let row_values = |s: &RowSlot| {
+            let mut vals: Vec<Val> = s.pre.cells().into_iter().filter_map(|c| s.pre.get(c)).collect();
+            vals.push(Val::Int(s.id.clone()));
+            vals
+        };
+        (0..self.slots.len())
+            .filter(|&slot| self.slots[slot].rules_cut)
+            .filter(|&slot| {
+                let vals = row_values(&self.slots[slot]);
+                self.store.touches_components(&roots, &vals.iter().collect::<Vec<_>>())
+            })
+            .collect()
     }
 
     /// Assumes the rules of the slot's type that `which` selects on its pre-state.
@@ -2084,11 +2190,18 @@ impl<'v, 'a> SymExec<'v, 'a> {
             if s.pre_fully_assumed || s.created {
                 continue;
             }
-            self.slots[slot].pre_fully_assumed = true;
-            let chain = std::mem::take(&mut self.assumption_chain);
-            self.assume_rules_on_pre_where(slot, |rule| !rule.row_local);
-            self.assumption_chain = chain;
+            self.assume_reference_rules_on_pre(slot);
         }
+    }
+
+    /// Assumes the reference-following rules on the slot's pre-state, as if it were a
+    /// parameter (the row-local ones are already assumed).
+    fn assume_reference_rules_on_pre(&mut self, slot: usize) {
+        self.slots[slot].pre_fully_assumed = true;
+        self.slots[slot].rules_cut = false;
+        let chain = std::mem::take(&mut self.assumption_chain);
+        self.assume_rules_on_pre_where(slot, |rule| !rule.row_local);
+        self.assumption_chain = chain;
     }
 
     /// Before checking `rule` on `slot`: the row's pre-state satisfies the rule, even if the
@@ -2267,37 +2380,42 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     }
                     let mut narrowed = narrowing;
                     narrowed.push(goal.clone());
-                    if let SatResult::Sat(m) = self.store.query(&self.assumptions, &narrowed) {
-                        decided = Some((narrowed, SatResult::Sat(m)));
+                    // Only a confirmed violation decides: a narrowed question that is not
+                    // satisfiable says nothing about the exact one.
+                    if let answer @ SatResult::Sat(_) = self.store.query(&self.assumptions, &narrowed) {
+                        if let (confirmed @ SatResult::Sat(_), _) = self.confirm_finding(self.assumptions.len(), &narrowed, &[], answer) {
+                            decided = Some((narrowed, confirmed, false));
+                        }
                     }
                 }
                 if nothing_to_narrow {
                     // Nothing to narrow: the question is the exact one.
-                    let goals = vec![goal.clone()];
-                    decided = Some((goals, self.store.query(&self.assumptions, &[goal.clone()])));
+                    decided = Some(self.exact_rule_check(&goal));
                 }
                 decided
             }
-            CheckMode::Exact => Some((vec![goal.clone()], self.store.query(&self.assumptions, &[goal]))),
+            CheckMode::Exact => Some(self.exact_rule_check(&goal)),
         };
-        let Some((goals, result)) = decided else {
+        let Some((goals, result, rules_cut)) = decided else {
             self.rollback(mark);
             self.pending.changed_without_step.truncate(unstepped_before);
             return None;
         };
-        let result = match result {
+        let (result, rules_cut) = match result {
             SatResult::Sat(m) => {
                 // The question may not need every cell of the row: ask again, keeping what
                 // defines them, so the counterexample shows the values the flow computed.
+                let s = &self.slots[checked];
                 let shown: Vec<Val> =
                     s.pre.cells().into_iter().flat_map(|c| [s.pre.get(c), s.cur.get(c)]).flatten().collect();
                 let shown: Vec<&Val> = shown.iter().collect();
-                match self.store.query_mentioning(&self.assumptions, &goals, &shown) {
-                    full @ SatResult::Sat(_) => full,
-                    _ => SatResult::Sat(m),
+                // The values shown may involve further rows whose rules were cut: confirmed too.
+                match self.query_finding(self.assumptions.len(), &goals, &shown) {
+                    (SatResult::Unknown, false) => (SatResult::Sat(m), false),
+                    confirmed => confirmed,
                 }
             }
-            other => other,
+            other => (other, rules_cut),
         };
         let loc = self.blamed_location(rule_idx, slot, checkpoint, loc);
         let s = &self.slots[checked];
@@ -2310,12 +2428,22 @@ impl<'v, 'a> SymExec<'v, 'a> {
             ridx: s.ridx,
             row_name: s.name.clone(),
             created: s.created,
+            rules_cut,
             before: s.pre.clone(),
             after: s.cur.clone(),
         });
         self.rollback(mark);
         self.pending.changed_without_step.truncate(unstepped_before);
         violation
+    }
+
+    /// The exact question of a rule check (`goal`: the rule is broken), its answer confirmed
+    /// (`confirm_finding`): `(goals, answer, undecided for want of rows)`.
+    fn exact_rule_check(&mut self, goal: &BoolExpr) -> (Vec<BoolExpr>, SatResult, bool) {
+        let goals = vec![goal.clone()];
+        let answer = self.store.query(&self.assumptions, &goals);
+        let (answer, rules_cut) = self.confirm_finding(self.assumptions.len(), &goals, &[], answer);
+        (goals, answer, rules_cut)
     }
 
     /// "Every row is a row of its own": each handle that may alias earlier rows chose its own
@@ -2364,6 +2492,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             static_applications: self.static_applications.len(),
             quantifier_values: self.quantifier_values.len(),
             reference_handles: self.reference_handles.len(),
+            confirmed_rows: self.confirmed_rows.len(),
         }
     }
 
@@ -2375,6 +2504,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.quantifier_values.truncate(mark.quantifier_values);
         self.reference_handles.truncate(mark.reference_handles);
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
+        // Their rules were assumed by formulas the store just dropped.
+        for slot in self.confirmed_rows.drain(mark.confirmed_rows..) {
+            if let Some(s) = self.slots.get_mut(slot) {
+                s.pre_fully_assumed = false;
+                s.rules_cut = true;
+            }
+        }
         // Values defined after the mark lost their definitions with the store rollback, even on
         // handles that existed before it: using them again would read unconstrained variables.
         for entry in self.cache_log.drain(mark.cache_log..) {

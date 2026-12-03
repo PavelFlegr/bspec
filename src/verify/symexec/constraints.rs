@@ -284,6 +284,26 @@ impl ConstraintStore {
         Some((shift(*lo, base_lo)?, shift(*hi, base_hi)?))
     }
 
+
+    /// The components (of variables the stored formulas and links connect) that `formulas`
+    /// and `vals` mention, for `touches_components`.
+    pub fn components_of(&self, formulas: &[&BoolExpr], vals: &[&Val]) -> Vec<usize> {
+        let mut vars = Vec::new();
+        formulas.iter().for_each(|f| bool_vars(f, &mut vars));
+        vals.iter().for_each(|v| val_vars(v, &mut vars));
+        let mut roots: Vec<usize> = vars.into_iter().map(|v| self.components.root(v.index())).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots
+    }
+
+    /// Does some variable of `vals` lie in one of `roots` (from `components_of`)? A question
+    /// keeps no formula outside its components, so values that do not are irrelevant to it.
+    pub fn touches_components(&self, roots: &[usize], vals: &[&Val]) -> bool {
+        let mut vars = Vec::new();
+        vals.iter().for_each(|v| val_vars(v, &mut vars));
+        vars.into_iter().any(|v| roots.binary_search(&self.components.root(v.index())).is_ok())
+    }
     pub fn mark(&self) -> StoreMark {
         StoreMark { items: self.items.len(), unions: self.components.undo_log.len(), links: self.links.len() }
     }

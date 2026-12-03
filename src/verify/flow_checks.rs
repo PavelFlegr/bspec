@@ -26,6 +26,18 @@ fn inconclusive(flow: &Flow, loc: SrcLoc, check: &str) -> PendingFinding {
     }
 }
 
+/// A check whose counterexample could not be confirmed under the rules of every row it
+/// involves (`SymExec::confirm_finding` ran out of rows): reported instead of the finding.
+fn inconclusive_rows_cut(flow: &Flow, loc: SrcLoc, check: &str) -> PendingFinding {
+    PendingFinding {
+        message: format!(
+            "The {} found a counterexample, but confirming it needs the rules of more rows than the check binds (rows reached through references); it may be a state the rules forbid, so the result is unknown, not proven.",
+            check
+        ),
+        ..inconclusive(flow, loc, check)
+    }
+}
+
 struct PendingFinding {
     kind: &'static str,
     subject: String,
@@ -161,7 +173,7 @@ impl<'a> Verifier<'a> {
             }
             let mut violations = Vec::new();
             let mut violated: Vec<(&str, SrcLoc)> = Vec::new();
-            let mut undecided: Vec<(&str, SrcLoc)> = Vec::new();
+            let mut undecided: Vec<(&str, SrcLoc, bool)> = Vec::new();
             for check in &ex.rule_checks {
                 let rule_name = rules[check.rule].name.as_str();
                 match &check.result {
@@ -169,17 +181,22 @@ impl<'a> Verifier<'a> {
                         violations.push(self.invariant_finding(&flow, &rules[check.rule], check, m));
                         violated.push((rule_name, check.loc));
                     }
-                    SatResult::Unknown => undecided.push((rule_name, check.loc)),
+                    SatResult::Unknown => undecided.push((rule_name, check.loc, check.rules_cut)),
                     SatResult::Unsat => {}
                 }
             }
             // A rule already shown broken at a location needs fixing there anyway: another
             // undecided check of the same rule there adds nothing. An undecided check of a
             // different rule stays: the violation says nothing about that rule.
-            undecided.retain(|key| !violated.contains(key));
+            undecided.retain(|&(rule_name, loc, _)| !violated.contains(&(rule_name, loc)));
             findings.extend(violations);
-            findings.extend(undecided.into_iter().map(|(rule_name, loc)| {
-                inconclusive(&flow, loc, &format!("invariant preservation check of rule '{}'", rule_name))
+            findings.extend(undecided.into_iter().map(|(rule_name, loc, rules_cut)| {
+                let check = format!("invariant preservation check of rule '{}'", rule_name);
+                if rules_cut {
+                    inconclusive_rows_cut(&flow, loc, &check)
+                } else {
+                    inconclusive(&flow, loc, &check)
+                }
             }));
         }
         self.report_pending(findings);
@@ -377,11 +394,12 @@ impl<'a> Verifier<'a> {
             let initial = ex.slot_pre_values(slot).get(cell);
             let differs = BoolExpr::not(val_equal(&once, &twice));
             let shown: Vec<&Val> = [&once, &twice].into_iter().chain(initial.as_ref()).collect();
-            let m = match ex.query_mentioning(first_run_assumptions, &[differs], &shown) {
-                SatResult::Sat(m) => m,
-                SatResult::Unsat => continue,
-                SatResult::Unknown => {
-                    findings.push(inconclusive(flow, loc, "idempotency check"));
+            let m = match ex.query_finding(first_run_assumptions, &[differs], &shown) {
+                (SatResult::Sat(m), _) => m,
+                (SatResult::Unsat, _) => continue,
+                (SatResult::Unknown, rules_cut) => {
+                    let report = if rules_cut { inconclusive_rows_cut } else { inconclusive };
+                    findings.push(report(flow, loc, "idempotency check"));
                     continue;
                 }
             };
