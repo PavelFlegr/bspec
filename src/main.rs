@@ -1,4 +1,5 @@
 mod ast;
+mod codegen_go;
 mod db;
 mod deep_stack;
 mod diff;
@@ -23,6 +24,7 @@ use std::process;
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs compile  [--target go] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
     eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
@@ -164,6 +166,109 @@ fn run_command() {
     if args.len() < 2 {
         print_usage();
         process::exit(2);
+    }
+
+    if args[1] == "compile" {
+        let mut target = "go".to_string();
+        let mut target_layer: Option<String> = None;
+        let mut out_dir = "generated".to_string();
+        let mut pkg_name: Option<String> = None;
+        let mut force = false;
+        let mut paths: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--target" if i + 1 < args.len() => {
+                    i += 1;
+                    target = args[i].clone();
+                }
+                "--layer" if i + 1 < args.len() => {
+                    i += 1;
+                    target_layer = Some(args[i].clone());
+                }
+                "--out" if i + 1 < args.len() => {
+                    i += 1;
+                    out_dir = args[i].clone();
+                }
+                "--pkg" if i + 1 < args.len() => {
+                    i += 1;
+                    pkg_name = Some(args[i].clone());
+                }
+                "--force" => {
+                    force = true;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown compile argument '{}'", flag);
+                    print_usage();
+                    process::exit(2);
+                }
+                p => paths.push(p.to_string()),
+            }
+            i += 1;
+        }
+        if paths.is_empty() {
+            print_usage();
+            process::exit(2);
+        }
+        if target != "go" {
+            eprintln!("error: unsupported target '{}' (supported: go)", target);
+            process::exit(2);
+        }
+        let mut spec = ast::Spec::default();
+        let mut visited = HashSet::new();
+        for p in &paths {
+            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        }
+        let label = paths[0].clone();
+        if let Err(errs) = layers::resolve_layers(&label, &mut spec, target_layer.as_deref()) {
+            for e in errs { eprintln!("{}", e); }
+            process::exit(1);
+        }
+        if let Err(errs) = sema::sema_check(&label, &mut spec) {
+            for e in errs { eprintln!("{}", e); }
+            process::exit(1);
+        }
+        let findings = verify::verify_spec_collect(
+            &label,
+            &spec,
+            verify::VerifyOptions { scope: 3, json_mode: false },
+        );
+        if !findings.is_empty() && !force {
+            eprintln!(
+                "error: refusing to compile '{}' with {} verification finding(s) (pass --force to override):",
+                label,
+                findings.len()
+            );
+            for f in &findings {
+                eprintln!("  [{}] {}: {}", f.kind, f.subject, f.message);
+            }
+            process::exit(1);
+        }
+        let pkg = pkg_name
+            .or_else(|| spec.subsystems.first().cloned())
+            .unwrap_or_else(|| "bspecgen".to_string());
+        match codegen_go::compile_to_go(&spec, Path::new(&out_dir), &pkg) {
+            Ok(res) => {
+                println!(
+                    "Compiled {} -> {} ({} files, target=go, pkg={})",
+                    label,
+                    out_dir,
+                    res.files.len(),
+                    pkg.to_lowercase()
+                );
+                for f in res.files {
+                    println!("  {}", f);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
     }
 
     if args[1] == "diff" {
