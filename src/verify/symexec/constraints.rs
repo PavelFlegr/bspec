@@ -27,15 +27,30 @@ enum Var {
     Int(usize),
 }
 
+impl Var {
+    /// Dense index shared by both kinds (for vectors indexed by variable).
+    fn index(self) -> usize {
+        match self {
+            Var::Bool(b) => 2 * b,
+            Var::Int(i) => 2 * i + 1,
+        }
+    }
+}
+
 struct Item {
     /// Variables this formula defines; empty for a constraint.
     defines: Vec<Var>,
     formula: BoolExpr,
+    /// `Var::index` of every variable the formula mentions.
+    vars: Vec<usize>,
 }
 
 /// Rollback point (see `ConstraintStore::mark`).
 #[derive(Clone, Copy)]
-pub(in crate::verify) struct StoreMark(usize);
+pub(in crate::verify) struct StoreMark {
+    items: usize,
+    unions: usize,
+}
 
 #[derive(Default)]
 pub(in crate::verify) struct ConstraintStore {
@@ -45,6 +60,11 @@ pub(in crate::verify) struct ConstraintStore {
     /// Per `ite` output variable `v`: `(base, lo, hi)` with `base + lo <= v <= base + hi`,
     /// as stated by its definition (see `ite`).
     offsets: HashMap<usize, (LinExpr, i64, i64)>,
+    /// Per `Var::index`, the item defining it (`usize::MAX`: none). Entries of rolled-back
+    /// items are left behind; their variables are never mentioned again.
+    definition_of: Vec<usize>,
+    /// Which variables the stored formulas connect, maintained as items are added.
+    components: VarComponents,
 }
 
 /// How many `ite`s deep `offset_range` follows recorded offsets.
@@ -78,8 +98,23 @@ impl ConstraintStore {
 
     pub fn constrain(&mut self, formula: BoolExpr) {
         if !matches!(formula, BoolExpr::True) {
-            self.items.push(Item { defines: Vec::new(), formula });
+            self.push_item(Vec::new(), formula);
         }
+    }
+
+    fn push_item(&mut self, defines: Vec<Var>, formula: BoolExpr) {
+        let mut vars = Vec::new();
+        bool_vars(&formula, &mut vars);
+        let vars: Vec<usize> = vars.into_iter().map(Var::index).collect();
+        self.components.connect(&vars);
+        for v in &defines {
+            let v = v.index();
+            if self.definition_of.len() <= v {
+                self.definition_of.resize(v + 1, usize::MAX);
+            }
+            self.definition_of[v] = self.items.len();
+        }
+        self.items.push(Item { defines, formula, vars });
     }
 
     /// `formula` defines the fresh variables in `outputs` (see the module doc).
@@ -93,7 +128,7 @@ impl ConstraintStore {
             }
             defines.extend(vars);
         }
-        self.items.push(Item { defines, formula });
+        self.push_item(defines, formula);
     }
 
     /// A variable equivalent to `e`, so formulas repeating it stay small.
@@ -177,12 +212,13 @@ impl ConstraintStore {
     }
 
     pub fn mark(&self) -> StoreMark {
-        StoreMark(self.items.len())
+        StoreMark { items: self.items.len(), unions: self.components.undo_log.len() }
     }
 
     /// Drops every formula added since `mark` (variables are not reused, so none can clash).
     pub fn rollback(&mut self, mark: StoreMark) {
-        self.items.truncate(mark.0);
+        self.items.truncate(mark.items);
+        self.components.undo(mark.unions);
     }
 
     /// Is `assumptions && goals` satisfiable together with the relevant stored formulas?
@@ -202,6 +238,11 @@ impl ConstraintStore {
     /// `false` proves nothing.
     pub fn refuted_by_conditions(&self, assumptions: &[BoolExpr], goals: &[BoolExpr]) -> bool {
         matches!(self.solve(assumptions, goals, &[], Slice::Conditions), SatResult::Unsat)
+    }
+
+    /// Is the conjunction of `formulas` satisfiable on its own (no stored formula)?
+    pub fn solve_alone(&self, formulas: Vec<BoolExpr>) -> SatResult {
+        solving::solve(formulas, self.bools, self.ints)
     }
 
     fn solve(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], mentioned: &[&Val], slice: Slice) -> SatResult {
@@ -224,52 +265,34 @@ impl ConstraintStore {
     /// defined variable constrains its inputs). Definitions: those whose outputs some kept
     /// formula mentions.
     fn relevant_items(&self, seeds: &[Var], slice: Slice) -> Vec<bool> {
-        let mut components = VarComponents::default();
-        let mut item_vars: Vec<Vec<usize>> = Vec::with_capacity(self.items.len());
-        let mut definition_of: HashMap<usize, usize> = HashMap::new();
-        let mut defines_bool: Vec<bool> = Vec::new();
-        for (idx, item) in self.items.iter().enumerate() {
-            let mut vars = Vec::new();
-            bool_vars(&item.formula, &mut vars);
-            let vars: Vec<usize> = vars.into_iter().map(|v| components.index(v)).collect();
-            components.connect(&vars);
-            for &v in &item.defines {
-                let is_bool = matches!(v, Var::Bool(_));
-                let v = components.index(v);
-                definition_of.insert(v, idx);
-                if defines_bool.len() <= v {
-                    defines_bool.resize(v + 1, false);
-                }
-                defines_bool[v] = is_bool;
-            }
-            item_vars.push(vars);
-        }
-        let mut needed: Vec<usize> = seeds.iter().map(|&v| components.index(v)).collect();
-        let query_roots: std::collections::HashSet<usize> = needed.iter().map(|&v| components.root(v)).collect();
-
+        let mut needed: Vec<usize> = seeds.iter().map(|v| v.index()).collect();
         let mut keep = vec![false; self.items.len()];
         if slice == Slice::Connected {
+            let mut query_roots: Vec<usize> = needed.iter().map(|&v| self.components.root(v)).collect();
+            query_roots.sort_unstable();
+            query_roots.dedup();
             for (idx, item) in self.items.iter().enumerate() {
-                let connected = item_vars[idx].first().is_some_and(|&v| query_roots.contains(&components.root(v)));
+                let connected =
+                    item.vars.first().is_some_and(|&v| query_roots.binary_search(&self.components.root(v)).is_ok());
                 if item.defines.is_empty() && connected {
                     keep[idx] = true;
-                    needed.extend(item_vars[idx].iter().copied());
+                    needed.extend(item.vars.iter().copied());
                 }
             }
         }
-        let mut seen = vec![false; components.len()];
+        let mut seen = std::collections::HashSet::new();
         while let Some(v) = needed.pop() {
-            if std::mem::replace(&mut seen[v], true) {
+            if !seen.insert(v) {
                 continue;
             }
-            if slice == Slice::Conditions && !defines_bool.get(v).copied().unwrap_or(false) {
+            // `Var::index` of a boolean is even.
+            if slice == Slice::Conditions && v % 2 == 1 {
                 continue;
             }
-            if let Some(&idx) = definition_of.get(&v) {
-                if !keep[idx] {
-                    keep[idx] = true;
-                    needed.extend(item_vars[idx].iter().copied());
-                }
+            let idx = self.definition_of.get(v).copied().unwrap_or(usize::MAX);
+            if idx < self.items.len() && !keep[idx] {
+                keep[idx] = true;
+                needed.extend(self.items[idx].vars.iter().copied());
             }
         }
         keep
@@ -285,30 +308,29 @@ enum Slice {
     Conditions,
 }
 
-/// Union-find over the variables of the stored formulas.
+/// Union-find over `Var::index`es that can undo unions (union by size, no path
+/// compression, so `root` is logarithmic and an undo only resets one link).
 #[derive(Default)]
 struct VarComponents {
-    index_of: HashMap<Var, usize>,
     parent: Vec<usize>,
+    size: Vec<usize>,
+    /// `(attached root, root it was attached to)` per union, in order.
+    undo_log: Vec<(usize, usize)>,
 }
 
 impl VarComponents {
-    fn index(&mut self, v: Var) -> usize {
-        let next = self.parent.len();
-        let idx = *self.index_of.entry(v).or_insert(next);
-        if idx == next {
-            self.parent.push(next);
+    fn ensure(&mut self, v: usize) {
+        while self.parent.len() <= v {
+            self.parent.push(self.parent.len());
+            self.size.push(1);
         }
-        idx
     }
 
-    fn len(&self) -> usize {
-        self.parent.len()
-    }
-
-    fn root(&mut self, mut v: usize) -> usize {
+    fn root(&self, mut v: usize) -> usize {
+        if v >= self.parent.len() {
+            return v;
+        }
         while self.parent[v] != v {
-            self.parent[v] = self.parent[self.parent[v]];
             v = self.parent[v];
         }
         v
@@ -316,10 +338,26 @@ impl VarComponents {
 
     fn connect(&mut self, vars: &[usize]) {
         let Some(&first) = vars.first() else { return };
-        let root = self.root(first);
+        for &v in vars {
+            self.ensure(v);
+        }
         for &v in &vars[1..] {
-            let r = self.root(v);
-            self.parent[r] = root;
+            let (a, b) = (self.root(first), self.root(v));
+            if a == b {
+                continue;
+            }
+            let (small, large) = if self.size[a] < self.size[b] { (a, b) } else { (b, a) };
+            self.parent[small] = large;
+            self.size[large] += self.size[small];
+            self.undo_log.push((small, large));
+        }
+    }
+
+    fn undo(&mut self, len: usize) {
+        while self.undo_log.len() > len {
+            let (small, large) = self.undo_log.pop().expect("longer than len");
+            self.parent[small] = small;
+            self.size[large] -= self.size[small];
         }
     }
 }

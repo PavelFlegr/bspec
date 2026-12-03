@@ -38,39 +38,62 @@ pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatRe
 }
 
 /// Splits top-level conjunctions, records the boolean literals the formulas assert and
-/// substitutes them everywhere, until no new literal appears. `None` when a formula becomes
-/// `false`.
+/// substitutes them into the formulas mentioning them, until no new literal appears. `None`
+/// when a formula becomes `false`.
 fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut HashMap<usize, bool>) -> Option<Vec<BoolExpr>> {
-    let mut pending = formulas;
-    loop {
-        let mut flat = Vec::with_capacity(pending.len());
-        for f in pending {
-            flatten_and(f, &mut flat);
-        }
-        let mut learned = false;
-        let mut rest = Vec::with_capacity(flat.len());
-        for f in flat {
-            match literal(&f) {
-                Some((v, value)) => match known.insert(v, value) {
-                    Some(old) if old != value => return None,
-                    Some(_) => {}
-                    None => learned = true,
-                },
-                None => rest.push(f),
-            }
-        }
-        if !learned {
-            return Some(rest);
-        }
-        pending = Vec::with_capacity(rest.len());
-        for f in rest {
-            match substitute(&f, known) {
-                BoolExpr::True => {}
+    let mut flat = Vec::with_capacity(formulas.len());
+    for f in formulas {
+        flatten_and(f, &mut flat);
+    }
+    let mut slots: Vec<Option<BoolExpr>> = Vec::with_capacity(flat.len());
+    let mut mentions: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut learned: Vec<usize> = Vec::new();
+    // Files a formula with the facts known so far substituted: literals become facts, the
+    // rest waits for its variables (a fact learned later is substituted when it is learned).
+    fn file(
+        f: BoolExpr,
+        slots: &mut Vec<Option<BoolExpr>>,
+        mentions: &mut HashMap<usize, Vec<usize>>,
+        known: &mut HashMap<usize, bool>,
+        learned: &mut Vec<usize>,
+    ) -> Option<()> {
+        let mut parts = Vec::new();
+        flatten_and(substitute(&f, known), &mut parts);
+        for part in parts {
+            match part {
                 BoolExpr::False => return None,
-                simplified => pending.push(simplified),
+                part => match literal(&part) {
+                    Some((v, value)) => match known.insert(v, value) {
+                        Some(old) if old != value => return None,
+                        Some(_) => {}
+                        None => learned.push(v),
+                    },
+                    None => {
+                        let idx = slots.len();
+                        let mut vars = Vec::new();
+                        vars_of(&part, &mut vars);
+                        for v in vars {
+                            if let Var::Bool(b) = v {
+                                mentions.entry(b).or_default().push(idx);
+                            }
+                        }
+                        slots.push(Some(part));
+                    }
+                },
             }
+        }
+        Some(())
+    }
+    for f in flat {
+        file(f, &mut slots, &mut mentions, known, &mut learned)?;
+    }
+    while let Some(v) = learned.pop() {
+        for idx in mentions.get(&v).cloned().unwrap_or_default() {
+            let Some(f) = slots[idx].take() else { continue };
+            file(f, &mut slots, &mut mentions, known, &mut learned)?;
         }
     }
+    Some(slots.into_iter().flatten().collect())
 }
 
 fn flatten_and(f: BoolExpr, out: &mut Vec<BoolExpr>) {
