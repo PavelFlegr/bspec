@@ -458,6 +458,10 @@ pub struct ActionDecl {
     pub declared_faults: Vec<String>,
     /// Active faults that must be covered when verifying the target layer.
     pub required_faults: Vec<String>,
+    /// Faults any layer delegates to this action in a layer of the verified chain. A handler
+    /// for one is legitimate even in a view whose own layers never raise the fault (e.g. a
+    /// sibling leaf of the delegating layer), where it is just a branch that never runs.
+    pub delegated_faults: Vec<String>,
     /// Other actions called by this action (from header `calls` or `body` statements).
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,

@@ -1320,6 +1320,7 @@ impl<'a, 's> Parser<'a, 's> {
             return_type,
             declared_faults: declared_faults.clone(),
             required_faults: declared_faults,
+            delegated_faults: Vec::new(),
             calls,
             branches,
         })

@@ -262,9 +262,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         let ret_ty = act.return_type.clone();
         for br in &mut act.branches {
             if let Some(fname) = br.category.fault_name() {
-                if !act.required_faults.iter().any(|f| f == fname)
-                    && !act.declared_faults.iter().any(|f| f == fname)
-                {
+                let known = act.required_faults.iter().chain(&act.declared_faults).chain(&act.delegated_faults);
+                if !known.into_iter().any(|f| f == fname) {
                     errors.push(fmt_err(
                         names,
                         br.loc,

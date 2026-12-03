@@ -254,38 +254,16 @@ pub fn resolve_layers(
     retain_visible_systems(spec, &chain);
 
     // 8. Compute `required_faults` for each action in `target_idx`.
-    //    - Bottom layer: all faults explicitly declared via `faults { ... }` on this action.
-    //    - Upper layer: ONLY the faults explicitly delegated into `chain` (or handled in `chain`).
+    //    - Bottom layer: all faults explicitly declared via `faults { ... }` on this action
+    //      by the chain. Faults a sibling branch delegates to an ancestor are not raised in
+    //      this view, so the ancestor's handlers for them are never required here.
+    //    - Upper layer: ONLY the faults delegated into `chain` (or handled in `chain`).
     for act in &mut spec.actions {
+        act.delegated_faults = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
         if is_bottom_layer {
             act.required_faults = act.declared_faults.clone();
         } else {
-            let mut req: Vec<String> = Vec::new();
-            for d in &spec.delegates {
-                if let Some(tidx) = d.target_layer_idx {
-                    if !in_chain(tidx) {
-                        continue;
-                    }
-                    for item in &d.items {
-                        if let DelegateItem::ActionCategories {
-                            action_name,
-                            categories,
-                            ..
-                        } = item
-                        {
-                            if action_name == &act.name {
-                                for c in categories {
-                                    if let Some(fname) = c.fault_name() {
-                                        if !req.iter().any(|x| x == fname) {
-                                            req.push(fname.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let mut req = act.delegated_faults.clone();
             for br in &act.branches {
                 if let Some(fname) = br.category.fault_name() {
                     if !req.iter().any(|x| x == fname) {
@@ -302,6 +280,31 @@ pub fn resolve_layers(
     } else {
         Err(errors)
     }
+}
+
+/// Fault names that any layer (in this chain or not) delegates for `action_name` to a layer
+/// of `chain`.
+fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> Vec<String> {
+    let mut faults: Vec<String> = Vec::new();
+    for d in delegates {
+        if !d.target_layer_idx.is_some_and(|t| chain.contains(&t)) {
+            continue;
+        }
+        for item in &d.items {
+            let DelegateItem::ActionCategories { action_name: name, categories, .. } = item else {
+                continue;
+            };
+            if name != action_name {
+                continue;
+            }
+            for fname in categories.iter().filter_map(|c| c.fault_name()) {
+                if !faults.iter().any(|f| f == fname) {
+                    faults.push(fname.to_string());
+                }
+            }
+        }
+    }
+    faults
 }
 
 /// Declarations outside any `layer` line live in the implicit `default` root layer. When the
