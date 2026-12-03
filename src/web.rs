@@ -1,7 +1,12 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Instant;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::ast::Spec;
 use crate::db::{BindVal, Db};
@@ -9,9 +14,49 @@ use crate::layers;
 use crate::optimize;
 use crate::parser;
 use crate::sema;
+use crate::validate;
 use crate::verify::{self, json_escape_str, VerifyFinding, VerifyOptions};
 
 const UI_HTML: &str = include_str!("ui.html");
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Bounds how long a slow or idle client can hold its connection thread.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OPEN_CONNECTIONS: usize = 64;
+
+struct Request {
+    method: String,
+    path: String,
+    /// Header names are lower-cased; values are trimmed.
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+}
+
+struct Response {
+    status: &'static str,
+    content_type: &'static str,
+    body: String,
+}
+
+impl Response {
+    fn error(status: &'static str, message: &str) -> Self {
+        Response {
+            status,
+            content_type: "application/json",
+            body: format!("{{\"error\":{}}}", json_escape_str(message)),
+        }
+    }
+}
+
+/// A parsed request plus the channel its connection thread waits on for the reply.
+type DbJob = (Request, mpsc::Sender<Response>);
 
 pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     let db = Db::open(db_path)?;
@@ -19,83 +64,250 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
 
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {} failed: {}", addr, e))?;
-    println!("bspec web UI running at http://{} (db: {})", addr, db_path);
+    let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    println!("bspec web UI running at http://127.0.0.1:{} (db: {})", bound_port, db_path);
+    let _ = std::io::stdout().flush();
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut s) => {
-                if let Err(e) = handle_client(&mut s, &db) {
-                    eprintln!("http error: {}", e);
-                }
-            }
-            Err(e) => eprintln!("accept error: {}", e),
-        }
+    // Connections are read on their own threads so an idle client cannot stall others,
+    // but the SQLite handle is single-threaded: every request is executed here, in order.
+    let (job_sender, job_receiver) = mpsc::channel::<DbJob>();
+    let allowed_hosts = Arc::new(allowed_host_headers(bound_port));
+    thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts));
+
+    for (request, reply) in job_receiver {
+        let response = execute_request(&request, &db);
+        let _ = reply.send(response);
     }
     Ok(())
 }
 
-fn handle_client(stream: &mut TcpStream, db: &Db) -> Result<(), String> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let mut header_end = None;
-    let mut content_len = 0usize;
-
-    loop {
-        let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                for line in hdr_str.lines() {
-                    if let Some(v) = line.strip_prefix("Content-Length:").or_else(|| line.strip_prefix("content-length:")) {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-        }
-        if let Some(he) = header_end {
-            if buf.len() >= he + content_len {
-                break;
-            }
-        }
-        if buf.len() > 2 * 1024 * 1024 {
-            return Err("request too large".to_string());
+/// Host header values a browser sends for this server; anything else (e.g. a
+/// DNS-rebinding attacker's domain) is rejected.
+fn allowed_host_headers(port: u16) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        hosts.push(format!("{}:{}", name, port));
+        if port == 80 {
+            hosts.push(name.to_string());
         }
     }
+    hosts
+}
 
-    let Some(he) = header_end else {
-        return Ok(());
+fn accept_connections(listener: TcpListener, jobs: mpsc::Sender<DbJob>, allowed_hosts: Arc<Vec<String>>) {
+    let open_connections = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept error: {}", e);
+                continue;
+            }
+        };
+        if open_connections.load(Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
+            let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+            write_response(&mut stream, &Response::error("503 Service Unavailable", "too many open connections"));
+            continue;
+        }
+        open_connections.fetch_add(1, Ordering::SeqCst);
+        let jobs = jobs.clone();
+        let allowed_hosts = Arc::clone(&allowed_hosts);
+        let open_connections = Arc::clone(&open_connections);
+        thread::spawn(move || {
+            handle_connection(stream, &jobs, &allowed_hosts);
+            open_connections.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_hosts: &[String]) {
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+    let request = match read_request(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(response) => {
+            write_response(&mut stream, &response);
+            return;
+        }
     };
-    let hdr_str = String::from_utf8_lossy(&buf[..he - 4]);
-    let first_line = hdr_str.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let full_path = parts.next().unwrap_or("/");
-    let (path, _query) = full_path.split_once('?').unwrap_or((full_path, ""));
-    let body = String::from_utf8_lossy(&buf[he..(he + content_len).min(buf.len())]).into_owned();
+    let response = match reject_non_local_request(&request, allowed_hosts) {
+        Some(rejection) => rejection,
+        None => {
+            let (reply_sender, reply_receiver) = mpsc::channel();
+            if jobs.send((request, reply_sender)).is_err() {
+                return;
+            }
+            reply_receiver
+                .recv()
+                .unwrap_or_else(|_| Response::error("500 Internal Server Error", "request handler failed"))
+        }
+    };
+    write_response(&mut stream, &response);
+}
 
-    let (status, content_type, resp_body) = match route(method, path, &body, db) {
-        Ok(r) => r,
-        Err(msg) => (
-            "400 Bad Request",
-            "application/json",
-            format!("{{\"error\":{}}}", json_escape_str(&msg)),
-        ),
+/// Runs one request against the DB; a panic in verification must not take the server down.
+fn execute_request(request: &Request, db: &Db) -> Response {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| route(&request.method, &request.path, &request.body, db)));
+    match outcome {
+        Ok(Ok((status, content_type, body))) => Response { status, content_type, body },
+        Ok(Err(msg)) => Response::error("400 Bad Request", &msg),
+        Err(_) => {
+            // The panic may have interrupted a transaction; never leave one open.
+            let _ = db.exec("ROLLBACK;");
+            Response::error("500 Internal Server Error", "internal error while handling request")
+        }
+    }
+}
+
+/// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
+fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    let header_end = loop {
+        let n = read_some(stream, &mut chunk)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(Response::error("400 Bad Request", "incomplete request headers"));
+        }
+        // Only rescan the newly read bytes (plus 3 bytes of overlap for a split terminator).
+        let scan_from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_subslice(&buf[scan_from..], b"\r\n\r\n") {
+            break scan_from + pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(Response::error("431 Request Header Fields Too Large", "request headers too large"));
+        }
     };
 
-    let resp = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status,
-        content_type,
-        resp_body.len(),
-        resp_body
+    let mut body = buf.split_off(header_end + 4);
+    let header_text = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| Response::error("400 Bad Request", "request headers are not valid UTF-8"))?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return Err(Response::error("400 Bad Request", "malformed request line"));
+    };
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+
+    let mut headers = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(Response::error("400 Bad Request", "malformed header line"));
+        };
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    if headers.iter().any(|(n, _)| n == "transfer-encoding") {
+        return Err(Response::error("501 Not Implemented", "Transfer-Encoding is not supported; send Content-Length"));
+    }
+    let body_len = content_length(&headers)?;
+
+    while body.len() < body_len {
+        let n = read_some(stream, &mut chunk)?;
+        if n == 0 {
+            return Err(Response::error("400 Bad Request", "request body shorter than Content-Length"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(body_len);
+    let body = String::from_utf8(body).map_err(|_| Response::error("400 Bad Request", "request body is not valid UTF-8"))?;
+
+    Ok(Some(Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers,
+        body,
+    }))
+}
+
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8]) -> Result<usize, Response> {
+    match stream.read(chunk) {
+        Ok(n) => Ok(n),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(Response::error("408 Request Timeout", "timed out reading request"))
+        }
+        Err(e) => Err(Response::error("400 Bad Request", &format!("read failed: {}", e))),
+    }
+}
+
+/// Body length from Content-Length (0 when absent); oversize or malformed values are rejected.
+fn content_length(headers: &[(String, String)]) -> Result<usize, Response> {
+    let mut length: Option<usize> = None;
+    for (name, value) in headers {
+        if name != "content-length" {
+            continue;
+        }
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Response::error("400 Bad Request", "invalid Content-Length"));
+        }
+        // Digits-only values that overflow usize are simply "too large".
+        let parsed: usize = value.parse().unwrap_or(usize::MAX);
+        if length.is_some_and(|prev| prev != parsed) {
+            return Err(Response::error("400 Bad Request", "conflicting Content-Length headers"));
+        }
+        length = Some(parsed);
+    }
+    let length = length.unwrap_or(0);
+    if length > MAX_BODY_BYTES {
+        return Err(Response::error("413 Payload Too Large", "request body too large"));
+    }
+    Ok(length)
+}
+
+/// Blocks cross-site use of the API: the Host must be this server (defeats DNS rebinding), and
+/// state-changing requests must be JSON (forces a CORS preflight) with no Origin or our own.
+fn reject_non_local_request(request: &Request, allowed_hosts: &[String]) -> Option<Response> {
+    let host = request.header("host").unwrap_or("").to_ascii_lowercase();
+    if !allowed_hosts.contains(&host) {
+        return Some(Response::error("403 Forbidden", "invalid Host header"));
+    }
+    if request.method == "GET" || request.method == "HEAD" {
+        return None;
+    }
+    let mime = request
+        .header("content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime != "application/json" {
+        return Some(Response::error(
+            "415 Unsupported Media Type",
+            "state-changing requests must use Content-Type: application/json",
+        ));
+    }
+    if let Some(origin) = request.header("origin") {
+        let origin = origin.to_ascii_lowercase();
+        let same_origin = allowed_hosts.iter().any(|h| origin == format!("http://{}", h));
+        if !same_origin {
+            return Some(Response::error("403 Forbidden", "cross-origin request rejected"));
+        }
+    }
+    None
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) {
+    let head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        response.status,
+        response.content_type,
+        response.body.len()
     );
-    stream.write_all(resp.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(())
+    let result = stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(response.body.as_bytes()))
+        .and_then(|_| stream.flush());
+    if let Err(e) = result {
+        eprintln!("http write error: {}", e);
+    }
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -114,13 +326,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         return Ok(("200 OK", "application/json", build_state_json(db)?));
     }
     if method == "POST" && path == "/api/optimize" {
-        let all_src = db.render_all_bspec()?;
-        let mut spec = Spec::default();
-        parser::parse_into_spec("db.bspec", &all_src, &mut spec)?;
-        let changes = optimize::optimize_spec(&mut spec);
-        if !changes.is_empty() {
-            db.replace_from_spec(&spec)?;
-        }
+        let changes = optimize_db_verified(db)?;
         let state_json = build_state_json(db)?;
         // Inject `opt_changes` array into the response JSON
         let mut ch_json = String::from(",\"opt_changes\":[");
@@ -138,12 +344,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         return Ok(("200 OK", "application/json", merged));
     }
     if method == "POST" && path == "/api/import" {
-        let bspec_src = if body.trim_start().starts_with('{') {
-            let obj = parse_json_object(body)?;
-            req_str(&obj, "bspec")?
-        } else {
-            body.to_string()
-        };
+        let obj = parse_json_object(body)?;
+        let bspec_src = req_str(&obj, "bspec")?;
         let mut spec = Spec::default();
         parser::parse_into_spec("import.bspec", &bspec_src, &mut spec)?;
         db.replace_from_spec(&spec)?;
@@ -156,6 +358,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let name = req_str(&obj, "name")?;
         let parent = opt_str(&obj, "parent_name").filter(|s| !s.is_empty());
         let subsystem = opt_str(&obj, "subsystem").unwrap_or_else(|| "Payments".to_string());
+        validate::identifier("name", &name)?;
+        if let Some(p) = &parent {
+            validate::identifier("parent_name", p)?;
+        }
+        validate::identifier("subsystem", &subsystem)?;
         let max_ord = db.query("SELECT COALESCE(MAX(sort_order), -1) FROM layers", &[], |r| r.int(0))?[0];
         db.execute(
             "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES (?, ?, ?, ?)",
@@ -175,6 +382,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let layer_id = req_i64(&obj, "layer_id")?;
         let name = req_str(&obj, "name")?;
         let rule_body = req_str(&obj, "body")?;
+        validate::identifier("name", &name)?;
+        validate::expression("body", &rule_body)?;
         db.execute(
             "INSERT INTO rules (layer_id, name, body) VALUES (?, ?, ?)",
             &[BindVal::Int(layer_id), BindVal::Text(&name), BindVal::Text(&rule_body)],
@@ -187,6 +396,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
             let rule_body = req_str(&obj, "body")?;
+            validate::identifier("name", &name)?;
+            validate::expression("body", &rule_body)?;
             db.execute(
                 "UPDATE rules SET name = ?, body = ? WHERE id = ?",
                 &[BindVal::Text(&name), BindVal::Text(&rule_body), BindVal::Int(id)],
@@ -205,6 +416,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let res_id = req_i64(&obj, "resource_id")?;
         let name = req_str(&obj, "name")?;
         let mapped_to = opt_str(&obj, "mapped_to").unwrap_or_default();
+        validate::identifier("name", &name)?;
+        validate::optional_identifier("mapped_to", &mapped_to)?;
         db.execute(
             "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
             &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(&mapped_to)],
@@ -217,6 +430,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
             let mapped_to = opt_str(&obj, "mapped_to").unwrap_or_default();
+            validate::identifier("name", &name)?;
+            validate::optional_identifier("mapped_to", &mapped_to)?;
             db.execute(
                 "UPDATE resource_states SET name = ?, mapped_to = ? WHERE id = ?",
                 &[BindVal::Text(&name), BindVal::Text(&mapped_to), BindVal::Int(id)],
@@ -234,6 +449,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let res_id = req_i64(&obj, "resource_id")?;
         let name = req_str(&obj, "name")?;
         let field_type = req_str(&obj, "field_type")?;
+        validate::identifier("name", &name)?;
+        validate::field_type(&field_type)?;
         db.execute(
             "INSERT INTO resource_fields (resource_id, name, field_type) VALUES (?, ?, ?)",
             &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(&field_type)],
@@ -252,6 +469,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let obj = parse_json_object(body)?;
         let res_id = req_i64(&obj, "resource_id")?;
         let columns_csv = req_str(&obj, "columns_csv")?;
+        validate::field_name_list("columns_csv", &columns_csv)?;
         let is_unique = match obj.get("is_unique") {
             Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
             Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
@@ -277,6 +495,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let layer_id = req_i64(&obj, "layer_id")?;
         let name = req_str(&obj, "name")?;
         let groups_csv = opt_str(&obj, "groups_csv").unwrap_or_default();
+        validate::identifier("name", &name)?;
+        validate::identifier_list("groups_csv", &groups_csv)?;
         db.execute(
             "INSERT INTO systems (layer_id, name, groups_csv) VALUES (?, ?, ?)",
             &[BindVal::Int(layer_id), BindVal::Text(&name), BindVal::Text(&groups_csv)],
@@ -298,6 +518,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
                 let obj = parse_json_object(body)?;
                 let faults_csv = opt_str(&obj, "faults_csv").unwrap_or_default();
+                validate::identifier_list("faults_csv", &faults_csv)?;
                 db.execute(
                     "UPDATE actions SET faults_csv = ? WHERE id = ?",
                     &[BindVal::Text(&faults_csv), BindVal::Int(id)],
@@ -310,6 +531,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
                 let obj = parse_json_object(body)?;
                 let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
+                validate::qualified_name_list("calls_csv", &calls_csv)?;
                 db.execute(
                     "UPDATE actions SET calls_csv = ? WHERE id = ?",
                     &[BindVal::Text(&calls_csv), BindVal::Int(id)],
@@ -322,6 +544,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                 let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
                 let obj = parse_json_object(body)?;
                 let return_type = opt_str(&obj, "return_type").unwrap_or_default();
+                validate::return_type(&return_type)?;
                 db.execute(
                     "UPDATE actions SET return_type = ? WHERE id = ?",
                     &[BindVal::Text(&return_type), BindVal::Int(id)],
@@ -339,6 +562,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     _ => 0,
                 };
                 let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
+                validate::optional_identifier("idempotency_key", &ikey)?;
                 db.execute(
                     "UPDATE actions SET idempotent = ?, idempotency_key = ? WHERE id = ?",
                     &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
@@ -354,6 +578,10 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let subcode = opt_str(&obj, "subcode").unwrap_or_default();
         let spawns_csv = opt_str(&obj, "spawns_csv").unwrap_or_default();
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+        validate::identifier("category", &category)?;
+        validate::subcode(&subcode)?;
+        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM action_branches WHERE action_id = ?",
             &[BindVal::Int(action_id)],
@@ -377,6 +605,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+            validate::statements("body_txt", &body_txt)?;
             db.execute(
                 "UPDATE action_branches SET body_txt = ? WHERE id = ?",
                 &[BindVal::Text(&body_txt), BindVal::Int(id)],
@@ -401,6 +630,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
                     _ => 0,
                 };
                 let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
+                validate::optional_identifier("idempotency_key", &ikey)?;
                 db.execute(
                     "UPDATE events SET idempotent = ?, idempotency_key = ? WHERE id = ?",
                     &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
@@ -418,6 +648,10 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
         let spawns_csv = opt_str(&obj, "spawns_csv").unwrap_or_default();
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+        validate::identifier("state_name", &state_name)?;
+        validate::qualified_name_list("calls_csv", &calls_csv)?;
+        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM event_handlers WHERE event_id = ?",
             &[BindVal::Int(event_id)],
@@ -441,6 +675,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
+            validate::statements("body_txt", &body_txt)?;
             db.execute(
                 "UPDATE event_handlers SET body_txt = ? WHERE id = ?",
                 &[BindVal::Text(&body_txt), BindVal::Int(id)],
@@ -461,6 +696,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         let item_kind = req_str(&obj, "item_kind")?;
         let item_name = req_str(&obj, "item_name")?;
         let categories = opt_str(&obj, "categories").unwrap_or_default();
+        validate::identifier("target_layer", &target_layer)?;
+        validate::delegation_item(&item_kind, &item_name, &categories)?;
         db.execute(
             "INSERT INTO delegations (from_layer_id, target_layer, item_kind, item_name, categories) VALUES (?, ?, ?, ?, ?)",
             &[
@@ -486,6 +723,50 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
         "application/json",
         "{\"error\":\"not found\"}".to_string(),
     ))
+}
+
+/// Optimizes the DB spec and keeps the rewrite only if every layer still parses, resolves
+/// and passes sema, and no layer gains a finding it did not have before.
+fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
+    let original_src = db.render_all_bspec()?;
+    let before = verify_all_layers(db, &original_src).map_err(|e| format!("cannot optimize: {}", e))?;
+    let mut spec = Spec::default();
+    parser::parse_into_spec("db.bspec", &original_src, &mut spec)?;
+    let changes = optimize::optimize_spec(&mut spec);
+    if changes.is_empty() {
+        return Ok(changes);
+    }
+    db.replace_from_spec_if(&spec, || {
+        let optimized_src = db.render_all_bspec()?;
+        let after = verify_all_layers(db, &optimized_src).map_err(|e| format!("optimization rejected: {}", e))?;
+        for (layer, after_findings) in &after {
+            let before_findings = before
+                .iter()
+                .find(|(name, _)| name == layer)
+                .map_or(&[][..], |(_, findings)| findings.as_slice());
+            if let Some(f) = optimize::findings_introduced(before_findings, after_findings).first() {
+                return Err(format!(
+                    "optimization rejected: layer '{}' would gain [{}] {}: {}",
+                    layer, f.kind, f.subject, f.message
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(changes)
+}
+
+/// Findings per layer; an error if any layer fails to parse, resolve or pass sema.
+fn verify_all_layers(db: &Db, all_src: &str) -> Result<Vec<(String, Vec<VerifyFinding>)>, String> {
+    let mut per_layer = Vec::new();
+    for layer in db.load_layers()? {
+        let report = verify_layer_from_source(all_src, &layer.name);
+        if let Some(err) = report.errors.first() {
+            return Err(format!("layer '{}' has errors: {}", layer.name, err));
+        }
+        per_layer.push((layer.name, report.findings));
+    }
+    Ok(per_layer)
 }
 
 /* ---- Live Verification + Full State Serialization ---- */
@@ -806,7 +1087,6 @@ fn build_state_json(db: &Db) -> Result<String, String> {
 
 /* ---- Minimal flat JSON object parser (zero external crates) ---- */
 
-#[allow(dead_code)]
 enum JsonVal {
     Str(String),
     Num(i64),
@@ -814,101 +1094,189 @@ enum JsonVal {
     Null,
 }
 
-fn parse_json_object(s: &str) -> Result<HashMap<String, JsonVal>, String> {
-    let bytes = s.as_bytes();
-    let mut pos = 0;
-    let skip_ws = |p: &mut usize| {
-        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t' | b'\r' | b'\n') {
-            *p += 1;
-        }
-    };
-    let parse_str = |p: &mut usize| -> Result<String, String> {
-        skip_ws(p);
-        if *p >= bytes.len() || bytes[*p] != b'"' {
-            return Err("expected '\"' in JSON".to_string());
-        }
-        *p += 1;
-        let mut out = String::new();
-        while *p < bytes.len() {
-            let c = bytes[*p];
-            *p += 1;
-            if c == b'"' {
-                return Ok(out);
-            }
-            if c == b'\\' && *p < bytes.len() {
-                let esc = bytes[*p];
-                *p += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    other => out.push(other as char),
-                }
-            } else {
-                out.push(c as char);
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    };
-
-    skip_ws(&mut pos);
-    if pos >= bytes.len() || bytes[pos] != b'{' {
-        return Err("expected JSON object".to_string());
-    }
-    pos += 1;
+/// Parses a flat JSON object `{"key": scalar, ...}`. Values must be strings, integers,
+/// booleans or null; anything else (nested values, fractions, trailing garbage) is an error.
+fn parse_json_object(text: &str) -> Result<HashMap<String, JsonVal>, String> {
+    let mut parser = JsonParser { text, pos: 0 };
     let mut map = HashMap::new();
-    loop {
-        skip_ws(&mut pos);
-        if pos < bytes.len() && bytes[pos] == b'}' {
+    parser.expect_byte(b'{')?;
+    if !parser.eat_byte(b'}') {
+        loop {
+            let key = parser.parse_string()?;
+            parser.expect_byte(b':')?;
+            let value = parser.parse_scalar()?;
+            map.insert(key, value);
+            if parser.eat_byte(b',') {
+                continue;
+            }
+            parser.expect_byte(b'}')?;
             break;
         }
-        let key = parse_str(&mut pos)?;
-        skip_ws(&mut pos);
-        if pos >= bytes.len() || bytes[pos] != b':' {
-            return Err("expected ':' in JSON".to_string());
-        }
-        pos += 1;
-        skip_ws(&mut pos);
-        if pos >= bytes.len() {
-            return Err("unexpected EOF in JSON".to_string());
-        }
-        let val = match bytes[pos] {
-            b'"' => JsonVal::Str(parse_str(&mut pos)?),
-            b't' => {
-                pos += 4;
-                JsonVal::Bool(true)
-            }
-            b'f' => {
-                pos += 5;
-                JsonVal::Bool(false)
-            }
-            b'n' => {
-                pos += 4;
-                JsonVal::Null
-            }
-            _ => {
-                let start = pos;
-                if bytes[pos] == b'-' {
-                    pos += 1;
-                }
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                let n: i64 = s[start..pos].parse().map_err(|_| "invalid JSON number")?;
-                JsonVal::Num(n)
-            }
-        };
-        map.insert(key, val);
-        skip_ws(&mut pos);
-        if pos < bytes.len() && bytes[pos] == b',' {
-            pos += 1;
-        } else {
-            break;
-        }
+    }
+    parser.skip_ws();
+    if parser.pos != text.len() {
+        return Err("unexpected trailing data after JSON object".to_string());
     }
     Ok(map)
+}
+
+struct JsonParser<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat_byte(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+        if self.eat_byte(expected) {
+            Ok(())
+        } else {
+            Err(format!("expected '{}' in JSON at byte {}", expected as char, self.pos))
+        }
+    }
+
+    fn parse_scalar(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
+            Some(b't') => self.parse_literal("true", JsonVal::Bool(true)),
+            Some(b'f') => self.parse_literal("false", JsonVal::Bool(false)),
+            Some(b'n') => self.parse_literal("null", JsonVal::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_integer(),
+            Some(_) => Err(format!("unsupported JSON value at byte {}", self.pos)),
+            None => Err("unexpected end of JSON".to_string()),
+        }
+    }
+
+    fn parse_literal(&mut self, word: &str, value: JsonVal) -> Result<JsonVal, String> {
+        if self.text[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+
+    fn parse_integer(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err(format!("only integer JSON numbers are supported (byte {})", start));
+        }
+        let n: i64 = self.text[start..self.pos]
+            .parse()
+            .map_err(|_| format!("invalid JSON integer at byte {}", start))?;
+        Ok(JsonVal::Num(n))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' in JSON at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            // Copy the run of plain characters up to the next quote or escape. Both are
+            // ASCII, so the slice boundaries always fall on UTF-8 character boundaries.
+            let run_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                if b < 0x20 {
+                    return Err("unescaped control character in JSON string".to_string());
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.text[run_start..self.pos]);
+            match self.peek() {
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    out.push(self.parse_escape()?);
+                }
+                _ => return Err("unterminated JSON string".to_string()),
+            }
+        }
+    }
+
+    /// Decodes the escape after a backslash, including `\uXXXX` surrogate pairs.
+    fn parse_escape(&mut self) -> Result<char, String> {
+        let Some(esc) = self.peek() else {
+            return Err("unterminated JSON escape".to_string());
+        };
+        self.pos += 1;
+        let ch = match esc {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{08}',
+            b'f' => '\u{0C}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let first = self.parse_hex4()?;
+                if (0xD800..0xDC00).contains(&first) {
+                    if !self.text[self.pos..].starts_with("\\u") {
+                        return Err("unpaired UTF-16 surrogate in JSON string".to_string());
+                    }
+                    self.pos += 2;
+                    let second = self.parse_hex4()?;
+                    if !(0xDC00..0xE000).contains(&second) {
+                        return Err("invalid UTF-16 surrogate pair in JSON string".to_string());
+                    }
+                    let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+                    char::from_u32(code).ok_or("invalid JSON \\u escape")?
+                } else {
+                    char::from_u32(first).ok_or("unpaired UTF-16 surrogate in JSON string")?
+                }
+            }
+            _ => return Err(format!("invalid JSON escape '\\{}'", esc as char)),
+        };
+        Ok(ch)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let digits = self.text.get(self.pos..self.pos + 4).ok_or("truncated JSON \\u escape")?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid JSON \\u escape".to_string());
+        }
+        self.pos += 4;
+        Ok(u32::from_str_radix(digits, 16).map_err(|_| "invalid JSON \\u escape")?)
+    }
 }
 
 fn req_str(m: &HashMap<String, JsonVal>, k: &str) -> Result<String, String> {

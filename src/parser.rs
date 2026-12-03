@@ -6,6 +6,27 @@ pub fn parse_into_spec(filename: &str, src: &str, spec: &mut Spec) -> Result<(),
     p.parse()
 }
 
+/// Checks that `src` is exactly one expression (used to validate UI-edited rule bodies).
+/// Braces mirror how the fragment is rendered, so e.g. an unterminated comment is caught.
+pub fn check_expr_fragment(src: &str) -> Result<(), String> {
+    let wrapped = format!("{{\n{}\n}}", src);
+    let mut scratch = Spec::default();
+    let mut p = Parser::new("expression", &wrapped, &mut scratch);
+    p.expect(&TokenKind::LBrace)?;
+    p.parse_expr()?;
+    p.expect(&TokenKind::RBrace)?;
+    p.expect(&TokenKind::Eof)
+}
+
+/// Checks that `src` is exactly the statements of one `{ ... }` block (UI-edited flow bodies).
+pub fn check_stmts_fragment(src: &str) -> Result<(), String> {
+    let wrapped = format!("{{\n{}\n}}", src);
+    let mut scratch = Spec::default();
+    let mut p = Parser::new("flow", &wrapped, &mut scratch);
+    p.parse_stmt_block()?;
+    p.expect(&TokenKind::Eof)
+}
+
 struct Parser<'a, 's> {
     filename: &'a str,
     lex: Lexer<'a>,

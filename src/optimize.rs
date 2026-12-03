@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
+use crate::verify::VerifyFinding;
 
 #[derive(Debug, Clone)]
 pub struct OptChange {
@@ -9,8 +10,10 @@ pub struct OptChange {
     pub description: String,
 }
 
-/// Runs all constraint-preserving flow & schema optimizations on a resolved `Spec`.
-/// Returns the ordered list of transformations applied.
+/// Runs the flow & schema rewrites on a `Spec`. Returns the ordered list of transformations applied.
+///
+/// The rewrites are heuristics: callers must re-run resolve + sema + verify on the result and
+/// reject it when `findings_introduced` reports anything (see `main.rs` and `web.rs`).
 pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     let mut changes = Vec::new();
 
@@ -21,50 +24,33 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
         .map(|a| (a.name.clone(), a.system_idx))
         .collect();
 
-    // Precompute resource names for canonical lock ordering
-    let res_names: Vec<String> = spec.resources.iter().map(|r| r.name.clone()).collect();
-
     // 1. Optimize every action branch flow
     for act in &mut spec.actions {
         let owner_sys = act.system_idx;
-        let params = act.params.clone();
         let act_name = act.name.clone();
         for br in &mut act.branches {
             if br.body.is_empty() {
                 continue;
             }
             let target = format!("{} :: on {}", act_name, br.category.as_str());
-            optimize_stmt_block(
-                &target,
-                owner_sys,
-                &params,
-                &action_sys,
-                &res_names,
-                &mut br.body,
-                &mut changes,
-            );
+            optimize_stmt_block(&target, owner_sys, &action_sys, &mut br.body, &mut changes);
+            let mut local_types = resource_typed_params(&act.params);
+            canonicalize_lock_order(&target, &mut br.body, &mut local_types, &mut changes);
         }
     }
 
     // 2. Optimize every event handler flow
     for ev in &mut spec.events {
         let owner_sys = ev.system_idx;
-        let params = ev.params.clone();
         let ev_name = ev.name.clone();
         for h in &mut ev.handlers {
             if h.body.is_empty() {
                 continue;
             }
             let target = format!("{} :: on {}", ev_name, h.state_name);
-            optimize_stmt_block(
-                &target,
-                owner_sys,
-                &params,
-                &action_sys,
-                &res_names,
-                &mut h.body,
-                &mut changes,
-            );
+            optimize_stmt_block(&target, owner_sys, &action_sys, &mut h.body, &mut changes);
+            let mut local_types = resource_typed_params(&ev.params);
+            canonicalize_lock_order(&target, &mut h.body, &mut local_types, &mut changes);
         }
     }
 
@@ -75,12 +61,19 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     changes
 }
 
+/// Findings present after an optimization that were not present before it, compared by
+/// kind and subject. A non-empty result means the rewrite must be rejected.
+pub fn findings_introduced<'a>(before: &[VerifyFinding], after: &'a [VerifyFinding]) -> Vec<&'a VerifyFinding> {
+    after
+        .iter()
+        .filter(|a| !before.iter().any(|b| b.kind == a.kind && b.subject == a.subject))
+        .collect()
+}
+
 fn optimize_stmt_block(
     target: &str,
     owner_sys: Option<usize>,
-    params: &[ParamDecl],
     action_sys: &HashMap<String, Option<usize>>,
-    res_names: &[String],
     stmts: &mut Vec<Stmt>,
     changes: &mut Vec<OptChange>,
 ) {
@@ -100,11 +93,11 @@ fn optimize_stmt_block(
                         description: format!("Folded constant `if {}` branch", b),
                     });
                     let mut chosen = if b { then_body } else { else_body };
-                    optimize_stmt_block(target, owner_sys, params, action_sys, res_names, &mut chosen, changes);
+                    optimize_stmt_block(target, owner_sys, action_sys, &mut chosen, changes);
                     folded.extend(chosen);
                 } else {
-                    optimize_stmt_block(target, owner_sys, params, action_sys, res_names, &mut then_body, changes);
-                    optimize_stmt_block(target, owner_sys, params, action_sys, res_names, &mut else_body, changes);
+                    optimize_stmt_block(target, owner_sys, action_sys, &mut then_body, changes);
+                    optimize_stmt_block(target, owner_sys, action_sys, &mut else_body, changes);
                     folded.push(Stmt {
                         loc: st.loc,
                         kind: StmtKind::If {
@@ -121,7 +114,7 @@ fn optimize_stmt_block(
                 filter_cols,
                 mut body,
             } => {
-                optimize_stmt_block(target, owner_sys, params, action_sys, res_names, &mut body, changes);
+                optimize_stmt_block(target, owner_sys, action_sys, &mut body, changes);
                 folded.push(Stmt {
                     loc: st.loc,
                     kind: StmtKind::ForQuery {
@@ -137,57 +130,29 @@ fn optimize_stmt_block(
     }
     *stmts = folded;
 
-    // Pass 2: Hoist cross-system calls out of `tx` blocks (eliminates CROSS_SYSTEM_TX)
+    // Pass 2: Hoist cross-system calls out of `tx` blocks (eliminates CROSS_SYSTEM_TX).
+    // Only calls at the very start or very end of the tx move, so no other statement is
+    // reordered relative to them and every call result is still defined before its uses.
     let mut hoisted = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
-        if let StmtKind::Tx { label, locks, body } = st.kind {
-            let mut before = Vec::new();
-            let mut keep = Vec::new();
-            let mut after = Vec::new();
-            let mut defined_in_tx: HashSet<String> = HashSet::new();
-            for inner in body {
-                let is_cross_call = match &inner.kind {
-                    StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                        let csys = action_sys.get(callee).copied().flatten();
-                        owner_sys.is_some() && csys.is_some() && owner_sys != csys
-                    }
-                    _ => false,
-                };
-                if is_cross_call {
-                    let callee_name = match &inner.kind {
-                        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee.clone(),
-                        _ => String::new(),
-                    };
-                    let uses_tx_local = stmt_uses_any(&inner, &defined_in_tx);
-                    if !uses_tx_local && keep.is_empty() {
-                        changes.push(OptChange {
-                            pass: "HOIST_CROSS_SYSTEM_CALL".to_string(),
-                            target: target.to_string(),
-                            description: format!("Hoisted cross-system call '{}' before `tx`", callee_name),
-                        });
-                        before.push(inner);
-                    } else {
-                        changes.push(OptChange {
-                            pass: "HOIST_CROSS_SYSTEM_CALL".to_string(),
-                            target: target.to_string(),
-                            description: format!("Hoisted cross-system call '{}' after `tx`", callee_name),
-                        });
-                        after.push(inner);
-                    }
-                } else {
-                    collect_defined_vars(&inner, &mut defined_in_tx);
-                    keep.push(inner);
-                }
+        if let StmtKind::Tx { label, locks, mut body } = st.kind {
+            let is_cross = |s: &Stmt| is_cross_system_call(s, owner_sys, action_sys);
+            let leading = body.iter().take_while(|s| is_cross(s)).count();
+            let trailing = body[leading..].iter().rev().take_while(|s| is_cross(s)).count();
+            let after: Vec<Stmt> = body.split_off(body.len() - trailing);
+            let before: Vec<Stmt> = body.drain(..leading).collect();
+            for (moved, place) in before.iter().map(|s| (s, "before")).chain(after.iter().map(|s| (s, "after"))) {
+                changes.push(OptChange {
+                    pass: "HOIST_CROSS_SYSTEM_CALL".to_string(),
+                    target: target.to_string(),
+                    description: format!("Hoisted cross-system call '{}' {} `tx`", callee_of(moved), place),
+                });
             }
             hoisted.extend(before);
-            if !keep.is_empty() {
+            if !body.is_empty() {
                 hoisted.push(Stmt {
                     loc: st.loc,
-                    kind: StmtKind::Tx {
-                        label,
-                        locks,
-                        body: keep,
-                    },
+                    kind: StmtKind::Tx { label, locks, body },
                 });
             } else {
                 changes.push(OptChange {
@@ -257,6 +222,7 @@ fn optimize_stmt_block(
                         target: target.to_string(),
                         description: format!("Coalesced adjacent transactions '{}' and '{}' into one atomic `tx`", n1, n2),
                     });
+                    *lbl1 = combine_tx_labels(lbl1.take(), lbl2);
                     for l in locks2 {
                         if !locks1.contains(&l) {
                             locks1.push(l);
@@ -280,117 +246,10 @@ fn optimize_stmt_block(
     }
     *stmts = coalesced;
 
-    // Pass 5: Canonicalize lock ordering inside every `tx locks(...)` (eliminates LOCK_ORDER_DEADLOCK)
-    let mut local_types: HashMap<String, String> = HashMap::new();
-    for p in params {
-        if let ValueType::Resource { name, .. } = &p.ty {
-            local_types.insert(p._name.clone(), name.clone());
-        }
-    }
-    for st in stmts.iter_mut() {
-        match &mut st.kind {
-            StmtKind::Create { var_name: Some(v), res_name, .. }
-            | StmtKind::Upsert { var_name: Some(v), res_name, .. }
-            | StmtKind::Query { var_name: Some(v), res_name, .. } => {
-                local_types.insert(v.clone(), res_name.clone());
-            }
-            StmtKind::Tx { locks, label, .. } if locks.len() > 1 => {
-                let before = locks.clone();
-                locks.sort_by(|a, b| {
-                    let ra = local_types
-                        .get(a)
-                        .or_else(|| res_names.iter().find(|r| *r == a))
-                        .map(|s| s.as_str())
-                        .unwrap_or(a.as_str());
-                    let rb = local_types
-                        .get(b)
-                        .or_else(|| res_names.iter().find(|r| *r == b))
-                        .map(|s| s.as_str())
-                        .unwrap_or(b.as_str());
-                    ra.cmp(rb).then_with(|| a.cmp(b))
-                });
-                locks.dedup();
-                if *locks != before {
-                    changes.push(OptChange {
-                        pass: "CANONICALIZE_LOCK_ORDER".to_string(),
-                        target: target.to_string(),
-                        description: format!(
-                            "Reordered locks in `tx` '{}' from ({}) to canonical ({}) to prevent deadlocks",
-                            label.as_deref().unwrap_or("tx"),
-                            before.join(", "),
-                            locks.join(", ")
-                        ),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
+    // Pass 5: Re-check pre-yield `assume x.state == ...` inside post-yield `tx` (eliminates TOCTOU_INTERLEAVING_BUG)
+    recheck_assumes_under_lock(target, stmts, changes);
 
-    // Pass 6: Re-check pre-yield `assume x.state == ...` inside post-yield `tx` (eliminates TOCTOU_INTERLEAVING_BUG)
-    let mut pre_yield_assumes: Vec<(String, Expr, SrcLoc)> = Vec::new();
-    let mut seen_yield = false;
-    for st in stmts.iter_mut() {
-        match &mut st.kind {
-            StmtKind::Assume { cond } if !seen_yield => {
-                let mut vars = Vec::new();
-                collect_state_vars(cond, &mut vars);
-                for v in vars {
-                    pre_yield_assumes.push((v, cond.clone(), st.loc));
-                }
-            }
-            StmtKind::Call { .. } | StmtKind::LetCall { .. } => {
-                seen_yield = true;
-            }
-            StmtKind::Tx { body, label, .. } if seen_yield && !pre_yield_assumes.is_empty() => {
-                let mut already_checked: Vec<String> = Vec::new();
-                for inner in body.iter() {
-                    if let StmtKind::Assume { cond } = &inner.kind {
-                        collect_state_vars(cond, &mut already_checked);
-                    }
-                }
-                let mut to_insert: Vec<Stmt> = Vec::new();
-                for inner in body.iter() {
-                    let mv = match &inner.kind {
-                        StmtKind::Assign { target_name, .. } => Some(target_name.as_str()),
-                        StmtKind::Delete { target_name, by_key: None } => Some(target_name.as_str()),
-                        _ => None,
-                    };
-                    if let Some(mv) = mv {
-                        if !already_checked.iter().any(|v| v == mv) {
-                            if let Some((_, cond_expr, cloc)) =
-                                pre_yield_assumes.iter().find(|(v, _, _)| v == mv)
-                            {
-                                already_checked.push(mv.to_string());
-                                to_insert.push(Stmt {
-                                    loc: *cloc,
-                                    kind: StmtKind::Assume {
-                                        cond: cond_expr.clone(),
-                                    },
-                                });
-                                changes.push(OptChange {
-                                    pass: "RECHECK_UNDER_LOCK".to_string(),
-                                    target: target.to_string(),
-                                    description: format!(
-                                        "Inserted post-yield `assume` re-check on '{}' inside `tx` '{}' to prevent TOCTOU race",
-                                        mv,
-                                        label.as_deref().unwrap_or("tx")
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-                if !to_insert.is_empty() {
-                    to_insert.append(body);
-                    *body = to_insert;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Pass 7: Dead pure query elimination (remove `let x = query ...` when `x` is never read)
+    // Pass 6: Dead pure query elimination (remove `let x = query ...` when `x` is never read)
     let mut used_vars: HashSet<String> = HashSet::new();
     for st in stmts.iter() {
         collect_used_vars(st, &mut used_vars);
@@ -415,6 +274,199 @@ fn optimize_stmt_block(
         cleaned.push(st);
     }
     *stmts = cleaned;
+}
+
+fn is_cross_system_call(st: &Stmt, owner_sys: Option<usize>, action_sys: &HashMap<String, Option<usize>>) -> bool {
+    let callee = match &st.kind {
+        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee,
+        _ => return false,
+    };
+    let callee_sys = action_sys.get(callee).copied().flatten();
+    owner_sys.is_some() && callee_sys.is_some() && owner_sys != callee_sys
+}
+
+fn callee_of(st: &Stmt) -> &str {
+    match &st.kind {
+        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee,
+        _ => "",
+    }
+}
+
+/// The merged tx keeps both labels so findings and generated source still name it.
+fn combine_tx_labels(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) if a != b => Some(format!("{}+{}", a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn resource_typed_params(params: &[ParamDecl]) -> HashMap<String, String> {
+    params
+        .iter()
+        .filter_map(|p| match &p.ty {
+            ValueType::Resource { name, .. } => Some((p._name.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sorts `tx locks(...)` by resource type (stable, so same-type locks keep their order),
+/// recursing into nested blocks. This gives every flow the same type-level acquisition
+/// order, which is what LOCK_ORDER_DEADLOCK checks. It cannot order two rows of the same
+/// type (e.g. `locks(from, to)` on two Accounts); that still needs key-ordered locking at runtime.
+fn canonicalize_lock_order(
+    target: &str,
+    stmts: &mut [Stmt],
+    local_types: &mut HashMap<String, String>,
+    changes: &mut Vec<OptChange>,
+) {
+    for st in stmts.iter_mut() {
+        match &mut st.kind {
+            StmtKind::Create { var_name: Some(v), res_name, .. }
+            | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+            | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+                local_types.insert(v.clone(), res_name.clone());
+            }
+            StmtKind::ForQuery { var_name, res_name, body, .. } => {
+                local_types.insert(var_name.clone(), res_name.clone());
+                canonicalize_lock_order(target, body, local_types, changes);
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                canonicalize_lock_order(target, then_body, local_types, changes);
+                canonicalize_lock_order(target, else_body, local_types, changes);
+            }
+            StmtKind::Tx { locks, label, body } => {
+                if locks.len() > 1 {
+                    let before = locks.clone();
+                    // A lock is either a resource-typed variable or a resource name itself.
+                    let lock_type = |lock: &String| local_types.get(lock).cloned().unwrap_or_else(|| lock.clone());
+                    locks.sort_by_key(lock_type);
+                    locks.dedup();
+                    if *locks != before {
+                        changes.push(OptChange {
+                            pass: "CANONICALIZE_LOCK_ORDER".to_string(),
+                            target: target.to_string(),
+                            description: format!(
+                                "Reordered locks in `tx` '{}' from ({}) to ({}) so resource types are acquired in one global order (rows of the same type are not ordered)",
+                                label.as_deref().unwrap_or("tx"),
+                                before.join(", "),
+                                locks.join(", ")
+                            ),
+                        });
+                    }
+                }
+                canonicalize_lock_order(target, body, local_types, changes);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Copies a pre-yield `assume x.state ...` into a later `tx` that mutates `x`, so the
+/// condition is re-checked under the lock. An assume stops being copied once `x.state`
+/// (or the binding `x`) is written, because it no longer describes `x` at that point.
+fn recheck_assumes_under_lock(target: &str, stmts: &mut [Stmt], changes: &mut Vec<OptChange>) {
+    let mut pre_yield_assumes: Vec<(String, Expr, SrcLoc)> = Vec::new();
+    let mut seen_yield = false;
+    for st in stmts.iter_mut() {
+        match &mut st.kind {
+            StmtKind::Assume { cond } if !seen_yield => {
+                let mut vars = Vec::new();
+                collect_state_vars(cond, &mut vars);
+                for v in vars {
+                    pre_yield_assumes.push((v, cond.clone(), st.loc));
+                }
+            }
+            StmtKind::Tx { body, label, .. } if seen_yield && !pre_yield_assumes.is_empty() => {
+                let mut already_checked: Vec<String> = Vec::new();
+                for inner in body.iter() {
+                    if let StmtKind::Assume { cond } = &inner.kind {
+                        collect_state_vars(cond, &mut already_checked);
+                    }
+                }
+                let mut to_insert: Vec<Stmt> = Vec::new();
+                for inner in body.iter() {
+                    let mutated_var = match &inner.kind {
+                        StmtKind::Assign { target_name, .. } => target_name.as_str(),
+                        StmtKind::Delete { target_name, by_key: None } => target_name.as_str(),
+                        _ => continue,
+                    };
+                    if already_checked.iter().any(|v| v == mutated_var) {
+                        continue;
+                    }
+                    let Some((_, cond_expr, cloc)) = pre_yield_assumes.iter().find(|(v, _, _)| v == mutated_var) else {
+                        continue;
+                    };
+                    already_checked.push(mutated_var.to_string());
+                    to_insert.push(Stmt {
+                        loc: *cloc,
+                        kind: StmtKind::Assume { cond: cond_expr.clone() },
+                    });
+                    changes.push(OptChange {
+                        pass: "RECHECK_UNDER_LOCK".to_string(),
+                        target: target.to_string(),
+                        description: format!(
+                            "Inserted post-yield `assume` re-check on '{}' inside `tx` '{}' to prevent TOCTOU race",
+                            mutated_var,
+                            label.as_deref().unwrap_or("tx")
+                        ),
+                    });
+                }
+                if !to_insert.is_empty() {
+                    to_insert.append(body);
+                    *body = to_insert;
+                }
+            }
+            _ => {}
+        }
+        let mut rewritten = HashSet::new();
+        collect_state_rewrites(st, &mut rewritten);
+        pre_yield_assumes.retain(|(v, _, _)| !rewritten.contains(v));
+        if stmt_contains_call(st) {
+            seen_yield = true;
+        }
+    }
+}
+
+/// Variables whose `.state` is assigned, that are deleted, or that are rebound, anywhere in `st`.
+fn collect_state_rewrites(st: &Stmt, out: &mut HashSet<String>) {
+    match &st.kind {
+        StmtKind::Assign { target_name, field_name, .. } if field_name == "state" => {
+            out.insert(target_name.clone());
+        }
+        StmtKind::Delete { target_name, by_key: None } => {
+            out.insert(target_name.clone());
+        }
+        StmtKind::LetCall { var_name, .. } => {
+            out.insert(var_name.clone());
+        }
+        StmtKind::Create { var_name: Some(v), .. }
+        | StmtKind::Upsert { var_name: Some(v), .. }
+        | StmtKind::Query { var_name: Some(v), .. } => {
+            out.insert(v.clone());
+        }
+        StmtKind::If { then_body, else_body, .. } => {
+            for s in then_body.iter().chain(else_body) {
+                collect_state_rewrites(s, out);
+            }
+        }
+        StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+            for s in body {
+                collect_state_rewrites(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True if `st` performs a call (a yield point), at any nesting depth.
+fn stmt_contains_call(st: &Stmt) -> bool {
+    match &st.kind {
+        StmtKind::Call { .. } | StmtKind::LetCall { .. } => true,
+        StmtKind::If { then_body, else_body, .. } => then_body.iter().chain(else_body).any(stmt_contains_call),
+        StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => body.iter().any(stmt_contains_call),
+        _ => false,
+    }
 }
 
 fn optimize_indexes(spec: &mut Spec, changes: &mut Vec<OptChange>) {
@@ -541,29 +593,6 @@ fn block_has_mutation(stmts: &[Stmt]) -> bool {
     })
 }
 
-fn collect_defined_vars(st: &Stmt, out: &mut HashSet<String>) {
-    match &st.kind {
-        StmtKind::LetCall { var_name, .. } => {
-            out.insert(var_name.clone());
-        }
-        StmtKind::Create { var_name: Some(v), .. }
-        | StmtKind::Upsert { var_name: Some(v), .. }
-        | StmtKind::Query { var_name: Some(v), .. } => {
-            out.insert(v.clone());
-        }
-        StmtKind::Assign { target_name, .. } => {
-            out.insert(target_name.clone());
-        }
-        _ => {}
-    }
-}
-
-fn stmt_uses_any(st: &Stmt, vars: &HashSet<String>) -> bool {
-    let mut used = HashSet::new();
-    collect_used_vars(st, &mut used);
-    used.iter().any(|v| vars.contains(v))
-}
-
 fn collect_used_vars(st: &Stmt, out: &mut HashSet<String>) {
     match &st.kind {
         StmtKind::LetCall { args, .. }
@@ -659,5 +688,139 @@ fn collect_state_vars(e: &Expr, out: &mut Vec<String>) {
             collect_state_vars(rhs, out);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    /// Two systems so that `Ledger.Post` is a cross-system call from `Payments`.
+    const PRELUDE: &str = r#"
+subsystem Payments
+layer test
+group InternalSystem
+system Ledger in InternalSystem
+system Payments in InternalSystem
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+}
+system Ledger
+action Ledger.Post(acc: Account, amount: int) -> int {
+    on Ok
+}
+system Payments
+"#;
+
+    /// Optimizes `action X(acc: Account, t: Transfer, amount: int) { on Ok { <flow> } }`.
+    fn optimize_flow(flow: &str) -> (Vec<Stmt>, Vec<OptChange>) {
+        let src = format!(
+            "{}\naction X(acc: Account, t: Transfer, amount: int) {{\n    on Ok {{\n{}\n    }}\n}}\n",
+            PRELUDE, flow
+        );
+        let mut spec = Spec::default();
+        parser::parse_into_spec("test.bspec", &src, &mut spec).expect("test spec parses");
+        let changes = optimize_spec(&mut spec);
+        let action = spec.actions.iter().find(|a| a.name == "X").unwrap();
+        (action.branches[0].body.clone(), changes)
+    }
+
+    fn count_pass(changes: &[OptChange], pass: &str) -> usize {
+        changes.iter().filter(|c| c.pass == pass).count()
+    }
+
+    fn tx_body(st: &Stmt) -> &[Stmt] {
+        match &st.kind {
+            StmtKind::Tx { body, .. } => body,
+            other => panic!("expected tx, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn hoist_keeps_call_whose_result_is_used_later_in_tx() {
+        let (body, changes) = optimize_flow(
+            "tx \"T\" locks(acc) {\n acc.balance = acc.balance - amount\n let r = call Ledger.Post(acc, amount)\n acc.balance = r\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0);
+        assert_eq!(body.len(), 1);
+        assert!(matches!(tx_body(&body[0])[1].kind, StmtKind::LetCall { .. }));
+    }
+
+    #[test]
+    fn hoist_moves_only_leading_and_trailing_calls() {
+        let (body, changes) = optimize_flow(
+            "tx \"T\" locks(acc) {\n call Ledger.Post(acc, amount)\n acc.balance = 1\n let r = call Ledger.Post(acc, amount)\n }\n acc.balance = r",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 2);
+        assert!(matches!(body[0].kind, StmtKind::Call { .. }));
+        assert_eq!(tx_body(&body[1]).len(), 1);
+        assert!(matches!(body[2].kind, StmtKind::LetCall { .. }));
+        assert!(matches!(body[3].kind, StmtKind::Assign { .. }));
+    }
+
+    #[test]
+    fn recheck_is_not_copied_after_state_was_changed() {
+        let (body, changes) = optimize_flow(
+            "assume acc.state == Active\n call Ledger.Post(acc, amount)\n tx \"A\" locks(acc) {\n acc.state = Frozen\n }\n call Ledger.Post(acc, amount)\n tx \"B\" locks(acc) {\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 1);
+        assert!(matches!(tx_body(&body[2])[0].kind, StmtKind::Assume { .. }));
+        assert!(!matches!(tx_body(&body[4])[0].kind, StmtKind::Assume { .. }));
+    }
+
+    #[test]
+    fn coalesced_tx_keeps_both_labels() {
+        let (body, changes) =
+            optimize_flow("tx \"A\" locks(acc) {\n acc.balance = 1\n }\n tx \"B\" locks(acc) {\n acc.balance = 2\n }");
+        assert_eq!(count_pass(&changes, "COALESCE_ADJACENT_TX"), 1);
+        match &body[0].kind {
+            StmtKind::Tx { label, .. } => assert_eq!(label.as_deref(), Some("A+B")),
+            other => panic!("expected tx, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lock_order_sorts_nested_tx_by_resource_type() {
+        let (body, changes) = optimize_flow("if amount > 0 {\n tx locks(t, acc) {\n acc.balance = 1\n }\n }");
+        assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 1);
+        let StmtKind::If { then_body, .. } = &body[0].kind else {
+            panic!("expected if")
+        };
+        match &then_body[0].kind {
+            StmtKind::Tx { locks, .. } => assert_eq!(locks, &["acc".to_string(), "t".to_string()]),
+            other => panic!("expected tx, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lock_order_keeps_same_type_locks_in_place() {
+        let (_, changes) = optimize_flow("let b = query Account\n tx locks(b, acc) {\n acc.balance = b.balance\n }");
+        assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 0);
+    }
+
+    #[test]
+    fn introduced_findings_compare_kind_and_subject() {
+        let finding = |kind: &str, subject: &str| VerifyFinding {
+            kind: kind.to_string(),
+            subject: subject.to_string(),
+            branch: None,
+            rule: None,
+            _line: 0,
+            _col: 0,
+            message: String::new(),
+            counterexample_json: None,
+        };
+        let before = vec![finding("CROSS_SYSTEM_TX", "X")];
+        let after = vec![finding("CROSS_SYSTEM_TX", "X"), finding("CROSS_SYSTEM_TX", "Y")];
+        let introduced = findings_introduced(&before, &after);
+        assert_eq!(introduced.len(), 1);
+        assert_eq!(introduced[0].subject, "Y");
     }
 }

@@ -233,9 +233,10 @@ let HOVERED_EDGE = null;
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
-  if (body !== undefined) {
+  // The server only accepts state-changing requests as JSON (blocks cross-site form posts).
+  if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
+    opts.body = JSON.stringify(body ?? {});
   }
   const r = await fetch(path, opts);
   const data = await r.json();
@@ -282,10 +283,28 @@ function getChainIds(layerName) {
   return ids;
 }
 
+// Escapes text for HTML element content and quoted attribute values. Never use it to build
+// inline JS (onclick="...'${esc(x)}'..."): entities are decoded before the JS runs. Pass data
+// through data-* attributes and the delegated click handler below instead.
 function esc(s) {
   return String(s ?? '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
+
+// One delegated handler for every control whose action depends on spec data.
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-click]');
+  if (!el) return;
+  const d = el.dataset;
+  switch (d.click) {
+    case 'select-layer': selectLayer(d.layer); break;
+    case 'add-delegation': addDelegation(Number(d.layerId), d.target); break;
+    case 'flow-diagram': openFlowDiagramFor(d.key); break;
+    case 'flow-modal': openFlowModal(d.kind, Number(d.id), d.title); break;
+    case 'flow-item': ACTIVE_FLOW_ITEM = d.key; render(); break;
+  }
+});
 
 function render() {
   if (!STATE) return;
@@ -293,7 +312,7 @@ function render() {
   tabs.innerHTML = STATE.layers.map(l => {
     const ok = l.verify.ok;
     const act = l.name === ACTIVE_LAYER ? 'active' : '';
-    return `<button class="tab ${act}" onclick="selectLayer('${esc(l.name)}')">
+    return `<button class="tab ${act}" data-click="select-layer" data-layer="${esc(l.name)}">
       <span class="dot ${ok ? 'ok' : 'err'}"></span>
       <span>${esc(l.name)}</span>
       <span class="ms">${l.verify.elapsed_ms.toFixed(1)}ms</span>
@@ -382,7 +401,7 @@ function render() {
       <select id="delKind"><option value="action">action</option><option value="event">event</option><option value="state">state</option></select>
       <input id="delName" placeholder="InitiateTransfer / ChargebackReceived / Account.X" style="flex:1" />
       <input id="delCats" placeholder="ExternalTimeout, ExternalRejected (for action)" style="flex:1" />
-      <button class="btn primary small" onclick="addDelegation(${cur.id}, '${esc(cur.parent_name)}')">Delegate to ${esc(cur.parent_name)}</button>
+      <button class="btn primary small" data-click="add-delegation" data-layer-id="${cur.id}" data-target="${esc(cur.parent_name)}">Delegate to ${esc(cur.parent_name)}</button>
     </div>`;
   }
   html += `</div></div>`;
@@ -469,7 +488,7 @@ function render() {
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" onclick="openFlowDiagramFor('act:${esc(a.name)}')">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(a.name)}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
@@ -481,7 +500,7 @@ function render() {
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
               <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>
-            <button class="btn small" style="padding:1px 7px;font-size:11px;" onclick="openFlowModal('branch', ${b.id}, '${esc(a.name)} :: on ${esc(b.category)}')">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
+            <button class="btn small" style="padding:1px 7px;font-size:11px;" data-click="flow-modal" data-kind="branch" data-id="${b.id}" data-title="${esc(a.name)} :: on ${esc(b.category)}">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
           </div>
           ${b.body_txt ? `<pre class="code" style="margin:0 0 0 10px;white-space:pre-wrap;">${esc(b.body_txt)}</pre>` : ''}
         </div>`).join('')}
@@ -513,7 +532,7 @@ function render() {
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" onclick="openFlowDiagramFor('ev:${esc(e.name)}')">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(e.name)}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
         </div>
       </div>
@@ -522,7 +541,7 @@ function render() {
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="badge ok">on ${esc(h.state_name)}${h.calls_csv ? ` ⇢ ${esc(h.calls_csv)}` : ''}${h.spawns_csv ? ` ⟶ ${esc(h.spawns_csv)}` : ''}
               <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/event_handlers/${h.id}');return false;">×</a></span>
-            <button class="btn small" style="padding:1px 7px;font-size:11px;" onclick="openFlowModal('handler', ${h.id}, '${esc(e.name)} :: on ${esc(h.state_name)}')">${h.body_txt ? 'Edit Flow' : '+ Flow'}</button>
+            <button class="btn small" style="padding:1px 7px;font-size:11px;" data-click="flow-modal" data-kind="handler" data-id="${h.id}" data-title="${esc(e.name)} :: on ${esc(h.state_name)}">${h.body_txt ? 'Edit Flow' : '+ Flow'}</button>
           </div>
           ${h.body_txt ? `<pre class="code" style="margin:0 0 0 10px;white-space:pre-wrap;">${esc(h.body_txt)}</pre>` : ''}
         </div>`).join('')}
@@ -1841,7 +1860,7 @@ function renderFlowDiagram(cur, container) {
         c.branches.forEach((b, bi) => {
           const by = colsTopY + 32 + bi * 32;
           const isOk = b.category === 'Ok';
-          svgParts.push(`<g style="cursor:pointer" onclick="openFlowModal('${selected.kind === 'action' ? 'branch' : 'handler'}', ${b.id}, '${esc(selected.name)} :: ${esc(b.label)}')">
+          svgParts.push(`<g style="cursor:pointer" data-click="flow-modal" data-kind="${selected.kind === 'action' ? 'branch' : 'handler'}" data-id="${b.id}" data-title="${esc(selected.name)} :: ${esc(b.label)}">
             <rect x="${bx + 10}" y="${by}" width="${c.w - 20}" height="24" rx="6"
                   fill="${isOk ? 'rgba(63,185,80,0.12)' : 'rgba(210,153,34,0.12)'}"
                   stroke="${isOk ? '#3fb950' : '#d29922'}" stroke-width="1"/>
@@ -1852,7 +1871,7 @@ function renderFlowDiagram(cur, container) {
         const b = c.branch;
         const isOk = b.category === 'Ok';
         const hdrW = Math.max(150, b.label.length * 7.6 + 32);
-        svgParts.push(`<g style="cursor:pointer" onclick="openFlowModal('${selected.kind === 'action' ? 'branch' : 'handler'}', ${b.id}, '${esc(selected.name)} :: ${esc(b.label)}')">
+        svgParts.push(`<g style="cursor:pointer" data-click="flow-modal" data-kind="${selected.kind === 'action' ? 'branch' : 'handler'}" data-id="${b.id}" data-title="${esc(selected.name)} :: ${esc(b.label)}">
           <rect x="${cx - hdrW / 2}" y="${colsTopY}" width="${hdrW}" height="34" rx="17"
                 fill="${isOk ? 'rgba(63,185,80,0.15)' : 'rgba(210,153,34,0.15)'}"
                 stroke="${isOk ? '#3fb950' : '#d29922'}" stroke-width="1.6"/>
@@ -1867,7 +1886,7 @@ function renderFlowDiagram(cur, container) {
   const pillsHtml = allItems.map(it => {
     const active = it.key === selected.key;
     const hasTx = it.branches.some(b => /\b(tx|transaction)\b/.test(b.body_txt || ''));
-    return `<button class="btn small ${active ? 'primary' : ''}" onclick="ACTIVE_FLOW_ITEM='${esc(it.key)}';render();">
+    return `<button class="btn small ${active ? 'primary' : ''}" data-click="flow-item" data-key="${esc(it.key)}">
       <span style="opacity:0.75">${it.kind === 'action' ? '⚡' : '◉'}</span> ${esc(it.name)}
       ${hasTx ? `<span style="margin-left:4px;font-size:10px;padding:0 5px;border-radius:8px;background:rgba(57,211,195,0.2);color:#56e5d5;">TX</span>` : ''}
     </button>`;
@@ -1951,7 +1970,7 @@ function wireFlowPanZoom() {
     applyFlowCamera();
   };
   svg.onmousedown = ev => {
-    if (ev.target.closest('g[onclick]')) return;
+    if (ev.target.closest('g[data-click]')) return;
     pan = { sx: ev.clientX, sy: ev.clientY, cx: FLOW_CAM.x, cy: FLOW_CAM.y };
   };
   svg.onmousemove = ev => {
@@ -1992,7 +2011,11 @@ function renderVerifyPanel(layer) {
 function selectLayer(name) { ACTIVE_LAYER = name; render(); }
 function resetDb() { api('POST', '/api/reset'); }
 async function runOptimize() {
-  const r = await fetch('/api/optimize', { method: 'POST' });
+  const r = await fetch('/api/optimize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
   const data = await r.json();
   if (!r.ok) { alert(data.error || 'Optimize failed'); return; }
   STATE = data;

@@ -7,6 +7,7 @@ mod optimize;
 mod parser;
 mod sema;
 mod smt;
+mod validate;
 mod verify;
 mod web;
 
@@ -18,11 +19,28 @@ use std::process;
 
 fn print_usage() {
     eprintln!("Usage:");
-    eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope N] <file1.bspec> [file2.bspec ...]");
+    eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
     eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
+}
+
+/// Reports a command-line usage error and exits with status 2.
+fn usage_error(msg: &str) -> ! {
+    eprintln!("error: {}", msg);
+    print_usage();
+    process::exit(2);
+}
+
+/// Returns the value after the flag at `args[*i]` and advances `i` onto it.
+fn flag_value<'a>(args: &'a [String], i: &mut usize) -> &'a str {
+    let flag = &args[*i];
+    *i += 1;
+    match args.get(*i) {
+        Some(v) => v,
+        None => usage_error(&format!("missing value for {}", flag)),
+    }
 }
 
 fn load_file_recursive(
@@ -100,15 +118,8 @@ fn main() {
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
-                "--layer" if i + 1 < args.len() => {
-                    i += 1;
-                    target_layer = Some(args[i].clone());
-                }
-                flag if flag.starts_with('-') => {
-                    eprintln!("error: unknown optimize argument '{}'", flag);
-                    print_usage();
-                    process::exit(2);
-                }
+                "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                flag if flag.starts_with('-') => usage_error(&format!("unknown optimize argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
             i += 1;
@@ -144,13 +155,28 @@ fn main() {
             verify::VerifyOptions { scope: 3, json_mode: false },
         );
         let changes = optimize::optimize_spec(&mut spec);
-        // Re-check sema & verify after optimization to confirm every constraint is preserved!
-        let _ = sema::sema_check(&label, &mut spec);
+        // The rewrites are heuristics: re-check sema and verify, and refuse the result if it
+        // broke the spec or introduced any finding the original did not have.
+        if let Err(errs) = sema::sema_check(&label, &mut spec) {
+            eprintln!("error: optimization rejected: the rewritten spec fails semantic checks:");
+            for e in errs {
+                eprintln!("  {}", e);
+            }
+            process::exit(1);
+        }
         let after = verify::verify_spec_collect(
             &label,
             &spec,
             verify::VerifyOptions { scope: 3, json_mode: false },
         );
+        let introduced = optimize::findings_introduced(&before, &after);
+        if !introduced.is_empty() {
+            eprintln!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());
+            for f in introduced {
+                eprintln!("  [{}] {}: {}", f.kind, f.subject, f.message);
+            }
+            process::exit(1);
+        }
         println!(
             "Optimized {}: {} change(s), findings {} -> {}",
             label,
@@ -166,6 +192,7 @@ fn main() {
             for f in &after {
                 println!("  [{}] {}: {}", f.kind, f.subject, f.message);
             }
+            process::exit(1);
         }
         return;
     }
@@ -176,15 +203,8 @@ fn main() {
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
-                "--db" if i + 1 < args.len() => {
-                    i += 1;
-                    db_path = args[i].clone();
-                }
-                flag if flag.starts_with('-') => {
-                    eprintln!("error: unknown load argument '{}'", flag);
-                    print_usage();
-                    process::exit(2);
-                }
+                "--db" => db_path = flag_value(&args, &mut i).to_string(),
+                flag if flag.starts_with('-') => usage_error(&format!("unknown load argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
             i += 1;
@@ -212,9 +232,17 @@ fn main() {
             eprintln!("error: failed to load spec into '{}': {}", db_path, e);
             process::exit(1);
         }
+        // Count what was actually stored (an unlayered spec is stored as one 'default' layer).
+        let layer_count = match database.load_layers() {
+            Ok(layers) => layers.len(),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        };
         println!(
             "Loaded {} layer(s), {} system(s), {} resource(s), {} action(s), {} event(s) into {}",
-            spec.layers.len().max(1),
+            layer_count,
             spec.systems.len(),
             spec.resources.len(),
             spec.actions.len(),
@@ -230,19 +258,14 @@ fn main() {
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
-                "--port" if i + 1 < args.len() => {
-                    i += 1;
-                    port = args[i].parse().unwrap_or(8080);
+                "--port" => {
+                    let value = flag_value(&args, &mut i);
+                    port = value
+                        .parse()
+                        .unwrap_or_else(|_| usage_error(&format!("invalid --port '{}' (expected 0-65535; 0 picks a free port)", value)));
                 }
-                "--db" if i + 1 < args.len() => {
-                    i += 1;
-                    db_path = args[i].clone();
-                }
-                other => {
-                    eprintln!("error: unknown serve argument '{}'", other);
-                    print_usage();
-                    process::exit(2);
-                }
+                "--db" => db_path = flag_value(&args, &mut i).to_string(),
+                other => usage_error(&format!("unknown serve argument '{}'", other)),
             }
             i += 1;
         }
@@ -269,27 +292,15 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => opts.json_mode = true,
-            "--layer" => {
-                i += 1;
-                if i >= args.len() {
-                    print_usage();
-                    process::exit(2);
-                }
-                target_layer = Some(args[i].clone());
-            }
+            "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
             "--scope" => {
-                i += 1;
-                if i >= args.len() {
-                    print_usage();
-                    process::exit(2);
-                }
-                opts.scope = args[i].parse().unwrap_or(3);
+                let value = flag_value(&args, &mut i);
+                opts.scope = match value.parse() {
+                    Ok(n) if (2..=8).contains(&n) => n,
+                    _ => usage_error(&format!("invalid --scope '{}' (expected an integer from 2 to 8)", value)),
+                };
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag '{}'", flag);
-                print_usage();
-                process::exit(2);
-            }
+            flag if flag.starts_with('-') => usage_error(&format!("unknown flag '{}'", flag)),
             p => paths.push(p.to_string()),
         }
         i += 1;
