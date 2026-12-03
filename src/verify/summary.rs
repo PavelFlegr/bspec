@@ -380,11 +380,15 @@ impl SpecSummary {
     /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
     /// parameter the caller passes something other than a row name for, nor one followed (in
     /// `stmts`) by a create or upsert of the referencing type, directly or in a callee: the new
-    /// row may point at the deleted one again.
+    /// row may point at the deleted one again. Inside a loop, "followed" means anywhere in a
+    /// loop body enclosing both: an insert before the cascade runs again in the next iteration,
+    /// after this iteration's cascade.
     pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
         let inserts = self.insert_sites(spec, stmts);
         let mut sites = self.cascade_sites_ignoring_inserts(spec, stmts);
-        sites.retain(|site| !inserts.iter().any(|(t, at)| *t == site.referencing && at.comes_after(&site.at)));
+        sites.retain(|site| {
+            !inserts.iter().any(|(t, at)| *t == site.referencing && (at.comes_after(&site.at) || at.shares_loop_with(&site.at)))
+        });
         sites
     }
 
@@ -595,6 +599,9 @@ pub(super) struct PathPosition {
     /// true)`: a loop may run zero times, so its body is conditional like an `if` arm).
     /// `tx` blocks are not guards.
     guards: Vec<(SrcLoc, bool)>,
+    /// The enclosing loops (a subset of `guards`): statements in one loop body run in each
+    /// other's later iterations too.
+    loops: Vec<SrcLoc>,
     /// The statement's index in program (pre-)order.
     order: usize,
     /// How many `return`s come before it in program order: any of them may end the path first.
@@ -615,6 +622,12 @@ impl PathPosition {
         self.order > other.order
     }
 
+    /// Whether both statements are in the body of one loop (from the same walk), so each may
+    /// run after the other.
+    pub fn shares_loop_with(&self, other: &PathPosition) -> bool {
+        self.loops.iter().any(|l| other.loops.contains(l))
+    }
+
     /// Whether the statement runs on every path through the walked block.
     pub fn always_runs(&self) -> bool {
         self.guards.is_empty() && self.returns_before == 0
@@ -623,7 +636,7 @@ impl PathPosition {
 
 /// Visits every statement (nested ones included) in program order with its position.
 pub(super) fn walk_positions<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt, &PathPosition)) {
-    let mut at = PathPosition { guards: Vec::new(), order: 0, returns_before: 0 };
+    let mut at = PathPosition { guards: Vec::new(), loops: Vec::new(), order: 0, returns_before: 0 };
     walk_positions_from(stmts, &mut at, visit);
 }
 
@@ -636,7 +649,9 @@ fn walk_positions_from<'s>(stmts: &'s [Stmt], at: &mut PathPosition, visit: &mut
             StmtKind::Tx { body, .. } => walk_positions_from(body, at, visit),
             StmtKind::ForQuery { body, .. } => {
                 at.guards.push((st.loc, true));
+                at.loops.push(st.loc);
                 walk_positions_from(body, at, visit);
+                at.loops.pop();
                 at.guards.pop();
             }
             StmtKind::If { then_body, else_body, .. } => {

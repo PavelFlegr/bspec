@@ -1,0 +1,32 @@
+// The Card created at the start of an iteration runs again in the next one, after this
+// iteration's cascade: it may point at an Account deleted in an earlier iteration.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Live }
+    initial Live
+    acct : ref Account
+}
+action Purge(p: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" {
+            for a in query Account {
+                let k = create Card { acct: p }
+                for c in query Card by(acct == a) {
+                    delete c
+                }
+                delete a
+            }
+        }
+    }
+}
