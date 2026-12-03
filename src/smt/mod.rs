@@ -357,6 +357,13 @@ impl Solver {
     }
 
     pub fn check_sat(&self) -> SatResult {
+        self.check_sat_within(MAX_SEARCH_WORK)
+    }
+
+    /// `check_sat` with a smaller work budget (`Unknown` once it is spent), for a quick try
+    /// before other ways of asking.
+    pub fn check_sat_within(&self, work_budget: usize) -> SatResult {
+        let work_budget = work_budget.min(MAX_SEARCH_WORK);
         if cancellation::should_stop() {
             return SatResult::Unknown;
         }
@@ -372,7 +379,7 @@ impl Solver {
         if cnf.saw_overflow {
             return SatResult::Unknown;
         }
-        cdcl::solve(cnf.finish(), MAX_SEARCH_WORK)
+        cdcl::solve(cnf.finish(), work_budget)
     }
 }
 

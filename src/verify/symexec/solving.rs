@@ -27,6 +27,11 @@ enum Var {
 /// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false;
 /// with fewer, it covers only those).
 pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatResult {
+    solve_within(formulas, bools, ints, usize::MAX)
+}
+
+/// `solve` with each part's search limited to `work_budget` (see `Solver::check_sat_within`).
+pub(super) fn solve_within(formulas: Vec<BoolExpr>, bools: usize, ints: usize, work_budget: usize) -> SatResult {
     let mut known = Facts::default();
     let Some(formulas) = substitute_facts(formulas, &mut known) else { return SatResult::Unsat };
     let mut model = Model { bools: vec![false; bools], ints: vec![0; ints] };
@@ -45,7 +50,7 @@ pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatRe
         flatten_to_clauses(f, &mut clauses);
     }
     for part in connected_parts(clauses) {
-        match solve_part(part) {
+        match solve_part(part, work_budget) {
             (SatResult::Sat(part_model), renaming) => renaming.copy_into(&part_model, &mut model),
             (SatResult::Unsat, _) => return SatResult::Unsat,
             (SatResult::Unknown, _) => return SatResult::Unknown,
@@ -337,7 +342,7 @@ fn vars_of(e: &BoolExpr, out: &mut Vec<Var>) {
 
 /// Solves one part with its variables renumbered densely (the solver sizes its search state
 /// by the number of variables, and a long flow allocates thousands).
-fn solve_part(part: Vec<BoolExpr>) -> (SatResult, Renaming) {
+fn solve_part(part: Vec<BoolExpr>, work_budget: usize) -> (SatResult, Renaming) {
     let mut renaming = Renaming::default();
     let formulas: Vec<BoolExpr> = part.iter().map(|f| renaming.bool_expr(f)).collect();
     let mut solver = Solver::new();
@@ -350,7 +355,7 @@ fn solve_part(part: Vec<BoolExpr>) -> (SatResult, Renaming) {
     for f in formulas {
         solver.assert(f);
     }
-    (solver.check_sat(), renaming)
+    (solver.check_sat_within(work_budget), renaming)
 }
 
 #[derive(Default)]
