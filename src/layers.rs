@@ -192,7 +192,9 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
-            check_duplicate_branches(&names, &format!("refine action '{}'", ra.name), &ra.branches, &mut errors);
+            let owner = format!("refine action '{}'", ra.name);
+            check_duplicate_branches(&names, &owner, &ra.branches, &mut errors);
+            check_fault_list(&names, &owner, ra.loc, &ra.declared_faults, &mut errors);
             if ra.idempotent {
                 spec.actions[aidx].idempotent = true;
             }
@@ -252,38 +254,16 @@ pub fn resolve_layers(
     retain_visible_systems(spec, &chain);
 
     // 8. Compute `required_faults` for each action in `target_idx`.
-    //    - Bottom layer: all faults explicitly declared via `faults { ... }` on this action.
-    //    - Upper layer: ONLY the faults explicitly delegated into `chain` (or handled in `chain`).
+    //    - Bottom layer: all faults explicitly declared via `faults { ... }` on this action
+    //      by the chain. Faults a sibling branch delegates to an ancestor are not raised in
+    //      this view, so the ancestor's handlers for them are never required here.
+    //    - Upper layer: ONLY the faults delegated into `chain` (or handled in `chain`).
     for act in &mut spec.actions {
+        act.delegated_faults = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
         if is_bottom_layer {
             act.required_faults = act.declared_faults.clone();
         } else {
-            let mut req: Vec<String> = Vec::new();
-            for d in &spec.delegates {
-                if let Some(tidx) = d.target_layer_idx {
-                    if !in_chain(tidx) {
-                        continue;
-                    }
-                    for item in &d.items {
-                        if let DelegateItem::ActionCategories {
-                            action_name,
-                            categories,
-                            ..
-                        } = item
-                        {
-                            if action_name == &act.name {
-                                for c in categories {
-                                    if let Some(fname) = c.fault_name() {
-                                        if !req.iter().any(|x| x == fname) {
-                                            req.push(fname.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let mut req = act.delegated_faults.clone();
             for br in &act.branches {
                 if let Some(fname) = br.category.fault_name() {
                     if !req.iter().any(|x| x == fname) {
@@ -300,6 +280,31 @@ pub fn resolve_layers(
     } else {
         Err(errors)
     }
+}
+
+/// Fault names that any layer (in this chain or not) delegates for `action_name` to a layer
+/// of `chain`.
+fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> Vec<String> {
+    let mut faults: Vec<String> = Vec::new();
+    for d in delegates {
+        if !d.target_layer_idx.is_some_and(|t| chain.contains(&t)) {
+            continue;
+        }
+        for item in &d.items {
+            let DelegateItem::ActionCategories { action_name: name, categories, .. } = item else {
+                continue;
+            };
+            if name != action_name {
+                continue;
+            }
+            for fname in categories.iter().filter_map(|c| c.fault_name()) {
+                if !faults.iter().any(|f| f == fname) {
+                    faults.push(fname.to_string());
+                }
+            }
+        }
+    }
+    faults
 }
 
 /// Declarations outside any `layer` line live in the implicit `default` root layer. When the
@@ -408,7 +413,7 @@ fn apply_refine_resource(
     }
 
     for f in &rr.added_fields {
-        match spec.resources[ridx].fields.iter().find(|ef| ef.name == f.name) {
+        match spec.resources[ridx].fields.iter_mut().find(|ef| ef.name == f.name) {
             None => spec.resources[ridx].fields.push(f.clone()),
             // Re-listing a field with its existing type is harmless; a different type would
             // otherwise be dropped silently and the layer's flows checked against the old one.
@@ -418,7 +423,10 @@ fn apply_refine_resource(
                 rr.name,
                 f.name
             )),
-            Some(_) => {}
+            // Marking a field `pii` tightens it for this layer's view (and its descendants'),
+            // e.g. once engineering knows the value is an email address. A refinement that
+            // omits `pii` keeps the marking: lower layers can never loosen it.
+            Some(existing) => existing.is_pii |= f.is_pii,
         }
     }
     for ix in &rr.added_indexes {
@@ -514,6 +522,30 @@ pub fn check_duplicate_branches(names: &SourceNames, owner: &str, branches: &[Br
     }
 }
 
+/// A declared fault must be a new name: one spelled like a built-in category (`Timeout`)
+/// could never get its own `on` branch, since `on Timeout` means the built-in outcome, so
+/// it would stay unhandled forever. A repeated name is a typo or a merge leftover.
+/// Fault names carry no individual location; errors point at the declaring action.
+pub fn check_fault_list(names: &SourceNames, owner: &str, loc: SrcLoc, faults: &[String], errors: &mut Vec<String>) {
+    for (i, fault) in faults.iter().enumerate() {
+        if ErrorCategory::from_name(fault).fault_name().is_none() {
+            errors.push(format!(
+                "{}: semantic error: {} declares fault '{}', which is a built-in outcome category; give the fault its own name",
+                names.at(loc),
+                owner,
+                fault
+            ));
+        } else if faults[..i].contains(fault) {
+            errors.push(format!(
+                "{}: semantic error: duplicate fault '{}' in {}",
+                names.at(loc),
+                fault,
+                owner
+            ));
+        }
+    }
+}
+
 /// Every `map X -> Y` must name a state this refinement adds; otherwise it is a typo
 /// that would be silently ignored.
 fn check_map_sources(names: &SourceNames, rr: &RefineResourceDecl, errors: &mut Vec<String>) {
@@ -569,17 +601,13 @@ fn assign_qualified_owners(names: &SourceNames, spec: &mut Spec, chain: &[usize]
     }
 }
 
-/// Keeps the per-layer system entries declared in the active chain (plus any that a visible
-/// action/event belongs to), merges entries with the same name into one actor whose groups
-/// are the union of the visible memberships, and remaps the `system_idx` references.
+/// Keeps the per-layer system entries declared in the active chain, merges entries with the
+/// same name into one actor whose groups are the union of the visible memberships, and
+/// remaps the `system_idx` references. Every visible action/event is owned by a system of
+/// the chain: a `system` line only applies within its own layer, and qualified names are
+/// resolved against the chain only (`assign_qualified_owners`).
 fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
-    let owner_of_visible = |sidx: usize| {
-        spec.actions.iter().any(|a| a.system_idx == Some(sidx))
-            || spec.events.iter().any(|e| e.system_idx == Some(sidx))
-    };
-    let keep: Vec<bool> = (0..spec.systems.len())
-        .map(|sidx| chain.contains(&spec.systems[sidx].layer_idx) || owner_of_visible(sidx))
-        .collect();
+    let keep: Vec<bool> = spec.systems.iter().map(|s| chain.contains(&s.layer_idx)).collect();
 
     let old_systems = std::mem::take(&mut spec.systems);
     let mut new_index = vec![None; old_systems.len()];

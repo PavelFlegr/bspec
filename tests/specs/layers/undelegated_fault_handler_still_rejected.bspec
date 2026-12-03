@@ -1,0 +1,9 @@
+// A handler for a fault that no layer declares or delegates is still a typo.
+// expect: error action 'F' handles undeclared fault 'RailTimeoutt'
+layer analysis
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok on RailTimeout on RailTimeoutt }
+layer eng refines analysis
+delegate to analysis { action F { RailTimeout } }
+refine action F faults { RailTimeout } { }
+layer ops refines analysis

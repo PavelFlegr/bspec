@@ -1,0 +1,11 @@
+// 'analysis' handles RailTimeout because 'eng' delegates it there. In the view of the
+// sibling leaf 'ops' (which never raises it) that handler is a harmless dead branch, but
+// it used to be rejected as handling an undeclared fault.
+// expect: ok
+layer analysis
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok on RailTimeout }
+layer eng refines analysis
+delegate to analysis { action F { RailTimeout } }
+refine action F faults { RailTimeout } { }
+layer ops refines analysis

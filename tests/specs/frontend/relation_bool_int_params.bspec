@@ -1,0 +1,7 @@
+// Relation arguments are row/actor slots in the verifier; a `bool`/`int` parameter used to
+// panic it (unreachable / index out of bounds) instead of being rejected.
+// expect: error relation 'Rel' parameter 1 must be a resource type or Actor, not bool
+// expect: error relation 'Rel' parameter 2 must be a resource type or Actor, not int
+resource A { states { X } }
+relation Rel(bool, int)
+rule R { Rel(true, 1) }

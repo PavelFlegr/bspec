@@ -17,6 +17,7 @@ pub fn diff_specs(old: &Spec, new: &Spec) -> Vec<BreakingChange> {
     diff_resources(old, new, &mut out);
     diff_actions(old, new, &mut out);
     diff_events(old, new, &mut out);
+    diff_access_hierarchy(old, new, &mut out);
     diff_named_declarations(old, new, &mut out);
     out
 }
@@ -85,6 +86,7 @@ fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                 ));
             }
         }
+        diff_state_maps(or, nr, out);
         if let Some(old_initial) = effective_initial_state(or) {
             let new_initial = effective_initial_state(nr);
             if new_initial != Some(old_initial) {
@@ -139,6 +141,86 @@ fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                         oix.columns.join(", "),
                         or.name
                     ),
+                ));
+            }
+        }
+    }
+}
+
+/// The parent state a refined state maps to (`map Child -> Parent`), by name.
+fn mapped_parent<'r>(r: &'r ResourceDecl, state: &str) -> Option<&'r str> {
+    let idx = r.states.iter().position(|s| s == state)?;
+    r.state_parent_map.get(idx).copied().flatten().map(|p| r.states[p].as_str())
+}
+
+/// `a.state == Parent` also matches every child state mapped to `Parent`, so re-mapping a
+/// state changes which rows every rule, permission and flow condition about `Parent` applies to.
+fn diff_state_maps(or: &ResourceDecl, nr: &ResourceDecl, out: &mut Vec<BreakingChange>) {
+    for state in or.states.iter().filter(|s| nr.states.contains(s)) {
+        let (old_parent, new_parent) = (mapped_parent(or, state), mapped_parent(nr, state));
+        if old_parent != new_parent {
+            out.push(change(
+                "BREAKING_CHANGED_STATE_MAP",
+                format!("{}.{}", or.name, state),
+                format!(
+                    "State '{}.{}' changed its refinement map ('{}' -> '{}').",
+                    or.name,
+                    state,
+                    old_parent.unwrap_or("<none>"),
+                    new_parent.unwrap_or("<none>")
+                ),
+            ));
+        }
+    }
+}
+
+/// Names of the groups `group_idx` is in (itself and all ancestors) under `spec`'s hierarchy.
+fn groups_containing_group(spec: &Spec, group_idx: usize) -> Vec<&str> {
+    (0..spec.groups.len())
+        .filter(|&g| spec.group_closure[group_idx][g])
+        .map(|g| spec.groups[g].name.as_str())
+        .collect()
+}
+
+/// Names of the groups a system is in, directly or through the group hierarchy.
+fn groups_containing_system<'s>(spec: &'s Spec, system: &SystemDecl) -> Vec<&'s str> {
+    let mut names: Vec<&str> = system.group_idxs.iter().flat_map(|&g| groups_containing_group(spec, g)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Removing a group, a group parent or a system's group membership revokes access for every
+/// permission that checks the lost group, even if no permission text changed.
+fn diff_access_hierarchy(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    for (old_idx, group) in old.groups.iter().enumerate() {
+        let Some(new_idx) = new.groups.iter().position(|g| g.name == group.name) else {
+            out.push(change("BREAKING_REMOVED_GROUP", &group.name, format!("Group '{}' was removed.", group.name)));
+            continue;
+        };
+        let now_in = groups_containing_group(new, new_idx);
+        for ancestor in groups_containing_group(old, old_idx) {
+            if !now_in.contains(&ancestor) && new.groups.iter().any(|g| g.name == ancestor) {
+                out.push(change(
+                    "BREAKING_REMOVED_GROUP_PARENT",
+                    &group.name,
+                    format!("Members of group '{}' are no longer in group '{}'.", group.name, ancestor),
+                ));
+            }
+        }
+    }
+    for system in &old.systems {
+        let Some(new_system) = new.systems.iter().find(|s| s.name == system.name) else {
+            out.push(change("BREAKING_REMOVED_SYSTEM", &system.name, format!("System '{}' was removed.", system.name)));
+            continue;
+        };
+        let now_in = groups_containing_system(new, new_system);
+        for group in groups_containing_system(old, system) {
+            if !now_in.contains(&group) {
+                out.push(change(
+                    "BREAKING_REMOVED_SYSTEM_GROUP",
+                    &system.name,
+                    format!("System '{}' is no longer in group '{}'.", system.name, group),
                 ));
             }
         }
@@ -317,15 +399,18 @@ fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>
 }
 
 /// A new or changed rule may reject data that the old rules accepted. It is safe only when the
-/// old rules imply it; an unchanged rule (same text up to bound-variable names) is skipped.
+/// old rules imply it; an unchanged rule (same text up to bound-variable names, and nothing the
+/// text refers to changed meaning) is skipped.
 fn diff_tightened_rules(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     for rule in &new.rules {
         let old_rule = old.rules.iter().find(|r| r.name == rule.name);
-        if old_rule.is_some_and(|o| canonical_text(&o.body, &[]) == canonical_text(&rule.body, &[])) {
+        let same_text = old_rule.is_some_and(|o| canonical_text(&o.body, &[]) == canonical_text(&rule.body, &[]));
+        if same_text && referenced_names_unchanged(old, new, &[&rule.body]) {
             continue;
         }
         let (kind, what) = match old_rule {
             None => ("BREAKING_ADDED_RULE", "is new"),
+            Some(_) if same_text => ("BREAKING_TIGHTENED_RULE", "means something else (a state, group or system it uses changed)"),
             Some(_) => ("BREAKING_TIGHTENED_RULE", "changed"),
         };
         let reason = match rules_imply(old, new, &rule.body) {
@@ -354,7 +439,8 @@ fn diff_tightened_permissions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChan
             texts.sort();
             texts
         };
-        if texts(&old_perms) == texts(&new_perms) {
+        let new_bodies: Vec<&Expr> = new_perms.iter().map(|p| &p.body).collect();
+        if texts(&old_perms) == texts(&new_perms) && referenced_names_unchanged(old, new, &new_bodies) {
             continue;
         }
         let reason = match permissions_imply(old, new, old_action, &old_perms, &new_perms) {
@@ -368,6 +454,99 @@ fn diff_tightened_permissions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChan
             format!("Permissions of action '{}' changed; {}.", old_action.name, reason),
         ));
     }
+}
+
+/// Resources, groups and systems an expression refers to by name.
+#[derive(Default)]
+struct ReferencedNames {
+    resources: Vec<String>,
+    groups: Vec<String>,
+    systems: Vec<String>,
+}
+
+fn collect_referenced_names(spec: &Spec, e: &Expr, names: &mut ReferencedNames) {
+    let push = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|n| n == name) {
+            list.push(name.to_string());
+        }
+    };
+    match &e.kind {
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) => {}
+        ExprKind::Ident { state_res_idx, system_idx, name, .. } => {
+            if let Some(r) = state_res_idx.and_then(|r| spec.resources.get(r)) {
+                push(&mut names.resources, &r.name);
+            }
+            if system_idx.is_some() {
+                push(&mut names.systems, name);
+            }
+        }
+        ExprKind::Field { target, res_idx, .. } => {
+            if let Some(r) = res_idx.and_then(|r| spec.resources.get(r)) {
+                push(&mut names.resources, &r.name);
+            }
+            collect_referenced_names(spec, target, names);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            collect_referenced_names(spec, arg0, names);
+            collect_referenced_names(spec, arg1, names);
+        }
+        ExprKind::InGroup { actor, group_name, .. } => {
+            push(&mut names.groups, group_name);
+            collect_referenced_names(spec, actor, names);
+        }
+        ExprKind::Unary { operand, .. } => collect_referenced_names(spec, operand, names),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_referenced_names(spec, lhs, names);
+            collect_referenced_names(spec, rhs, names);
+        }
+        ExprKind::Quant { res_name, body, .. } => {
+            push(&mut names.resources, res_name);
+            collect_referenced_names(spec, body, names);
+        }
+    }
+}
+
+/// A resource's states with their refinement parents: what `x.state == S` means.
+fn state_meaning(spec: &Spec, res_name: &str) -> Option<Vec<(String, Option<String>)>> {
+    let r = spec.resources.iter().find(|r| r.name == res_name)?;
+    let mut states: Vec<(String, Option<String>)> =
+        r.states.iter().map(|s| (s.clone(), mapped_parent(r, s).map(str::to_string))).collect();
+    states.sort();
+    Some(states)
+}
+
+/// Who is in a group: its descendant groups and the systems inside it.
+fn group_meaning<'s>(spec: &'s Spec, group_name: &str) -> Option<(Vec<&'s str>, Vec<&'s str>)> {
+    let g = spec.groups.iter().position(|x| x.name == group_name)?;
+    let mut groups: Vec<&str> =
+        (0..spec.groups.len()).filter(|&d| spec.group_closure[d][g]).map(|d| spec.groups[d].name.as_str()).collect();
+    let mut systems: Vec<&str> = spec
+        .systems
+        .iter()
+        .filter(|s| s.group_idxs.iter().any(|&d| spec.group_closure[d][g]))
+        .map(|s| s.name.as_str())
+        .collect();
+    groups.sort();
+    systems.sort();
+    Some((groups, systems))
+}
+
+/// Equal text only means an equal predicate if every name it uses still means the same thing:
+/// same states and refinement maps for resources, same members for groups, same group
+/// memberships for systems.
+fn referenced_names_unchanged(old: &Spec, new: &Spec, bodies: &[&Expr]) -> bool {
+    let mut names = ReferencedNames::default();
+    for body in bodies {
+        collect_referenced_names(new, body, &mut names);
+    }
+    let system_meaning = |spec: &Spec, name: &str| {
+        spec.systems.iter().find(|s| s.name == name).map(|s| {
+            groups_containing_system(spec, s).into_iter().map(str::to_string).collect::<Vec<_>>()
+        })
+    };
+    names.resources.iter().all(|r| state_meaning(old, r) == state_meaning(new, r))
+        && names.groups.iter().all(|g| group_meaning(old, g) == group_meaning(new, g))
+        && names.systems.iter().all(|s| system_meaning(old, s) == system_meaning(new, s))
 }
 
 fn permissions_of<'s>(spec: &'s Spec, action_name: &str) -> Vec<&'s PermissionDecl> {

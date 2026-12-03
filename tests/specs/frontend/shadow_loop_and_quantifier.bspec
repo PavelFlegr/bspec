@@ -1,0 +1,12 @@
+// expect: error 'x' is already defined in this scope
+// expect: error 'actor' is already defined in this scope
+// expect: error 'r' is already defined in this scope
+resource A { states { X } k: int index (k) }
+rule R { forall r: A => forall r: A => r.k == r.k }
+action F(x: A) {
+    on NotFound on ResourceUnavailable on Timeout
+    on Ok {
+        for x in query A by(k == 1) { }
+        let actor = query A by(k == 2)
+    }
+}

@@ -1,0 +1,153 @@
+//! Regression tests for the output of `bspec-rs check`: finding locations, JSON fields,
+//! deduplication across layer views, and a stdout closed early.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A temp directory with the given files; removed on drop.
+struct TempSpecs {
+    dir: PathBuf,
+}
+
+impl TempSpecs {
+    fn new(case: &str, files: &[(&str, &str)]) -> Self {
+        let dir = std::env::temp_dir().join(format!("bspec-check-output-{}-{}", std::process::id(), case));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, src) in files {
+            std::fs::write(dir.join(name), src).unwrap();
+        }
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+impl Drop for TempSpecs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn check(args: &[&str], spec: &Path) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .arg("check")
+        .args(args)
+        .arg(spec)
+        .output()
+        .expect("failed to run bspec-rs");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const IMPORTED_ROOT: &str = "layer root\n\
+    resource A { states { X, Y } v: int }\n\
+    permission P on F(actor, a) { a.v > 0 and a.v < 0 }\n\
+    action F(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }\n";
+
+/// Line/col of a finding in an imported file used to be paired with the entry file's name.
+#[test]
+fn json_findings_name_their_own_file() {
+    let specs = TempSpecs::new("imported", &[
+        ("root.bspec", IMPORTED_ROOT),
+        ("leaf.bspec", "import \"root.bspec\"\nlayer leaf refines root\n"),
+    ]);
+    let leaf = specs.path("leaf.bspec");
+    let (code, stdout, stderr) = check(&["--json"], &leaf);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let entry = format!("{{\"file\":\"{}\",\"layer\":null,", leaf.display());
+    assert!(stdout.starts_with(&entry), "{stdout}");
+    let imported = specs.path("root.bspec");
+    let finding = format!("\"kind\":\"DEAD_PERMISSION\",\"subject\":\"F\",\"file\":\"{}\",\"line\":4,\"col\":1,", imported.display());
+    assert!(stdout.contains(&finding), "{stdout}");
+}
+
+/// RULE_CONTRADICTION used to point at 1:1 instead of a rule.
+#[test]
+fn rule_contradiction_points_at_the_conflicting_rule() {
+    let specs = TempSpecs::new("rule-loc", &[(
+        "s.bspec",
+        "resource A { states { X } v: int }\n\
+         rule Pos { forall a: A => a.v > 0 }\n\
+         rule Unrelated { true }\n\
+         rule Neg { forall a: A => a.v < 0 }\n",
+    )]);
+    let spec = specs.path("s.bspec");
+    let (code, stdout, _) = check(&[], &spec);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains(&format!("[RULE_CONTRADICTION] {}:4:1 (Rules)", spec.display())), "{stdout}");
+    assert!(stdout.contains("once rule 'Neg' is added"), "{stdout}");
+}
+
+const SHARED_ANCESTOR_FINDING: &str = "layer product\n\
+    resource A { states { X, Y } v: int }\n\
+    rule BROKEN { forall a: A => a.v > 0 and a.v < 0 }\n\
+    layer analysis refines product\n\
+    layer ops refines product\n";
+
+/// Every leaf view used to print and count the same ancestor finding again.
+#[test]
+fn ancestor_findings_are_reported_once_across_leaf_views() {
+    let specs = TempSpecs::new("dedupe", &[("s.bspec", SHARED_ANCESTOR_FINDING)]);
+    let spec = specs.path("s.bspec");
+
+    let (code, stdout, _) = check(&[], &spec);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[RULE_CONTRADICTION]").count(), 1, "{stdout}");
+    assert!(stdout.contains("[layer=ops], all already reported for an earlier layer view"), "{stdout}");
+
+    let (code, stdout, _) = check(&["--json"], &spec);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("\"kind\":\"RULE_CONTRADICTION\"").count(), 1, "{stdout}");
+    assert!(stdout.contains("\"layer\":\"analysis\""), "{stdout}");
+    assert!(stdout.contains("\"layer\":\"ops\""), "{stdout}");
+    assert!(stdout.contains("\"finding_count\":0,\"already_reported\":1}"), "{stdout}");
+}
+
+/// The error report used the bare path while the success report used the view name.
+#[test]
+fn json_error_report_has_the_same_file_and_layer_fields() {
+    let specs = TempSpecs::new("error-json", &[("s.bspec", SHARED_ANCESTOR_FINDING)]);
+    let spec = specs.path("s.bspec");
+    let (code, stdout, _) = check(&["--json", "--layer", "nope"], &spec);
+    assert_eq!(code, Some(2), "{stdout}");
+    let expected = format!("{{\"file\":\"{}\",\"layer\":\"nope\",\"scope\":3,\"errors\":[", spec.display());
+    assert!(stdout.starts_with(&expected), "{stdout}");
+
+    let (_, stdout, _) = check(&["--json", "--layer", "ops"], &spec);
+    let expected = format!("{{\"file\":\"{}\",\"layer\":\"ops\",\"scope\":3,\"findings\":[", spec.display());
+    assert!(stdout.starts_with(&expected), "{stdout}");
+}
+
+/// `bspec-rs check ... | head` used to panic on the broken pipe.
+#[test]
+fn closed_stdout_exits_quietly() {
+    let mut rules = String::from("resource A { states { X } v: int }\n");
+    for i in 0..400 {
+        // Each action has an unsatisfiable permission: one long finding per action.
+        rules.push_str(&format!(
+            "permission P{i} on F{i}(actor, a) {{ a.v > 0 and a.v < 0 }}\n\
+             action F{i}(a: A) {{ on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }}\n"
+        ));
+    }
+    let specs = TempSpecs::new("epipe", &[("s.bspec", &rules)]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .arg("check")
+        .arg(specs.path("s.bspec"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run bspec-rs");
+    // Close the read end before the report is written, like `head` exiting early.
+    drop(child.stdout.take());
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(status.code(), Some(1), "{stderr}");
+}

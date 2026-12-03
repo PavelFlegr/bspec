@@ -1,0 +1,9 @@
+// args: --layer ops
+// expect: finding PII_EGRESS
+layer root
+system Mailer
+resource U { states { X } email: pii key }
+action Mailer.Send(k: key) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Notify(u: U) { on NotFound on ResourceUnavailable on Timeout on Ok { call Mailer.Send(u.email) } }
+layer ops refines root
+refine resource U { email: key }

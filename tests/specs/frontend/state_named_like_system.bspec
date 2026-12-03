@@ -1,0 +1,17 @@
+// A state literal named like a system (`Review`) used to resolve to the system actor wherever
+// a state was expected: comparison (both sides), assignment, create and query filters.
+// expect: ok
+system Review
+resource Doc { states { Draft, Review, Done } index (state) }
+rule R { forall d: Doc => d.state == Review or Review == d.state or d.state != Review or true }
+action Submit(d: Doc) {
+    on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict
+    on Ok {
+        tx locks(d) {
+            assume d.state == Draft
+            d.state = Review
+            let n = create Doc { state: Review }
+        }
+        let q = query Doc by(state == Review)
+    }
+}

@@ -1,0 +1,11 @@
+// The same holds when the next `layer` line reopens an ancestor: the root's later
+// actions do not belong to the system named in the child.
+// args: --layer root
+// expect: ok
+layer root
+resource A { states { X } }
+layer a refines root
+group G
+system S in G
+layer root
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
