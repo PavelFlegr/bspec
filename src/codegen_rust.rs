@@ -25,8 +25,11 @@ pub fn compile_to_rust(
     let files: Vec<(String, String)> = vec![
         ("Cargo.toml".to_string(), gen_cargo_toml(&crate_name)),
         ("schema.sql".to_string(), gen_schema_sql(spec)),
-        ("src/lib.rs".to_string(), gen_fused_lib_rs(spec)),
+        ("src/lib.rs".to_string(), gen_fused_lib_rs(spec, &crate_name)),
         ("src/main.rs".to_string(), gen_main_rs(spec, &crate_name)),
+        ("Dockerfile".to_string(), gen_dockerfile(&crate_name)),
+        (".dockerignore".to_string(), "target\n.git\n".to_string()),
+        ("k8s.yaml".to_string(), gen_k8s_yaml(spec, &crate_name)),
     ];
 
     for (rel, content) in files {
@@ -207,12 +210,15 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          hyper = {{ version = \"1\", features = [\"http1\", \"server\", \"client\"] }}\n\
          hyper-util = {{ version = \"0.1\", features = [\"tokio\", \"client-legacy\", \"http1\"] }}\n\
          http-body-util = \"0.1\"\n\
-         bytes = \"1\"\n\n\
+         bytes = \"1\"\n\
+         tracing = \"0.1\"\n\
+         tracing-subscriber = {{ version = \"0.3\", features = [\"env-filter\", \"json\"] }}\n\n\
          [profile.release]\n\
          opt-level = 3\n\
          lto = \"fat\"\n\
          codegen-units = 1\n\
-         panic = \"abort\"\n",
+         panic = \"abort\"\n\
+         strip = \"symbols\"\n",
         crate_name
     )
 }
@@ -369,16 +375,17 @@ fn parallel_call_batch_len(spec: &Spec, stmts: &[Stmt], start: usize) -> usize {
 
 /* ==================== 3. Fused Compiled Engine (src/lib.rs) ==================== */
 
-fn gen_fused_lib_rs(spec: &Spec) -> String {
+fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     let mut out = String::new();
     out.push_str(
-        "// Compiled by bspec-rs (fused native Tokio + hyper + tokio-postgres + lapin).\n\
+        "// Compiled by bspec-rs (fused native Tokio + hyper + tokio-postgres + lapin + OTel/Prometheus).\n\
          // Machine-generated IR — zero trait indirection, zero vtables, prepared SQL, keep-alive HTTP.\n\
          #![allow(unused_variables, unused_mut, unused_assignments, dead_code, unused_parens, unused_imports, clippy::all)]\n\n\
          use std::convert::Infallible;\n\
          use std::fmt;\n\
+         use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};\n\
          use std::sync::Arc;\n\
-         use std::time::{Duration, Instant};\n\
+         use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n\
          use bytes::Bytes;\n\
          use deadpool_postgres::{Object, Pool};\n\
          use http_body_util::{BodyExt, Full};\n\
@@ -621,6 +628,63 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
     }
     out.push_str("];\n\n");
 
+    // Lock-free atomic Prometheus metrics (1 relaxed atomic add per request, zero mutexes)
+    out.push_str("#[derive(Default)]\npub struct Metrics {\n");
+    out.push_str("    pub http_inflight: AtomicI64,\n");
+    out.push_str("    pub outbox_published: AtomicU64,\n");
+    for act in &spec.actions {
+        let asn = to_sql_ident(&act.name);
+        out.push_str(&format!(
+            "    pub act_{}_ok: AtomicU64,\n    pub act_{}_err: AtomicU64,\n    pub act_{}_us_sum: AtomicU64,\n",
+            asn, asn, asn
+        ));
+    }
+    out.push_str("}\n\nimpl Metrics {\n    pub fn render_prometheus(&self) -> String {\n");
+    out.push_str("        use std::fmt::Write;\n        let mut s = String::with_capacity(2048);\n");
+    out.push_str(
+        "        let _ = writeln!(s, \"# TYPE http_requests_inflight gauge\\nhttp_requests_inflight {}\", self.http_inflight.load(Ordering::Relaxed));\n\
+         \x20       let _ = writeln!(s, \"# TYPE outbox_events_published_total counter\\noutbox_events_published_total {}\", self.outbox_published.load(Ordering::Relaxed));\n\
+         \x20       let _ = writeln!(s, \"# TYPE bspec_action_requests_total counter\");\n\
+         \x20       let _ = writeln!(s, \"# TYPE bspec_action_duration_microseconds_sum counter\");\n",
+    );
+    for act in &spec.actions {
+        let asn = to_sql_ident(&act.name);
+        out.push_str(&format!(
+            "        let _ = writeln!(s, \"bspec_action_requests_total{{{{action=\\\"{}\\\",status=\\\"ok\\\"}}}} {}\", self.act_{}_ok.load(Ordering::Relaxed));\n\
+             \x20       let _ = writeln!(s, \"bspec_action_requests_total{{{{action=\\\"{}\\\",status=\\\"err\\\"}}}} {}\", self.act_{}_err.load(Ordering::Relaxed));\n\
+             \x20       let _ = writeln!(s, \"bspec_action_duration_microseconds_sum{{{{action=\\\"{}\\\"}}}} {}\", self.act_{}_us_sum.load(Ordering::Relaxed));\n",
+            act.name, "{}", asn, act.name, "{}", asn, act.name, "{}", asn
+        ));
+    }
+    out.push_str("        s\n    }\n}\n\n");
+
+    // Fast lock-free W3C Trace ID / Span ID generator + OTLP HTTP/JSON span emitter
+    out.push_str(&format!(
+        "static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);\n\n\
+         #[inline]\n\
+         fn next_trace_and_span(incoming_tp: Option<&str>) -> (String, String, String) {{\n\
+         \x20   let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
+         \x20   let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);\n\
+         \x20   let span_id = format!(\"{{:016x}}\", nanos ^ seq.wrapping_mul(0x9e3779b97f4a7c15));\n\
+         \x20   if let Some(tp) = incoming_tp {{\n\
+         \x20       let mut parts = tp.split('-');\n\
+         \x20       if let (Some(\"00\"), Some(tid), Some(_pid)) = (parts.next(), parts.next(), parts.next()) {{\n\
+         \x20           if tid.len() == 32 {{\n\
+         \x20               let out_tp = format!(\"00-{{}}-{{}}-01\", tid, span_id);\n\
+         \x20               return (tid.to_string(), span_id, out_tp);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   let hi = nanos.wrapping_mul(0x517cc1b727220a95) ^ seq;\n\
+         \x20   let lo = seq.wrapping_mul(0x9e3779b97f4a7c15) ^ nanos.rotate_left(17);\n\
+         \x20   let tid = format!(\"{{:016x}}{{:016x}}\", hi, lo);\n\
+         \x20   let out_tp = format!(\"00-{{}}-{{}}-01\", tid, span_id);\n\
+         \x20   (tid, span_id, out_tp)\n\
+         }}\n\n\
+         pub const SERVICE_NAME: &str = \"{}\";\n\n",
+        crate_name
+    ));
+
     // Concrete Fused Runtime (zero trait indirection!)
     out.push_str(
         "pub type HttpClient = Client<HttpConnector, Full<Bytes>>;\n\n\
@@ -630,6 +694,9 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
          \x20   pub amqp_exchange: String,\n\
          \x20   pub http: HttpClient,\n\
          \x20   pub urls: SystemUrls,\n\
+         \x20   pub metrics: Metrics,\n\
+         \x20   pub draining: AtomicBool,\n\
+         \x20   pub otlp_endpoint: Option<String>,\n\
          }\n\n\
          impl Runtime {\n\
          \x20   pub fn new(pg: Pool, amqp: Channel, amqp_exchange: String, urls: SystemUrls) -> Self {\n\
@@ -640,7 +707,32 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
          \x20           .pool_idle_timeout(Duration::from_secs(90))\n\
          \x20           .pool_max_idle_per_host(64)\n\
          \x20           .build(conn);\n\
-         \x20       Self { pg, amqp, amqp_exchange, http, urls }\n\
+         \x20       let otlp_endpoint = std::env::var(\"OTEL_EXPORTER_OTLP_ENDPOINT\").ok().filter(|s| !s.is_empty());\n\
+         \x20       Self { pg, amqp, amqp_exchange, http, urls, metrics: Metrics::default(), draining: AtomicBool::new(false), otlp_endpoint }\n\
+         \x20   }\n\n\
+         \x20   /// Non-blocking OTLP HTTP/JSON span export (no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset).\n\
+         \x20   #[inline]\n\
+         \x20   pub fn emit_otel_span(self: &Arc<Self>, trace_id: String, span_id: String, name: &'static str, start_ns: u64, end_ns: u64, status_code: u16) {\n\
+         \x20       let Some(ref ep) = self.otlp_endpoint else { return };\n\
+         \x20       let url = format!(\"{}/v1/traces\", ep.trim_end_matches('/'));\n\
+         \x20       let body = format!(\n\
+         \x20           r#\"{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"{}\"}}}}]}},\"scopeSpans\":[{{\"spans\":[{{\"traceId\":\"{}\",\"spanId\":\"{}\",\"name\":\"{}\",\"kind\":2,\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"attributes\":[{{\"key\":\"http.status_code\",\"value\":{{\"intValue\":\"{}\"}}}}]}}]}}]}}]}}\"#,\n\
+         \x20           SERVICE_NAME, trace_id, span_id, name, start_ns, end_ns, status_code\n\
+         \x20       );\n\
+         \x20       let http = self.http.clone();\n\
+         \x20       tokio::spawn(async move {\n\
+         \x20           if let Ok(req) = Request::builder().method(Method::POST).uri(url).header(\"content-type\", \"application/json\").body(Full::new(Bytes::from(body))) {\n\
+         \x20               let _ = tokio::time::timeout(Duration::from_millis(500), http.request(req)).await;\n\
+         \x20           }\n\
+         \x20       });\n\
+         \x20   }\n\n\
+         \x20   /// Kubernetes readiness check: not draining + Postgres SELECT 1 + RabbitMQ connected.\n\
+         \x20   pub async fn is_ready(&self) -> bool {\n\
+         \x20       if self.draining.load(Ordering::Relaxed) { return false; }\n\
+         \x20       if !self.amqp.status().connected() { return false; }\n\
+         \x20       let Ok(conn) = tokio::time::timeout(Duration::from_millis(500), self.pg.get()).await else { return false };\n\
+         \x20       let Ok(conn) = conn else { return false };\n\
+         \x20       tokio::time::timeout(Duration::from_millis(500), conn.simple_query(\"SELECT 1\")).await.is_ok_and(|r| r.is_ok())\n\
          \x20   }\n\n\
          \x20   /// Declares durable RabbitMQ topic exchange, per-event queues, and enables publisher confirms.\n\
          \x20   pub async fn setup_amqp(&self) -> Result<(), lapin::Error> {\n\
@@ -692,6 +784,7 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
          \x20       let mark = conn.prepare_cached(\"UPDATE outbox_events SET published_at = NOW() WHERE id = ANY($1)\").await.map_err(|_| ())?;\n\
          \x20       conn.execute(&mark, &[&acked]).await.map_err(|_| ())?;\n\
          \x20       conn.batch_execute(\"COMMIT\").await.map_err(|_| ())?;\n\
+         \x20       self.metrics.outbox_published.fetch_add(acked.len() as u64, Ordering::Relaxed);\n\
          \x20       Ok(acked.len())\n\
          \x20   }\n\n",
     );
@@ -1111,14 +1204,42 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
          pub async fn handle_http(rt: Arc<Runtime>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {\n\
          \x20   let method = req.method().clone();\n\
          \x20   let path = req.uri().path().to_string();\n\
-         \x20   let actor = req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string();\n\
-         \x20   let query = req.uri().query().unwrap_or(\"\").to_string();\n\
-         \x20   if method == Method::GET && path == \"/health\" {\n\
-         \x20       return Ok(Response::new(Full::new(Bytes::from_static(b\"ok\"))));\n\
+         \x20   if method == Method::GET {\n\
+         \x20       return Ok(match path.as_str() {\n\
+         \x20           \"/health\" | \"/healthz\" => {\n\
+         \x20               if rt.draining.load(Ordering::Relaxed) {\n\
+         \x20                   Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Full::new(Bytes::from_static(b\"draining\"))).unwrap()\n\
+         \x20               } else {\n\
+         \x20                   Response::new(Full::new(Bytes::from_static(b\"ok\")))\n\
+         \x20               }\n\
+         \x20           }\n\
+         \x20           \"/readyz\" => {\n\
+         \x20               if rt.is_ready().await {\n\
+         \x20                   Response::new(Full::new(Bytes::from_static(b\"ready\")))\n\
+         \x20               } else {\n\
+         \x20                   Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Full::new(Bytes::from_static(b\"not_ready\"))).unwrap()\n\
+         \x20               }\n\
+         \x20           }\n\
+         \x20           \"/metrics\" => Response::builder()\n\
+         \x20               .header(\"content-type\", \"text/plain; version=0.0.4; charset=utf-8\")\n\
+         \x20               .body(Full::new(Bytes::from(rt.metrics.render_prometheus())))\n\
+         \x20               .unwrap(),\n\
+         \x20           _ => Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap(),\n\
+         \x20       });\n\
          \x20   }\n\
          \x20   if method != Method::POST {\n\
          \x20       return Ok(Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(Full::new(Bytes::new())).unwrap());\n\
          \x20   }\n\
+         \x20   struct InflightGuard<'a>(&'a AtomicI64);\n\
+         \x20   impl<'a> Drop for InflightGuard<'a> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }\n\
+         \x20   rt.metrics.http_inflight.fetch_add(1, Ordering::Relaxed);\n\
+         \x20   let _inflight = InflightGuard(&rt.metrics.http_inflight);\n\
+         \x20   let incoming_tp = req.headers().get(\"traceparent\").and_then(|v| v.to_str().ok()).map(|s| s.to_string());\n\
+         \x20   let (trace_id, span_id, out_tp) = next_trace_and_span(incoming_tp.as_deref());\n\
+         \x20   let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
+         \x20   let t0 = Instant::now();\n\
+         \x20   let actor = req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string();\n\
+         \x20   let query = req.uri().query().unwrap_or(\"\").to_string();\n\
          \x20   let body_bytes = req.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();\n\
          \x20   let form = std::str::from_utf8(&body_bytes).unwrap_or(\"\");\n\
          \x20   let params = if !form.is_empty() { form } else { query.as_str() };\n\
@@ -1174,12 +1295,25 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
                 }
             }
         }
+        let asn_sql = to_sql_ident(&act.name);
         out.push_str(&format!(
             "            let res = rt.act_{}({}).await;\n\
-             \x20           Ok(Response::builder().status(res.outcome.http_status()).body(Full::new(Bytes::from(format!(\"{{:?}}\", res.outcome)))).unwrap())\n\
+             \x20           let us = t0.elapsed().as_micros() as u64;\n\
+             \x20           let st = res.outcome.http_status();\n\
+             \x20           rt.metrics.act_{}_us_sum.fetch_add(us, Ordering::Relaxed);\n\
+             \x20           if st == StatusCode::OK {{ rt.metrics.act_{}_ok.fetch_add(1, Ordering::Relaxed); }} else {{ rt.metrics.act_{}_err.fetch_add(1, Ordering::Relaxed); }}\n\
+             \x20           tracing::info!(trace_id = %trace_id, action = \"{}\", outcome = ?res.outcome, status = st.as_u16(), latency_us = us, \"action_completed\");\n\
+             \x20           let end_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(start_ns);\n\
+             \x20           rt.emit_otel_span(trace_id, span_id, \"{}\", start_ns, end_ns, st.as_u16());\n\
+             \x20           Ok(Response::builder().status(st).header(\"traceparent\", out_tp).body(Full::new(Bytes::from(format!(\"{{:?}}\", res.outcome)))).unwrap())\n\
              \x20       }}\n",
             asn,
-            call_args.join(", ")
+            call_args.join(", "),
+            asn_sql,
+            asn_sql,
+            asn_sql,
+            act.name,
+            act.name
         ));
     }
     out.push_str(
@@ -1220,8 +1354,9 @@ fn gen_fused_lib_rs(spec: &Spec) -> String {
 
 fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
     format!(
-        "// Compiled native server binary (Tokio + hyper HTTP/1.1 + deadpool-postgres + lapin).\n\
+        "// Compiled cloud-native server binary (Tokio + hyper HTTP/1.1 + deadpool-postgres + lapin + OTel/Prometheus).\n\
          use std::net::SocketAddr;\n\
+         use std::sync::atomic::Ordering;\n\
          use std::sync::Arc;\n\
          use std::time::Duration;\n\
          use deadpool_postgres::{{Config, Runtime as DpRuntime}};\n\
@@ -1231,9 +1366,27 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          use lapin::{{Connection, ConnectionProperties}};\n\
          use tokio::net::TcpListener;\n\
          use tokio_postgres::NoTls;\n\
+         use tracing_subscriber::{{fmt, EnvFilter}};\n\
          use {}::{{handle_http, Runtime, SystemUrls}};\n\n\
+         async fn shutdown_signal() {{\n\
+         \x20   let ctrl_c = async {{\n\
+         \x20       let _ = tokio::signal::ctrl_c().await;\n\
+         \x20   }};\n\
+         \x20   #[cfg(unix)]\n\
+         \x20   let terminate = async {{\n\
+         \x20       if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {{\n\
+         \x20           sig.recv().await;\n\
+         \x20       }}\n\
+         \x20   }};\n\
+         \x20   #[cfg(not(unix))]\n\
+         \x20   let terminate = std::future::pending::<()>();\n\
+         \x20   tokio::select! {{ _ = ctrl_c => {{}}, _ = terminate => {{}} }}\n\
+         }}\n\n\
          #[tokio::main]\n\
          async fn main() -> Result<(), Box<dyn std::error::Error>> {{\n\
+         \x20   // Structured JSON technical logging (RUST_LOG=info by default)\n\
+         \x20   let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(\"info\"));\n\
+         \x20   fmt().json().with_env_filter(filter).with_target(false).init();\n\n\
          \x20   let mut pg_cfg = Config::new();\n\
          \x20   pg_cfg.url = Some(std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"postgres://postgres:postgres@127.0.0.1:5432/postgres\".to_string()));\n\
          \x20   let pg = pg_cfg.create_pool(Some(DpRuntime::Tokio1), NoTls)?;\n\n\
@@ -1246,7 +1399,7 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   // Background SKIP LOCKED outbox relay\n\
          \x20   let relay_rt = Arc::clone(&rt);\n\
          \x20   tokio::spawn(async move {{\n\
-         \x20       loop {{\n\
+         \x20       while !relay_rt.draining.load(Ordering::Relaxed) {{\n\
          \x20           match relay_rt.flush_outbox_batch(100).await {{\n\
          \x20               Ok(0) | Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,\n\
          \x20               Ok(_) => {{}}\n\
@@ -1255,20 +1408,183 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   }});\n\n\
          \x20   let addr: SocketAddr = std::env::var(\"LISTEN_ADDR\").unwrap_or_else(|_| \"0.0.0.0:8080\".to_string()).parse()?;\n\
          \x20   let listener = TcpListener::bind(addr).await?;\n\
+         \x20   tracing::info!(addr = %addr, service = \"{}\", \"server_started\");\n\n\
+         \x20   let shutdown = shutdown_signal();\n\
+         \x20   tokio::pin!(shutdown);\n\
          \x20   loop {{\n\
-         \x20       let (stream, _) = listener.accept().await?;\n\
-         \x20       let _ = stream.set_nodelay(true);\n\
-         \x20       let io = TokioIo::new(stream);\n\
-         \x20       let rt_clone = Arc::clone(&rt);\n\
-         \x20       tokio::spawn(async move {{\n\
-         \x20           let _ = http1::Builder::new()\n\
-         \x20               .keep_alive(true)\n\
-         \x20               .serve_connection(io, service_fn(move |req| handle_http(Arc::clone(&rt_clone), req)))\n\
-         \x20               .await;\n\
-         \x20       }});\n\
+         \x20       tokio::select! {{\n\
+         \x20           _ = &mut shutdown => {{\n\
+         \x20               tracing::info!(\"shutdown_signal_received_draining\");\n\
+         \x20               rt.draining.store(true, Ordering::SeqCst);\n\
+         \x20               break;\n\
+         \x20           }}\n\
+         \x20           res = listener.accept() => {{\n\
+         \x20               if let Ok((stream, _)) = res {{\n\
+         \x20                   let _ = stream.set_nodelay(true);\n\
+         \x20                   let io = TokioIo::new(stream);\n\
+         \x20                   let rt_clone = Arc::clone(&rt);\n\
+         \x20                   tokio::spawn(async move {{\n\
+         \x20                       let _ = http1::Builder::new()\n\
+         \x20                           .keep_alive(true)\n\
+         \x20                           .serve_connection(io, service_fn(move |req| handle_http(Arc::clone(&rt_clone), req)))\n\
+         \x20                           .await;\n\
+         \x20                   }});\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   // Drain in-flight requests up to SHUTDOWN_GRACE_SECS\n\
+         \x20   let grace_secs: u64 = std::env::var(\"SHUTDOWN_GRACE_SECS\").ok().and_then(|s| s.parse().ok()).unwrap_or(15);\n\
+         \x20   let deadline = tokio::time::Instant::now() + Duration::from_secs(grace_secs);\n\
+         \x20   while rt.metrics.http_inflight.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {{\n\
+         \x20       tokio::time::sleep(Duration::from_millis(50)).await;\n\
          \x20   }}\n\
+         \x20   tracing::info!(remaining_inflight = rt.metrics.http_inflight.load(Ordering::Relaxed), \"server_stopped\");\n\
+         \x20   Ok(())\n\
          }}\n",
-        crate_name, crate_name
+        crate_name, crate_name, crate_name
+    )
+}
+
+/* ==================== 5. Tuned Dockerfile & Kubernetes Manifest ==================== */
+
+fn gen_dockerfile(crate_name: &str) -> String {
+    format!(
+        "# syntax=docker/dockerfile:1.7\n\
+         # Multi-stage tuned production image (LTO native binary + distroless nonroot ~20MB)\n\
+         FROM rust:1-slim-bookworm AS builder\n\
+         WORKDIR /src\n\
+         RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*\n\
+         \n\
+         # Dependency cache layer\n\
+         COPY Cargo.toml ./\n\
+         RUN mkdir -p src && echo 'fn main() {{}}' > src/main.rs && echo '' > src/lib.rs && cargo build --release && rm -rf src\n\
+         \n\
+         # Compile verified bspec service with fat LTO\n\
+         COPY src ./src\n\
+         RUN cargo build --release --locked 2>/dev/null || cargo build --release\n\
+         \n\
+         FROM gcr.io/distroless/cc-debian12:nonroot\n\
+         WORKDIR /app\n\
+         COPY --from=builder /src/target/release/{} /app/service\n\
+         COPY schema.sql /app/schema.sql\n\
+         USER 65532:65532\n\
+         EXPOSE 8080\n\
+         ENV LISTEN_ADDR=0.0.0.0:8080 RUST_LOG=info SHUTDOWN_GRACE_SECS=15\n\
+         ENTRYPOINT [\"/app/service\"]\n",
+        crate_name
+    )
+}
+
+fn gen_k8s_yaml(spec: &Spec, crate_name: &str) -> String {
+    let mut env_lines = String::from(
+        "            - name: LISTEN_ADDR\n              value: \"0.0.0.0:8080\"\n\
+         \x20           - name: RUST_LOG\n              value: \"info\"\n\
+         \x20           - name: SHUTDOWN_GRACE_SECS\n              value: \"15\"\n\
+         \x20           - name: DATABASE_URL\n              valueFrom:\n                secretKeyRef:\n                  name: bspec-secrets\n                  key: database-url\n\
+         \x20           - name: RABBITMQ_URL\n              valueFrom:\n                secretKeyRef:\n                  name: bspec-secrets\n                  key: rabbitmq-url\n\
+         \x20           - name: OTEL_EXPORTER_OTLP_ENDPOINT\n              value: \"http://otel-collector.observability.svc.cluster.local:4318\"\n",
+    );
+    for s in &spec.systems {
+        env_lines.push_str(&format!(
+            "            - name: {}_URL\n              value: \"http://{}:8080\"\n",
+            to_screaming(&s.name),
+            to_sql_ident(&s.name).replace('_', "-")
+        ));
+    }
+    let app = crate_name.replace('_', "-");
+    format!(
+        "apiVersion: apps/v1\n\
+         kind: Deployment\n\
+         metadata:\n\
+         \x20 name: {app}\n\
+         \x20 labels:\n\
+         \x20   app.kubernetes.io/name: {app}\n\
+         spec:\n\
+         \x20 replicas: 2\n\
+         \x20 selector:\n\
+         \x20   matchLabels:\n\
+         \x20     app.kubernetes.io/name: {app}\n\
+         \x20 template:\n\
+         \x20   metadata:\n\
+         \x20     labels:\n\
+         \x20       app.kubernetes.io/name: {app}\n\
+         \x20     annotations:\n\
+         \x20       prometheus.io/scrape: \"true\"\n\
+         \x20       prometheus.io/port: \"8080\"\n\
+         \x20       prometheus.io/path: \"/metrics\"\n\
+         \x20   spec:\n\
+         \x20     terminationGracePeriodSeconds: 30\n\
+         \x20     securityContext:\n\
+         \x20       runAsNonRoot: true\n\
+         \x20       runAsUser: 65532\n\
+         \x20       fsGroup: 65532\n\
+         \x20       seccompProfile:\n\
+         \x20         type: RuntimeDefault\n\
+         \x20     containers:\n\
+         \x20       - name: {app}\n\
+         \x20         image: {app}:latest\n\
+         \x20         ports:\n\
+         \x20           - name: http\n\
+         \x20             containerPort: 8080\n\
+         \x20         env:\n\
+         {env_lines}\
+         \x20         resources:\n\
+         \x20           requests:\n\
+         \x20             cpu: 100m\n\
+         \x20             memory: 64Mi\n\
+         \x20           limits:\n\
+         \x20             cpu: 1000m\n\
+         \x20             memory: 256Mi\n\
+         \x20         securityContext:\n\
+         \x20           allowPrivilegeEscalation: false\n\
+         \x20           readOnlyRootFilesystem: true\n\
+         \x20           capabilities:\n\
+         \x20             drop: [\"ALL\"]\n\
+         \x20         startupProbe:\n\
+         \x20           httpGet:\n\
+         \x20             path: /healthz\n\
+         \x20             port: http\n\
+         \x20           failureThreshold: 15\n\
+         \x20           periodSeconds: 2\n\
+         \x20         readinessProbe:\n\
+         \x20           httpGet:\n\
+         \x20             path: /readyz\n\
+         \x20             port: http\n\
+         \x20           periodSeconds: 5\n\
+         \x20           timeoutSeconds: 2\n\
+         \x20         livenessProbe:\n\
+         \x20           httpGet:\n\
+         \x20             path: /healthz\n\
+         \x20             port: http\n\
+         \x20           periodSeconds: 10\n\
+         \x20           timeoutSeconds: 2\n\
+         \x20         lifecycle:\n\
+         \x20           preStop:\n\
+         \x20             sleep:\n\
+         \x20               seconds: 5\n\
+         ---\n\
+         apiVersion: v1\n\
+         kind: Service\n\
+         metadata:\n\
+         \x20 name: {app}\n\
+         spec:\n\
+         \x20 selector:\n\
+         \x20   app.kubernetes.io/name: {app}\n\
+         \x20 ports:\n\
+         \x20   - name: http\n\
+         \x20     port: 80\n\
+         \x20     targetPort: http\n\
+         ---\n\
+         apiVersion: policy/v1\n\
+         kind: PodDisruptionBudget\n\
+         metadata:\n\
+         \x20 name: {app}-pdb\n\
+         spec:\n\
+         \x20 minAvailable: 1\n\
+         \x20 selector:\n\
+         \x20   matchLabels:\n\
+         \x20     app.kubernetes.io/name: {app}\n"
     )
 }
 
