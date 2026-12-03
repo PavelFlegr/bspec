@@ -1,0 +1,654 @@
+// Perf: 40 permissioned actions with 8 same-type row parameters (1094 aliasings each).
+// Every write was re-proved under every aliasing (~0.7 s per action); now a write's
+// result is settled by its first debit, a credit proved without the permission holds with it,
+// and aliasings that agree on the rows a query reads share its result.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+resource Account {
+ states { Active }
+ initial Active
+ balance : int
+}
+relation owner(Actor, Account)
+permission P0 on F0(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F0(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P1 on F1(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F1(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P2 on F2(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F2(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P3 on F3(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F3(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P4 on F4(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F4(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P5 on F5(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F5(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P6 on F6(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F6(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P7 on F7(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F7(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P8 on F8(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F8(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P9 on F9(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F9(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P10 on F10(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F10(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P11 on F11(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F11(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P12 on F12(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F12(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P13 on F13(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F13(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P14 on F14(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F14(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P15 on F15(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F15(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P16 on F16(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F16(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P17 on F17(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F17(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P18 on F18(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F18(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P19 on F19(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F19(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P20 on F20(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F20(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P21 on F21(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F21(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P22 on F22(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F22(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P23 on F23(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F23(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P24 on F24(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F24(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P25 on F25(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F25(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P26 on F26(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F26(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P27 on F27(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F27(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P28 on F28(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F28(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P29 on F29(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F29(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P30 on F30(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F30(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P31 on F31(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F31(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P32 on F32(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F32(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P33 on F33(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F33(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P34 on F34(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F34(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P35 on F35(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F35(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P36 on F36(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F36(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P37 on F37(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F37(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P38 on F38(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F38(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}
+permission P39 on F39(actor, a0, a1, a2, a3, a4, a5, a6, a7) { actor in Customer and owner(actor, a0) or a0.balance > 0 and owner(actor, a1) or a1.balance > 1 and owner(actor, a2) or a2.balance > 2 and owner(actor, a3) or a3.balance > 3 and owner(actor, a4) or a4.balance > 4 and owner(actor, a5) or a5.balance > 5 and owner(actor, a6) or a6.balance > 6 and owner(actor, a7) or a7.balance > 7 }
+action F39(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+  a0.balance = a0.balance + -3
+  a1.balance = a1.balance + -2
+  a2.balance = a2.balance + -1
+  a3.balance = a3.balance + 0
+  a4.balance = a4.balance + 1
+  a5.balance = a5.balance + 2
+  a6.balance = a6.balance + 3
+  a7.balance = a7.balance + 4
+ }
+ }
+}

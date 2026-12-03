@@ -95,6 +95,8 @@ struct Verifier<'a> {
     /// Checks stop being started once this passes (see `verify_spec_collect_until`).
     deadline: Option<std::time::Instant>,
     stopped_at_deadline: bool,
+    /// `classify_row_writes(owner, false)`, computed once per flow.
+    permission_free_writes: std::collections::HashMap<FlowOwner, Vec<RowWrite>>,
 }
 
 /// Verifies a resolved, sema-checked spec and returns its findings. Printing them (text or
@@ -192,6 +194,7 @@ impl<'a> Verifier<'a> {
             param_writes: param_field_writes(spec),
             deadline: None,
             stopped_at_deadline: false,
+            permission_free_writes: std::collections::HashMap::new(),
         }
     }
 
@@ -886,6 +889,9 @@ impl<'a> Verifier<'a> {
         };
         let mut outcome = SatResult::Unsat;
         for rows in assignments {
+            if self.out_of_time() {
+                return SatResult::Unknown;
+            }
             match self.check_action_permitted_with_rows(action_idx, &actor_expr, &params, &rows) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
@@ -1214,24 +1220,13 @@ impl<'a> Verifier<'a> {
     /* ---- Check 4: Idempotency & Race Condition Verification ---- */
 
     fn verify_idempotency_and_races(&mut self) {
-        #[derive(Clone)]
-        struct FlowWrite {
-            flow_label: String,
-            subject: String,
-            branch: Option<String>,
-            res_name: String,
-            target_var: String,
-            field_name: String,
-            is_rmw: bool,
-            locked: bool,
-            distributed_lock: Option<String>,
-            loc: SrcLoc,
-        }
-
         let mut all_writes: Vec<FlowWrite> = Vec::new();
 
         // Analyze every action branch
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act = &self.spec.actions[aidx];
             let owner_sys = act.system_idx;
             let owner_sys_name = owner_sys
@@ -1287,27 +1282,7 @@ impl<'a> Verifier<'a> {
                 if is_idem {
                     if let Some(ref k) = idem_key {
                         // Key-based idempotency: verify no split-tx hazard along any single execution path
-                        let tx_seq = Self::max_sequential_txs(&br.body);
-                        if tx_seq.len() > 1 {
-                            self.report(
-                                "SPLIT_TX_IDEMPOTENCY_HAZARD",
-                                &act_name,
-                                Some(&br_label),
-                                br.loc,
-                                &format!(
-                                    "Action '{}' uses idempotency key '{}' but executes {} sequential transactions ({}) on one path. A crash between transactions can break key-based deduplication.",
-                                    act_name,
-                                    k,
-                                    tx_seq.len(),
-                                    tx_seq.join(" -> ")
-                                ),
-                                Some(format!(
-                                    "{{\"idempotency_key\":{},\"sequential_txs\":[{}]}}",
-                                    json_escape_str(k),
-                                    tx_seq.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
-                                )),
-                            );
-                        }
+                        self.report_split_tx_key_hazard("Action", &act_name, &br_label, br.loc, k, &br.body);
                     } else {
                         // Natural idempotency (no key): prove f(f(x)) == f(x) via SMT
                         let flow = symexec::Flow {
@@ -1325,6 +1300,9 @@ impl<'a> Verifier<'a> {
 
         // Analyze every event handler
         for eidx in 0..self.spec.events.len() {
+            if self.out_of_time() {
+                return;
+            }
             let ev = &self.spec.events[eidx];
             let owner_sys = ev.system_idx;
             let owner_sys_name = owner_sys
@@ -1377,27 +1355,7 @@ impl<'a> Verifier<'a> {
                 }
                 if is_idem {
                     if let Some(ref k) = idem_key {
-                        let tx_seq = Self::max_sequential_txs(&h.body);
-                        if tx_seq.len() > 1 {
-                            self.report(
-                                "SPLIT_TX_IDEMPOTENCY_HAZARD",
-                                &ev_name,
-                                Some(&h_label),
-                                h.loc,
-                                &format!(
-                                    "Event '{}' uses idempotency key '{}' but executes {} sequential transactions ({}) on one path. A crash between transactions can break key-based deduplication.",
-                                    ev_name,
-                                    k,
-                                    tx_seq.len(),
-                                    tx_seq.join(" -> ")
-                                ),
-                                Some(format!(
-                                    "{{\"idempotency_key\":{},\"sequential_txs\":[{}]}}",
-                                    json_escape_str(k),
-                                    tx_seq.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
-                                )),
-                            );
-                        }
+                        self.report_split_tx_key_hazard("Event", &ev_name, &h_label, h.loc, k, &h.body);
                     } else {
                         // A handler that moves the primary row into a state whose handler does
                         // nothing is idempotent by dispatch: redelivery hits the no-op handler.
@@ -1413,12 +1371,13 @@ impl<'a> Verifier<'a> {
                                     ev_name,
                                     primary_var,
                                     h.state_name,
-                                    txs.join(" -> ")
+                                    txs.describe()
                                 ),
                                 Some(format!(
-                                    "{{\"dispatch_state\":{},\"sequential_txs\":[{}]}}",
+                                    "{{\"dispatch_state\":{},\"transaction_count\":{},\"sequential_txs\":[{}]}}",
                                     json_escape_str(&h.state_name),
-                                    txs.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                                    txs.count,
+                                    txs.labels.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
                                 )),
                             ),
                             DispatchIdempotency::NotShown => {
@@ -1458,52 +1417,75 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // Cross-flow concurrent write-write race check on same (Resource, field)
-        let mut reported_pairs: Vec<(String, String, String, String)> = Vec::new();
-        for i in 0..all_writes.len() {
-            for j in (i + 1)..all_writes.len() {
-                let a = &all_writes[i];
-                let b = &all_writes[j];
-                if a.flow_label == b.flow_label {
-                    continue;
-                }
-                // Mutually exclusive if both flows hold the same named distributed lock (e.g. ShedLock)
-                if a.distributed_lock.is_some() && a.distributed_lock == b.distributed_lock {
-                    continue;
-                }
-                if a.res_name == b.res_name && a.field_name == b.field_name && (!a.locked || !b.locked) {
-                    let key = (
-                        a.flow_label.clone(),
-                        b.flow_label.clone(),
-                        a.res_name.clone(),
-                        a.field_name.clone(),
-                    );
-                    if reported_pairs.contains(&key) {
-                        continue;
-                    }
-                    reported_pairs.push(key);
-                    self.report(
-                        "CONCURRENT_WRITE_RACE",
-                        &a.subject,
-                        a.branch.as_deref(),
-                        a.loc,
-                        &format!(
-                            "Concurrent write race on '{}.{}' between '{}' and '{}' without mutually locking `tx locks(...)` on both flows.",
-                            a.res_name, a.field_name, a.flow_label, b.flow_label
-                        ),
-                        Some(format!(
-                            "{{\"resource\":{},\"field\":{},\"flow_a\":{},\"flow_b\":{},\"flow_a_locked\":{},\"flow_b_locked\":{}}}",
-                            json_escape_str(&a.res_name),
-                            json_escape_str(&a.field_name),
-                            json_escape_str(&a.flow_label),
-                            json_escape_str(&b.flow_label),
-                            a.locked,
-                            b.locked
-                        )),
-                    );
+        // Cross-flow concurrent write-write race check on same (Resource, field). Two flows
+        // race on a cell when both write it, at least one of those writes is unlocked, and no
+        // shared distributed lock serializes them. Writes are grouped per cell and per flow,
+        // and each flow is reported once per cell with every later flow it races with.
+        let mut cells: Vec<Vec<CellWriter>> = Vec::new();
+        let mut cell_index: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
+        let mut writer_index: std::collections::HashMap<(usize, &str), usize> = std::collections::HashMap::new();
+        for (i, w) in all_writes.iter().enumerate() {
+            let cell = *cell_index.entry((&w.res_name, &w.field_name)).or_insert_with(|| {
+                cells.push(Vec::new());
+                cells.len() - 1
+            });
+            let writers = &mut cells[cell];
+            let writer = *writer_index.entry((cell, &w.flow_label)).or_insert_with(|| {
+                writers.push(CellWriter { first_write: i, has_unlocked_write: false });
+                writers.len() - 1
+            });
+            writers[writer].has_unlocked_write |= !w.locked;
+        }
+        for writers in &cells {
+            for (pos, a) in writers.iter().enumerate() {
+                let first_a = &all_writes[a.first_write];
+                let racing: Vec<&FlowWrite> = writers[pos + 1..]
+                    .iter()
+                    .filter(|b| {
+                        let first_b = &all_writes[b.first_write];
+                        (a.has_unlocked_write || b.has_unlocked_write)
+                            // Mutually exclusive if both flows hold the same named distributed lock (e.g. ShedLock)
+                            && !(first_a.distributed_lock.is_some() && first_a.distributed_lock == first_b.distributed_lock)
+                    })
+                    .map(|b| &all_writes[b.first_write])
+                    .collect();
+                if !racing.is_empty() {
+                    self.report_write_race(first_a, &racing);
                 }
             }
         }
+    }
+
+    /// One `CONCURRENT_WRITE_RACE` for the first write `a` of a flow to a cell and the first
+    /// writes of the later flows that race with it (the first `MAX_LISTED_FLOWS` named; the
+    /// JSON counts all).
+    fn report_write_race(&mut self, a: &FlowWrite, others: &[&FlowWrite]) {
+        let Some(b) = others.first() else { return };
+        let listed: Vec<&str> = others.iter().take(MAX_LISTED_FLOWS).map(|w| w.flow_label.as_str()).collect();
+        let mut between = listed.iter().map(|l| format!("'{}'", l)).collect::<Vec<_>>().join(", ");
+        if others.len() > listed.len() {
+            between.push_str(&format!(" and {} more flows", others.len() - listed.len()));
+        }
+        self.report(
+            "CONCURRENT_WRITE_RACE",
+            &a.subject,
+            a.branch.as_deref(),
+            a.loc,
+            &format!(
+                "Concurrent write race on '{}.{}' between '{}' and {} without mutually locking `tx locks(...)` on both flows.",
+                a.res_name, a.field_name, a.flow_label, between
+            ),
+            Some(format!(
+                "{{\"resource\":{},\"field\":{},\"flow_a\":{},\"flow_b\":{},\"flow_a_locked\":{},\"flow_b_locked\":{},\"racing_flow_count\":{}}}",
+                json_escape_str(&a.res_name),
+                json_escape_str(&a.field_name),
+                json_escape_str(&a.flow_label),
+                json_escape_str(&b.flow_label),
+                a.locked,
+                b.locked,
+                others.len()
+            )),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1877,32 +1859,52 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// The longest sequence of transactions one execution can commit.
-    fn max_sequential_txs(stmts: &[Stmt]) -> Vec<String> {
-        let mut seq = Vec::new();
+    /// `SPLIT_TX_IDEMPOTENCY_HAZARD` for a keyed idempotent flow that commits more than one
+    /// transaction on some path.
+    fn report_split_tx_key_hazard(&mut self, kind: &str, subject: &str, branch: &str, loc: SrcLoc, key: &str, body: &[Stmt]) {
+        let txs = Self::max_sequential_txs(body);
+        if txs.count <= 1 {
+            return;
+        }
+        self.report(
+            "SPLIT_TX_IDEMPOTENCY_HAZARD",
+            subject,
+            Some(branch),
+            loc,
+            &format!(
+                "{} '{}' uses idempotency key '{}' but executes {} sequential transactions ({}) on one path. A crash between transactions can break key-based deduplication.",
+                kind,
+                subject,
+                key,
+                txs.count,
+                txs.describe()
+            ),
+            Some(format!(
+                "{{\"idempotency_key\":{},\"transaction_count\":{},\"sequential_txs\":[{}]}}",
+                json_escape_str(key),
+                txs.count,
+                txs.labels.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+            )),
+        );
+    }
+
+    /// The longest sequence of transactions one execution can commit (a loop body counts
+    /// twice: it runs once per row). Counted rather than listed, since nested loops double
+    /// it per level; only the first few labels are kept for the message.
+    fn max_sequential_txs(stmts: &[Stmt]) -> TxSequence {
+        let mut seq = TxSequence::default();
         for st in stmts {
             match &st.kind {
-                StmtKind::Tx { label, .. } => {
-                    seq.push(label.clone().unwrap_or_else(|| "tx".to_string()));
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                StmtKind::Tx { label, .. } => seq.push(label.as_deref().unwrap_or("tx")),
+                StmtKind::If { then_body, else_body, .. } => {
                     let t = Self::max_sequential_txs(then_body);
                     let e = Self::max_sequential_txs(else_body);
-                    if t.len() >= e.len() {
-                        seq.extend(t);
-                    } else {
-                        seq.extend(e);
-                    }
+                    seq.append(if t.count >= e.count { &t } else { &e }, "");
                 }
                 StmtKind::ForQuery { body, .. } => {
-                    // A loop body runs once per row, so its transactions repeat.
                     let once = Self::max_sequential_txs(body);
-                    seq.extend(once.iter().map(|t| format!("{} (row 1)", t)));
-                    seq.extend(once.iter().map(|t| format!("{} (row 2)", t)));
+                    seq.append(&once, " (row 1)");
+                    seq.append(&once, " (row 2)");
                 }
                 _ => {}
             }
@@ -2115,23 +2117,20 @@ impl<'a> Verifier<'a> {
         // filter, event dispatch) and then written after a remote call without a re-check that
         // dominates the write, while some other flow can change that resource's state.
         for Flow { label, params, body, dispatch_var } in &flows {
+            if self.out_of_time() {
+                return;
+            }
             let (subject, branch) = label.split_once(" :: ").unwrap_or((label.as_str(), ""));
             let row_vars = self.row_var_bindings(params, body);
             let mut checks = StateChecks::default();
             if let Some(var) = dispatch_var {
                 checks.check(var);
             }
-            let mut stale = Vec::new();
-            self.scan_stale_state_checks(body, false, &mut checks, &mut stale);
-            // Loop bodies are scanned twice; report each write once.
-            let mut seen: Vec<(String, SrcLoc)> = Vec::new();
-            stale.retain(|w| {
-                let key = (w.var.clone(), w.loc);
-                !seen.contains(&key) && {
-                    seen.push(key);
-                    true
-                }
-            });
+            let mut scan = StaleCheckScan::default();
+            self.scan_stale_state_checks(body, false, &mut checks, &mut scan);
+            // Loop bodies may be scanned more than once; report each write once.
+            let mut seen = std::collections::HashSet::new();
+            let stale: Vec<StaleWrite> = scan.out.into_iter().filter(|w| seen.insert((w.var.clone(), loc_key(w.loc)))).collect();
             for StaleWrite { var, yield_call, via_call, loc } in stale {
                 let Some(ridx) = Self::row_var_res(&row_vars, &var) else {
                     continue;
@@ -2336,7 +2335,7 @@ impl<'a> Verifier<'a> {
     /// statements it dominates), a `state` filter of the query that bound the row, or event
     /// dispatch. Calls inside a `tx` run within its atomic section and do not yield. A write is
     /// an assignment, a `delete`, or passing the row to a call that (transitively) writes it.
-    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, out: &mut Vec<StaleWrite>) {
+    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, scan: &mut StaleCheckScan) {
         for st in stmts {
             match &st.kind {
                 StmtKind::Assume { cond } => {
@@ -2351,7 +2350,7 @@ impl<'a> Verifier<'a> {
                     for arm in [then_body, else_body] {
                         let mut arm_checks = checks.clone();
                         vars.iter().for_each(|v| arm_checks.check(v));
-                        self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, out);
+                        self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan);
                         arms.push(arm_checks);
                     }
                     let else_checks = arms.pop().unwrap_or_default();
@@ -2363,7 +2362,7 @@ impl<'a> Verifier<'a> {
                         let ExprKind::Ident { name, .. } = &arg.kind else { continue };
                         if let Some(yield_call) = checks.stale_since(name) {
                             if !self.param_fields_written(callee, param_idx).is_empty() {
-                                out.push(StaleWrite { var: name.clone(), yield_call, via_call: Some(callee.clone()), loc: st.loc });
+                                scan.out.push(StaleWrite { var: name.clone(), yield_call, via_call: Some(callee.clone()), loc: st.loc });
                             }
                         }
                     }
@@ -2376,7 +2375,7 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
                     if let Some(yield_call) = checks.stale_since(target_name) {
-                        out.push(StaleWrite { var: target_name.clone(), yield_call, via_call: None, loc: st.loc });
+                        scan.out.push(StaleWrite { var: target_name.clone(), yield_call, via_call: None, loc: st.loc });
                     }
                 }
                 StmtKind::Query { var_name: Some(var), filter_cols, .. } => {
@@ -2386,22 +2385,60 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 StmtKind::Create { var_name: Some(var), .. } | StmtKind::Upsert { var_name: Some(var), .. } => checks.forget(var),
-                StmtKind::Tx { body, .. } => self.scan_stale_state_checks(body, true, checks, out),
+                StmtKind::Tx { body, .. } => self.scan_stale_state_checks(body, true, checks, scan),
                 StmtKind::ForQuery { var_name, filter_cols, body, .. } => {
-                    // Two iterations: a call in one makes checks stale for the next.
-                    let mut looped = checks.clone();
-                    for _ in 0..2 {
-                        looped.forget(var_name);
-                        if filter_cols.iter().any(|c| c == "state") {
-                            looped.check(var_name);
-                        }
-                        self.scan_stale_state_checks(body, in_tx, &mut looped, out);
-                    }
-                    looped.forget(var_name);
-                    checks.merge(&looped);
+                    let filters_state = filter_cols.iter().any(|c| c == "state");
+                    *checks = self.scan_loop_stale_checks(st.loc, var_name, filters_state, body, in_tx, checks, scan);
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Scans a `for` loop for stale writes and returns the state after it. An iteration starts
+    /// from the state before the loop joined with the state after any number of iterations (a
+    /// call in one iteration makes checks stale for the next), so the body is rescanned until
+    /// that entry state stops changing. The entry state a loop was last scanned with is
+    /// memoized: re-entering it (from an enclosing loop's next iteration) with nothing new
+    /// skips the body, which keeps nested loops polynomial instead of `2^depth` rescans.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_loop_stale_checks(
+        &self,
+        loc: SrcLoc,
+        var_name: &str,
+        filters_state: bool,
+        body: &[Stmt],
+        in_tx: bool,
+        before: &StateChecks,
+        scan: &mut StaleCheckScan,
+    ) -> StateChecks {
+        let key = loc_key(loc);
+        let mut entry = before.clone();
+        if let Some(seen_entry) = scan.loop_entries.get(&key) {
+            let mut joined = seen_entry.clone();
+            joined.merge(before);
+            if joined == *seen_entry {
+                return joined;
+            }
+            entry = joined;
+        }
+        loop {
+            let mut iteration = entry.clone();
+            iteration.forget(var_name);
+            if filters_state {
+                iteration.check(var_name);
+            }
+            self.scan_stale_state_checks(body, in_tx, &mut iteration, scan);
+            // The loop variable is out of scope after the body.
+            iteration.forget(var_name);
+            let mut next = entry.clone();
+            next.merge(&iteration);
+            if next == entry {
+                // Zero or more iterations: the fixpoint already joins the state before the loop.
+                scan.loop_entries.insert(key, entry.clone());
+                return entry;
+            }
+            entry = next;
         }
     }
 
@@ -2646,6 +2683,9 @@ impl<'a> Verifier<'a> {
         }
 
         for (subject, branch_label, params, body, declared_spawns, branch_loc) in &all_flows {
+            if self.out_of_time() {
+                return;
+            }
             let flow_label = format!("{} :: {}", subject, branch_label);
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
@@ -2789,6 +2829,9 @@ impl<'a> Verifier<'a> {
 
         // 8d. Unhandled callee custom fault propagation
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act_name = self.spec.actions[aidx].name.clone();
             let act_loc = self.spec.actions[aidx].loc;
             let act_calls = self.spec.actions[aidx].calls.clone();
@@ -3132,6 +3175,9 @@ impl<'a> Verifier<'a> {
     fn verify_operational_checks(&mut self) {
         // 9a. Timeout budget inversion (`caller.timeout_ms <= critical_path_ms`)
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act_name = self.spec.actions[aidx].name.clone();
             let act_loc = self.spec.actions[aidx].loc;
             let Some(caller_to) = self.spec.actions[aidx].timeout_ms else {
@@ -3230,6 +3276,9 @@ impl<'a> Verifier<'a> {
 
         // 9c. N+1 query / RPC call inside `for ... in query` loops
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act_name = self.spec.actions[aidx].name.clone();
             let branches = self.spec.actions[aidx].branches.clone();
             for br in &branches {
@@ -3238,6 +3287,9 @@ impl<'a> Verifier<'a> {
             }
         }
         for eidx in 0..self.spec.events.len() {
+            if self.out_of_time() {
+                return;
+            }
             let ev_name = self.spec.events[eidx].name.clone();
             let handlers = self.spec.events[eidx].handlers.clone();
             for h in &handlers {
@@ -3390,6 +3442,9 @@ impl<'a> Verifier<'a> {
         // If an action's `on Ok` commits a local `tx` mutation BEFORE a cross-system `call`,
         // at least one timeout or fault branch must have a compensating body (rollback, state update, or recovery spawn).
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act = &self.spec.actions[aidx];
             let owner_sys = act.system_idx;
             let Some(ok_br) = act.branches.iter().find(|b| b.category == ErrorCategory::Ok) else {
@@ -3434,6 +3489,9 @@ impl<'a> Verifier<'a> {
         // Flag any call to an external system (not in `InternalSystem`) that passes a `pii`/`secret` field!
         let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act_name = self.spec.actions[aidx].name.clone();
             let params = self.spec.actions[aidx].params.clone();
             let branches = self.spec.actions[aidx].branches.clone();
@@ -3443,6 +3501,9 @@ impl<'a> Verifier<'a> {
             }
         }
         for eidx in 0..self.spec.events.len() {
+            if self.out_of_time() {
+                return;
+            }
             let ev_name = self.spec.events[eidx].name.clone();
             let params = self.spec.events[eidx].params.clone();
             let handlers = self.spec.events[eidx].handlers.clone();
@@ -3715,6 +3776,9 @@ impl<'a> Verifier<'a> {
         // Computed on first use: specs without guarded effectful actions pay nothing.
         let mut callee_writes: Option<Vec<Vec<ArgWrite>>> = None;
         for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             let act_name = self.spec.actions[aidx].name.clone();
             let act_loc = self.spec.actions[aidx].loc;
             let params = self.spec.actions[aidx].params.clone();
@@ -3729,7 +3793,7 @@ impl<'a> Verifier<'a> {
                 Some(w) => w,
                 None => callee_writes.insert(self.callee_arg_writes()),
             };
-            let own_writes = self.classify_row_writes(aidx, true);
+            let own_writes = self.classify_row_writes(FlowOwner::Action(aidx), true);
             let writes = self.arg_writes(aidx, &own_writes, callee_writes);
             let key_selected = self.key_selected_debits(aidx, &own_writes, callee_writes);
             self.report_key_selected_debits(aidx, &params, &perms_for_act, &key_selected, staff_gidx, internal_gidx);
@@ -3929,7 +3993,7 @@ impl<'a> Verifier<'a> {
         for aidx in 0..self.spec.actions.len() {
             let params = &self.spec.actions[aidx].params;
             let mut writes = vec![ArgWrite::None; params.len()];
-            for w in self.classify_row_writes(aidx, false) {
+            for w in self.classify_row_writes(FlowOwner::Action(aidx), false) {
                 if let Some(k) = self.spec.actions[aidx].params.iter().position(|p| p._name == w.row) {
                     writes[k] = writes[k].max(w.write);
                 }
@@ -3943,7 +4007,7 @@ impl<'a> Verifier<'a> {
         summaries
     }
 
-    /// Classifies every row write in the action's bodies. `x.f = v` is a credit only when
+    /// Classifies every row write in the flow's bodies. `x.f = v` is a credit only when
     /// `v >= x.f` is provable from the rules, the conditions that dominate the write (assumes
     /// before it and enclosing `if` guards) and, with `with_permission`, the action's
     /// permissions; anything else, including an undecided proof, a state change or a delete,
@@ -3951,23 +4015,44 @@ impl<'a> Verifier<'a> {
     /// evaluated on the pre-state: such conditions are dropped and such values are debits.
     ///
     /// Row parameters take concrete rows, one run per aliasing (symbolic rows make these
-    /// queries slow); a write is a credit only if it is one under every aliasing.
-    fn classify_row_writes(&mut self, action_idx: usize, with_permission: bool) -> Vec<RowWrite> {
-        let params = self.spec.actions[action_idx].params.clone();
+    /// queries slow); a write is a credit only if it is one under every aliasing. Most
+    /// queries are skipped (see `WriteMemo`): a write's result is settled once one aliasing
+    /// shows a debit, and only the rows its query reads distinguish two aliasings.
+    fn classify_row_writes(&mut self, owner: FlowOwner, with_permission: bool) -> Vec<RowWrite> {
+        if !with_permission {
+            if let Some(writes) = self.permission_free_writes.get(&owner) {
+                return writes.clone();
+            }
+        }
+        let params = self.owner_params(owner);
         // Only `x.f = <expression reading x.f>` can be a credit; without one, one run decides.
         let mut has_credit_candidate = false;
-        for br in &self.spec.actions[action_idx].branches {
-            walk_stmts(&br.body, &mut |st| {
+        for body in self.owner_bodies(owner) {
+            walk_stmts(body, &mut |st| {
                 if let StmtKind::Assign { target_name, field_name, value } = &st.kind {
                     has_credit_candidate |= Self::expr_reads_field(value, target_name, field_name);
                 }
             });
         }
         let assignments = if has_credit_candidate {
-            self.param_row_assignments(&params, &vec![true; params.len()])
+            self.param_row_assignments(params, &vec![true; params.len()])
         } else {
             Some(vec![vec![0; params.len()]])
         };
+        let permissions = if with_permission { self.owner_permissions(owner) } else { Vec::new() };
+        let mut run = ClassifyRun {
+            param_rows: None,
+            permission_params: match owner {
+                FlowOwner::Action(aidx) if with_permission => self.params_mentioned_by_permissions(aidx, params.len()),
+                _ => vec![false; params.len()],
+            },
+            memo: WriteMemo::default(),
+        };
+        if with_permission {
+            // The permission only adds assumptions: a credit without it is a credit with it.
+            let free = self.classify_row_writes(owner, false);
+            run.memo.settled = free.iter().map(|w| (w.write == ArgWrite::Credit).then_some(ArgWrite::Credit)).collect();
+        }
         let mut combined: Option<Vec<RowWrite>> = None;
         // Too many aliasings to enumerate: one symbolic run (slower, equally sound).
         let runs: Vec<Option<Vec<usize>>> = match assignments {
@@ -3975,7 +4060,11 @@ impl<'a> Verifier<'a> {
             None => vec![None],
         };
         for rows in runs {
-            let writes = self.classify_row_writes_at(action_idx, with_permission, rows.as_deref());
+            if combined.is_some() && (run.memo.all_settled() || self.out_of_time()) {
+                break;
+            }
+            run.param_rows = rows;
+            let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
             combined = Some(match combined {
                 None => writes,
                 Some(mut acc) => {
@@ -3986,33 +4075,34 @@ impl<'a> Verifier<'a> {
                 }
             });
         }
-        combined.unwrap_or_default()
+        let writes = combined.unwrap_or_default();
+        if !with_permission {
+            self.permission_free_writes.insert(owner, writes.clone());
+        }
+        writes
     }
 
-    /// One classification run with row parameter `k` at row `param_rows[k]` (symbolic if `None`).
-    fn classify_row_writes_at(&mut self, action_idx: usize, with_permission: bool, param_rows: Option<&[usize]>) -> Vec<RowWrite> {
-        let act = &self.spec.actions[action_idx];
-        let params = act.params.clone();
-        let branches: Vec<Vec<Stmt>> = act.branches.iter().map(|b| b.body.clone()).collect();
-        let perms: Vec<usize> = (0..self.spec.permissions.len())
-            .filter(|&i| self.spec.permissions[i].action_idx == Some(action_idx))
-            .collect();
+    /// One classification run with row parameter `k` at row `run.param_rows[k]` (symbolic if
+    /// `None`), assuming some of `permissions` holds.
+    fn classify_row_writes_at(&mut self, owner: FlowOwner, permissions: &[usize], run: &mut ClassifyRun) -> Vec<RowWrite> {
+        let params = self.owner_params(owner);
+        let bodies = self.owner_bodies(owner);
 
         self.solver.push();
         let mut env = Env::new();
         let actor = self.fresh_actor();
         let mut arg_vals = Vec::with_capacity(params.len());
         for (k, p) in params.iter().enumerate() {
-            let val = match (&p.ty, param_rows) {
+            let val = match (&p.ty, &run.param_rows) {
                 (ValueType::Resource { .. }, Some(rows)) => Val::Int(LinExpr::constant(rows[k] as i64)),
                 _ => self.fresh_value_of(&p.ty),
             };
             env.push(&p._name, val.clone());
             arg_vals.push(val);
         }
-        if with_permission && !perms.is_empty() {
+        if !permissions.is_empty() {
             let mut any_permission = Vec::new();
-            for &pi in &perms {
+            for &pi in permissions {
                 let perm = &self.spec.permissions[pi];
                 let mut perm_env = Env::new();
                 perm_env.push(&perm.param_names[0], Val::Int(actor.clone()));
@@ -4024,41 +4114,88 @@ impl<'a> Verifier<'a> {
             self.solver.assert(BoolExpr::or(any_permission));
         }
         let mut out = Vec::new();
-        for body in &branches {
-            let rows = self.row_var_bindings(&params, body);
+        for body in bodies {
+            let rows = self.row_var_bindings(params, body);
             let mut path = WritePath::default();
-            self.classify_block(body, &rows, &mut env, &mut path, &mut out);
+            self.classify_block(body, &rows, params, &mut env, &mut path, run, &mut out);
         }
         self.solver.pop();
         out
     }
 
+    /// The parameters of an action or event.
+    fn owner_params(&self, owner: FlowOwner) -> &'a [ParamDecl] {
+        match owner {
+            FlowOwner::Action(aidx) => &self.spec.actions[aidx].params,
+            FlowOwner::Event(eidx) => &self.spec.events[eidx].params,
+        }
+    }
+
+    /// The bodies of an action's branches or an event's handlers.
+    fn owner_bodies(&self, owner: FlowOwner) -> Vec<&'a [Stmt]> {
+        match owner {
+            FlowOwner::Action(aidx) => self.spec.actions[aidx].branches.iter().map(|b| b.body.as_slice()).collect(),
+            FlowOwner::Event(eidx) => self.spec.events[eidx].handlers.iter().map(|h| h.body.as_slice()).collect(),
+        }
+    }
+
+    /// The permissions of an action (events have none).
+    fn owner_permissions(&self, owner: FlowOwner) -> Vec<usize> {
+        match owner {
+            FlowOwner::Action(aidx) => (0..self.spec.permissions.len()).filter(|&i| self.spec.permissions[i].action_idx == Some(aidx)).collect(),
+            FlowOwner::Event(_) => Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn classify_block(
         &mut self,
         stmts: &[Stmt],
         rows: &[(String, usize)],
+        params: &[ParamDecl],
         env: &mut Env,
         path: &mut WritePath,
+        run: &mut ClassifyRun,
         out: &mut Vec<RowWrite>,
     ) {
         for st in stmts {
             match &st.kind {
                 StmtKind::Assume { cond } => path.conditions.push((cond.clone(), true)),
                 StmtKind::If { cond, then_body, else_body } => {
-                    for (arm, holds) in [(then_body, true), (else_body, false)] {
-                        let mut arm_path = path.clone();
-                        arm_path.conditions.push((cond.clone(), holds));
-                        self.classify_block(arm, rows, env, &mut arm_path, out);
-                        path.written.extend(arm_path.written);
+                    // Each arm starts from the path before the `if` (the then-arm's writes are
+                    // set aside while the else-arm runs); afterwards either arm may have run, so
+                    // the path keeps both arms' writes. Done in place: copying the path per arm
+                    // made `written` grow threefold per `if`.
+                    let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
+                    path.conditions.push((cond.clone(), true));
+                    self.classify_block(then_body, rows, params, env, path, run, out);
+                    path.conditions.truncate(conditions_before);
+                    let then_written = path.written.split_off(written_before);
+                    path.conditions.push((cond.clone(), false));
+                    self.classify_block(else_body, rows, params, env, path, run, out);
+                    path.conditions.truncate(conditions_before);
+                    for w in then_written {
+                        if !path.written[written_before..].contains(&w) {
+                            path.written.push(w);
+                        }
                     }
                 }
                 StmtKind::Assign { target_name, field_name, value } => {
-                    let write = self.classify_assignment(rows, env, path, target_name, field_name, value);
+                    let ordinal = out.len();
+                    let write = match run.memo.settled_at(ordinal) {
+                        Some(write) => write,
+                        None => {
+                            let write = self.classify_assignment(rows, params, env, path, run, ordinal, target_name, field_name, value);
+                            run.memo.record(ordinal, write);
+                            write
+                        }
+                    };
                     out.push(RowWrite { row: target_name.clone(), write, loc: st.loc });
                     path.written.push((target_name.clone(), field_name.clone()));
                 }
                 StmtKind::Delete { target_name, by_key } => {
                     let row = if by_key.is_some() { format!("{} by(key)", target_name) } else { target_name.clone() };
+                    run.memo.record(out.len(), ArgWrite::Debit);
                     out.push(RowWrite { row, write: ArgWrite::Debit, loc: st.loc });
                     path.written.push((target_name.clone(), "state".to_string()));
                 }
@@ -4081,20 +4218,24 @@ impl<'a> Verifier<'a> {
                             loop_path.written.push((target_name.clone(), field_name.clone()));
                         }
                     });
-                    self.classify_block(body, rows, env, &mut loop_path, out);
+                    self.classify_block(body, rows, params, env, &mut loop_path, run, out);
                     path.written = loop_path.written;
                 }
-                StmtKind::Tx { body, .. } => self.classify_block(body, rows, env, path, out),
+                StmtKind::Tx { body, .. } => self.classify_block(body, rows, params, env, path, run, out),
                 _ => {}
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn classify_assignment(
         &mut self,
         rows: &[(String, usize)],
+        params: &[ParamDecl],
         env: &mut Env,
         path: &WritePath,
+        run: &mut ClassifyRun,
+        ordinal: usize,
         target: &str,
         field: &str,
         value: &Expr,
@@ -4126,11 +4267,27 @@ impl<'a> Verifier<'a> {
             ty: ValueType::Int,
             origin_layer: value.origin_layer,
         };
+        let conditions: Vec<&(Expr, bool)> =
+            path.conditions.iter().filter(|(cond, _)| !path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f))).collect();
+        // The query reads only the rows of the parameters it mentions (and, under the
+        // permission, those the permission mentions): aliasings that agree on them agree.
+        let query_rows: Option<Vec<usize>> = run.param_rows.as_ref().map(|param_rows| {
+            (0..params.len())
+                .filter(|&k| {
+                    let name = &params[k]._name;
+                    run.permission_params[k]
+                        || name == target
+                        || Self::expr_mentions_ident(value, name)
+                        || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
+                })
+                .map(|k| param_rows[k])
+                .collect()
+        });
+        if let Some(write) = query_rows.as_ref().and_then(|q| run.memo.by_query_rows.get(&(ordinal, q.clone()))) {
+            return *write;
+        }
         self.solver.push();
-        for (cond, holds) in &path.conditions {
-            if path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f)) {
-                continue;
-            }
+        for (cond, holds) in conditions {
             let c = self.eval_expr(env, cond).into_bool();
             self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
         }
@@ -4139,10 +4296,14 @@ impl<'a> Verifier<'a> {
         self.solver.assert(BoolExpr::lt(&new, &old));
         let can_decrease = self.solver.check_sat();
         self.solver.pop();
-        match can_decrease {
+        let write = match can_decrease {
             SatResult::Unsat => ArgWrite::Credit,
             SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
+        };
+        if let Some(q) = query_rows {
+            run.memo.by_query_rows.insert((ordinal, q), write);
         }
+        write
     }
 
     fn fresh_actor(&mut self) -> LinExpr {
@@ -4189,6 +4350,9 @@ impl<'a> Verifier<'a> {
         };
         let mut outcome = SatResult::Unsat;
         for rows in assignments {
+            if self.out_of_time() {
+                return SatResult::Unknown;
+            }
             match self.unrelated_actor_permitted(params, perms_for_act, ridx, unowned, &rows, staff_gidx, internal_gidx) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
@@ -4415,8 +4579,56 @@ enum ArgWrite {
     Debit,
 }
 
+/// The flow a write classification runs over: an action's branches or an event's handlers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum FlowOwner {
+    Action(usize),
+    Event(usize),
+}
+
+/// One classification run of `Verifier::classify_row_writes`: the aliasing it runs under and
+/// what earlier runs settled.
+struct ClassifyRun {
+    /// Row of each resource parameter (`None`: symbolic rows).
+    param_rows: Option<Vec<usize>>,
+    /// Parameters the assumed permissions mention.
+    permission_params: Vec<bool>,
+    memo: WriteMemo,
+}
+
+/// Results shared by the runs of one classification, per write (numbered in body order,
+/// which every run visits identically).
+#[derive(Default)]
+struct WriteMemo {
+    /// A result no further aliasing can change: a debit (some aliasing shows one; results
+    /// join by `max`), or a credit proved without the permission.
+    settled: Vec<Option<ArgWrite>>,
+    /// Query results by write and the rows of the parameters the query reads.
+    by_query_rows: std::collections::HashMap<(usize, Vec<usize>), ArgWrite>,
+}
+
+impl WriteMemo {
+    fn settled_at(&self, ordinal: usize) -> Option<ArgWrite> {
+        self.settled.get(ordinal).copied().flatten()
+    }
+
+    fn record(&mut self, ordinal: usize, write: ArgWrite) {
+        if self.settled.len() <= ordinal {
+            self.settled.resize(ordinal + 1, None);
+        }
+        if write == ArgWrite::Debit {
+            self.settled[ordinal] = Some(ArgWrite::Debit);
+        }
+    }
+
+    fn all_settled(&self) -> bool {
+        self.settled.iter().all(Option::is_some)
+    }
+}
+
 /// A write to a row variable (or `Res by(key)` for a keyed delete), classified for the
 /// confused-deputy check.
+#[derive(Clone)]
 struct RowWrite {
     row: String,
     write: ArgWrite,
@@ -4445,9 +4657,73 @@ enum DispatchIdempotency {
     /// Redelivery finds the row in a state whose handler does nothing.
     NoOpOnRedelivery,
     /// The transition commits after other effects (the handler's transactions, in order).
-    SplitTx(Vec<String>),
+    SplitTx(TxSequence),
     /// Dispatch does not show idempotency; the flow is checked by double execution.
     NotShown,
+}
+
+/// Flows named in a write-race message.
+const MAX_LISTED_FLOWS: usize = 5;
+
+/// The writes of one flow to one cell (resource field), for the write-race check.
+struct CellWriter {
+    /// Index of the flow's first write of the cell in the list of all writes.
+    first_write: usize,
+    has_unlocked_write: bool,
+}
+
+/// A row write of one flow, for the write-race checks.
+struct FlowWrite {
+    flow_label: String,
+    subject: String,
+    branch: Option<String>,
+    res_name: String,
+    target_var: String,
+    field_name: String,
+    is_rmw: bool,
+    locked: bool,
+    distributed_lock: Option<String>,
+    loc: SrcLoc,
+}
+
+/// The transactions one execution path commits, in order (see `Verifier::max_sequential_txs`).
+#[derive(Default)]
+struct TxSequence {
+    /// How many transactions commit (saturating).
+    count: u64,
+    /// The first `MAX_LISTED` of their labels.
+    labels: Vec<String>,
+}
+
+impl TxSequence {
+    const MAX_LISTED: usize = 8;
+
+    fn push(&mut self, label: &str) {
+        self.count = self.count.saturating_add(1);
+        if self.labels.len() < Self::MAX_LISTED {
+            self.labels.push(label.to_string());
+        }
+    }
+
+    /// Appends another sequence, with `suffix` added to its labels.
+    fn append(&mut self, other: &TxSequence, suffix: &str) {
+        self.count = self.count.saturating_add(other.count);
+        for label in &other.labels {
+            if self.labels.len() == Self::MAX_LISTED {
+                break;
+            }
+            self.labels.push(format!("{}{}", label, suffix));
+        }
+    }
+
+    /// `a -> b -> c`, ending in `-> ...` when not every transaction is listed.
+    fn describe(&self) -> String {
+        let mut text = self.labels.join(" -> ");
+        if self.count > self.labels.len() as u64 {
+            text.push_str(" -> ...");
+        }
+        text
+    }
 }
 
 /// A `delete` inside one commit unit and the `(if, arm)` guards it runs under.
@@ -4495,42 +4771,50 @@ struct LockWalk {
 
 /// Program-order state for the TOCTOU scan: every row whose state the flow has checked, with
 /// the first remote call made since its latest check (`None` while the check is fresh).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct StateChecks {
-    rows: Vec<(String, Option<String>)>,
+    rows: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Output and loop memo of one flow's TOCTOU scan (see `scan_loop_stale_checks`).
+#[derive(Default)]
+struct StaleCheckScan {
+    out: Vec<StaleWrite>,
+    /// Per loop statement: the entry state its body was last scanned to a fixpoint with.
+    loop_entries: std::collections::HashMap<(usize, usize, usize), StateChecks>,
+}
+
+/// A hashable form of a source location.
+fn loc_key(loc: SrcLoc) -> (usize, usize, usize) {
+    (loc.file, loc.line, loc.col)
 }
 
 impl StateChecks {
     fn check(&mut self, var: &str) {
-        self.forget(var);
-        self.rows.push((var.to_string(), None));
+        self.rows.insert(var.to_string(), None);
     }
 
     /// The variable is bound to a new row: earlier checks were about another row.
     fn forget(&mut self, var: &str) {
-        self.rows.retain(|(v, _)| v != var);
+        self.rows.remove(var);
     }
 
     fn yield_at(&mut self, callee: &str) {
-        for (_, stale) in &mut self.rows {
+        for stale in self.rows.values_mut() {
             stale.get_or_insert_with(|| callee.to_string());
         }
     }
 
     fn stale_since(&self, var: &str) -> Option<String> {
-        self.rows.iter().find(|(v, _)| v == var).and_then(|(_, stale)| stale.clone())
+        self.rows.get(var).cloned().flatten()
     }
 
     /// Joins the state of another path: a check is stale if it is stale (or only made) on either.
     fn merge(&mut self, other: &StateChecks) {
         for (var, stale) in &other.rows {
-            match self.rows.iter_mut().find(|(v, _)| v == var) {
-                Some((_, mine)) => {
-                    if mine.is_none() {
-                        *mine = stale.clone();
-                    }
-                }
-                None => self.rows.push((var.clone(), stale.clone())),
+            let mine = self.rows.entry(var.clone()).or_insert_with(|| stale.clone());
+            if mine.is_none() {
+                *mine = stale.clone();
             }
         }
     }
