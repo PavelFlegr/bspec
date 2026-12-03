@@ -148,13 +148,20 @@ impl<'a> Verifier<'a> {
                 self.nonlinear_seen.set(true);
                 continue;
             }
+            let mut violations = Vec::new();
+            let mut undecided = Vec::new();
             for check in &ex.rule_checks {
                 match &check.result {
-                    SatResult::Sat(m) => findings.push(self.invariant_finding(&flow, &rules[check.rule], check, m)),
-                    SatResult::Unknown => findings.push(inconclusive(&flow, check.loc, "invariant preservation")),
+                    SatResult::Sat(m) => violations.push(self.invariant_finding(&flow, &rules[check.rule], check, m)),
+                    SatResult::Unknown => undecided.push(check.loc),
                     SatResult::Unsat => {}
                 }
             }
+            // A location already shown to break a rule needs fixing anyway: an undecided
+            // check there adds nothing but noise.
+            undecided.retain(|loc| !violations.iter().any(|v| v.loc == *loc));
+            findings.extend(violations);
+            findings.extend(undecided.into_iter().map(|loc| inconclusive(&flow, loc, "invariant preservation")));
         }
         self.report_pending(findings);
 
