@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::rat::{Overflow, Rat};
 use super::LinExpr;
@@ -52,6 +52,9 @@ struct Tableau {
     /// After `check_lra` answered Infeasible: the basic variable whose row cannot reach its
     /// bound, and whether that bound is its lower one.
     stuck_row: Option<(usize, bool)>,
+    /// Every basic variable outside its bounds is in here (and maybe others): the ones whose
+    /// value or bounds changed since `check_lra` last saw them within bounds.
+    maybe_violated: BTreeSet<usize>,
 }
 
 /// Result of building a tableau: contradictory bounds are already an explanation.
@@ -206,6 +209,7 @@ impl Tableau {
             lower_origin,
             upper_origin,
             stuck_row: None,
+            maybe_violated: (num_vars..total_vars).collect(),
         }))
     }
 
@@ -218,24 +222,29 @@ impl Tableau {
                 return LraResult::Unknown;
             }
             *work -= 1;
-            // Find smallest-index basic variable violating a bound.
+            // Find smallest-index basic variable violating a bound (`maybe_violated` holds
+            // all of them); the ones found within bounds leave the set.
             let mut violating: Option<(usize, bool, Rat)> = None; // (basic_var, is_below_lower, target)
-            for b in 0..self.total_vars {
-                if !self.is_basic[b] {
-                    continue;
-                }
-                if let Some(lo) = self.lower[b] {
-                    if self.val[b] < lo {
-                        violating = Some((b, true, lo));
-                        break;
+            let mut fine = Vec::new();
+            for &b in &self.maybe_violated {
+                if self.is_basic[b] {
+                    if let Some(lo) = self.lower[b] {
+                        if self.val[b] < lo {
+                            violating = Some((b, true, lo));
+                            break;
+                        }
+                    }
+                    if let Some(hi) = self.upper[b] {
+                        if self.val[b] > hi {
+                            violating = Some((b, false, hi));
+                            break;
+                        }
                     }
                 }
-                if let Some(hi) = self.upper[b] {
-                    if self.val[b] > hi {
-                        violating = Some((b, false, hi));
-                        break;
-                    }
-                }
+                fine.push(b);
+            }
+            for b in fine {
+                self.maybe_violated.remove(&b);
             }
 
             let Some((b, below_lower, target)) = violating else {
@@ -315,6 +324,7 @@ impl Tableau {
             };
             let a_rn = self.rows[r][pos].1;
             self.val[r] = self.val[r].checked_add(a_rn.checked_mul(theta)?)?;
+            self.maybe_violated.insert(r);
 
             // Remove `n` from row `r`, then add `a_rn * new_row_n`.
             self.rows[r].swap_remove(pos);
@@ -332,6 +342,7 @@ impl Tableau {
         self.is_basic[b] = false;
         self.is_basic[n] = true;
         self.rows[n] = new_row_n;
+        self.maybe_violated.insert(n);
         Ok(())
     }
 
@@ -345,6 +356,7 @@ impl Tableau {
         if !self.is_basic[var] && self.val[var] > hi {
             self.update_non_basic(var, hi)?;
         }
+        self.maybe_violated.insert(var);
         Ok(true)
     }
 
@@ -358,6 +370,7 @@ impl Tableau {
         if !self.is_basic[var] && self.val[var] < lo {
             self.update_non_basic(var, lo)?;
         }
+        self.maybe_violated.insert(var);
         Ok(true)
     }
 
@@ -370,6 +383,7 @@ impl Tableau {
             }
             if let Some(&(_, coeff)) = self.rows[r].iter().find(|&&(v, _)| v == n) {
                 self.val[r] = self.val[r].checked_add(coeff.checked_mul(delta)?)?;
+                self.maybe_violated.insert(r);
             }
         }
         Ok(())
@@ -787,6 +801,7 @@ impl IncrementalLra {
             lower_origin: vec![None; total_vars],
             upper_origin: vec![None; total_vars],
             stuck_row: None,
+            maybe_violated: BTreeSet::new(), // no bounds yet
         };
         Ok((Self { tableau, undo: Vec::new(), pending_moves: Vec::new(), broken: false }, specs))
     }
@@ -833,6 +848,7 @@ impl IncrementalLra {
         self.undo.push(BoundUndo { var, upper, old: *bound, old_origin: *bound_origin });
         *bound = Some(value);
         *bound_origin = Some(origin);
+        t.maybe_violated.insert(var);
 
         let (lower, upper_bound) = (t.lower[var], t.upper[var]);
         if let (Some(lo), Some(hi)) = (lower, upper_bound) {
@@ -886,7 +902,10 @@ impl IncrementalLra {
                     change = change.checked_add(coeff.checked_mul(d)?)?;
                 }
             }
-            t.val[b] = t.val[b].checked_add(change)?;
+            if !change.is_zero() {
+                t.val[b] = t.val[b].checked_add(change)?;
+                t.maybe_violated.insert(b);
+            }
         }
         Ok(())
     }

@@ -38,7 +38,8 @@
 //! problem clause is satisfied and `check_lia` returned integers satisfying every assigned atom.
 //! Running out of work, a deadline or cancellation always answers `Unknown`.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use super::cancellation;
 use super::simplex::{self, BoundSpec, IncrementalLra, LiaResult, LinConstraint, LraExplained};
@@ -82,6 +83,24 @@ impl Ord for OpenClause {
             .total_cmp(&self.activity)
             .then(other.occurrences.cmp(&self.occurrences))
             .then(self.slot.cmp(&other.slot))
+    }
+}
+
+impl OpenClause {
+    /// A better candidate of the same clause: higher `(activity, occurrences)`, then the
+    /// higher variable.
+    fn beats(&self, other: &OpenClause) -> bool {
+        let key = (self.activity, self.occurrences);
+        let other_key = (other.activity, other.occurrences);
+        key > other_key || (key == other_key && var_of(self.lit) > var_of(other.lit))
+    }
+
+    /// The same entry (not only the same rank).
+    fn same_as(&self, other: &OpenClause) -> bool {
+        self.slot == other.slot
+            && self.lit == other.lit
+            && self.occurrences == other.occurrences
+            && self.activity.to_bits() == other.activity.to_bits()
     }
 }
 
@@ -178,13 +197,19 @@ struct Search {
     /// The unsatisfied problem clauses (by slot, an index into `problem_clauses`), best decision
     /// candidate first (see `pick_decision`). Until the next backtrack the trail only grows, so
     /// only clauses with a literal assigned since `open_order_trail` can change.
-    open_order: BTreeSet<OpenClause>,
+    /// A heap with stale entries left in: only an entry equal to its slot's `open_entry` counts.
+    open_order: BinaryHeap<Reverse<OpenClause>>,
     /// Per slot, its entry in `open_order` (`None`: satisfied).
     open_entry: Vec<Option<OpenClause>>,
     /// The trail length `open_order` reflects.
     open_order_trail: usize,
-    /// Set by backtracking and by activity changes: `open_order` is rebuilt from scratch.
+    /// Set when activities are rescaled: `open_order` is rebuilt from scratch.
     open_slots_stale: bool,
+    /// Literals `open_order` saw true that a backtrack unassigned since.
+    open_unassigned: Vec<i32>,
+    /// Variables bumped since `open_order` was updated (`open_bumped_mark` dedupes).
+    open_bumped: Vec<usize>,
+    open_bumped_mark: Vec<bool>,
     /// Per literal index: the slots of the problem clauses containing it.
     problem_slots_of: Vec<Vec<usize>>,
     /// Per literal index: how many problem clauses contain it (a decision tie-break).
@@ -259,10 +284,13 @@ impl Search {
             bool_to_sat,
             clauses: Vec::new(),
             problem_clauses: Vec::new(),
-            open_order: BTreeSet::new(),
+            open_order: BinaryHeap::new(),
             open_entry: Vec::new(),
             open_order_trail: 0,
             open_slots_stale: true,
+            open_unassigned: Vec::new(),
+            open_bumped: Vec::new(),
+            open_bumped_mark: vec![false; n],
             problem_slots_of: Vec::new(),
             problem_occurrences: vec![0; 2 * n],
             watches: vec![Vec::new(); 2 * n],
@@ -401,7 +429,12 @@ impl Search {
             return;
         }
         let keep = self.trail_starts[target];
-        self.open_slots_stale = true;
+        // Clauses re-filed for an assignment now undone must be re-filed again.
+        if !self.open_slots_stale {
+            let reflected = self.open_order_trail.min(self.trail.len());
+            self.open_unassigned.extend_from_slice(&self.trail[keep.min(reflected)..reflected]);
+        }
+        self.open_order_trail = self.open_order_trail.min(keep);
         for i in (keep..self.trail.len()).rev() {
             let var = var_of(self.trail[i]);
             self.values[var] = 0;
@@ -691,9 +724,13 @@ impl Search {
 
     fn bump_activity(&mut self, var: usize) {
         // Decision candidates are ordered by activity.
-        self.open_slots_stale = true;
+        if !self.open_bumped_mark[var] {
+            self.open_bumped_mark[var] = true;
+            self.open_bumped.push(var);
+        }
         self.activity[var] += self.activity_increment;
         if self.activity[var] > 1e100 {
+            self.open_slots_stale = true;
             for a in &mut self.activity {
                 *a *= 1e-100;
             }
@@ -783,21 +820,116 @@ impl Search {
     /// a chain of 1000 implications takes 5 decisions instead of 3000.
     /// `None` once every problem clause is satisfied.
     fn pick_decision(&mut self) -> Option<i32> {
+        // Many clauses to re-file: rebuilding is cheaper (and gives the same order).
+        let changes = self.open_unassigned.len() + self.open_bumped.len() + self.trail.len() - self.open_order_trail;
+        if changes > self.problem_clauses.len() / 4 {
+            self.open_slots_stale = true;
+        }
         if self.open_slots_stale {
             self.rebuild_open_order();
         } else {
-            while self.open_order_trail < self.trail.len() {
-                let lit = self.trail[self.open_order_trail];
-                self.open_order_trail += 1;
-                for index in [lit_index(lit), lit_index(-lit)] {
-                    for i in 0..self.problem_slots_of[index].len() {
-                        let slot = self.problem_slots_of[index][i];
-                        self.refresh_open_clause(slot);
+            self.file_open_changes();
+        }
+        while let Some(Reverse(top)) = self.open_order.peek() {
+            if self.open_entry[top.slot].is_some_and(|entry| entry.same_as(top)) {
+                return Some(top.lit);
+            }
+            self.open_order.pop();
+        }
+        None
+    }
+
+    /// Makes `entry` the slot's entry in `open_order`.
+    fn set_open_entry(&mut self, slot: usize, entry: Option<OpenClause>) {
+        if let Some(open) = entry {
+            if self.open_entry[slot].is_some_and(|old| old.same_as(&open)) {
+                return;
+            }
+            self.open_order.push(Reverse(open));
+        }
+        self.open_entry[slot] = entry;
+        // Stale entries are dropped when the heap is far larger than the live ones.
+        if self.open_order.len() > 2 * self.open_entry.len() + 64 {
+            self.open_order = self.open_entry.iter().flatten().map(|&open| Reverse(open)).collect();
+        }
+    }
+
+    /// Brings `open_order` up to date: every entry becomes what `open_clause` gives for the
+    /// current assignment and activities. Each kind of change only touches the entries it can
+    /// change, judged against the current state (so the order of the steps does not matter):
+    /// - `lit` unassigned: a clause containing `lit` may be open again (computed afresh); one
+    ///   containing `-lit` gains a candidate;
+    /// - `var` bumped: its literals rank higher as candidates (or as the best one);
+    /// - `lit` assigned (`file_assignment`).
+    fn file_open_changes(&mut self) {
+        let unassigned = std::mem::take(&mut self.open_unassigned);
+        for &lit in &unassigned {
+            for i in 0..self.problem_slots_of[lit_index(lit)].len() {
+                let slot = self.problem_slots_of[lit_index(lit)][i];
+                self.refresh_open_clause(slot);
+            }
+            for i in 0..self.problem_slots_of[lit_index(-lit)].len() {
+                let slot = self.problem_slots_of[lit_index(-lit)][i];
+                self.offer_candidate(slot, -lit);
+            }
+        }
+        self.open_unassigned = unassigned;
+        self.open_unassigned.clear();
+        let bumped = std::mem::take(&mut self.open_bumped);
+        for &var in &bumped {
+            self.open_bumped_mark[var] = false;
+            for lit in [var as i32, -(var as i32)] {
+                for i in 0..self.problem_slots_of[lit_index(lit)].len() {
+                    let slot = self.problem_slots_of[lit_index(lit)][i];
+                    match self.open_entry[slot] {
+                        Some(best) if best.lit == lit => {
+                            let rekeyed = self.candidate(slot, lit);
+                            self.set_open_entry(slot, Some(rekeyed));
+                        }
+                        _ => self.offer_candidate(slot, lit),
                     }
                 }
             }
         }
-        self.open_order.first().map(|open| open.lit)
+        self.open_bumped = bumped;
+        self.open_bumped.clear();
+        while self.open_order_trail < self.trail.len() {
+            let lit = self.trail[self.open_order_trail];
+            self.open_order_trail += 1;
+            self.file_assignment(lit);
+        }
+    }
+
+    /// `lit` of an open clause, unassigned now, may beat the clause's best candidate.
+    fn offer_candidate(&mut self, slot: usize, lit: i32) {
+        let Some(best) = self.open_entry[slot] else { return };
+        if self.value(lit).is_none() {
+            let candidate = self.candidate(slot, lit);
+            if candidate.beats(&best) {
+                self.set_open_entry(slot, Some(candidate));
+            }
+        }
+    }
+
+    fn candidate(&self, slot: usize, lit: i32) -> OpenClause {
+        OpenClause { activity: self.activity[var_of(lit)], occurrences: self.problem_occurrences[lit_index(lit)], slot, lit }
+    }
+
+    /// Updates `open_order` for `lit` having become true, every entry being exact for the
+    /// assignment before (or already for the current one): clauses containing `lit` are
+    /// satisfied; a clause containing `-lit` only changes if `-lit` was its best candidate (the
+    /// best of the others stays the best).
+    fn file_assignment(&mut self, lit: i32) {
+        for i in 0..self.problem_slots_of[lit_index(lit)].len() {
+            let slot = self.problem_slots_of[lit_index(lit)][i];
+            self.open_entry[slot] = None;
+        }
+        for i in 0..self.problem_slots_of[lit_index(-lit)].len() {
+            let slot = self.problem_slots_of[lit_index(-lit)][i];
+            if self.open_entry[slot].is_some_and(|open| open.lit == -lit) {
+                self.refresh_open_clause(slot);
+            }
+        }
     }
 
     /// `open_order` from scratch, for the current assignment and activities.
@@ -812,21 +944,19 @@ impl Search {
         }
         self.open_entry = (0..self.problem_clauses.len()).map(|slot| self.open_clause(slot)).collect();
         // Collected at once (sorted, then built in bulk), much faster than inserting each.
-        self.open_order = self.open_entry.iter().flatten().copied().collect();
+        self.open_order = self.open_entry.iter().flatten().map(|&open| Reverse(open)).collect();
         self.open_order_trail = self.trail.len();
         self.open_slots_stale = false;
+        self.open_unassigned.clear();
+        for var in self.open_bumped.drain(..) {
+            self.open_bumped_mark[var] = false;
+        }
     }
 
     /// Re-files one problem clause in `open_order` after an assignment to one of its literals.
     fn refresh_open_clause(&mut self, slot: usize) {
-        if let Some(old) = self.open_entry[slot].take() {
-            self.open_order.remove(&old);
-        }
         let entry = self.open_clause(slot);
-        if let Some(open) = entry {
-            self.open_order.insert(open);
-        }
-        self.open_entry[slot] = entry;
+        self.set_open_entry(slot, entry);
     }
 
     /// The clause's best decision candidate: its unassigned literal with the highest
@@ -838,18 +968,8 @@ impl Search {
                 Some(true) => return None,
                 Some(false) => {}
                 None => {
-                    let candidate = OpenClause {
-                        activity: self.activity[var_of(lit)],
-                        occurrences: self.problem_occurrences[lit_index(lit)],
-                        slot,
-                        lit,
-                    };
-                    let better = best.is_none_or(|b| {
-                        let key = (candidate.activity, candidate.occurrences);
-                        let best_key = (b.activity, b.occurrences);
-                        key > best_key || (key == best_key && var_of(lit) > var_of(b.lit))
-                    });
-                    if better {
+                    let candidate = self.candidate(slot, lit);
+                    if best.is_none_or(|b| candidate.beats(&b)) {
                         best = Some(candidate);
                     }
                 }
