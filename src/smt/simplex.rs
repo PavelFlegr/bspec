@@ -1034,4 +1034,66 @@ mod tests {
         }
         assert!(explained > 200, "too few infeasible systems: {explained}");
     }
+
+    #[test]
+    fn incremental_lra_agrees_with_from_scratch_checks() {
+        // Random assert / check / backtrack sequences over a pool of constraints on three vars:
+        // every verdict must match a from-scratch check of the asserted set, and every
+        // explanation must name an infeasible subset of it.
+        let mut seed: u64 = 0x1405_7b7e_f767_814f;
+        let mut next = |range: i64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % range as u64) as i64
+        };
+        let mut infeasible_seen = 0;
+        for _ in 0..300 {
+            let mut pool = Vec::new();
+            for _ in 0..12 {
+                let mut terms = Vec::new();
+                for v in 0..3 {
+                    let k = next(7) - 3;
+                    if k != 0 && next(2) == 0 {
+                        terms.push((v, k));
+                    }
+                }
+                pool.push(le(&terms, next(11) - 5));
+            }
+            let refs: Vec<&LinConstraint> = pool.iter().collect();
+            let (mut lra, specs) = IncrementalLra::new(3, &refs).expect("small numbers");
+            // Asserted pool indices, each with the checkpoint taken before asserting it.
+            let mut asserted: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..30 {
+                if !asserted.is_empty() && next(3) == 0 {
+                    let keep = next(asserted.len() as i64) as usize;
+                    lra.backtrack(asserted[keep].1);
+                    asserted.truncate(keep);
+                    continue;
+                }
+                let index = next(pool.len() as i64) as usize;
+                asserted.push((index, lra.checkpoint()));
+                let origin = asserted.len() - 1;
+                let outcome = match lra.assert(specs[index], origin) {
+                    Some(core) => LraExplained::Infeasible(core),
+                    None => lra.check(&mut usize::MAX.clone()),
+                };
+                let current: Vec<LinConstraint> = asserted.iter().map(|&(i, _)| pool[i].clone()).collect();
+                let scratch = check_lra(3, &current);
+                match outcome {
+                    LraExplained::Feasible => assert_eq!(scratch, LraResult::Feasible, "{current:?}"),
+                    LraExplained::Infeasible(core) => {
+                        infeasible_seen += 1;
+                        assert_eq!(scratch, LraResult::Infeasible, "{current:?}");
+                        let subset: Vec<LinConstraint> = core.iter().map(|&o| current[o].clone()).collect();
+                        assert_eq!(check_lra(3, &subset), LraResult::Infeasible, "core {core:?} of {current:?}");
+                        // Infeasible: retract the last bound, as the solver's backjump would.
+                        let (_, checkpoint) = asserted.pop().unwrap();
+                        lra.backtrack(checkpoint);
+                    }
+                    LraExplained::Unknown => panic!("unexpected Unknown for {current:?}"),
+                }
+                assert!(!lra.broken());
+            }
+        }
+        assert!(infeasible_seen > 100, "too few conflicts: {infeasible_seen}");
+    }
 }
