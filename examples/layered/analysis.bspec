@@ -74,7 +74,7 @@ refine action InitiateTransfer faults { PaymentRailTimeout } {
             }
         } else {
             tx "ReserveFunds" locks(src) {
-                assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance
+                assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance and src != dst
                 src.reserved = src.reserved + amount
                 let t = create Transfer { src: src, dst: dst, amount: amount }
             }
