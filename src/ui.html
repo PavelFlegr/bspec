@@ -315,11 +315,12 @@ function getLayerById(id) {
   return STATE.layers.find(l => l.id === id);
 }
 
+// The ids of a layer and its ancestors, leaf first. Stops at a layer already listed rather
+// than at a fixed depth: the server allows many layers but a stored spec may have a cycle.
 function getChainIds(layerName) {
   const ids = [];
   let cur = getLayerByName(layerName);
-  let guard = 0;
-  while (cur && guard++ < 32) {
+  while (cur && !ids.includes(cur.id)) {
     ids.push(cur.id);
     cur = cur.parent_name ? getLayerByName(cur.parent_name) : null;
   }
@@ -1793,10 +1794,11 @@ function renderFlowDiagram(cur, container) {
         const bObj = {
           id: b.id, layer: lname,
           label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
-          category: b.category, subcode: b.subcode ?? '',
+          // null (`on X`) and "" (`on X("")`) are different branches, as in layers.rs.
+          category: b.category, subcode: b.subcode ?? null,
           body_txt: b.body_txt || splitCsv(b.spawns_csv).map(x => `spawn ${x}`).join('\n'),
         };
-        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode ?? ''));
+        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === bObj.subcode);
         if (pos >= 0) entry.branches[pos] = bObj;
         else {
           const okPos = entry.branches.findIndex(eb => eb.category === 'Ok');
@@ -1825,7 +1827,7 @@ function renderFlowDiagram(cur, container) {
           }
           return {
             id: h.id, layer: lname,
-            label: `on ${h.state_name}`, category: h.state_name, subcode: '',
+            label: `on ${h.state_name}`, category: h.state_name, subcode: null,
             body_txt: synth,
           };
         }),

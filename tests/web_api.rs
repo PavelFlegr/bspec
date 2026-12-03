@@ -942,3 +942,77 @@ fn edits_are_validated_like_the_language() {
     assert!(body.contains("'base_server_id' needs 'base_state_seq'"), "{}", body);
 }
 
+/// Runs the studio's graph and flow-diagram code (`src/ui.html`) in node on a state and
+/// returns what it prints; `None` (test skipped) without node.
+fn run_ui_script(state: &str, script: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("bspec-web-ui-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    std::fs::write(&state_path, state).unwrap();
+    let harness = format!(
+        r#"
+const fs = require('fs');
+const html = fs.readFileSync({ui:?}, 'utf8');
+var STATE = JSON.parse(fs.readFileSync({state:?}, 'utf8'));
+const grab = (start, end) => {{ const i = html.indexOf(start); return html.slice(i, html.indexOf(end, i)); }};
+var GRAPH_SIM = {{ nodes: new Map(), systems: [], edges: [] }};
+var ACTIVE_FLOW_ITEM = null, FLOW_CAM = {{ x: 0, y: 0, k: 1 }};
+for (const stub of ['initCleanLayout', 'fitGraphCamera', 'wireGraphInteractions', 'drawGraphSvg', 'startGraphLoop', 'fitFlowCamera', 'wireFlowPanZoom'])
+  globalThis[stub] = () => {{}};
+for (const [start, end] of [['function getLayerByName', '// One delegated handler'], ['function canonicalMemberName', '// Compound layout'],
+                            ['function parseFlowStmts', 'function applyFlowCamera']])
+  (0, eval)(grab(start, end).replace(/^const /gm, 'var '));
+{script}
+"#,
+        ui = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.html"),
+        state = state_path.to_str().unwrap(),
+        script = script
+    );
+    let output = Command::new("node").arg("-e").arg(&harness).output();
+    let _ = std::fs::remove_dir_all(&dir);
+    match output {
+        Err(_) => {
+            eprintln!("node not found; skipping the UI check");
+            None
+        }
+        Ok(output) => {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            Some(String::from_utf8(output.stdout).unwrap())
+        }
+    }
+}
+
+/// The studio's system graph draws the edges layer resolution sees (the base layer's
+/// `calls F` goes to `Vendor.F`, not to the leaf's unowned `F`) through all 40 layers of the
+/// stack (it used to stop after 32), and its flow diagram keeps `on Timeout("")` and
+/// `on Timeout` apart, as layer resolution does.
+#[test]
+fn studio_graphs_follow_layer_resolution() {
+    let server = Server::start();
+    let mut source = String::from(
+        "layer l0\nresource R { states { A } initial A }\nsystem Vendor\naction F(r: R) { on Timeout(\"\") on Ok }\n\
+         system Pay\naction Caller(r: R) calls F { on Ok }\n",
+    );
+    for i in 1..40 {
+        source.push_str(&format!("layer l{} refines l{}\n", i, i - 1));
+    }
+    source.push_str("action F(r: R) { on Ok }\nrefine action Vendor.F { on Timeout }\n");
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(&source));
+    assert_eq!(status, 200, "{}", state);
+
+    let script = r#"
+const leaf = getLayerByName('l39');
+renderSystemGraph(leaf, {});
+console.log('chain', getChainIds('l39').length);
+for (const e of GRAPH_SIM.edges) console.log('edge', e.from, e.to);
+ACTIVE_FLOW_ITEM = 'act:Vendor.F';
+const flow = {};
+renderFlowDiagram(leaf, flow);
+console.log('flow', flow.innerHTML.includes('>on Timeout(&quot;&quot;)<'), flow.innerHTML.includes('>on Timeout<'));
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("chain 40\n"), "{}", printed);
+    assert!(printed.contains("edge act:Pay.Caller act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("edge act:Pay.Caller act:F\n"), "{}", printed);
+    assert!(printed.contains("flow true true\n"), "{}", printed);
+}
