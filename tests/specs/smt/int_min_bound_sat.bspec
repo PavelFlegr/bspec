@@ -1,0 +1,6 @@
+// A bound at i64::MIN plus an upper bound used to be a false RULE_CONTRADICTION: negating
+// the i64::MIN constant wrapped. Constraint right-hand sides are i128 now.
+// expect: ok
+resource R { states { A } initial A  n : int }
+rule lower { forall r: R => r.n >= -9223372036854775808 }
+rule upper { forall r: R => r.n <= 0 }

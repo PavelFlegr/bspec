@@ -1,0 +1,4 @@
+// Only n = i64::MIN or i64::MIN + 1 satisfy the rule; the model must still be found.
+// expect: ok
+resource R { states { A } initial A  n : int }
+rule lower { forall r: R => r.n >= -9223372036854775808 and r.n <= -9223372036854775807 }

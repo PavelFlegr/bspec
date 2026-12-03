@@ -258,7 +258,7 @@ impl<'a> Verifier<'a> {
                 None,
             ),
             SatResult::Unknown => {
-                self.report_inconclusive("Rules", None, SrcLoc { line: 1, col: 1 }, "rule satisfiability")
+                self.report_inconclusive("Rules", None, SrcLoc { line: 1, col: 1, file: 0 }, "rule satisfiability")
             }
         }
         self.solver.pop();

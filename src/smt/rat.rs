@@ -29,11 +29,6 @@ impl Rat {
     pub const ZERO: Rat = Rat { num: 0, den: 1 };
     pub const ONE: Rat = Rat { num: 1, den: 1 };
 
-    /// `num / den` for `i64` inputs, which can never produce `i128::MIN`.
-    pub fn from_i64_ratio(num: i64, den: i64) -> Self {
-        Self::new(num as i128, den as i128).expect("i64 ratio fits in i128")
-    }
-
     pub fn new(mut num: i128, mut den: i128) -> Result<Self, Overflow> {
         debug_assert!(den != 0);
         if num == i128::MIN || den == i128::MIN {

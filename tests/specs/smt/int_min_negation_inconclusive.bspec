@@ -1,0 +1,4 @@
+// -(-2^63) does not fit in i64; it used to wrap back to i64::MIN silently.
+// expect: finding INCONCLUSIVE
+resource R { states { A } initial A  n : int }
+rule neg { forall r: R => r.n == -(-9223372036854775808) }

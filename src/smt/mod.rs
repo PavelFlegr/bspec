@@ -6,9 +6,10 @@ use simplex::{LiaResult, LinConstraint, LraResult};
 
 /// Linear expression over integer variables: `sum(coeff_i * x_i) + constant`.
 ///
-/// Arithmetic is checked: when a coefficient or the constant leaves the `i64` range (or hits
-/// `i64::MIN`, so negation stays safe) the result is "overflowed" and carries no value. Any
-/// solver query that uses an overflowed expression answers `SatResult::Unknown`.
+/// Arithmetic is checked: when a coefficient or the constant leaves the `i64` range (or a
+/// coefficient hits `i64::MIN`, so negating terms stays safe) the result is "overflowed" and
+/// carries no value. Any solver query that uses an overflowed expression answers
+/// `SatResult::Unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LinExpr {
     pub terms: Vec<(usize, i64)>,
@@ -62,7 +63,7 @@ impl LinExpr {
             merged.push((v, c));
         }
         merged.retain(|&(_, c)| c != 0);
-        if self.constant == i64::MIN || merged.iter().any(|&(_, c)| c == i64::MIN) {
+        if merged.iter().any(|&(_, c)| c == i64::MIN) {
             return Self::overflow();
         }
         self.terms = merged;
@@ -144,7 +145,15 @@ impl BoolExpr {
             BoolExpr::False => BoolExpr::True,
             BoolExpr::Not(inner) => *inner,
             // Exact integer negation: !(e <= 0) <=> e >= 1 <=> -e + 1 <= 0
-            BoolExpr::LeZero(lin) => BoolExpr::LeZero(lin.neg().add_constant(1)),
+            BoolExpr::LeZero(lin) => {
+                let negated = lin.neg().add_constant(1);
+                if negated.overflowed && !lin.overflowed {
+                    // e.g. a constant of i64::MIN: keep the exact atom, the solver negates it in i128.
+                    BoolExpr::Not(Box::new(BoolExpr::LeZero(lin)))
+                } else {
+                    BoolExpr::LeZero(negated)
+                }
+            }
             other => BoolExpr::Not(Box::new(other)),
         }
     }
@@ -353,7 +362,7 @@ impl CnfBuilder {
                 let norm = lin.clone().normalize();
                 // Exact integer negation: !(e <= 0) <=> -e + 1 <= 0
                 let neg = norm.neg().add_constant(1);
-                if norm.overflowed || neg.overflowed {
+                if norm.overflowed {
                     // Leave the atom unconstrained; `check_sat` reports Unknown anyway.
                     self.saw_overflow = true;
                     return self.fresh_sat_var();
@@ -368,19 +377,22 @@ impl CnfBuilder {
                 if let Some(&lit) = self.lin_to_lit.get(&norm) {
                     return lit;
                 }
-                if let Some(&neg_lit) = self.lin_to_lit.get(&neg) {
-                    return -neg_lit;
+                if !neg.overflowed {
+                    if let Some(&neg_lit) = self.lin_to_lit.get(&neg) {
+                        return -neg_lit;
+                    }
                 }
 
-                // Negating the constants is safe: a normalized LinExpr never holds i64::MIN.
+                // Constraint rhs values are i128, so `-i64::MIN` and `i64::MIN - 1` are exact.
                 let v = self.fresh_sat_var();
                 let pos_c = LinConstraint {
                     terms: norm.terms.clone(),
-                    rhs: -norm.constant,
+                    rhs: -(norm.constant as i128),
                 };
+                // !(e <= 0)  <=>  -e + 1 <= 0  <=>  -terms <= constant - 1
                 let neg_c = LinConstraint {
-                    terms: neg.terms.clone(),
-                    rhs: -neg.constant,
+                    terms: norm.terms.iter().map(|&(v, k)| (v, -k)).collect(),
+                    rhs: norm.constant as i128 - 1,
                 };
                 self.theory[v as usize] = Some((pos_c, neg_c));
                 self.lin_to_lit.insert(norm, v);
@@ -728,7 +740,8 @@ mod tests {
         assert!(x.scale(4611686018427387904).scale(4).overflowed); // 2^64 used to wrap to 0
         assert!(int(i64::MAX).add(&int(1)).overflowed);
         assert!(x.scale(i64::MAX).add(&x).overflowed); // merged coefficient overflows
-        assert!(int(i64::MIN).overflowed); // i64::MIN could not be negated safely
+        assert!(!int(i64::MIN).overflowed);
+        assert!(int(i64::MIN).neg().overflowed); // -(-2^63) does not fit in i64
         assert!(x.scale(4611686018427387904).scale(-2).overflowed);
         let poisoned = int(i64::MAX).add(&int(1));
         assert!(x.scale_by_constant(&poisoned).overflowed);

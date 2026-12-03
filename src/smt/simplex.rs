@@ -3,11 +3,12 @@ use std::collections::{HashMap, VecDeque};
 use super::rat::{Overflow, Rat};
 use super::LinExpr;
 
-/// Linear inequality: `sum(coeff_i * x_i) <= rhs`.
+/// Linear inequality: `sum(coeff_i * x_i) <= rhs`. The rhs is the negated (or shifted) constant
+/// of an i64 LinExpr, so it needs a little more than i64 range (e.g. `-i64::MIN`).
 #[derive(Debug, Clone)]
 pub struct LinConstraint {
     pub terms: Vec<(usize, i64)>,
-    pub rhs: i64,
+    pub rhs: i128,
 }
 
 /// Outcome of a rational (LRA) feasibility check.
@@ -67,7 +68,7 @@ impl Tableau {
             }
             if c.terms.len() == 1 {
                 let (var, coeff) = c.terms[0];
-                let bound = Rat::from_i64_ratio(c.rhs, coeff);
+                let bound = Rat::new(c.rhs, coeff as i128)?;
                 if coeff > 0 {
                     upper[var] = Some(upper[var].map_or(bound, |old| old.min(bound)));
                 } else {
@@ -103,10 +104,10 @@ impl Tableau {
 
             if flip {
                 // -s <= rhs  <=>  s >= -rhs
-                let bound = -Rat::from_i64_ratio(c.rhs, 1);
+                let bound = -Rat::new(c.rhs, 1)?;
                 slack_lower[s_idx] = Some(slack_lower[s_idx].map_or(bound, |old| old.max(bound)));
             } else {
-                let bound = Rat::from_i64_ratio(c.rhs, 1);
+                let bound = Rat::new(c.rhs, 1)?;
                 slack_upper[s_idx] = Some(slack_upper[s_idx].map_or(bound, |old| old.min(bound)));
             }
             if let (Some(lo), Some(hi)) = (slack_lower[s_idx], slack_upper[s_idx]) {
@@ -144,7 +145,7 @@ impl Tableau {
             let mut sum = Rat::ZERO;
             let mut row = Vec::with_capacity(terms.len());
             for (v, k) in terms {
-                let rk = Rat::from_i64_ratio(k, 1);
+                let rk = Rat::new(k as i128, 1)?;
                 sum = sum.checked_add(rk.checked_mul(val[v])?)?;
                 row.push((v, rk));
             }
@@ -375,7 +376,7 @@ pub fn check_lia(num_vars: usize, constraints: &[LinConstraint]) -> LiaResult {
 }
 
 fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Vec<i64>>, Unknown> {
-    let Some((equalities, inequalities)) = split_equalities(constraints) else {
+    let Some((equalities, inequalities)) = split_equalities(constraints)? else {
         return Ok(None);
     };
     let Some(reduced) = eliminate_equalities(num_vars, equalities, inequalities)? else {
@@ -384,7 +385,7 @@ fn solve_lia(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Ve
 
     let mut tableau_constraints = Vec::with_capacity(reduced.inequalities.len());
     for e in &reduced.inequalities {
-        let rhs = e.constant.checked_neg().ok_or(Overflow)?;
+        let rhs = -(e.constant as i128);
         tableau_constraints.push(tighten(&LinConstraint { terms: e.terms.clone(), rhs }));
     }
     let Some(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
@@ -413,7 +414,7 @@ fn tighten(c: &LinConstraint) -> LinConstraint {
     }
     LinConstraint {
         terms: c.terms.iter().map(|&(v, k)| (v, (k as i128 / g) as i64)).collect(),
-        rhs: (c.rhs as i128).div_euclid(g) as i64,
+        rhs: c.rhs.div_euclid(g),
     }
 }
 
@@ -427,22 +428,21 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 /// Splits constraints into equalities `e == 0` (an upper and lower bound on the same linear
-/// form that meet) and remaining inequalities `e <= 0`. `None` means two bounds conflict.
-fn split_equalities(constraints: &[LinConstraint]) -> Option<(Vec<LinExpr>, Vec<LinExpr>)> {
+/// form that meet) and remaining inequalities `e <= 0`. `Ok(None)` means two bounds conflict.
+fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<LinExpr>, Vec<LinExpr>)>, Overflow> {
     // Bounds per canonical form (first coefficient positive): `lower <= form <= upper`.
-    let mut bounds: HashMap<Vec<(usize, i64)>, (Option<i64>, Option<i64>)> = HashMap::new();
+    let mut bounds: HashMap<Vec<(usize, i64)>, (Option<i128>, Option<i128>)> = HashMap::new();
     let mut order: Vec<Vec<(usize, i64)>> = Vec::new();
     for c in constraints {
         let c = tighten(c);
         if c.terms.is_empty() {
             if c.rhs < 0 {
-                return None;
+                return Ok(None);
             }
             continue;
         }
         let flip = c.terms[0].1 < 0;
-        // Flipping never overflows: `tighten` divided out any shared factor and i64::MIN alone
-        // would have been divided down to -1.
+        // Flipping never overflows: coefficients are never i64::MIN (LinExpr invariant).
         let form: Vec<(usize, i64)> = c.terms.iter().map(|&(v, k)| (v, if flip { -k } else { k })).collect();
         let entry = bounds.entry(form.clone()).or_insert_with(|| {
             order.push(form);
@@ -450,10 +450,10 @@ fn split_equalities(constraints: &[LinConstraint]) -> Option<(Vec<LinExpr>, Vec<
         });
         if flip {
             // -form <= rhs  <=>  form >= -rhs
-            let Some(lo) = c.rhs.checked_neg() else { continue }; // form >= i64::MAX+1 is beyond i64
-            entry.0 = Some(entry.0.map_or(lo, |old: i64| old.max(lo)));
+            let lo = -c.rhs;
+            entry.0 = Some(entry.0.map_or(lo, |old| old.max(lo)));
         } else {
-            entry.1 = Some(entry.1.map_or(c.rhs, |old: i64| old.min(c.rhs)));
+            entry.1 = Some(entry.1.map_or(c.rhs, |old| old.min(c.rhs)));
         }
     }
 
@@ -461,21 +461,27 @@ fn split_equalities(constraints: &[LinConstraint]) -> Option<(Vec<LinExpr>, Vec<
     let mut inequalities = Vec::new();
     for form in order {
         let (lower, upper) = bounds[&form];
-        let as_expr = |constant: i64| LinExpr { terms: form.clone(), constant, overflowed: false };
+        let negated_form: Vec<(usize, i64)> = form.iter().map(|&(v, k)| (v, -k)).collect();
         match (lower, upper) {
-            (Some(lo), Some(hi)) if lo > hi => return None,
-            (Some(lo), Some(hi)) if lo == hi => equalities.push(as_expr(-lo)),
+            (Some(lo), Some(hi)) if lo > hi => return Ok(None),
+            (Some(lo), Some(hi)) if lo == hi => equalities.push(affine(&form, -lo)?),
             _ => {
                 if let Some(hi) = upper {
-                    inequalities.push(as_expr(-hi)); // form - hi <= 0
+                    inequalities.push(affine(&form, -hi)?); // form - hi <= 0
                 }
                 if let Some(lo) = lower {
-                    inequalities.push(as_expr(-lo).neg()); // lo - form <= 0
+                    inequalities.push(affine(&negated_form, lo)?); // lo - form <= 0
                 }
             }
         }
     }
-    Some((equalities, inequalities))
+    Ok(Some((equalities, inequalities)))
+}
+
+/// `terms + constant` as a LinExpr; the constant must fit in i64.
+fn affine(terms: &[(usize, i64)], constant: i128) -> Result<LinExpr, Overflow> {
+    let constant = i64::try_from(constant).map_err(|_| Overflow)?;
+    Ok(LinExpr { terms: terms.to_vec(), constant, overflowed: false })
 }
 
 /// Integer problem after equality elimination.
@@ -584,7 +590,7 @@ mod tests {
     use super::*;
 
     fn le(terms: &[(usize, i64)], rhs: i64) -> LinConstraint {
-        LinConstraint { terms: terms.to_vec(), rhs }
+        LinConstraint { terms: terms.to_vec(), rhs: rhs as i128 }
     }
 
     /// `terms == rhs` as two inequalities.
@@ -594,7 +600,7 @@ mod tests {
     }
 
     fn holds(model: &[i64], c: &LinConstraint) -> bool {
-        c.terms.iter().map(|&(v, k)| k as i128 * model[v] as i128).sum::<i128>() <= c.rhs as i128
+        c.terms.iter().map(|&(v, k)| k as i128 * model[v] as i128).sum::<i128>() <= c.rhs
     }
 
     fn assert_sat(num_vars: usize, constraints: &[LinConstraint]) {
