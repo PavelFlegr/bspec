@@ -821,7 +821,7 @@ impl Db {
             "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
             &[BindVal::Int(anal)],
         )?;
-        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    spawn ReconciliationRequired\n}";
+        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    assume amount > 0 and src != dst\n    let t = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }\n    spawn ReconciliationRequired(t)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', NULL, '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],

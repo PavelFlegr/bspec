@@ -175,6 +175,16 @@ impl SpecSummary {
         self.action_branches[aidx].iter().map(BranchEffects::stmts)
     }
 
+    /// `BranchEffects::effects_last` of each branch of the action, in branch order.
+    pub fn branch_stmts_effects_last(&self, aidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.action_branches[aidx].iter().map(BranchEffects::effects_last)
+    }
+
+    /// `BranchEffects::effects_last` of each handler of the event, in handler order.
+    pub fn handler_stmts_effects_last(&self, eidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.event_handlers[eidx].iter().map(BranchEffects::effects_last)
+    }
+
     /// The statements each handler of the event runs, in handler order.
     pub fn handler_stmts(&self, eidx: usize) -> impl Iterator<Item = &[Stmt]> {
         self.event_handlers[eidx].iter().map(BranchEffects::stmts)
@@ -236,8 +246,13 @@ impl SpecSummary {
     /// Cascades a branch makes on every path that completes it, in terms of the flow's
     /// parameters. Header-only calls have no position in the branch, so they guarantee nothing.
     fn unconditional_cascades(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> Vec<Cascade> {
+        // Header effects run after the body: rows they insert come after every cascade in it.
+        let header_inserts: Vec<usize> = self.insert_sites(spec, branch.header_effects()).into_iter().map(|(t, _)| t).collect();
         let mut out = Vec::new();
         for site in self.cascade_sites(spec, branch.body()).into_iter().filter(|c| c.at.always_runs()) {
+            if header_inserts.contains(&site.referencing) {
+                continue;
+            }
             let param = match &site.target {
                 None => None,
                 Some(name) => match params.iter().position(|p| p._name == *name && resource_type(&p.ty).is_some()) {
@@ -254,8 +269,36 @@ impl SpecSummary {
     /// (`loop_cascade`), and calls to actions whose every `on Ok` branch cascades
     /// unconditionally. A `try call` or a call to a `best_effort` action may fail without
     /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
-    /// parameter the caller passes something other than a row name for.
+    /// parameter the caller passes something other than a row name for, nor one followed (in
+    /// `stmts`) by a create or upsert of the referencing type, directly or in a callee: the new
+    /// row may point at the deleted one again.
     pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
+        let inserts = self.insert_sites(spec, stmts);
+        let mut sites = self.cascade_sites_ignoring_inserts(spec, stmts);
+        sites.retain(|site| !inserts.iter().any(|(t, at)| *t == site.referencing && at.comes_after(&site.at)));
+        sites
+    }
+
+    /// Where `stmts` may insert rows, by type: `create`, `upsert`, and calls to actions that
+    /// create rows (`FlowSummary::creates`).
+    fn insert_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<(usize, PathPosition)> {
+        let resource_named = |name: &str| spec.resources.iter().position(|r| r.name == name);
+        let mut sites = Vec::new();
+        walk_positions(stmts, &mut |st, at| match &st.kind {
+            StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
+                sites.extend(resource_named(res_name).map(|t| (t, at.clone())));
+            }
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                if let Some(callee) = self.action_named(spec, callee) {
+                    sites.extend(callee.creates.iter().map(|&t| (t, at.clone())));
+                }
+            }
+            _ => {}
+        });
+        sites
+    }
+
+    fn cascade_sites_ignoring_inserts(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
         let mut sites = Vec::new();
         walk_positions(stmts, &mut |st, at| match &st.kind {
             StmtKind::ForQuery { .. } => {
@@ -296,20 +339,26 @@ pub(super) struct CascadeSite {
     pub at: PathPosition,
 }
 
-/// What one branch or handler runs, in execution order: its body statements, then the header
-/// effects no body statement makes, as the bare statements they stand for (README "Header
-/// calls and spawns"):
+/// What one branch or handler runs, in execution order: its body statements, with the header
+/// effects no body statement makes as the bare statements they stand for (README "Header
+/// calls and spawns") wherever the branch completes, i.e. at its end and before every
+/// `return` (a path ending in a `return` completes the branch too):
 /// - `call X` for each action-level header `calls X` that no branch body makes, in every
 ///   `on Ok` branch (every branch when there is none); for an event, each event-level or
 ///   handler-level header `calls X` its handler body does not make;
 /// - then `spawn X` for each header `spawns X` the body does not make: a header spawn is
 ///   published when the branch completes, after its transactions commit.
 ///
+/// A `return` inside a `tx` gets the effects there, inside the `tx`: the language has no
+/// statement position after that commit, and a path must not skip them.
+///
 /// Sema lists the body's own calls and spawns in the header lists too; those are already in
 /// the body at their real position.
 pub(super) struct BranchEffects {
     stmts: Vec<Stmt>,
-    body_len: usize,
+    body: Vec<Stmt>,
+    /// The body, then the header effects once, at its end only (see `effects_last`).
+    effects_last: Vec<Stmt>,
 }
 
 impl BranchEffects {
@@ -322,21 +371,72 @@ impl BranchEffects {
     /// check that needs an effect to happen on every path (a cascade covering a delete) must
     /// not rely on them.
     pub fn body(&self) -> &[Stmt] {
-        &self.stmts[..self.body_len]
+        &self.body
+    }
+
+    /// The header effects alone (the statements `new` appends to the body).
+    fn header_effects(&self) -> &[Stmt] {
+        &self.effects_last[self.body.len()..]
+    }
+
+    /// The body, then the header effects once at its end, outside every `tx`: for walkers that
+    /// collect what a flow may do regardless of paths and must not see the effects inside a
+    /// `tx` (lock order: a header call holds none of the branch's locks; dangling references:
+    /// a header call is no cascade of the delete's commit unit).
+    pub fn effects_last(&self) -> &[Stmt] {
+        &self.effects_last
     }
 
     fn new(body: &[Stmt], header_calls: &[&String], header_spawns: &[&String], calls_loc: SrcLoc, spawns_loc: SrcLoc) -> Self {
-        let mut stmts = body.to_vec();
+        let mut effects = Vec::new();
         for callee in header_calls {
             let kind = StmtKind::Call { callee: (*callee).clone(), args: Vec::new(), retries: 0, best_effort: false, has_arg_list: false };
-            stmts.push(Stmt { loc: calls_loc, kind });
+            effects.push(Stmt { loc: calls_loc, kind });
         }
         for event_name in header_spawns {
             let kind = StmtKind::Spawn { event_name: (*event_name).clone(), args: Vec::new(), has_arg_list: false };
-            stmts.push(Stmt { loc: spawns_loc, kind });
+            effects.push(Stmt { loc: spawns_loc, kind });
         }
-        BranchEffects { stmts, body_len: body.len() }
+        let mut stmts = with_effects_before_returns(body, &effects);
+        stmts.extend(effects.iter().cloned());
+        let mut effects_last = body.to_vec();
+        effects_last.extend(effects);
+        BranchEffects { stmts, body: body.to_vec(), effects_last }
     }
+}
+
+/// `stmts` with `effects` inserted before every `return`, nested ones included.
+fn with_effects_before_returns(stmts: &[Stmt], effects: &[Stmt]) -> Vec<Stmt> {
+    if effects.is_empty() {
+        return stmts.to_vec();
+    }
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        let kind = match &st.kind {
+            StmtKind::Return { .. } => {
+                out.extend_from_slice(effects);
+                st.kind.clone()
+            }
+            StmtKind::If { cond, then_body, else_body } => StmtKind::If {
+                cond: cond.clone(),
+                then_body: with_effects_before_returns(then_body, effects),
+                else_body: with_effects_before_returns(else_body, effects),
+            },
+            StmtKind::Tx { label, locks, body } => {
+                StmtKind::Tx { label: label.clone(), locks: locks.clone(), body: with_effects_before_returns(body, effects) }
+            }
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => StmtKind::ForQuery {
+                var_name: var_name.clone(),
+                res_name: res_name.clone(),
+                filter_cols: filter_cols.clone(),
+                filter_values: filter_values.clone(),
+                body: with_effects_before_returns(body, effects),
+            },
+            other => other.clone(),
+        };
+        out.push(Stmt { loc: st.loc, kind });
+    }
+    out
 }
 
 fn action_branch_effects(act: &ActionDecl) -> Vec<BranchEffects> {
@@ -356,15 +456,18 @@ fn action_branch_effects(act: &ActionDecl) -> Vec<BranchEffects> {
         .collect()
 }
 
+/// Unlike an action's header `calls` (where sema also lists every branch body's calls, so
+/// only a call no body makes is known to be header-only), an event's own `calls` list holds
+/// just what its header says: sema adds a handler's body calls to that handler's list. So an
+/// event-level `calls X` is run by every handler whose body does not make it, whatever the
+/// other handlers do.
 fn event_handler_effects(ev: &EventDecl) -> Vec<BranchEffects> {
-    let made_by_some_body: Vec<&String> = ev.handlers.iter().flat_map(|h| body_call_and_spawn_names(&h.body).0).collect();
-    let event_level: Vec<&String> = ev.calls.iter().filter(|c| !made_by_some_body.contains(c)).collect();
     ev.handlers
         .iter()
         .map(|h| {
             let (body_calls, body_spawns) = body_call_and_spawn_names(&h.body);
-            let mut calls = event_level.clone();
-            for c in h.calls.iter().filter(|c| !body_calls.contains(c)) {
+            let mut calls: Vec<&String> = Vec::new();
+            for c in ev.calls.iter().chain(&h.calls).filter(|c| !body_calls.contains(c)) {
                 push_unique(&mut calls, c);
             }
             let spawns: Vec<&String> = h.spawns.iter().filter(|e| !body_spawns.contains(e)).collect();
@@ -393,6 +496,12 @@ impl PathPosition {
     /// between them.
     pub fn runs_whenever(&self, other: &PathPosition) -> bool {
         other.guards.starts_with(&self.guards) && (self.order < other.order || self.returns_before == other.returns_before)
+    }
+
+    /// Whether the statement here comes after the one at `other` in program order (both from
+    /// the same walk).
+    pub fn comes_after(&self, other: &PathPosition) -> bool {
+        self.order > other.order
     }
 
     /// Whether the statement runs on every path through the walked block.
@@ -679,7 +788,8 @@ impl<'s> BodyScanner<'s> {
 /// A loop that deletes every row it visits: `for c in query Card by(acct == a) { delete c }`
 /// (the rows referencing `a`) or an unfiltered `for c in query Card { delete c }` (all rows).
 /// The `delete` must run on every iteration (not under an `if`, a nested loop or after a
-/// `return`). The loop itself may run zero times: then no row references the deleted one.
+/// `return`), and the body must not `return` at all: the loop must visit every row. The loop
+/// itself may run zero times: then no row references the deleted one.
 pub(super) struct LoopCascade<'s> {
     /// The row name the filter compares the `ref` field with; `None` for an unfiltered loop.
     pub target: Option<&'s str>,
@@ -691,11 +801,14 @@ pub(super) struct LoopCascade<'s> {
 pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<'s>> {
     let StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } = &st.kind else { return None };
     let referencing = spec.resources.iter().position(|r| r.name == *res_name)?;
-    let mut deletes_each_row = false;
+    let (mut deletes_each_row, mut may_exit_early) = (false, false);
     walk_positions(body, &mut |inner, at| {
         deletes_each_row |= at.always_runs() && matches!(&inner.kind, StmtKind::Delete { target_name, by_key: None } if target_name == var_name);
+        may_exit_early |= matches!(inner.kind, StmtKind::Return { .. });
     });
-    if !deletes_each_row {
+    // A `return` anywhere in the body (even after the delete) may end the loop after its first
+    // rows, leaving the rest pointing at the deleted row.
+    if !deletes_each_row || may_exit_early {
         return None;
     }
     match (filter_cols.as_slice(), filter_values.as_slice()) {
@@ -790,48 +903,156 @@ pub(super) fn body_critical_path_of(spec: &Spec, summary: &SpecSummary, stmts: &
 }
 
 fn body_critical_path(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> CriticalPath {
+    block_critical_path(walk, stmts).worst()
+}
+
+/// The critical paths of a block (see `PathCosts`).
+fn block_critical_path(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> PathCosts<CriticalPath> {
     let spec = walk.spec;
-    let mut total = CriticalPath::default();
+    let mut costs: PathCosts<CriticalPath> = PathCosts::start();
     for st in stmts {
+        if costs.through.is_none() {
+            break; // every path returned: the rest is unreachable
+        }
         match &st.kind {
             StmtKind::Call { callee, retries, .. } | StmtKind::LetCall { callee, retries, .. } => {
                 let Some(cidx) = spec.actions.iter().position(|a| a.name == *callee) else { continue };
                 let attempts = 1 + u64::from(*retries);
                 let times = if *retries > 0 { format!(" x{}", attempts) } else { String::new() };
+                let mut call = CriticalPath::default();
                 match spec.actions[cidx].timeout_ms {
                     Some(tms) => {
-                        total.ms = total.ms.saturating_add(tms.saturating_mul(attempts));
-                        total.push(format!("{}({}ms{})", callee, tms, times));
+                        call.ms = tms.saturating_mul(attempts);
+                        call.push(format!("{}({}ms{})", callee, tms, times));
                     }
                     None => {
                         let inner = action_critical_path(walk, cidx);
                         if inner.ms > 0 {
-                            total.ms = total.ms.saturating_add(inner.ms.saturating_mul(attempts));
+                            call.ms = inner.ms.saturating_mul(attempts);
                             // Named by its total only: nesting the callee's own chain would grow
                             // exponentially along call DAGs.
-                            total.push(format!("{}({}ms via its callees{})", callee, inner.ms, times));
+                            call.push(format!("{}({}ms via its callees{})", callee, inner.ms, times));
                         }
                     }
                 }
+                costs.then(&PathCosts::single(call));
             }
-            StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                let inner = body_critical_path(walk, body);
-                total.ms = total.ms.saturating_add(inner.ms);
-                total.chain.extend(inner.chain);
-                total.chain.truncate(CriticalPath::MAX_LISTED);
+            StmtKind::Return { .. } => costs.end_path(),
+            StmtKind::Tx { body, .. } => {
+                let inner = block_critical_path(walk, body);
+                costs.then(&inner);
+            }
+            // A loop body counts once; the loop may also run zero times.
+            StmtKind::ForQuery { body, .. } => {
+                let mut inner = block_critical_path(walk, body);
+                inner.join_through(&CriticalPath::default());
+                costs.then(&inner);
             }
             StmtKind::If { then_body, else_body, .. } => {
-                let t = body_critical_path(walk, then_body);
-                let e = body_critical_path(walk, else_body);
-                let longer = if t.ms >= e.ms { t } else { e };
-                total.ms = total.ms.saturating_add(longer.ms);
-                total.chain.extend(longer.chain);
-                total.chain.truncate(CriticalPath::MAX_LISTED);
+                let mut arms = block_critical_path(walk, then_body);
+                arms.join(block_critical_path(walk, else_body));
+                costs.then(&arms);
             }
             _ => {}
         }
     }
-    total
+    costs
+}
+
+/// A cost that adds up along a path and of which the worst path is kept (`CriticalPath`,
+/// `TxSequence`).
+trait PathCost: Clone + Default {
+    fn weight(&self) -> u64;
+    /// This cost followed by `next`.
+    fn append_cost(&mut self, next: &Self);
+}
+
+impl PathCost for CriticalPath {
+    fn weight(&self) -> u64 {
+        self.ms
+    }
+
+    fn append_cost(&mut self, next: &Self) {
+        self.ms = self.ms.saturating_add(next.ms);
+        self.chain.extend(next.chain.iter().cloned());
+        self.chain.truncate(CriticalPath::MAX_LISTED);
+    }
+}
+
+impl PathCost for TxSequence {
+    fn weight(&self) -> u64 {
+        self.count
+    }
+
+    fn append_cost(&mut self, next: &Self) {
+        self.append(next, "");
+    }
+}
+
+/// The worst cost of a block's paths, split by how they leave it: those that fall through to
+/// the statement after it (`None`: none does) and those that end at a `return` inside it. A
+/// returned path does not go on to later statements, so e.g. a header call placed before a
+/// `return` and again at the end of the branch (see `BranchEffects`) counts once per path.
+struct PathCosts<C> {
+    through: Option<C>,
+    returned: Option<C>,
+}
+
+impl<C: PathCost> PathCosts<C> {
+    /// The empty block: one path, costing nothing yet.
+    fn start() -> Self {
+        PathCosts { through: Some(C::default()), returned: None }
+    }
+
+    /// A block with one path that falls through at cost `cost`.
+    fn single(cost: C) -> Self {
+        PathCosts { through: Some(cost), returned: None }
+    }
+
+    /// The falling-through path ends at a `return` here.
+    fn end_path(&mut self) {
+        if let Some(path) = self.through.take() {
+            self.returned = worse(self.returned.take(), Some(path));
+        }
+    }
+
+    /// Continues the falling-through path with a nested block.
+    fn then(&mut self, inner: &PathCosts<C>) {
+        let Some(before) = self.through.take() else { return };
+        let extended = |inner_cost: &Option<C>| {
+            inner_cost.as_ref().map(|c| {
+                let mut path = before.clone();
+                path.append_cost(c);
+                path
+            })
+        };
+        self.returned = worse(self.returned.take(), extended(&inner.returned));
+        self.through = extended(&inner.through);
+    }
+
+    /// Either this block or `other` runs (the arms of an `if`).
+    fn join(&mut self, other: PathCosts<C>) {
+        self.through = worse(self.through.take(), other.through);
+        self.returned = worse(self.returned.take(), other.returned);
+    }
+
+    /// Adds a way of falling through at cost `cost` (a loop running zero times).
+    fn join_through(&mut self, cost: &C) {
+        self.through = worse(self.through.take(), Some(cost.clone()));
+    }
+
+    /// The worst path, however it ends.
+    fn worst(self) -> C {
+        worse(self.through, self.returned).unwrap_or_default()
+    }
+}
+
+/// The costlier of two optional costs (the first on a tie).
+fn worse<C: PathCost>(a: Option<C>, b: Option<C>) -> Option<C> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.weight() > a.weight() { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The transactions one execution path commits, in order (see `sequential_txs`).
@@ -916,29 +1137,62 @@ pub(super) fn sequential_txs(spec: &Spec, summary: &SpecSummary, stmts: &[Stmt])
 }
 
 fn txs_in(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> TxSequence {
-    let mut seq = TxSequence::default();
+    block_txs(walk, stmts).worst()
+}
+
+/// The transaction sequences of a block (see `PathCosts`).
+fn block_txs(walk: &mut CallGraphWalk, stmts: &[Stmt]) -> PathCosts<TxSequence> {
+    let mut costs: PathCosts<TxSequence> = PathCosts::start();
     for st in stmts {
+        if costs.through.is_none() {
+            break;
+        }
         match &st.kind {
-            StmtKind::Tx { label, .. } => seq.push(label.as_deref().unwrap_or("tx")),
+            StmtKind::Tx { label, .. } => {
+                let mut one = TxSequence::default();
+                one.push(label.as_deref().unwrap_or("tx"));
+                costs.then(&PathCosts::single(one));
+            }
             StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
                 let Some(cidx) = walk.spec.actions.iter().position(|a| a.name == *callee) else { continue };
-                let inner = action_committed_txs(walk, cidx);
-                seq.append(&inner, &format!(" (in {})", callee));
+                let mut inner = TxSequence::default();
+                inner.append(&action_committed_txs(walk, cidx), &format!(" (in {})", callee));
+                costs.then(&PathCosts::single(inner));
             }
+            StmtKind::Return { .. } => costs.end_path(),
             StmtKind::If { then_body, else_body, .. } => {
-                let t = txs_in(walk, then_body);
-                let e = txs_in(walk, else_body);
-                seq.append(if t.count >= e.count { &t } else { &e }, "");
+                let mut arms = block_txs(walk, then_body);
+                arms.join(block_txs(walk, else_body));
+                costs.then(&arms);
             }
+            // Two iterations (the second may return); the loop may also run zero times.
             StmtKind::ForQuery { body, .. } => {
-                let once = txs_in(walk, body);
-                seq.append(&once, " (row 1)");
-                seq.append(&once, " (row 2)");
+                let once = block_txs(walk, body);
+                let mut loop_costs = PathCosts::start();
+                loop_costs.then(&labeled(&once, " (row 1)"));
+                loop_costs.then(&labeled(&once, " (row 2)"));
+                let mut first_only = PathCosts::start();
+                first_only.then(&labeled(&once, " (row 1)"));
+                loop_costs.join(first_only);
+                loop_costs.join_through(&TxSequence::default());
+                costs.then(&loop_costs);
             }
             _ => {}
         }
     }
-    seq
+    costs
+}
+
+/// `costs` with `suffix` added to its transaction labels.
+fn labeled(costs: &PathCosts<TxSequence>, suffix: &str) -> PathCosts<TxSequence> {
+    let relabel = |seq: &Option<TxSequence>| {
+        seq.as_ref().map(|seq| {
+            let mut out = TxSequence::default();
+            out.append(seq, suffix);
+            out
+        })
+    };
+    PathCosts { through: relabel(&costs.through), returned: relabel(&costs.returned) }
 }
 
 /// Whether a system is outside the `InternalSystem` group (every system is, when the spec

@@ -1,0 +1,31 @@
+// expect: finding DANGLING_REFERENCE
+// The cascade deletes a's cards, then a new card pointing at a is created before a is deleted:
+// the cascade no longer covers the delete.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            create Card { acct: a }
+            delete a
+        }
+    }
+}
