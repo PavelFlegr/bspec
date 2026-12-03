@@ -1,0 +1,5 @@
+// `resource Actor` was accepted, but `x: Actor` is the built-in Actor type, so the
+// resource's own flows were checked against the wrong type.
+// expect: error resource cannot be named 'Actor'
+resource Actor { states { X, Y } v: int }
+action F(x: Actor) { on NotFound on ResourceUnavailable on Timeout on Ok }

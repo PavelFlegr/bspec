@@ -449,7 +449,49 @@ fn report_duplicates<'a>(
     }
 }
 
+/// Names the language gives a meaning of its own: the built-in types and the acting party.
+const BUILT_IN_TYPE_NAMES: [&str; 5] = ["int", "bool", "key", "Actor", "actor"];
+
+/// Systems, resources and groups share one namespace: a bare name in an expression or type
+/// (`actor == A`, `x: A`, `actor in A`) must mean one thing, and `Actor` / `int` / `bool` /
+/// `key` / `actor` already mean a built-in type or the acting party (`resource Actor` would
+/// silently be the built-in `Actor` type in every parameter declared with it).
+fn check_type_level_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    let declared = spec
+        .systems
+        .iter()
+        .map(|s| ("system", s.name.as_str(), s.loc))
+        .chain(spec.resources.iter().map(|r| ("resource", r.name.as_str(), r.loc)))
+        .chain(spec.groups.iter().map(|g| ("group", g.name.as_str(), g.loc)));
+    let mut seen: Vec<(&str, &str, SrcLoc)> = Vec::new();
+    for (what, name, loc) in declared {
+        if BUILT_IN_TYPE_NAMES.contains(&name) {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("{} cannot be named '{}': it is a built-in name; rename it", what, name),
+            ));
+        } else if let Some(&(first_what, _, first_loc)) = seen.iter().find(|(kind, n, _)| *n == name && *kind != what) {
+            // Same-kind duplicates are reported by `check_duplicate_names`.
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "{} '{}' has the name of {} '{}' (declared at {}); systems, resources and groups need distinct names",
+                    what,
+                    name,
+                    first_what,
+                    name,
+                    names.at(first_loc)
+                ),
+            ));
+        }
+        seen.push((what, name, loc));
+    }
+}
+
 fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    check_type_level_names(names, spec, errors);
     report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     for r in &spec.resources {
         // States carry no individual location; report them at the resource.
