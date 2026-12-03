@@ -611,7 +611,18 @@ fn has_unguarded(stmts: &[Stmt], pred: &mut impl FnMut(&Stmt) -> bool) -> bool {
 #[derive(Clone, Default, Debug)]
 pub(super) struct CriticalPath {
     pub ms: u64,
+    /// The first `MAX_LISTED` calls on the path.
     pub chain: Vec<String>,
+}
+
+impl CriticalPath {
+    const MAX_LISTED: usize = 16;
+
+    fn push(&mut self, call: String) {
+        if self.chain.len() < Self::MAX_LISTED {
+            self.chain.push(call);
+        }
+    }
 }
 
 /// Per action, the worst-case time its branches wait on downstream calls: a call to an
@@ -665,13 +676,15 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
                 match spec.actions[cidx].timeout_ms {
                     Some(tms) => {
                         total.ms = total.ms.saturating_add(tms.saturating_mul(attempts));
-                        total.chain.push(format!("{}({}ms{})", callee, tms, times));
+                        total.push(format!("{}({}ms{})", callee, tms, times));
                     }
                     None => {
                         let inner = action_critical_path(spec, cidx, memo, on_stack);
                         if inner.ms > 0 {
                             total.ms = total.ms.saturating_add(inner.ms.saturating_mul(attempts));
-                            total.chain.push(format!("{}{}[{}]", callee, times, inner.chain.join(" + ")));
+                            // Named by its total only: nesting the callee's own chain would grow
+                            // exponentially along call DAGs.
+                            total.push(format!("{}({}ms via its callees{})", callee, inner.ms, times));
                         }
                     }
                 }
@@ -680,6 +693,7 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
                 let inner = body_critical_path(spec, body, memo, on_stack);
                 total.ms = total.ms.saturating_add(inner.ms);
                 total.chain.extend(inner.chain);
+                total.chain.truncate(CriticalPath::MAX_LISTED);
             }
             StmtKind::If { then_body, else_body, .. } => {
                 let t = body_critical_path(spec, then_body, memo, on_stack);
@@ -687,6 +701,7 @@ fn body_critical_path(spec: &Spec, stmts: &[Stmt], memo: &mut [Option<CriticalPa
                 let longer = if t.ms >= e.ms { t } else { e };
                 total.ms = total.ms.saturating_add(longer.ms);
                 total.chain.extend(longer.chain);
+                total.chain.truncate(CriticalPath::MAX_LISTED);
             }
             _ => {}
         }

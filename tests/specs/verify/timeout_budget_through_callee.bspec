@@ -1,0 +1,23 @@
+// B has no timeout of its own but waits up to 500 ms for C; A gives B only 100 ms.
+// expect: finding TIMEOUT_BUDGET_EXCEEDED
+subsystem S
+layer test
+action C() timeout 500ms {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action B() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call C()
+    }
+}
+action A() timeout 100ms {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call B()
+    }
+}

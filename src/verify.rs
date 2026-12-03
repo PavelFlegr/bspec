@@ -3331,7 +3331,8 @@ impl<'a> Verifier<'a> {
                 if br.body.is_empty() {
                     continue;
                 }
-                let (crit_ms, chain) = self.critical_path_ms(&br.body);
+                // Through callees without a timeout of their own, which wait for their callees.
+                let summary::CriticalPath { ms: crit_ms, chain } = summary::body_critical_path_of(self.spec, &self.summary, &br.body);
                 if crit_ms > 0 && caller_to <= crit_ms {
                     let bl = format!("on {}", br.category.as_str());
                     self.report(
@@ -3442,58 +3443,30 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn critical_path_ms(&self, stmts: &[Stmt]) -> (u64, Vec<String>) {
-        let mut total = 0u64;
-        let mut chain = Vec::new();
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Call { callee, retries, .. }
-                | StmtKind::LetCall { callee, retries, .. } => {
-                    if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
-                        if let Some(tms) = target.timeout_ms {
-                            let attempts = 1 + (*retries as u64);
-                            let cost = tms.saturating_mul(attempts);
-                            total = total.saturating_add(cost);
-                            if *retries > 0 {
-                                chain.push(format!("{}({}ms x{})", callee, tms, attempts));
-                            } else {
-                                chain.push(format!("{}({}ms)", callee, tms));
-                            }
-                        }
-                    }
-                }
-                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                    let (sub, mut sc) = self.critical_path_ms(body);
-                    total = total.saturating_add(sub);
-                    chain.append(&mut sc);
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    let (t_ms, t_ch) = self.critical_path_ms(then_body);
-                    let (e_ms, e_ch) = self.critical_path_ms(else_body);
-                    if t_ms >= e_ms {
-                        total = total.saturating_add(t_ms);
-                        chain.extend(t_ch);
-                    } else {
-                        total = total.saturating_add(e_ms);
-                        chain.extend(e_ch);
-                    }
-                }
-                _ => {}
-            }
-        }
-        (total, chain)
-    }
-
     fn collect_call_retries(caller: &str, stmts: &[Stmt], out: &mut Vec<(String, String, u32, SrcLoc)>) {
         walk_stmts(stmts, &mut |st| {
             if let StmtKind::Call { callee, retries, .. } | StmtKind::LetCall { callee, retries, .. } = &st.kind {
                 out.push((caller.to_string(), callee.clone(), *retries, st.loc));
             }
         });
+    }
+
+    fn report_n_plus_one_query(&mut self, subject: &str, branch: &str, loc: SrcLoc, res_name: &str, loop_res: &str) {
+        self.report(
+            "N_PLUS_ONE_LOOP",
+            subject,
+            Some(branch),
+            loc,
+            &format!(
+                "N+1 DB query bottleneck: querying '{}' inside `for ... in query {}`. Use a batch query or join.",
+                res_name, loop_res
+            ),
+            Some(format!(
+                "{{\"loop_resource\":{},\"inner_op\":\"query\",\"target\":{}}}",
+                json_escape_str(loop_res),
+                json_escape_str(res_name)
+            )),
+        );
     }
 
     fn check_n_plus_one(
@@ -3506,6 +3479,10 @@ impl<'a> Verifier<'a> {
         for st in stmts {
             match &st.kind {
                 StmtKind::ForQuery { res_name, body, .. } => {
+                    // A nested loop runs its query once per row of the outer loop.
+                    if let Some(lres) = in_loop_res {
+                        self.report_n_plus_one_query(subject, branch, st.loc, res_name, lres);
+                    }
                     self.check_n_plus_one(subject, branch, body, Some(res_name.as_str()));
                 }
                 StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
@@ -3529,21 +3506,7 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Query { res_name, .. } => {
                     if let Some(lres) = in_loop_res {
-                        self.report(
-                            "N_PLUS_ONE_LOOP",
-                            subject,
-                            Some(branch),
-                            st.loc,
-                            &format!(
-                                "N+1 DB query bottleneck: querying '{}' inside `for ... in query {}`. Use a batch query or join.",
-                                res_name, lres
-                            ),
-                            Some(format!(
-                                "{{\"loop_resource\":{},\"inner_op\":\"query\",\"target\":{}}}",
-                                json_escape_str(lres),
-                                json_escape_str(res_name)
-                            )),
-                        );
+                        self.report_n_plus_one_query(subject, branch, st.loc, res_name, lres);
                     }
                 }
                 StmtKind::Tx { body, .. } => {
