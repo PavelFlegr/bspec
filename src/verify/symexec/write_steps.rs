@@ -222,26 +222,53 @@ impl SymExec<'_, '_> {
     /// Does every step on `slot` since the last commit point preserve `rule` on its own?
     fn steps_preserve(&mut self, rule_idx: usize, slot: usize, proofs: &mut HashMap<(u64, usize), bool>) -> bool {
         let steps: Vec<Rc<WriteStep>> = self.pending.steps.iter().filter(|step| step.slot == slot).cloned().collect();
-        for step in steps {
+        for (position, step) in steps.iter().enumerate() {
             let Some(r) = step.rules.iter().find(|r| r.rule == rule_idx) else {
                 // The step changed no cell the rule reads.
                 continue;
             };
-            // A small problem: the written values and what the `assume`s say about this row,
-            // every other value unknown (fewer hypotheses only make a proof stronger). When it
-            // does not suffice, the direct check decides, with the whole flow in view.
-            let proven = *proofs.entry((step.id, rule_idx)).or_insert_with(|| {
-                r.after_written.as_ref().is_some_and(|after| {
-                    let about_row: Vec<BoolExpr> =
-                        self.focused_assumptions.iter().filter(|(s, _)| *s == slot).map(|(_, a)| a.clone()).collect();
-                    let broken = [step.when.clone(), r.before.clone(), BoolExpr::not(after.clone())];
-                    self.store.refuted_by_conditions(&about_row, &broken)
-                })
-            });
+            let proven = match proofs.get(&(step.id, rule_idx)) {
+                Some(&proven) => proven,
+                None => {
+                    let proven = self.step_preserves(r, step, &steps[..position], slot);
+                    proofs.insert((step.id, rule_idx), proven);
+                    proven
+                }
+            };
             if !proven {
                 return false;
             }
         }
         true
+    }
+
+    /// Does `step` keep `rule` on `slot`? `earlier` are the steps on the row before it.
+    ///
+    /// First a small problem: the written values and what the `assume`s say about this row,
+    /// every other value unknown (fewer hypotheses only make a proof stronger). Most writes
+    /// are proven so. A write whose guard was established a few writes earlier
+    /// (`assume x.n >= 5; x.n = x.n + 5; ...; x.n = x.n - 5`) needs how the row's current
+    /// values follow from the ones the `assume` saw: the second try keeps the definitions of
+    /// the values a few writes back, and that the rule held before each of the last few steps on
+    /// the row where that step ran (true once every earlier step is proven, which `steps_preserve`
+    /// requires: they are proven first). When neither suffices, the direct check decides, with
+    /// the whole flow in view.
+    fn step_preserves(&self, r: &StepRule, step: &WriteStep, earlier: &[Rc<WriteStep>], slot: usize) -> bool {
+        /// How many writes back the second try follows the row's values.
+        const RECENT_VALUE_DEPTH: usize = 4;
+        let Some(after) = &r.after_written else { return false };
+        let mut about_row: Vec<BoolExpr> =
+            self.focused_assumptions.iter().filter(|(s, _)| *s == slot).map(|(_, a)| a.clone()).collect();
+        let broken = [step.when.clone(), r.before.clone(), BoolExpr::not(after.clone())];
+        if self.store.refuted_by_conditions(&about_row, &broken) {
+            return true;
+        }
+        // Steps further back than the values are followed could not connect to this one.
+        let recent = &earlier[earlier.len().saturating_sub(RECENT_VALUE_DEPTH)..];
+        let held_before = recent.iter().flat_map(|e| {
+            e.rules.iter().filter(|er| er.rule == r.rule).map(|er| BoolExpr::implies(e.when.clone(), er.before.clone()))
+        });
+        about_row.extend(held_before);
+        self.store.refuted_with_recent_values(&about_row, &broken, RECENT_VALUE_DEPTH)
     }
 }

@@ -1,8 +1,11 @@
 // expect: finding INVARIANT_VIOLATION
+// expect: output violating rule 'Lim'
 // expect: no-finding INCONCLUSIVE
-// stress_params_20 with two assumes swapped: the write steps no longer prove p1 and p2 on their
-// own, so their exact checks search the aliasing of twenty parameters (7 s before the reference
-// row links; about 3 s now, a hard refutation for the solver).
+// stress_params_20 with two assumes swapped: `p1.balance - 5` and `p2.balance - 5` are no
+// longer guarded by the write right before them, so a write step proves them only through the
+// row's values a few writes back (`assume p2.balance >= 5; p2.balance = p2.balance + 5; ...`).
+// Without that, their exact checks searched the aliasing of twenty parameters (3.4 s in release,
+// over 20 s in a debug build).
 subsystem S
 layer test
 resource Account {

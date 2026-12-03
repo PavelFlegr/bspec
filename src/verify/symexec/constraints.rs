@@ -287,7 +287,14 @@ impl ConstraintStore {
     /// problem than `query`'s: `true` proves `query` UNSAT too (it only drops formulas),
     /// `false` proves nothing.
     pub fn refuted_by_conditions(&self, assumptions: &[BoolExpr], goals: &[BoolExpr]) -> bool {
-        matches!(self.solve(assumptions, goals, &[], Slice::Conditions), SatResult::Unsat)
+        matches!(self.solve(assumptions, goals, &[], Slice::Conditions { value_depth: 0 }), SatResult::Unsat)
+    }
+
+    /// Like `refuted_by_conditions`, also keeping the definitions of the integers the formulas
+    /// use, up to `value_depth` definitions deep (`x2 = ite(c, x1 + 5, x1)`, then `x1`'s
+    /// definition, ...). Still a subset of `query`'s formulas, so `true` proves it UNSAT.
+    pub fn refuted_with_recent_values(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], value_depth: usize) -> bool {
+        matches!(self.solve(assumptions, goals, &[], Slice::Conditions { value_depth }), SatResult::Unsat)
     }
 
     /// Is the conjunction of `formulas` satisfiable on its own (no stored formula)?
@@ -319,7 +326,7 @@ impl ConstraintStore {
         loop {
             let model = match solving::solve(formulas.clone(), self.bools, self.ints) {
                 // `Conditions` slices only ever prove UNSAT, which needs no link.
-                SatResult::Sat(model) if slice == Slice::Connected => model,
+                SatResult::Sat(model) if matches!(slice, Slice::Connected) => model,
                 other => return other,
             };
             // A broken link's pair of rows is the same row in this model: all of that pair's
@@ -347,7 +354,7 @@ impl ConstraintStore {
     fn relevant_items_with_links(&self, mut seeds: Vec<Var>, slice: Slice) -> (Vec<bool>, HashSet<usize>) {
         loop {
             let (keep, kept_vars) = self.relevant_items(&seeds, slice);
-            if slice == Slice::Conditions {
+            if let Slice::Conditions { .. } = slice {
                 return (keep, kept_vars);
             }
             let before = seeds.len();
@@ -402,10 +409,11 @@ impl ConstraintStore {
     /// defined variable constrains its inputs). Definitions: those whose outputs some kept
     /// formula mentions. Returns them with every variable they mention.
     fn relevant_items(&self, seeds: &[Var], slice: Slice) -> (Vec<bool>, HashSet<usize>) {
-        let mut needed: Vec<usize> = seeds.iter().map(|v| v.index()).collect();
+        // Per variable to visit, how many integer definitions were followed to reach it.
+        let mut needed: Vec<(usize, usize)> = seeds.iter().map(|v| (v.index(), 0)).collect();
         let mut keep = vec![false; self.items.len()];
         if slice == Slice::Connected {
-            let mut query_roots: Vec<usize> = needed.iter().map(|&v| self.components.root(v)).collect();
+            let mut query_roots: Vec<usize> = needed.iter().map(|&(v, _)| self.components.root(v)).collect();
             query_roots.sort_unstable();
             query_roots.dedup();
             for (idx, item) in self.items.iter().enumerate() {
@@ -413,26 +421,35 @@ impl ConstraintStore {
                     item.vars.first().is_some_and(|&v| query_roots.binary_search(&self.components.root(v)).is_ok());
                 if item.defines.is_empty() && connected {
                     keep[idx] = true;
-                    needed.extend(item.vars.iter().copied());
+                    needed.extend(item.vars.iter().map(|&v| (v, 0)));
                 }
             }
         }
-        let mut seen = HashSet::new();
-        while let Some(v) = needed.pop() {
-            if !seen.insert(v) {
+        let value_depth = match slice {
+            Slice::Connected => usize::MAX,
+            Slice::Conditions { value_depth } => value_depth,
+        };
+        // The fewest integer definitions followed to reach each visited variable: one reached
+        // again more directly may now have its definition in range.
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        while let Some((v, depth)) = needed.pop() {
+            if seen.get(&v).is_some_and(|&d| d <= depth) {
                 continue;
             }
+            seen.insert(v, depth);
             // `Var::index` of a boolean is even.
-            if slice == Slice::Conditions && v % 2 == 1 {
+            let is_int = v % 2 == 1;
+            if is_int && depth >= value_depth {
                 continue;
             }
             let idx = self.definition_of.get(v).copied().unwrap_or(usize::MAX);
-            if idx < self.items.len() && !keep[idx] {
+            if idx < self.items.len() {
                 keep[idx] = true;
-                needed.extend(self.items[idx].vars.iter().copied());
+                let inner_depth = if is_int { depth.saturating_add(1) } else { depth };
+                needed.extend(self.items[idx].vars.iter().map(|&input| (input, inner_depth)));
             }
         }
-        (keep, seen)
+        (keep, seen.into_keys().collect())
     }
 }
 
@@ -441,8 +458,9 @@ impl ConstraintStore {
 enum Slice {
     /// Definitions the question uses and every constraint connected to it: the exact answer.
     Connected,
-    /// Only the definitions of the boolean variables the question uses, transitively.
-    Conditions,
+    /// Only the definitions of the boolean variables the question uses, transitively, and of
+    /// the integers it uses up to `value_depth` definitions deep (0: integers stay unknown).
+    Conditions { value_depth: usize },
 }
 
 /// Union-find over `Var::index`es that can undo unions (union by size, no path
