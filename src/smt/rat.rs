@@ -17,6 +17,18 @@ pub struct Rat {
 fn gcd(mut a: i128, mut b: i128) -> i128 {
     a = a.abs();
     b = b.abs();
+    if a == 1 || b == 1 {
+        return 1;
+    }
+    // Native 64-bit remainders are far cheaper than 128-bit ones.
+    if let (Ok(mut x), Ok(mut y)) = (u64::try_from(a), u64::try_from(b)) {
+        while y != 0 {
+            let t = x % y;
+            x = y;
+            y = t;
+        }
+        return if x == 0 { 1 } else { x as i128 };
+    }
     while b != 0 {
         let t = a % b;
         a = b;
@@ -40,6 +52,9 @@ impl Rat {
         if den < 0 {
             num = -num;
             den = -den;
+        }
+        if den == 1 {
+            return Ok(Self { num, den });
         }
         let g = gcd(num, den);
         Ok(Self { num: num / g, den: den / g })
@@ -66,6 +81,9 @@ impl Rat {
     }
 
     pub fn checked_add(self, rhs: Rat) -> Result<Rat, Overflow> {
+        if self.den == 1 && rhs.den == 1 {
+            return Rat::new(self.num.checked_add(rhs.num).ok_or(Overflow)?, 1);
+        }
         if self.den == rhs.den {
             return Rat::new(self.num.checked_add(rhs.num).ok_or(Overflow)?, self.den);
         }
@@ -84,6 +102,10 @@ impl Rat {
     pub fn checked_mul(self, rhs: Rat) -> Result<Rat, Overflow> {
         if self.num == 0 || rhs.num == 0 {
             return Ok(Rat::ZERO);
+        }
+        if self.den == 1 && rhs.den == 1 {
+            let num = self.num.checked_mul(rhs.num).ok_or(Overflow)?;
+            return if num == i128::MIN { Err(Overflow) } else { Ok(Rat { num, den: 1 }) };
         }
         // Cross-reduce first so the products stay as small as possible.
         let g1 = gcd(self.num, rhs.den);
