@@ -237,3 +237,66 @@ fn new_unique_index_is_breaking() {
     let wider = "resource U { states { X } initial X  email : key  org : key  unique index(email)  unique index(org, email) }\n";
     assert_not_breaking(&run_diff("unique-wider", old_unique, wider));
 }
+
+#[test]
+fn rules_and_permissions_gaining_states_are_breaking() {
+    // A stateless resource gains states (and a ref to a brand-new resource): old rows can be in
+    // any state, so rules and permissions about states are not vacuously implied.
+    let old = "resource R { n : int }\n\
+               action Pay(r: R, amount: int) { on Ok on Unauthorized }\n\
+               permission P on Pay(actor, r, amount) { true }\n";
+    let new = "resource R { states { A, B } initial A  n : int }\n\
+               action Pay(r: R, amount: int) { on Ok on Unauthorized }\n\
+               permission P on Pay(actor, r, amount) { r.state == B and amount < 0 }\n\
+               rule Big { forall r: R => r.n >= 100 and r.state != B }\n";
+    let run = run_diff("stateless-gains-states", old, new);
+    assert_breaking(&run, &["[BREAKING_ADDED_RULE] (Big)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+
+    let old = "resource T { states { Open } initial Open  n : int }\n";
+    let new = "resource N { states { X, Y } initial X }\n\
+               resource T { states { Open } initial Open  n : int  link : ref N }\n\
+               rule Big { forall t: T => t.n >= 100 or t.link.state == Y }\n";
+    assert_breaking(&run_diff("new-ref-resource-state", old, new), &["[BREAKING_ADDED_RULE] (Big)"]);
+}
+
+const PAY_BY_STAFF: &str = "action Pay(a: Acct) { on Ok on Unauthorized }\n\
+                            permission P on Pay(actor, a) { actor in Staff }\n";
+
+#[test]
+fn removed_group_parent_is_breaking() {
+    let old = format!("{ACCT}group Staff\ngroup Manager in Staff\n{PAY_BY_STAFF}");
+    let new = format!("{ACCT}group Staff\ngroup Manager\n{PAY_BY_STAFF}");
+    let run = run_diff("group-parent", &old, &new);
+    assert_breaking(&run, &["[BREAKING_REMOVED_GROUP_PARENT] (Manager)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    // Adding a parent only grants access.
+    assert_not_breaking(&run_diff("group-parent-added", &new, &old));
+}
+
+#[test]
+fn removed_system_membership_is_breaking() {
+    let old = format!("{ACCT}group Staff\nsystem Cron in Staff\n{PAY_BY_STAFF}");
+    let left_group = format!("{ACCT}group Staff\nsystem Cron\n{PAY_BY_STAFF}");
+    let run = run_diff("system-group", &old, &left_group);
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM_GROUP] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    let removed = format!("{ACCT}group Staff\n{PAY_BY_STAFF}");
+    let run = run_diff("system-removed", &old, &removed);
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    // Unchanged hierarchy with the same permission text stays clean.
+    assert_not_breaking(&run_diff("system-same", &old, &old));
+}
+
+#[test]
+fn changed_state_map_is_breaking() {
+    let spec = |parent: &str| {
+        format!(
+            "layer product\n\
+             resource Account {{ states {{ Active, Frozen }} initial Active  balance : int }}\n\
+             rule NonNeg {{ forall a: Account => a.state == Active -> a.balance >= 0 }}\n\
+             layer eng refines product\n\
+             refine resource Account {{\n    states {{ Overdrawn }}\n    map Overdrawn -> {parent}\n}}\n"
+        )
+    };
+    let run = run_diff("state-map", &spec("Frozen"), &spec("Active"));
+    assert_breaking(&run, &["[BREAKING_CHANGED_STATE_MAP] (Account.Overdrawn)", "[BREAKING_TIGHTENED_RULE] (NonNeg)"]);
+    assert_not_breaking(&run_diff("state-map-same", &spec("Frozen"), &spec("Frozen")));
+}
