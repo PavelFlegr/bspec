@@ -25,10 +25,10 @@ impl Server {
             NEXT_ID.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = std::fs::remove_file(&db_path);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
-            .args(["serve", "--port", "0", "--db"])
-            .arg(&db_path)
-            .stdout(Stdio::piped())
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bspec-rs"));
+        command.args(["serve", "--port", "0", "--db"]).arg(&db_path).stdout(Stdio::piped());
+        kill_when_test_thread_exits(&mut command);
+        let mut child = command
             .spawn()
             .expect("start bspec-rs serve");
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -86,6 +86,29 @@ impl Server {
         rest.split(',').next().unwrap().parse().unwrap()
     }
 }
+
+/// `Drop` alone is not enough: dev builds use the Cranelift backend, where a panic aborts
+/// the test process without unwinding, so a failing test would leave its server running.
+/// The kernel kills the server when the thread that spawned it exits, however it exits.
+#[cfg(target_os = "linux")]
+fn kill_when_test_thread_exits(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: u64 = 9;
+    // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_when_test_thread_exits(_command: &mut Command) {}
 
 impl Drop for Server {
     fn drop(&mut self) {
