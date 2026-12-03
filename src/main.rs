@@ -1,5 +1,6 @@
 mod ast;
 mod db;
+mod deep_stack;
 mod diff;
 mod layers;
 mod lexer;
@@ -133,6 +134,12 @@ fn diff_all_layers(old_path: &str, new_path: &str) -> Vec<diff::BreakingChange> 
 }
 
 fn main() {
+    // Every command parses and checks specs recursively; give it a stack deep enough for
+    // the parser's maximum nesting (the web server's request handling inherits it too).
+    deep_stack::run_with_deep_stack(run_command);
+}
+
+fn run_command() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
