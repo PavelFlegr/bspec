@@ -1610,50 +1610,181 @@ fn format_query_filter(filter_cols: &[String], filter_values: &[Option<Expr>]) -
     format!(" by({})", filters.join(", "))
 }
 
+/// Binding strength of the parser's expression levels, loosest first (see `parser.rs`:
+/// `parse_implies` .. `parse_postfix`). A subexpression needs parentheses only when it binds
+/// more loosely than the position it appears in requires.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Prec {
+    Implies,
+    Or,
+    And,
+    Compare,
+    Add,
+    Mul,
+    Unary,
+    Postfix,
+}
+
+/// Where a subexpression is rendered: the loosest level that may appear there unparenthesized,
+/// and whether anything of the enclosing expression follows it. A quantifier body extends as
+/// far right as possible, so a quantifier followed by more input must be parenthesized:
+/// `(forall a: A => p) and q` must not re-parse as `forall a: A => (p and q)`.
+#[derive(Clone, Copy)]
+struct ExprSlot {
+    min_prec: Prec,
+    rightmost: bool,
+}
+
+impl ExprSlot {
+    /// A complete expression that ends at a delimiter (end of line, `,`, `)`, `{`).
+    const WHOLE: ExprSlot = ExprSlot { min_prec: Prec::Implies, rightmost: true };
+
+    /// The left operand of a binary operator: something always follows it.
+    fn left(min_prec: Prec) -> ExprSlot {
+        ExprSlot { min_prec, rightmost: false }
+    }
+
+    /// The right operand: it ends wherever the whole operator expression ends.
+    fn right(self, min_prec: Prec) -> ExprSlot {
+        ExprSlot { min_prec, rightmost: self.rightmost }
+    }
+}
+
+/// Renders an expression with only the parentheses its structure needs. Parenthesizing every
+/// operator would add a nesting level per operator, so a valid spec near the parser's nesting
+/// limit would be refused when it is re-parsed after a round trip through the DB.
 fn format_expr(e: &Expr) -> String {
+    let mut out = String::new();
+    write_expr(&mut out, e, ExprSlot::WHOLE);
+    out
+}
+
+fn write_expr(out: &mut String, e: &Expr, slot: ExprSlot) {
+    let needs_parens = expr_prec(e) < slot.min_prec || (is_quantifier(e) && !slot.rightmost);
+    if needs_parens {
+        out.push('(');
+        write_expr_bare(out, e, ExprSlot::WHOLE);
+        out.push(')');
+    } else {
+        write_expr_bare(out, e, slot);
+    }
+}
+
+fn is_quantifier(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Quant { .. })
+}
+
+/// The parser level that produces this expression without parentheses.
+fn expr_prec(e: &Expr) -> Prec {
     match &e.kind {
-        ExprKind::IntLit(n) => n.to_string(),
-        ExprKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
-        ExprKind::Ident { name, .. } => name.clone(),
-        ExprKind::Field { target, field, .. } => format!("{}.{}", format_expr(target), field),
+        ExprKind::Binary { op, .. } => binary_prec(*op),
+        ExprKind::InGroup { .. } => Prec::Compare,
+        ExprKind::Unary { .. } => Prec::Unary,
+        // `-5` is parsed by the unary level (as a folded literal).
+        ExprKind::IntLit(n) if *n < 0 => Prec::Unary,
+        _ => Prec::Postfix,
+    }
+}
+
+fn binary_prec(op: BinaryOp) -> Prec {
+    match op {
+        BinaryOp::Implies => Prec::Implies,
+        BinaryOp::Or => Prec::Or,
+        BinaryOp::And => Prec::And,
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Prec::Compare,
+        BinaryOp::Add | BinaryOp::Sub => Prec::Add,
+        BinaryOp::Mul => Prec::Mul,
+    }
+}
+
+fn binary_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Eq => "==",
+        BinaryOp::Neq => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
+        BinaryOp::Implies => "->",
+    }
+}
+
+/// Minimum levels of a binary operator's (left, right) operands, mirroring the parser:
+/// `->` is right-associative, comparisons do not chain, the other operators are
+/// left-associative.
+fn operand_precs(op: BinaryOp) -> (Prec, Prec) {
+    match binary_prec(op) {
+        Prec::Implies => (Prec::Or, Prec::Implies),
+        Prec::Or => (Prec::Or, Prec::And),
+        Prec::And => (Prec::And, Prec::Compare),
+        Prec::Compare => (Prec::Add, Prec::Add),
+        Prec::Add => (Prec::Add, Prec::Mul),
+        _ => (Prec::Mul, Prec::Unary),
+    }
+}
+
+/// Renders `e` itself, assuming the caller already decided it needs no parentheses.
+fn write_expr_bare(out: &mut String, e: &Expr, slot: ExprSlot) {
+    match &e.kind {
+        ExprKind::IntLit(n) => out.push_str(&n.to_string()),
+        ExprKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        ExprKind::Ident { name, .. } => out.push_str(name),
+        ExprKind::Field { target, field, .. } => {
+            write_expr(out, target, ExprSlot::left(Prec::Postfix));
+            out.push('.');
+            out.push_str(field);
+        }
         ExprKind::RelCall { name, arg0, arg1, .. } => {
-            format!("{}({}, {})", name, format_expr(arg0), format_expr(arg1))
+            out.push_str(name);
+            out.push('(');
+            write_expr(out, arg0, ExprSlot::WHOLE);
+            out.push_str(", ");
+            write_expr(out, arg1, ExprSlot::WHOLE);
+            out.push(')');
         }
         ExprKind::InGroup { actor, group_name, .. } => {
-            format!("{} in {}", format_expr(actor), group_name)
+            write_expr(out, actor, ExprSlot::left(Prec::Add));
+            out.push_str(" in ");
+            out.push_str(group_name);
         }
-        ExprKind::Unary { op, operand } => match op {
-            UnaryOp::Not => format!("!({})", format_expr(operand)),
-            UnaryOp::Neg => format!("-({})", format_expr(operand)),
-        },
+        ExprKind::Unary { op, operand } => {
+            out.push_str(match op {
+                UnaryOp::Not => "!",
+                UnaryOp::Neg => "-",
+            });
+            // `-5` would re-parse as a folded literal and `--x` would not lex as two
+            // minus signs, so a negated literal or negation keeps its parentheses.
+            let operand_slot = slot.right(Prec::Unary);
+            let keep_parens = *op == UnaryOp::Neg
+                && matches!(operand.kind, ExprKind::IntLit(_) | ExprKind::Unary { op: UnaryOp::Neg, .. });
+            if keep_parens {
+                out.push('(');
+                write_expr_bare(out, operand, ExprSlot::WHOLE);
+                out.push(')');
+            } else {
+                write_expr(out, operand, operand_slot);
+            }
+        }
         ExprKind::Binary { op, lhs, rhs } => {
-            let sym = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Eq => "==",
-                BinaryOp::Neq => "!=",
-                BinaryOp::Lt => "<",
-                BinaryOp::Le => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Ge => ">=",
-                BinaryOp::And => "and",
-                BinaryOp::Or => "or",
-                BinaryOp::Implies => "->",
-            };
-            format!("({} {} {})", format_expr(lhs), sym, format_expr(rhs))
+            let (lhs_prec, rhs_prec) = operand_precs(*op);
+            write_expr(out, lhs, ExprSlot::left(lhs_prec));
+            out.push(' ');
+            out.push_str(binary_symbol(*op));
+            out.push(' ');
+            write_expr(out, rhs, slot.right(rhs_prec));
         }
-        ExprKind::Quant {
-            is_forall,
-            var_name,
-            res_name,
-            body,
-            ..
-        } => {
-            let kw = if *is_forall { "forall" } else { "exists" };
-            // Parenthesized because a quantifier body extends as far right as possible:
-            // `(forall a: A => p) and q` must not re-parse as `forall a: A => (p and q)`.
-            format!("({} {}: {} => {})", kw, var_name, res_name, format_expr(body))
+        ExprKind::Quant { is_forall, var_name, res_name, body, .. } => {
+            out.push_str(if *is_forall { "forall " } else { "exists " });
+            out.push_str(var_name);
+            out.push_str(": ");
+            out.push_str(res_name);
+            out.push_str(" => ");
+            write_expr(out, body, ExprSlot::WHOLE);
         }
     }
 }
@@ -1784,10 +1915,89 @@ mod persistence_tests {
             "action Notify(x: int) best_effort",
             "event Tick(r: R) serialized",
             "query R by(k == x)",
-            "((exists a: Account => (a.balance < 0)) -> false)",
+            "(exists a: Account => a.balance < 0) -> false",
         ] {
             assert!(rendered.contains(expected), "missing `{}` in:\n{}", expected, rendered);
         }
+    }
+
+    /// Every operator parenthesized: two expressions print the same exactly when they
+    /// have the same tree.
+    fn tree_of(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Unary { op, operand } => format!("{:?}({})", op, tree_of(operand)),
+            ExprKind::Binary { op, lhs, rhs } => format!("{:?}({}, {})", op, tree_of(lhs), tree_of(rhs)),
+            ExprKind::Quant { is_forall, var_name, res_name, body, .. } => {
+                format!("Quant({}, {}, {}, {})", is_forall, var_name, res_name, tree_of(body))
+            }
+            ExprKind::Field { target, field, .. } => format!("Field({}, {})", tree_of(target), field),
+            ExprKind::InGroup { actor, group_name, .. } => format!("In({}, {})", tree_of(actor), group_name),
+            ExprKind::RelCall { name, arg0, arg1, .. } => format!("{}({}, {})", name, tree_of(arg0), tree_of(arg1)),
+            ExprKind::IntLit(n) => format!("Int({})", n),
+            _ => format_expr(e),
+        }
+    }
+
+    fn parse_rule_body(body: &str) -> Expr {
+        let spec = parse_source("expr.bspec", &format!("rule R {{ {} }}\n", body)).unwrap();
+        spec.rules[0].body.clone()
+    }
+
+    #[test]
+    fn expressions_render_with_minimal_parentheses_and_the_same_tree() {
+        for (source, expected) in [
+            ("(a and b) or c", "a and b or c"),
+            ("a and (b or c)", "a and (b or c)"),
+            ("((a - (b - c)) - d)", "a - (b - c) - d"),
+            ("(a * (b + c))", "a * (b + c)"),
+            ("((p -> q) -> r)", "(p -> q) -> r"),
+            ("(p -> (q -> r))", "p -> q -> r"),
+            ("((a == b) == c)", "(a == b) == c"),
+            ("!(a == b) and !(!c)", "!(a == b) and !!c"),
+            ("-(5) + -(x) + -(-(y)) + -7", "-(5) + -x + -(-y) + -7"),
+            ("(forall a: A => a.v > 0) and q", "(forall a: A => a.v > 0) and q"),
+            ("q and (forall a: A => a.v > 0)", "q and forall a: A => a.v > 0"),
+            ("(exists a: A => a.v < 0) -> false", "(exists a: A => a.v < 0) -> false"),
+            ("!(forall a: A => p) or q", "!(forall a: A => p) or q"),
+            ("(x + y) in G and owner((a or b), c)", "x + y in G and owner(a or b, c)"),
+            ("(a == b) in G", "(a == b) in G"),
+            ("((forall a: A => a).v)", "(forall a: A => a).v"),
+        ] {
+            let original = parse_rule_body(source);
+            let rendered = format_expr(&original);
+            assert_eq!(rendered, expected, "rendering of `{}`", source);
+            assert_eq!(tree_of(&parse_rule_body(&rendered)), tree_of(&original), "`{}` changed meaning", source);
+        }
+    }
+
+    /// Specs at the parser's nesting limit must survive the DB: the rendered source may not
+    /// nest deeper than the original.
+    #[test]
+    fn deeply_nested_specs_round_trip() {
+        let bangs = "!".repeat(196);
+        let and_chain: Vec<String> = (0..195).map(|i| format!("a.v > {}", i)).collect();
+        let implies_chain: Vec<String> = (0..195).map(|i| format!("a.v > {}", i)).collect();
+        let source = format!(
+            "resource A {{ states {{ X }} initial X v: int }}\n\
+             rule Bangs {{ forall a: A => {}(a.v > 0) or true }}\n\
+             rule AndChain {{ forall a: A => {} or true }}\n\
+             rule ImpliesChain {{ forall a: A => {} }}\n",
+            bangs,
+            and_chain.join(" and "),
+            implies_chain.join(" -> ")
+        );
+        let spec = parse_source("deep.bspec", &source).expect("the source is within the limit");
+        let rendered = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                let db = Db::open(":memory:").unwrap();
+                db.import_checked("deep.bspec", &spec, || parse_source("deep.bspec", &source)).unwrap();
+                db.render_all_bspec().unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(rendered.contains(&format!("{}(a.v > 0) or true", bangs)), "{}", rendered);
     }
 
     #[test]
