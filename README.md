@@ -29,9 +29,14 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
-unlayered side is compared as a whole); without it, each layer of the old spec against the same
-layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
-of the new one. A change found in several views is listed once.
+unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`).
+Without it: each layer of the old spec against the same layer of the new one, and each new leaf
+layer against the old view of its nearest ancestor the old spec has; when one spec has no
+layers, it is compared as a whole against every leaf view of the other (plus
+`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
+views is listed once if it is about the same declarations (an ancestor's change); equal changes
+about different declarations (each leaf removing its own `T`) are listed per view, tagged with
+the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
