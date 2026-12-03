@@ -358,24 +358,22 @@ mod tests {
         assert!(report.finding_count > 0);
     }
 
-    /// A spec whose one action has `transactions` sequential transactions on two rows whose
-    /// rule reads a referenced row; with 20 the checks run for minutes (release build), most
-    /// of it inside single solver queries.
-    pub fn slow_spec(transactions: usize) -> String {
+    /// A spec whose one action has `10 * size` `if` arms writing two rows that may be the same
+    /// row; with 20 the checks run for tens of seconds (release build), most of it inside single
+    /// solver queries.
+    pub fn slow_spec(size: usize) -> String {
         let mut source = String::from(
-            "layer base\nresource Account { states { Active } initial Active balance: int note: int owner: ref Owner }\n\
-             resource Owner { states { Live } initial Live limit: int }\n\
+            "layer base\nresource Account { states { Active } initial Active balance: int note: int }\n\
              rule NonNeg { forall a: Account => a.balance >= 0 }\n\
-             rule Lim { forall a: Account => a.owner.limit >= a.note }\n\
-             action W(a: Account, c: Account) {\n on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n on Ok {\n",
+             action W(a: Account, c: Account) {\n on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n on Ok {\n  tx \"T\" locks(a, c) {\n",
         );
-        for i in 0..transactions {
+        for i in 0..10 * size {
             source.push_str(&format!(
-                "  tx \"T{}\" locks(a, c) {{ assume a.balance >= 1 a.balance = a.balance - 1 c.balance = c.balance + 1 }}\n",
+                "   if a.note == {} {{ a.balance = a.balance + 1 c.balance = c.balance - 1 }}\n",
                 i
             ));
         }
-        source.push_str(" }\n}\n");
+        source.push_str("  }\n }\n}\n");
         source
     }
 
