@@ -124,20 +124,25 @@ impl SpecSummary {
             action_branches: spec.actions.iter().map(|a| action_branch_effects(a)).collect(),
             event_handlers: spec.events.iter().map(|e| event_handler_effects(e)).collect(),
         };
+        let order = summary.callees_first_order(spec);
         loop {
             let mut changed = false;
-            for aidx in 0..spec.actions.len() {
-                let next = summary.summarize_action(spec, aidx);
-                if next != summary.actions[aidx] {
-                    summary.actions[aidx] = next;
-                    changed = true;
-                }
-            }
-            for eidx in 0..spec.events.len() {
-                let next = summary.summarize_event(spec, eidx);
-                if next != summary.events[eidx] {
-                    summary.events[eidx] = next;
-                    changed = true;
+            for &flow in &order {
+                match flow {
+                    Flow::Action(aidx) => {
+                        let next = summary.summarize_action(spec, aidx);
+                        if next != summary.actions[aidx] {
+                            summary.actions[aidx] = next;
+                            changed = true;
+                        }
+                    }
+                    Flow::Event(eidx) => {
+                        let next = summary.summarize_event(spec, eidx);
+                        if next != summary.events[eidx] {
+                            summary.events[eidx] = next;
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {
@@ -147,6 +152,63 @@ impl SpecSummary {
         summary.critical_paths = critical_paths(spec, &summary);
         summary.committed_txs = committed_txs(spec, &summary);
         summary
+    }
+
+    /// Every action and event, each after the flows it calls or spawns (DFS postorder; within
+    /// a cycle, an arbitrary but fixed order). Summarizing in this order lets a round see the
+    /// callees' summaries of the same round, so an acyclic chain of N calls settles in one round
+    /// instead of N (each round costs the summed summary sizes).
+    fn callees_first_order(&self, spec: &Spec) -> Vec<Flow> {
+        let action_ids: HashMap<&str, usize> = spec.actions.iter().enumerate().map(|(i, a)| (a.name.as_str(), i)).collect();
+        let event_ids: HashMap<&str, usize> = spec.events.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
+        let flows: Vec<Flow> = (0..spec.actions.len()).map(Flow::Action).chain((0..spec.events.len()).map(Flow::Event)).collect();
+        let node = |flow: Flow| match flow {
+            Flow::Action(i) => i,
+            Flow::Event(i) => spec.actions.len() + i,
+        };
+        let successors: Vec<Vec<Flow>> = flows
+            .iter()
+            .map(|&flow| {
+                let branches = match flow {
+                    Flow::Action(i) => &self.action_branches[i],
+                    Flow::Event(i) => &self.event_handlers[i],
+                };
+                let mut next = Vec::new();
+                for branch in branches {
+                    walk(branch.stmts(), &mut |st| match &st.kind {
+                        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                            next.extend(action_ids.get(callee.as_str()).map(|&i| Flow::Action(i)))
+                        }
+                        StmtKind::Spawn { event_name, .. } => next.extend(event_ids.get(event_name.as_str()).map(|&i| Flow::Event(i))),
+                        _ => {}
+                    });
+                }
+                next
+            })
+            .collect();
+
+        // Iterative DFS (call chains may be long): a flow is emitted once all its successors are.
+        let mut visited = vec![false; flows.len()];
+        let mut order = Vec::with_capacity(flows.len());
+        for &root in &flows {
+            if visited[node(root)] {
+                continue;
+            }
+            visited[node(root)] = true;
+            let mut stack = vec![(root, 0usize)];
+            while let Some((flow, next_child)) = stack.pop() {
+                if let Some(&child) = successors[node(flow)].get(next_child) {
+                    stack.push((flow, next_child + 1));
+                    if !visited[node(child)] {
+                        visited[node(child)] = true;
+                        stack.push((child, 0));
+                    }
+                } else {
+                    order.push(flow);
+                }
+            }
+        }
+        order
     }
 
     /// What branch `bidx` of action `aidx` runs.
@@ -422,6 +484,13 @@ fn walk_positions_from<'s>(stmts: &'s [Stmt], at: &mut PathPosition, visit: &mut
 
 fn empty_summary(param_count: usize) -> FlowSummary {
     FlowSummary { egress: vec![None; param_count], ..FlowSummary::default() }
+}
+
+/// An action or event, by index.
+#[derive(Clone, Copy)]
+enum Flow {
+    Action(usize),
+    Event(usize),
 }
 
 /// Where a statement runs relative to transactions, for `loose_spawns`.
