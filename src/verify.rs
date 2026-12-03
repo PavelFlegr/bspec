@@ -5374,6 +5374,31 @@ struct WrittenCells<'r> {
     concrete_rows: bool,
 }
 
+/// The `(row, field)` cells `expr` reads as `row.field` (the cells `Verifier::expr_reads_field`
+/// finds).
+fn collect_field_reads<'e>(expr: &'e Expr, out: &mut Vec<(&'e str, &'e str)>) {
+    match &expr.kind {
+        ExprKind::Field { target, field, .. } => {
+            if let ExprKind::Ident { name, .. } = &target.kind {
+                out.push((name, field));
+            }
+            collect_field_reads(target, out);
+        }
+        ExprKind::Unary { operand, .. } => collect_field_reads(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_field_reads(lhs, out);
+            collect_field_reads(rhs, out);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            collect_field_reads(arg0, out);
+            collect_field_reads(arg1, out);
+        }
+        ExprKind::InGroup { actor, .. } => collect_field_reads(actor, out),
+        ExprKind::Quant { body, .. } => collect_field_reads(body, out),
+        _ => {}
+    }
+}
+
 /// How two row names relate under one run's aliasing.
 #[derive(Clone, Copy, PartialEq)]
 enum RowAlias {
@@ -5387,12 +5412,18 @@ impl WrittenCells<'_> {
     /// it (under any name that is surely the same row) is consistent with the old value the
     /// write is compared with, so it does not count.
     fn reads_written(&self, spec: &Spec, written: &[(String, String)], expr: &Expr, assigned: Option<(&str, &str)>) -> bool {
-        written.iter().any(|(written_row, written_field)| {
-            self.rows.iter().any(|(read_row, _)| {
-                Verifier::expr_reads_field(expr, read_row, written_field)
-                    && self.alias(spec, read_row, written_row) != RowAlias::Distinct
-                    && !assigned.is_some_and(|(target, field)| field == written_field && self.alias(spec, read_row, target) == RowAlias::Same)
-            })
+        if written.is_empty() {
+            return false;
+        }
+        let mut reads = Vec::new();
+        collect_field_reads(expr, &mut reads);
+        reads.iter().any(|&(read_row, read_field)| {
+            let is_assigned_cell =
+                assigned.is_some_and(|(target, field)| field == read_field && self.alias(spec, read_row, target) == RowAlias::Same);
+            !is_assigned_cell
+                && written.iter().any(|(written_row, written_field)| {
+                    written_field == read_field && self.alias(spec, read_row, written_row) != RowAlias::Distinct
+                })
         })
     }
 
