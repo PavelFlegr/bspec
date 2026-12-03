@@ -24,20 +24,35 @@ cargo build --release
 ./target/release/bspec-rs check --json examples/layered/engineering.bspec
 ```
 
+A flag value cannot start with `-` (`check --layer --json` is a usage error); `--` ends the
+options, so later arguments are file paths even if they start with `-`.
+
 Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
-unlayered side is compared as a whole); without it, each layer of the old spec against the same
-layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
-of the new one. A change found in several views is listed once.
+unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`).
+Without it: each layer of the old spec against the same layer of the new one, and each new leaf
+layer against the old view of its nearest ancestor the old spec has; when one spec has no
+layers, it is compared as a whole against every leaf view of the other (plus
+`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
+views is listed once if it is about the same declarations (an ancestor's change); equal changes
+about different declarations (each leaf removing its own `T`) are listed per view, tagged with
+the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
-Findings count as the same only when kind, location and message match and the rules they depend
-on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
-reported in its own view).
+Findings count as the same only when kind, location and message match and they are caused by the
+same source declarations, i.e. one edit would fix both:
+- the action, event, resource or liveness property the finding is about, with every `refine` and
+  `delegate` that changed it in that view, the resources of its parameters (with their
+  refinements), and the actions and events it calls or spawns (transitively). So a
+  `refine action F faults { Boom }` in each of two leaves gives one finding per leaf;
+- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`);
+- for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
+  (a leaf rule merely declared between two conflicting base rules does not count), so the same
+  base-layer contradiction is reported once, and contradictions of different rule sets per view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -118,6 +133,9 @@ optimization is running; `409` if the spec was edited while it was being optimiz
 Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
 variable name:
 - Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- At most 1024 groups per layer view.
+- Systems, resources and groups share one namespace (no two with the same name), and none may be named `actor` or like a built-in type (`int`, `bool`, `key`, `Actor`).
+- An action or event declared after a `system S` line (in the same layer) is `S.Name`: `action F` there and `action Pay.F` are the same action, and messages and findings use the qualified name. A reference (`call`, `spawn`, `calls`/`spawns`, permission target, `refine action`, `delegate`) may be qualified or not: an unqualified `F` means an unowned `F` if there is one, else `S.F` when written inside a declaration of system `S`, else the only `X.F` visible; when several systems declare `F` it is an error (qualify it).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 
 ## Spec Diff

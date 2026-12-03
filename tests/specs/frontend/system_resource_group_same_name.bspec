@@ -1,0 +1,7 @@
+// A bare `A` in an expression means the system, in a type the resource; they used to
+// coexist silently.
+// expect: error resource 'A' has the name of system 'A'
+// expect: error group 'A' has the name of system 'A'
+system A
+resource A { states { X } }
+group A

@@ -444,10 +444,12 @@ fn removed_system_membership_is_breaking() {
     let old = format!("{ACCT}group Staff\nsystem Cron in Staff\n{PAY_BY_STAFF}");
     let left_group = format!("{ACCT}group Staff\nsystem Cron\n{PAY_BY_STAFF}");
     let run = run_diff("system-group", &old, &left_group);
-    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM_GROUP] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM_GROUP] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Cron.Pay)"]);
     let removed = format!("{ACCT}group Staff\n{PAY_BY_STAFF}");
     let run = run_diff("system-removed", &old, &removed);
-    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM] (Cron)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    // `action Pay` after `system Cron` is `Cron.Pay`; without the system it is a different
+    // (unowned) action, so callers of `Cron.Pay` break.
+    assert_breaking(&run, &["[BREAKING_REMOVED_SYSTEM] (Cron)", "[BREAKING_REMOVED_ACTION] (Cron.Pay)"]);
     // Unchanged hierarchy with the same permission text stays clean.
     assert_not_breaking(&run_diff("system-same", &old, &old));
 }

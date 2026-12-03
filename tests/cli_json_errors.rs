@@ -19,6 +19,8 @@ fn json_usage_errors_are_reported_on_stdout() {
         &["--json", "--bogus", "x.bspec"][..],
         &["--json", "--layer"][..],
         &["--json"][..],
+        // `--json` used to be taken as the layer name.
+        &["--layer", "--json"][..],
     ] {
         let (code, stdout) = check_stdout(args);
         assert_eq!(code, Some(2), "{:?}", args);
@@ -58,4 +60,29 @@ fn unwritable_stderr_does_not_lose_the_report() {
         assert!(stdout.contains("\"errors\":["), "{:?}: {}", args, stdout);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--` ends the options, so a file whose name starts with `-` can be checked; after it,
+/// `--json` is a path, not the JSON flag.
+#[test]
+fn double_dash_ends_options() {
+    let dir = std::env::temp_dir().join(format!("bspec-cli-dashdash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("-dash.bspec"), "resource A { states { X } }\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .current_dir(&dir)
+        .args(["check", "--", "-dash.bspec"])
+        .output()
+        .expect("run bspec-rs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("OK: -dash.bspec verified cleanly"), "{stdout}");
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .current_dir(&dir)
+        .args(["check", "--", "--json"])
+        .output()
+        .expect("run bspec-rs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "no JSON report: --json after -- is a file name");
 }

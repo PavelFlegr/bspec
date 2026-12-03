@@ -1,0 +1,8 @@
+// An unqualified `call F` from outside both systems could mean `Pay.F` or `Led.F`.
+// expect: error ambiguous action 'F': it could be 'Pay.F' or 'Led.F'
+resource A { states { X } }
+action H(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }
+system Pay
+system Led
+action Pay.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Led.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }

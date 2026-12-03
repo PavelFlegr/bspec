@@ -1,5 +1,5 @@
-//! `bspec-rs diff` across layered and unlayered specs: `--layer`, and every leaf view of the
-//! new spec when the old one has no layers.
+//! `bspec-rs diff` across layered and unlayered specs: `--layer`, every leaf view of the
+//! unlayered side's counterpart, new leaf layers, and which equal changes are merged.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -58,4 +58,63 @@ fn unknown_layer_is_an_error() {
     let (code, stdout, stderr) = diff("layer-unknown", &["--layer", "nope"], UNLAYERED, TWO_LEAVES);
     assert_eq!(code, Some(2), "{stdout}{stderr}");
     assert!(stderr.contains("unknown layer 'nope'"), "{stderr}");
+}
+
+/// `--layer` naming a layer neither (unlayered) spec has used to compare the whole specs and
+/// exit 0, unlike `check --layer`.
+#[test]
+fn unknown_layer_with_two_unlayered_specs_is_an_error() {
+    let (code, stdout, stderr) = diff("layer-unknown-unlayered", &["--layer", "zzz"], UNLAYERED, UNLAYERED);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(stderr.contains("unknown layer 'zzz'"), "{stderr}");
+}
+
+/// From a layered old spec to an unlayered new one only the removed layers were listed; the
+/// removed resource `B` went unreported.
+#[test]
+fn layered_old_is_diffed_against_an_unlayered_new_spec() {
+    let old = "layer base\n\
+        resource A { states { X } v: int }\n\
+        layer eng refines base\n\
+        resource B { states { X } }\n";
+    let new = "resource A { states { X } v: int }\n";
+    let (code, stdout, stderr) = diff("layered-to-unlayered", &[], old, new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_REMOVED_RESOURCE] (B)"), "{stdout}");
+    assert!(stdout.contains("[BREAKING_REMOVED_LAYER] (eng)"), "{stdout}");
+}
+
+/// Each leaf declared its own `T`; removing both is two changes, which used to be merged into
+/// one because the messages are equal. A change of a shared ancestor is still listed once.
+#[test]
+fn equal_changes_of_different_declarations_are_listed_per_view() {
+    let old = "layer base\n\
+        resource A { states { X } v: int }\n\
+        resource S { states { X } }\n\
+        layer l1 refines base\n\
+        resource T { states { X } }\n\
+        layer l2 refines base\n\
+        resource T { states { Y } }\n";
+    let new = "layer base\n\
+        resource A { states { X } v: int }\n\
+        layer l1 refines base\n\
+        layer l2 refines base\n";
+    let (code, stdout, stderr) = diff("same-text-two-decls", &[], old, new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert_eq!(stdout.matches("[BREAKING_REMOVED_RESOURCE] (T)").count(), 2, "{stdout}");
+    assert!(stdout.contains("[layer l1]") && stdout.contains("[layer l2]"), "{stdout}");
+    assert_eq!(stdout.matches("[BREAKING_REMOVED_RESOURCE] (S)").count(), 1, "{stdout}");
+}
+
+/// A new leaf layer under an existing one (with a new rule) was never compared when the old
+/// spec is layered: only old layers were paired.
+#[test]
+fn new_leaf_layer_is_diffed_against_its_nearest_old_ancestor() {
+    let old = "layer product\n\
+        resource Account { states { Active, Frozen } initial Active balance : int }\n\
+        layer engineering refines product\n";
+    let new = format!("{old}layer ops refines engineering\nrule R_POS {{ forall a: Account => a.balance >= 0 }}\n");
+    let (code, stdout, stderr) = diff("new-leaf", &[], old, &new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_ADDED_RULE] (R_POS)"), "{stdout}");
 }

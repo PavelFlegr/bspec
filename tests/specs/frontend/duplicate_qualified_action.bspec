@@ -1,7 +1,7 @@
 // `F` (owned by Pay through the `system Pay` line) and `Pay.F` are the same action of
-// system Pay with two signatures; they used to coexist silently.
-// expect: error duplicate action: 'Pay.F' is action 'F' of system 'Pay', already declared as 'F'
-// expect: error duplicate event: 'Pay.E' is event 'E' of system 'Pay', already declared as 'E'
+// system Pay with two signatures; they used to coexist silently. Both are named `Pay.F`.
+// expect: error duplicate action: 'Pay.F'
+// expect: error duplicate event: 'Pay.E'
 system Pay
 resource A { states { X } }
 action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
