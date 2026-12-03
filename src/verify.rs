@@ -920,19 +920,16 @@ impl<'a> Verifier<'a> {
 
     /// Can `actor_expr` pass some permission of the action (only permission `only`, if given)
     /// for some arguments? Resource arguments of one type may be distinct rows or the same
-    /// row, so every aliasing is tried.
+    /// row, so every aliasing is tried (see `param_row_choices`).
     fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr, only: Option<usize>) -> SatResult {
         let params = self.spec.actions[action_idx].params.clone();
         let relevant = self.params_mentioned_by_permissions(action_idx, params.len());
-        let Some(assignments) = self.param_row_assignments(&params, &relevant) else {
-            return SatResult::Unknown;
-        };
         let mut outcome = SatResult::Unsat;
-        for rows in assignments {
+        for rows in self.param_row_choices(&params, &relevant) {
             if self.out_of_time() {
                 return SatResult::Unknown;
             }
-            match self.check_action_permitted_with_rows(action_idx, only, &actor_expr, &params, &rows) {
+            match self.check_action_permitted_with_rows(action_idx, only, &actor_expr, &params, rows.as_deref()) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
                 SatResult::Unsat => {}
@@ -952,13 +949,48 @@ impl<'a> Verifier<'a> {
             .collect()
     }
 
+    /// The runs a query over the action's arguments needs: one per aliasing of the
+    /// `relevant` arguments with concrete rows (`Some(rows)`, see `param_row_assignments`),
+    /// or, beyond `MAX_ROW_ASSIGNMENTS` of them, one run with symbolic rows (`None`: covers
+    /// every aliasing, but its case splits over the row slots often exhaust the solver's
+    /// budget, so it tends to come back Unknown).
+    fn param_row_choices(&self, params: &[ParamDecl], relevant: &[bool]) -> Vec<Option<Vec<usize>>> {
+        match self.param_row_assignments(params, relevant) {
+            Some(assignments) => assignments.into_iter().map(Some).collect(),
+            None => vec![None],
+        }
+    }
+
+    /// The value of resource argument `k` in a run (`rows`: see `param_row_choices`): its
+    /// concrete row, or a fresh row variable.
+    fn param_row_value(&mut self, rows: Option<&[usize]>, k: usize) -> LinExpr {
+        match rows {
+            Some(rows) => LinExpr::constant(rows[k] as i64),
+            None => match self.fresh_row() {
+                Val::Int(row) => row,
+                Val::Bool(_) => unreachable!("rows are integers"),
+            },
+        }
+    }
+
+    /// `holds(slot)` for the row `row` denotes: a case split over the slots when it is symbolic.
+    fn at_row(&self, row: &LinExpr, mut holds: impl FnMut(usize) -> BoolExpr) -> BoolExpr {
+        if row.terms.is_empty() {
+            return holds(row.constant as usize);
+        }
+        BoolExpr::or(
+            (0..self.opts.scope)
+                .map(|slot| BoolExpr::and(vec![BoolExpr::eq_lin(row, &LinExpr::constant(slot as i64)), holds(slot)]))
+                .collect(),
+        )
+    }
+
     /// Row choices for every resource argument (`rows[k]`, unused for other types): the
     /// cartesian product of each resource type's aliasings (see `row_aliasings`) over the
     /// `relevant` arguments. Each choice costs an SMT query, so only arguments a query
     /// constrains need distinguishing: the others sit on row 0 of their type, which is either
     /// the first relevant argument's row or a row the argument needs anyway, so it adds no
-    /// constraint. `None` when more than `MAX_ROW_ASSIGNMENTS` choices remain; callers
-    /// report the check as inconclusive rather than hang.
+    /// constraint. `None` when more than `MAX_ROW_ASSIGNMENTS` choices remain.
     fn param_row_assignments(&self, params: &[ParamDecl], relevant: &[bool]) -> Option<Vec<Vec<usize>>> {
         let positions_by_type: Vec<Vec<usize>> = (0..self.spec.resources.len())
             .map(|ridx| {
@@ -999,7 +1031,7 @@ impl<'a> Verifier<'a> {
         only: Option<usize>,
         actor_expr: &LinExpr,
         params: &[ParamDecl],
-        rows: &[usize],
+        rows: Option<&[usize]>,
     ) -> SatResult {
         self.solver.push();
         let mut param_vals = Vec::with_capacity(params.len());
@@ -1013,9 +1045,10 @@ impl<'a> Verifier<'a> {
                     param_vals.push(Val::Int(LinExpr::var(v)));
                 }
                 ValueType::Resource { res_idx: Some(ridx), .. } => {
-                    let ex = self.pre[ridx].exists[rows[k]].clone();
-                    self.solver.assert(ex);
-                    param_vals.push(Val::Int(LinExpr::constant(rows[k] as i64)));
+                    let row = self.param_row_value(rows, k);
+                    let exists = self.at_row(&row, |slot| self.pre[ridx].exists[slot].clone());
+                    self.solver.assert(exists);
+                    param_vals.push(Val::Int(row));
                 }
                 _ => param_vals.push(Val::Int(LinExpr::var(self.solver.fresh_int()))),
             }
@@ -4283,14 +4316,15 @@ impl<'a> Verifier<'a> {
                 }
             });
         }
-        let assignments = if has_credit_candidate {
-            self.param_row_assignments(params, &vec![true; params.len()])
+        let runs: Vec<Option<Vec<usize>>> = if has_credit_candidate {
+            self.param_row_choices(params, &vec![true; params.len()])
         } else {
-            Some(vec![vec![0; params.len()]])
+            vec![Some(vec![0; params.len()])]
         };
         let permissions = if with_permission { self.owner_permissions(owner) } else { Vec::new() };
         let mut run = ClassifyRun {
             param_rows: None,
+            abstract_row_atoms: false,
             permission_params: match owner {
                 FlowOwner::Action(aidx) if with_permission => self.params_mentioned_by_permissions(aidx, params.len()),
                 _ => vec![false; params.len()],
@@ -4301,13 +4335,22 @@ impl<'a> Verifier<'a> {
             // The permission only adds assumptions: a credit without it is a credit with it.
             let free = self.classify_row_writes(owner, false);
             run.memo.settled = free.iter().map(|w| (w.write == ArgWrite::Credit).then_some(ArgWrite::Credit)).collect();
+            // Credits the permission proves without depending on which rows the arguments
+            // are (typically `n > 0`): one cheap symbolic run settles them, instead of one
+            // run per aliasing.
+            if has_credit_candidate && !run.memo.all_settled() {
+                run.abstract_row_atoms = true;
+                run.param_rows = Some(vec![0; params.len()]); // rebound per write (see `classify_assignment`)
+                let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
+                run.abstract_row_atoms = false;
+                for (ordinal, w) in writes.iter().enumerate() {
+                    if w.write == ArgWrite::Credit {
+                        run.memo.settled[ordinal] = Some(ArgWrite::Credit);
+                    }
+                }
+            }
         }
         let mut combined: Option<Vec<RowWrite>> = None;
-        // Too many aliasings to enumerate: one symbolic run (slower, equally sound).
-        let runs: Vec<Option<Vec<usize>>> = match assignments {
-            Some(rows) => rows.into_iter().map(Some).collect(),
-            None => vec![None],
-        };
         for rows in runs {
             if combined.is_some() && (run.memo.all_settled() || self.out_of_time()) {
                 break;
@@ -4359,7 +4402,13 @@ impl<'a> Verifier<'a> {
                 for (k, val) in arg_vals.iter().enumerate() {
                     perm_env.push(&perm.param_names[k + 1], val.clone());
                 }
-                any_permission.push(self.eval_expr(&mut perm_env, &perm.body).into_bool());
+                let holds = if run.abstract_row_atoms {
+                    let mut rx = RowRelaxation::new(&perm.param_names[1..], params);
+                    self.eval_relaxed(&mut perm_env, &perm.body, &mut rx)
+                } else {
+                    self.eval_expr(&mut perm_env, &perm.body).into_bool()
+                };
+                any_permission.push(holds);
             }
             self.solver.assert(BoolExpr::or(any_permission));
         }
@@ -4371,6 +4420,115 @@ impl<'a> Verifier<'a> {
         }
         self.solver.pop();
         out
+    }
+
+    /// `expr` (boolean) under the unaliased relaxation `rx` (see `RowRelaxation`).
+    fn eval_relaxed(&mut self, env: &mut Env, expr: &Expr, rx: &mut RowRelaxation) -> BoolExpr {
+        if !rx.mentions_row_arg(expr) {
+            return self.eval_expr(env, expr).into_bool();
+        }
+        match &expr.kind {
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => BoolExpr::and(vec![self.eval_relaxed(env, lhs, rx), self.eval_relaxed(env, rhs, rx)]),
+                BinaryOp::Or => BoolExpr::or(vec![self.eval_relaxed(env, lhs, rx), self.eval_relaxed(env, rhs, rx)]),
+                BinaryOp::Implies => BoolExpr::implies(self.eval_relaxed(env, lhs, rx), self.eval_relaxed(env, rhs, rx)),
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Neq
+                    if lhs.ty == rhs.ty && matches!(lhs.ty, ValueType::Int | ValueType::Actor) =>
+                {
+                    let (l, r) = (self.eval_relaxed_int(env, lhs, rx), self.eval_relaxed_int(env, rhs, rx));
+                    match op {
+                        BinaryOp::Lt => BoolExpr::lt(&l, &r),
+                        BinaryOp::Le => BoolExpr::le(&l, &r),
+                        BinaryOp::Gt => BoolExpr::gt(&l, &r),
+                        BinaryOp::Ge => BoolExpr::ge(&l, &r),
+                        BinaryOp::Eq => BoolExpr::eq_lin(&l, &r),
+                        _ => BoolExpr::neq_lin(&l, &r),
+                    }
+                }
+                _ => BoolExpr::Var(self.solver.fresh_bool()),
+            },
+            ExprKind::Unary { op: UnaryOp::Not, operand } => BoolExpr::not(self.eval_relaxed(env, operand, rx)),
+            ExprKind::RelCall { arg0, arg1, rel_idx: Some(rel), .. } => {
+                match (self.relaxed_key(env, arg0, rx), self.relaxed_key(env, arg1, rx)) {
+                    (Some(k0), Some(k1)) => rx.relation(&mut self.solver, *rel, &k0, &k1),
+                    _ => BoolExpr::Var(self.solver.fresh_bool()),
+                }
+            }
+            // State comparisons, row equality, quantifiers, ...: unknown.
+            _ => BoolExpr::Var(self.solver.fresh_bool()),
+        }
+    }
+
+    /// An integer `expr` under the relaxation: `p.f` of a row argument is that argument's own
+    /// variable for `f`.
+    fn eval_relaxed_int(&mut self, env: &mut Env, expr: &Expr, rx: &mut RowRelaxation) -> LinExpr {
+        if !rx.mentions_row_arg(expr) {
+            return self.eval_expr(env, expr).into_int();
+        }
+        match &expr.kind {
+            ExprKind::Field { target, field_idx: Some(f), .. } => match rx.row_arg(target) {
+                Some(k) => rx.field(&mut self.solver, k, *f),
+                None => LinExpr::var(self.solver.fresh_int()),
+            },
+            ExprKind::Binary { op: BinaryOp::Add, lhs, rhs } => self.eval_relaxed_int(env, lhs, rx).add(&self.eval_relaxed_int(env, rhs, rx)),
+            ExprKind::Binary { op: BinaryOp::Sub, lhs, rhs } => self.eval_relaxed_int(env, lhs, rx).sub(&self.eval_relaxed_int(env, rhs, rx)),
+            ExprKind::Unary { op: UnaryOp::Neg, operand } => self.eval_relaxed_int(env, operand, rx).neg(),
+            _ => LinExpr::var(self.solver.fresh_int()),
+        }
+    }
+
+    /// What a relation argument denotes under the relaxation: a row argument (`r:k`), the
+    /// row its `ref` field points at (`r:k.f`), or a constant (an actor slot); `None` for
+    /// anything else.
+    fn relaxed_key(&mut self, env: &mut Env, arg: &Expr, rx: &RowRelaxation) -> Option<String> {
+        if let Some(k) = rx.row_arg(arg) {
+            return Some(format!("r:{}", k));
+        }
+        if let ExprKind::Field { target, field_idx: Some(f), .. } = &arg.kind {
+            if let Some(k) = rx.row_arg(target) {
+                return Some(format!("r:{}.{}", k, f));
+            }
+        }
+        if rx.mentions_row_arg(arg) {
+            return None;
+        }
+        let value = self.eval_expr(env, arg).into_int();
+        value.terms.is_empty().then(|| format!("c:{}", value.constant))
+    }
+
+    /// Actor slot 0's authority over argument row `row` (of resource `ridx`) under the
+    /// relaxation, in the same terms `eval_relaxed` gives the permission's atoms (see
+    /// `actor_has_authority_over`).
+    fn relaxed_authority(&mut self, ridx: usize, row: ArgRow, rx: &mut RowRelaxation) -> BoolExpr {
+        let key = match row {
+            ArgRow::Param(k) => format!("r:{}", k),
+            ArgRow::ParamRef(k, f) => format!("r:{}.{}", k, f),
+        };
+        let mut grants = Vec::new();
+        for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+            if rel.left_type == ValueType::Actor && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx) {
+                grants.push(rx.relation(&mut self.solver, rel_i, "c:0", &key));
+            }
+        }
+        for (fidx, field) in self.spec.resources[ridx].fields.iter().enumerate() {
+            if field.ty != ValueType::Actor {
+                continue;
+            }
+            match row {
+                ArgRow::Param(k) => {
+                    let owner_actor = format!("r:{}.{}", k, fidx);
+                    grants.push(BoolExpr::eq_lin(&rx.field(&mut self.solver, k, fidx), &LinExpr::constant(0)));
+                    for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+                        if rel.left_type == ValueType::Actor && rel.right_type == ValueType::Actor {
+                            grants.push(rx.relation(&mut self.solver, rel_i, "c:0", &owner_actor));
+                        }
+                    }
+                }
+                // The referenced row's own fields cannot be named in a permission.
+                ArgRow::ParamRef(..) => grants.push(BoolExpr::Var(self.solver.fresh_bool())),
+            }
+        }
+        BoolExpr::or(grants)
     }
 
     /// The parameters of an action or event.
@@ -4438,7 +4596,9 @@ impl<'a> Verifier<'a> {
                         Some(write) => write,
                         None => {
                             let write = self.classify_assignment(rows, params, env, path, run, ordinal, target_name, field_name, value);
-                            run.memo.record(ordinal, write);
+                            if !run.abstract_row_atoms {
+                                run.memo.record(ordinal, write);
+                            }
                             write
                         }
                     };
@@ -4562,33 +4722,40 @@ impl<'a> Verifier<'a> {
         };
         let conditions: Vec<&(Expr, bool)> =
             path.conditions.iter().filter(|(cond, _)| !path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f))).collect();
+        let reads_param = |k: usize| {
+            let name = &params[k]._name;
+            name == target || Self::expr_mentions_ident(value, name) || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
+        };
+        if run.abstract_row_atoms {
+            // The relaxed permission reads no rows: only the aliasings of the arguments this
+            // write reads can differ, so try just those.
+            let read: Vec<bool> = (0..params.len()).map(reads_param).collect();
+            let Some(aliasings) = self.param_row_assignments(params, &read) else { return ArgWrite::Debit };
+            for rows in aliasings {
+                let saved = env.vars.len();
+                for k in (0..params.len()).filter(|&k| read[k] && matches!(params[k].ty, ValueType::Resource { .. })) {
+                    env.push(&params[k]._name, Val::Int(LinExpr::constant(rows[k] as i64)));
+                }
+                let result = self.write_can_decrease(env, &conditions, value, &old_value);
+                env.vars.truncate(saved);
+                if !matches!(result, SatResult::Unsat) {
+                    return ArgWrite::Debit;
+                }
+            }
+            return ArgWrite::Credit;
+        }
         // The query reads only the rows of the parameters it mentions (and, under the
         // permission, those the permission mentions): aliasings that agree on them agree.
         let query_rows: Option<Vec<usize>> = run.param_rows.as_ref().map(|param_rows| {
             (0..params.len())
-                .filter(|&k| {
-                    let name = &params[k]._name;
-                    run.permission_params[k]
-                        || name == target
-                        || Self::expr_mentions_ident(value, name)
-                        || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
-                })
+                .filter(|&k| run.permission_params[k] || reads_param(k))
                 .map(|k| param_rows[k])
                 .collect()
         });
         if let Some(write) = query_rows.as_ref().and_then(|q| run.memo.by_query_rows.get(&(ordinal, q.clone()))) {
             return *write;
         }
-        self.solver.push();
-        for (cond, holds) in conditions {
-            let c = self.eval_expr(env, cond).into_bool();
-            self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
-        }
-        let new = self.eval_expr(env, value).into_int();
-        let old = self.eval_expr(env, &old_value).into_int();
-        self.solver.assert(BoolExpr::lt(&new, &old));
-        let can_decrease = self.solver.check_sat();
-        self.solver.pop();
+        let can_decrease = self.write_can_decrease(env, &conditions, value, &old_value);
         let write = match can_decrease {
             SatResult::Unsat => ArgWrite::Credit,
             SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
@@ -4597,6 +4764,22 @@ impl<'a> Verifier<'a> {
             run.memo.by_query_rows.insert((ordinal, q), write);
         }
         write
+    }
+
+    /// Can `value` be below `old_value` (the cell's value before the write) when the
+    /// `(condition, holds)` pairs hold?
+    fn write_can_decrease(&mut self, env: &mut Env, conditions: &[&(Expr, bool)], value: &Expr, old_value: &Expr) -> SatResult {
+        self.solver.push();
+        for (cond, holds) in conditions {
+            let c = self.eval_expr(env, cond).into_bool();
+            self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
+        }
+        let new = self.eval_expr(env, value).into_int();
+        let old = self.eval_expr(env, old_value).into_int();
+        self.solver.assert(BoolExpr::lt(&new, &old));
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     fn fresh_actor(&mut self) -> LinExpr {
@@ -4638,21 +4821,72 @@ impl<'a> Verifier<'a> {
         for &(ArgRow::Param(k) | ArgRow::ParamRef(k, _)) in unowned {
             relevant[k] = true;
         }
-        let Some(assignments) = self.param_row_assignments(params, &relevant) else {
-            return SatResult::Unknown;
-        };
+        // One relaxed query usually settles it (the permission needs authority over a row
+        // the actor lacks it over); only otherwise is every aliasing tried.
+        if self.unrelated_actor_refuted_unaliased(params, perms_for_act, ridx, unowned, staff_gidx, internal_gidx) {
+            return SatResult::Unsat;
+        }
         let mut outcome = SatResult::Unsat;
-        for rows in assignments {
+        for rows in self.param_row_choices(params, &relevant) {
             if self.out_of_time() {
                 return SatResult::Unknown;
             }
-            match self.unrelated_actor_permitted(params, perms_for_act, ridx, unowned, &rows, staff_gidx, internal_gidx) {
+            match self.unrelated_actor_permitted(params, perms_for_act, ridx, unowned, rows.as_deref(), staff_gidx, internal_gidx) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
                 SatResult::Unsat => {}
             }
         }
         outcome
+    }
+
+    /// `unrelated_actor_permitted` is unsatisfiable for every aliasing, shown with one query
+    /// under the unaliased relaxation (see `RowRelaxation`).
+    #[allow(clippy::too_many_arguments)]
+    fn unrelated_actor_refuted_unaliased(
+        &mut self,
+        params: &[ParamDecl],
+        perms_for_act: &[usize],
+        ridx: usize,
+        unowned: &[ArgRow],
+        staff_gidx: Option<usize>,
+        internal_gidx: Option<usize>,
+    ) -> bool {
+        self.solver.push();
+        for group in [staff_gidx, internal_gidx].into_iter().flatten() {
+            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[group][0])));
+        }
+        let mut arg_vals = Vec::with_capacity(params.len());
+        for p in params {
+            // Row arguments are never evaluated directly under the relaxation.
+            let val = self.fresh_value_of(&p.ty);
+            arg_vals.push(val);
+        }
+        let mut any_permission = Vec::new();
+        let mut authority_relaxations = Vec::new();
+        for &pi in perms_for_act {
+            let perm = &self.spec.permissions[pi];
+            let mut rx = RowRelaxation::new(&perm.param_names[1..], params);
+            let mut env = Env::new();
+            env.push(&perm.param_names[0], Val::Int(LinExpr::constant(0)));
+            for (k, val) in arg_vals.iter().enumerate() {
+                env.push(&perm.param_names[k + 1], val.clone());
+            }
+            any_permission.push(self.eval_relaxed(&mut env, &perm.body, &mut rx));
+            authority_relaxations.push(rx);
+        }
+        // Every permission's relaxation names the same argument cells and relations by
+        // parameter index, so the actor's lack of authority is stated once per relaxation.
+        for rx in &mut authority_relaxations {
+            for &row in unowned {
+                let authority = self.relaxed_authority(ridx, row, rx);
+                self.solver.assert(BoolExpr::not(authority));
+            }
+        }
+        self.solver.assert(BoolExpr::or(any_permission));
+        let refuted = matches!(self.solver.check_sat(), SatResult::Unsat);
+        self.solver.pop();
+        refuted
     }
 
     /// Can a non-staff, non-internal actor (slot 0) without authority over any of the `unowned`
@@ -4665,11 +4899,17 @@ impl<'a> Verifier<'a> {
         perms_for_act: &[usize],
         ridx: usize,
         unowned: &[ArgRow],
-        rows: &[usize],
+        rows: Option<&[usize]>,
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
     ) -> SatResult {
         self.solver.push();
+        let row_vals: Vec<LinExpr> = (0..params.len())
+            .map(|k| match params[k].ty {
+                ValueType::Resource { res_idx: Some(_), .. } => self.param_row_value(rows, k),
+                _ => LinExpr::constant(0),
+            })
+            .collect();
         if let Some(sg) = staff_gidx {
             self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[sg][0])));
         }
@@ -4678,24 +4918,15 @@ impl<'a> Verifier<'a> {
         }
         for &row in unowned {
             let authority = match row {
-                ArgRow::Param(k) => self.actor_has_authority_over(0, ridx, rows[k]),
-                ArgRow::ParamRef(k, field) => {
-                    // The referenced row is whichever row the field holds.
-                    let holder = self.arg_row_type(params, ArgRow::Param(k));
-                    match holder.map(|t| self.pre[t].fields[field][rows[k]].clone()) {
-                        Some(Val::Int(referenced)) => BoolExpr::or(
-                            (0..self.opts.scope)
-                                .map(|row| {
-                                    BoolExpr::and(vec![
-                                        BoolExpr::eq_lin(&referenced, &LinExpr::constant(row as i64)),
-                                        self.actor_has_authority_over(0, ridx, row),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                        _ => BoolExpr::False,
-                    }
-                }
+                ArgRow::Param(k) => self.at_row(&row_vals[k], |slot| self.actor_has_authority_over(0, ridx, slot)),
+                ArgRow::ParamRef(k, field) => match self.arg_row_type(params, ArgRow::Param(k)) {
+                    // The referenced row is whichever row the field of the holder row holds.
+                    Some(holder) => self.at_row(&row_vals[k], |holder_slot| match &self.pre[holder].fields[field][holder_slot] {
+                        Val::Int(referenced) => self.at_row(referenced, |slot| self.actor_has_authority_over(0, ridx, slot)),
+                        Val::Bool(_) => BoolExpr::False,
+                    }),
+                    None => BoolExpr::False,
+                },
             };
             self.solver.assert(BoolExpr::not(authority));
         }
@@ -4703,7 +4934,7 @@ impl<'a> Verifier<'a> {
         for (k, ap) in params.iter().enumerate() {
             let val = match ap.ty {
                 ValueType::Bool => Val::Bool(BoolExpr::Var(self.solver.fresh_bool())),
-                ValueType::Resource { res_idx: Some(_), .. } => Val::Int(LinExpr::constant(rows[k] as i64)),
+                ValueType::Resource { res_idx: Some(_), .. } => Val::Int(row_vals[k].clone()),
                 ValueType::Actor => {
                     let v = self.solver.fresh_int();
                     Self::assert_domain(&mut self.solver, v, self.actor_count);
@@ -5002,11 +5233,66 @@ fn summary_ref_target(spec: &Spec, ridx: usize, field: usize) -> Option<usize> {
     }
 }
 
+/// The unaliased relaxation of a query over an action's arguments: each row argument is a
+/// row of its own whose cells and relations are fresh unknowns, shared by every mention of
+/// the same argument (`p.f`, `rel(actor, p)`), but unrelated to the other arguments, the
+/// rules and the state. Every concrete aliasing maps onto it (give each unknown the value
+/// the concrete cell or relation has), so a query unsatisfiable under the relaxation is
+/// unsatisfiable under every aliasing: one small query instead of one per aliasing. It
+/// proves nothing when satisfiable.
+struct RowRelaxation {
+    /// Name of each row argument in the evaluated expression, with its parameter index.
+    row_args: Vec<(String, usize)>,
+    ints: std::collections::HashMap<(usize, usize), usize>,
+    relations: std::collections::HashMap<(usize, String, String), usize>,
+}
+
+impl RowRelaxation {
+    /// For an expression naming the action's parameters `names` (a permission's, after its
+    /// actor parameter).
+    fn new(names: &[String], params: &[ParamDecl]) -> Self {
+        let row_args = names
+            .iter()
+            .zip(params)
+            .enumerate()
+            .filter(|(_, (_, p))| matches!(p.ty, ValueType::Resource { .. }))
+            .map(|(k, (name, _))| (name.clone(), k))
+            .collect();
+        RowRelaxation { row_args, ints: Default::default(), relations: Default::default() }
+    }
+
+    fn mentions_row_arg(&self, e: &Expr) -> bool {
+        self.row_args.iter().any(|(name, _)| Verifier::expr_mentions_ident(e, name))
+    }
+
+    /// The parameter index of a row argument named by `e`.
+    fn row_arg(&self, e: &Expr) -> Option<usize> {
+        match &e.kind {
+            ExprKind::Ident { name, .. } => self.row_args.iter().find(|(n, _)| n == name).map(|&(_, k)| k),
+            _ => None,
+        }
+    }
+
+    /// Argument `k`'s cell for field `f`.
+    fn field(&mut self, solver: &mut Solver, k: usize, f: usize) -> LinExpr {
+        LinExpr::var(*self.ints.entry((k, f)).or_insert_with(|| solver.fresh_int()))
+    }
+
+    /// Whether relation `rel` holds between the things keyed `a` and `b` (see
+    /// `Verifier::relaxed_key`).
+    fn relation(&mut self, solver: &mut Solver, rel: usize, a: &str, b: &str) -> BoolExpr {
+        BoolExpr::Var(*self.relations.entry((rel, a.to_string(), b.to_string())).or_insert_with(|| solver.fresh_bool()))
+    }
+}
+
 /// One classification run of `Verifier::classify_row_writes`: the aliasing it runs under and
 /// what earlier runs settled.
 struct ClassifyRun {
     /// Row of each resource parameter (`None`: symbolic rows).
     param_rows: Option<Vec<usize>>,
+    /// Assume the permissions with every atom that reads a row argument replaced by an
+    /// unknown truth value: weaker, so only credits are conclusive (see `classify_row_writes`).
+    abstract_row_atoms: bool,
     /// Parameters the assumed permissions mention.
     permission_params: Vec<bool>,
     memo: WriteMemo,
