@@ -959,17 +959,11 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   }\n\n",
     );
 
-    // Direct auth helpers (checks verified OIDC JWT groups in-memory first, then falls back to PG)
+    // Group membership evaluated purely from verified OIDC JWT claims (zero DB roundtrip, no actor_groups table)
     out.push_str(
         "    #[inline(always)]\n\
-         \x20   async fn check_group(&self, actor: &str, group: Group) -> bool {\n\
-         \x20       if JWT_GROUPS.try_with(|gs| gs.iter().any(|g| g.implies(group))).unwrap_or(false) {\n\
-         \x20           return true;\n\
-         \x20       }\n\
-         \x20       let Ok(conn) = self.pg.get().await else { return false };\n\
-         \x20       let Ok(stmt) = conn.prepare_cached(\"SELECT 1 FROM actor_groups WHERE actor = $1 AND grp = $2\").await else { return false };\n\
-         \x20       let g = group as i16;\n\
-         \x20       conn.query_opt(&stmt, &[&actor, &g]).await.ok().flatten().is_some()\n\
+         \x20   fn check_group(&self, _actor: &str, group: Group) -> bool {\n\
+         \x20       JWT_GROUPS.try_with(|gs| gs.iter().any(|g| g.implies(group))).unwrap_or(false)\n\
          \x20   }\n\n",
     );
     for rel in &spec.relations {
@@ -2909,7 +2903,7 @@ fn emit_fused_perm_expr(e: &Expr, var_map: &[(String, String, ValueType)], spec:
         }
         ExprKind::InGroup { actor, group_name, .. } => {
             format!(
-                "self.check_group({}, Group::{}).await",
+                "self.check_group({}, Group::{})",
                 emit_fused_perm_expr(actor, var_map, spec),
                 to_pascal(group_name)
             )
