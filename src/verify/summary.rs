@@ -159,6 +159,21 @@ impl SpecSummary {
         summary
     }
 
+    /// Whether a transaction body writes or creates rows, itself or through its callees.
+    pub fn tx_writes(&self, spec: &Spec, body: &[Stmt]) -> bool {
+        let mut writes = false;
+        walk(body, &mut |st| {
+            writes |= match &st.kind {
+                StmtKind::Assign { .. } | StmtKind::Create { .. } | StmtKind::Upsert { .. } | StmtKind::Delete { .. } => true,
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                    self.action_named(spec, callee).is_some_and(FlowSummary::commits_writes)
+                }
+                _ => false,
+            }
+        });
+        writes
+    }
+
     pub fn action_named(&self, spec: &Spec, name: &str) -> Option<&FlowSummary> {
         spec.actions.iter().position(|a| a.name == name).map(|i| &self.actions[i])
     }
@@ -354,19 +369,8 @@ impl<'s> BodyScanner<'s> {
         }
     }
 
-    /// Whether a transaction body writes or creates rows, itself or through its callees.
     fn tx_writes(&self, body: &[Stmt]) -> bool {
-        let mut writes = false;
-        walk(body, &mut |st| {
-            writes |= match &st.kind {
-                StmtKind::Assign { .. } | StmtKind::Create { .. } | StmtKind::Upsert { .. } | StmtKind::Delete { .. } => true,
-                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                    self.summary.action_named(self.spec, callee).is_some_and(FlowSummary::commits_writes)
-                }
-                _ => false,
-            }
-        });
-        writes
+        self.summary.tx_writes(self.spec, body)
     }
 
     /// Maps the callee's summary onto this flow (`args` empty for a header `calls`).

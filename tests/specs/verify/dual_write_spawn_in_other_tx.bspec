@@ -1,0 +1,27 @@
+// The spawn is in its own tx, not the one that writes: a crash between them drops it.
+// expect: finding DUAL_WRITE_HAZARD
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Notify(o: Order) {
+    on Pending
+    on Done
+}
+action Finish(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            o.state = Done
+        }
+        tx "P" {
+            spawn Notify(o)
+        }
+    }
+}

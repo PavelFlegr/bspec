@@ -2802,10 +2802,9 @@ impl<'a> Verifier<'a> {
             }
 
             // 8b. Dual-write / missing transactional outbox check
-            let has_tx_write = Self::stmts_have_tx_write(body);
-            if has_tx_write {
-                let mut outside_spawns: Vec<(String, SrcLoc)> = Vec::new();
-                Self::collect_spawns_outside_tx(body, false, &mut outside_spawns);
+            if self.flow_commits_writes(body) {
+                let mut outside_spawns: Vec<LooseSpawn> = Vec::new();
+                self.collect_loose_spawns(body, None, &mut outside_spawns);
                 // A header `on Ok spawns X` is published when the branch completes, i.e. after
                 // its transactions commit, exactly like a body `spawn X` after the last `tx`.
                 // (Sema also lists body spawns in the header list; those are placed by the body.)
@@ -2816,17 +2815,21 @@ impl<'a> Verifier<'a> {
                     }
                 });
                 for ev_name in declared_spawns.iter().filter(|e| !body_spawns.contains(e)) {
-                    outside_spawns.push((ev_name.clone(), *branch_loc));
+                    outside_spawns.push(LooseSpawn { event: ev_name.clone(), via: None, loc: *branch_loc });
                 }
-                for (ev_name, sloc) in outside_spawns {
+                for LooseSpawn { event: ev_name, via, loc: sloc } in outside_spawns {
+                    let (published, fix) = match &via {
+                        None => (String::new(), format!("move `spawn {}` into the `tx` body that writes", ev_name)),
+                        Some(callee) => (format!(" by '{}'", callee), format!("call '{}' inside the `tx` that writes", callee)),
+                    };
                     self.report(
                         "DUAL_WRITE_HAZARD",
                         subject,
                         Some(branch_label),
                         sloc,
                         &format!(
-                            "Dual-write hazard: '{}' is spawned outside the transaction that mutates DB state. A crash between DB commit and broker publish will drop the event; move `spawn {}` into the `tx` body (transactional outbox).",
-                            ev_name, ev_name
+                            "Dual-write hazard: '{}' is spawned{} outside the transaction that mutates DB state. A crash between DB commit and broker publish will drop the event; {} (transactional outbox).",
+                            ev_name, published, fix
                         ),
                         Some(format!(
                             "{{\"flow\":{},\"event\":{},\"fix\":\"move spawn inside tx (transactional outbox)\"}}",
@@ -3139,14 +3142,42 @@ impl<'a> Verifier<'a> {
         found
     }
 
-    fn collect_spawns_outside_tx(stmts: &[Stmt], in_tx: bool, out: &mut Vec<(String, SrcLoc)>) {
+    /// Whether a flow commits writes: in a `tx` of its own, or through a call to an action
+    /// that writes (which commits them before it returns).
+    fn flow_commits_writes(&self, body: &[Stmt]) -> bool {
+        let mut calls_writer = false;
+        walk_stmts(body, &mut |st| {
+            if let StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } = &st.kind {
+                calls_writer |= self.summary.action_named(self.spec, callee).is_some_and(|c| c.commits_writes());
+            }
+        });
+        calls_writer || Self::stmts_have_tx_write(body)
+    }
+
+    /// Events the body publishes outside a transaction that writes (`in_writing_tx`: `None`
+    /// outside any `tx`, else whether the enclosing top-level `tx` writes): a `spawn` outside
+    /// any `tx` or in a `tx` without writes (it commits nothing the event is paired with), and
+    /// the events a callee called there publishes that way (see `FlowSummary::loose_spawns`).
+    /// A callee called inside a writing `tx` joins it, so its spawns are paired with it.
+    fn collect_loose_spawns(&self, stmts: &[Stmt], in_writing_tx: Option<bool>, out: &mut Vec<LooseSpawn>) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Spawn { event_name, .. } if !in_tx => out.push((event_name.clone(), st.loc)),
-                StmtKind::Tx { body, .. } => Self::collect_spawns_outside_tx(body, true, out),
+                StmtKind::Spawn { event_name, .. } if in_writing_tx != Some(true) => {
+                    out.push(LooseSpawn { event: event_name.clone(), via: None, loc: st.loc })
+                }
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } if in_writing_tx != Some(true) => {
+                    let Some(callee_summary) = self.summary.action_named(self.spec, callee) else { continue };
+                    for &e in &callee_summary.loose_spawns {
+                        out.push(LooseSpawn { event: self.spec.events[e].name.clone(), via: Some(callee.clone()), loc: st.loc });
+                    }
+                }
+                StmtKind::Tx { body, .. } => {
+                    let writing = in_writing_tx.unwrap_or_else(|| self.summary.tx_writes(self.spec, body));
+                    self.collect_loose_spawns(body, Some(writing), out);
+                }
                 _ => {
                     for block in nested_blocks(st) {
-                        Self::collect_spawns_outside_tx(block, in_tx, out);
+                        self.collect_loose_spawns(block, in_writing_tx, out);
                     }
                 }
             }
@@ -5129,6 +5160,14 @@ impl TxSequence {
         }
         text
     }
+}
+
+/// An event published outside a writing transaction (see `Verifier::collect_loose_spawns`),
+/// directly or `via` a callee.
+struct LooseSpawn {
+    event: String,
+    via: Option<String>,
+    loc: SrcLoc,
 }
 
 /// What a saga's success path commits (see `Verifier::success_path_writes`).
