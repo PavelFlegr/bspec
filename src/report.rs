@@ -6,8 +6,8 @@
 //! declarations: see `finding_context`) is printed and counted once, in the first view that
 //! finds it.
 
-use crate::ast::{Expr, ExprKind, ParamDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
-use crate::verify::{json_escape_str, rules_satisfiable, VerifyFinding};
+use crate::ast::{Expr, ExprKind, ParamDecl, PermissionDecl, RuleDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
+use crate::verify::{json_escape_str, rules_satisfiable, verify_spec_collect_until, VerifyFinding, VerifyOptions};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use std::fmt::Write as _;
@@ -78,9 +78,14 @@ struct ViewIndex<'s> {
     relations: HashMap<&'s str, Vec<SrcLoc>>,
     groups: HashMap<&'s str, Vec<SrcLoc>>,
     permissions_by_action: HashMap<&'s str, Vec<usize>>,
-    /// Per resource, the flows (actions and events, with their refinements) that may change
-    /// the state of its rows: they decide which states are reachable for liveness.
-    state_writers: HashMap<usize, Vec<SrcLoc>>,
+    /// Per action index, the resources its branches touch rows of (see `FlowRows::touched`).
+    action_resources: Vec<Vec<usize>>,
+    /// Per event index, the resources its handlers touch rows of.
+    event_resources: Vec<Vec<usize>>,
+    /// Per (resource, field) cell, the flows (actions and events, with their refinements) that
+    /// may write it. `(R, "state")` lists the flows that may change the state of `R` rows:
+    /// they decide which states are reachable for liveness and which checks can go stale.
+    cell_writers: HashMap<(usize, &'s str), Vec<SrcLoc>>,
 }
 
 impl<'s> ViewIndex<'s> {
@@ -101,7 +106,33 @@ impl<'s> ViewIndex<'s> {
             map
         }
         let actions = first_by_name(&spec.actions, |a| a.name.as_str());
-        let state_writers = state_writers(spec, &actions);
+        let mut cell_writers: HashMap<(usize, &'s str), Vec<SrcLoc>> = HashMap::new();
+        let mut action_resources = Vec::with_capacity(spec.actions.len());
+        for act in &spec.actions {
+            let bodies: Vec<&[Stmt]> = act.branches.iter().map(|b| b.body.as_slice()).collect();
+            let rows = FlowRows::of(spec, &actions, &act.params, &bodies);
+            for cell in rows.written_cells {
+                let entry = cell_writers.entry(cell).or_default();
+                entry.push(act.loc);
+                entry.extend(&act.refined_at);
+            }
+            action_resources.push(rows.touched);
+        }
+        let mut event_resources = Vec::with_capacity(spec.events.len());
+        for ev in &spec.events {
+            let bodies: Vec<&[Stmt]> = ev.handlers.iter().map(|h| h.body.as_slice()).collect();
+            let mut rows = FlowRows::of(spec, &actions, &ev.params, &bodies);
+            // A handler is dispatched on (and moves) its event's primary row, the first parameter.
+            if let Some(ValueType::Resource { res_idx: Some(r), .. }) = ev.params.first().map(|p| &p.ty) {
+                rows.written_cells.push((*r, "state"));
+            }
+            rows.written_cells.sort_unstable();
+            rows.written_cells.dedup();
+            for cell in rows.written_cells {
+                cell_writers.entry(cell).or_default().push(ev.loc);
+            }
+            event_resources.push(rows.touched);
+        }
         ViewIndex {
             spec,
             actions,
@@ -112,97 +143,100 @@ impl<'s> ViewIndex<'s> {
             relations: all_by_name(&spec.relations, |r| &r.name, |_, r| r.loc),
             groups: all_by_name(&spec.groups, |g| &g.name, |_, g| g.loc),
             permissions_by_action: all_by_name(&spec.permissions, |p| &p.action_name, |i, _| i),
-            state_writers,
+            action_resources,
+            event_resources,
+            cell_writers,
         }
     }
 
     fn decl_id(&self, loc: SrcLoc) -> DeclId<'s> {
         decl_id(self.spec, loc)
     }
+
+    /// Where the flows that may write `field` of `res_idx` rows are declared and refined.
+    fn writers_of<'f>(&'f self, res_idx: usize, field: &'f str) -> &'f [SrcLoc] {
+        self.cell_writers.get(&(res_idx, field)).map_or(&[], Vec::as_slice)
+    }
 }
 
-/// Per resource index, where the flows that may change the state of its rows are declared and
-/// refined (see `resources_whose_state_is_written`).
-fn state_writers(spec: &Spec, actions: &HashMap<&str, usize>) -> HashMap<usize, Vec<SrcLoc>> {
-    let mut writers: HashMap<usize, Vec<SrcLoc>> = HashMap::new();
-    for act in &spec.actions {
-        let bodies: Vec<&[Stmt]> = act.branches.iter().map(|b| b.body.as_slice()).collect();
-        for r in resources_whose_state_is_written(spec, actions, &act.params, &bodies) {
-            let entry = writers.entry(r).or_default();
-            entry.push(act.loc);
-            entry.extend(&act.refined_at);
-        }
-    }
-    for ev in &spec.events {
-        let bodies: Vec<&[Stmt]> = ev.handlers.iter().map(|h| h.body.as_slice()).collect();
-        let mut written = resources_whose_state_is_written(spec, actions, &ev.params, &bodies);
-        // A handler is dispatched on (and moves) its event's primary row, the first parameter.
-        if let Some(ValueType::Resource { res_idx: Some(r), .. }) = ev.params.first().map(|p| &p.ty) {
-            written.push(*r);
-        }
-        written.sort_unstable();
-        written.dedup();
-        for r in written {
-            writers.entry(r).or_default().push(ev.loc);
-        }
-    }
-    writers
+/// What one flow (an action's branches or an event's handlers) does with rows. Rows are told
+/// apart by binding name, which is unique within a flow.
+struct FlowRows<'s> {
+    /// The resources the flow binds, selects, creates, upserts or deletes rows of. A leaf's
+    /// `refine resource` of one of them (a new `pii` mark, a new `ref` field) can change the
+    /// flow's findings in that leaf only.
+    touched: Vec<usize>,
+    /// The (resource, field) cells the flow assigns or sets in a `create` / `upsert`.
+    written_cells: Vec<(usize, &'s str)>,
 }
 
-/// The resources whose rows' state one flow may change: it assigns `x.state` (or creates /
-/// upserts with a `state`) for a row `x` of that resource. Rows are told apart by binding
-/// name, which is unique within a flow.
-fn resources_whose_state_is_written(spec: &Spec, actions: &HashMap<&str, usize>, params: &[ParamDecl], bodies: &[&[Stmt]]) -> Vec<usize> {
-    let resource_named = |name: &str| spec.resources.iter().position(|r| r.name == name);
-    let mut row_types: HashMap<&str, usize> = HashMap::new();
-    for p in params {
-        if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
-            row_types.insert(&p._name, r);
+impl<'s> FlowRows<'s> {
+    fn of(spec: &'s Spec, actions: &HashMap<&str, usize>, params: &'s [ParamDecl], bodies: &[&'s [Stmt]]) -> Self {
+        let resource_named = |name: &str| spec.resources.iter().position(|r| r.name == name);
+        let mut row_types: HashMap<&'s str, usize> = HashMap::new();
+        for p in params {
+            if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
+                row_types.insert(&p._name, r);
+            }
         }
-    }
-    let mut written: Vec<usize> = Vec::new();
-    for body in bodies {
-        for_each_stmt(body, &mut |stmt| match &stmt.kind {
-            StmtKind::Create { var_name, res_name, fields } | StmtKind::Upsert { var_name, res_name, fields } => {
-                if let Some(r) = resource_named(res_name) {
-                    if let Some(v) = var_name {
-                        row_types.insert(v, r);
+        let mut touched: Vec<usize> = Vec::new();
+        let mut written_cells: Vec<(usize, &'s str)> = Vec::new();
+        for body in bodies {
+            for_each_stmt(body, &mut |stmt| match &stmt.kind {
+                StmtKind::Create { var_name, res_name, fields } | StmtKind::Upsert { var_name, res_name, fields } => {
+                    if let Some(r) = resource_named(res_name) {
+                        if let Some(v) = var_name {
+                            row_types.insert(v, r);
+                        }
+                        touched.push(r);
+                        written_cells.extend(fields.iter().map(|(f, _)| (r, f.as_str())));
                     }
-                    if fields.iter().any(|(f, _)| f == "state") {
-                        written.push(r);
+                }
+                StmtKind::Query { var_name, res_name, .. } => {
+                    if let Some(r) = resource_named(res_name) {
+                        if let Some(v) = var_name {
+                            row_types.insert(v, r);
+                        }
+                        touched.push(r);
                     }
                 }
-            }
-            StmtKind::Query { var_name: Some(v), res_name, .. } | StmtKind::ForQuery { var_name: v, res_name, .. } => {
-                if let Some(r) = resource_named(res_name) {
-                    row_types.insert(v, r);
+                StmtKind::ForQuery { var_name, res_name, .. } => {
+                    if let Some(r) = resource_named(res_name) {
+                        row_types.insert(var_name, r);
+                        touched.push(r);
+                    }
                 }
-            }
-            StmtKind::LetCall { var_name, callee, .. } => {
-                let returned = actions.get(callee.as_str()).and_then(|&a| match spec.actions[a].return_type {
-                    Some(ValueType::Resource { res_idx, .. }) => res_idx,
-                    _ => None,
-                });
-                if let Some(r) = returned {
-                    row_types.insert(var_name, r);
+                // `delete R by(key)` names the resource; `delete x` a bound row.
+                StmtKind::Delete { target_name, by_key: Some(_) } => touched.extend(resource_named(target_name)),
+                StmtKind::LetCall { var_name, callee, .. } => {
+                    let returned = actions.get(callee.as_str()).and_then(|&a| match spec.actions[a].return_type {
+                        Some(ValueType::Resource { res_idx, .. }) => res_idx,
+                        _ => None,
+                    });
+                    if let Some(r) = returned {
+                        row_types.insert(var_name, r);
+                    }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            });
+        }
+        // Every binding is known now, also those made after a write in walk order.
+        for body in bodies {
+            for_each_stmt(body, &mut |stmt| {
+                if let StmtKind::Assign { target_name, field_name, .. } = &stmt.kind {
+                    if let Some(&r) = row_types.get(target_name.as_str()) {
+                        written_cells.push((r, field_name));
+                    }
+                }
+            });
+        }
+        touched.extend(row_types.values());
+        touched.sort_unstable();
+        touched.dedup();
+        written_cells.sort_unstable();
+        written_cells.dedup();
+        FlowRows { touched, written_cells }
     }
-    // Every binding is known now, also those made after a write in walk order.
-    for body in bodies {
-        for_each_stmt(body, &mut |stmt| {
-            if let StmtKind::Assign { target_name, field_name, .. } = &stmt.kind {
-                if let (true, Some(&r)) = (field_name == "state", row_types.get(target_name.as_str())) {
-                    written.push(r);
-                }
-            }
-        });
-    }
-    written.sort_unstable();
-    written.dedup();
-    written
 }
 
 /// Calls `f` on every statement of `body`, including those nested in `if`, `tx` and `for`.
@@ -300,10 +334,12 @@ impl<'s> ContextBuilder<'_, 's> {
 
     /// The declarations a finding about `subject` depends on: the action, event, resource or
     /// liveness property of that name with every `refine` / `delegate` that changed it in this
-    /// view, its system's lines, the resources of its parameters (their states decide which
-    /// outcomes a flow must handle), and, transitively, the actions it calls and events it
-    /// spawns. A liveness
-    /// property also depends on every flow that may change its resource's state.
+    /// view, its system's lines, the resources it touches (parameters, queries, loops,
+    /// creates, upserts, deletes, and the resources their `ref` fields reach; their states
+    /// decide which outcomes a flow must handle, their fields' `pii` marks and `ref`s what
+    /// it leaks and leaves dangling), and, transitively, the actions it calls and events it
+    /// spawns. A liveness property also depends on every flow that may change its resource's
+    /// state.
     fn add_subject(&mut self, subject: &'s str) {
         let index = self.index;
         let spec = index.spec;
@@ -318,7 +354,7 @@ impl<'s> ContextBuilder<'_, 's> {
                 self.add(act.loc);
                 act.refined_at.iter().for_each(|&loc| self.add(loc));
                 self.add_owner_system(act.system_idx);
-                self.add_param_resources(&act.params);
+                self.add_resources_reached(&index.action_resources[a]);
                 pending.extend(act.calls.iter().map(String::as_str));
                 pending.extend(act.branches.iter().flat_map(|b| b.spawns.iter().map(String::as_str)));
             }
@@ -326,7 +362,7 @@ impl<'s> ContextBuilder<'_, 's> {
                 let ev = &spec.events[e];
                 self.add(ev.loc);
                 self.add_owner_system(ev.system_idx);
-                self.add_param_resources(&ev.params);
+                self.add_resources_reached(&index.event_resources[e]);
                 pending.extend(ev.calls.iter().map(String::as_str));
                 for h in &ev.handlers {
                     pending.extend(h.calls.iter().chain(&h.spawns).map(String::as_str));
@@ -340,9 +376,7 @@ impl<'s> ContextBuilder<'_, 's> {
                 self.add(lv.loc);
                 if let Some(r) = lv.res_idx {
                     self.add_resource(r);
-                    for &loc in index.state_writers.get(&r).into_iter().flatten() {
-                        self.add(loc);
-                    }
+                    self.add_writers_of(r, "state");
                 }
             }
         }
@@ -354,12 +388,30 @@ impl<'s> ContextBuilder<'_, 's> {
         r.refined_at.iter().for_each(|&loc| self.add(loc));
     }
 
-    fn add_param_resources(&mut self, params: &[ParamDecl]) {
-        for p in params {
-            if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
-                self.add_resource(r);
+    /// `roots` and every resource their `ref` fields reach (transitively): a flow holding a
+    /// row can read through its `ref`s (`x.acct.owner`), so those resources' declarations and
+    /// refinements matter as much as its own.
+    fn add_resources_reached(&mut self, roots: &[usize]) {
+        let resources = &self.index.spec.resources;
+        let mut reached: HashSet<usize> = HashSet::new();
+        let mut pending: Vec<usize> = roots.to_vec();
+        while let Some(r) = pending.pop() {
+            if !reached.insert(r) {
+                continue;
+            }
+            self.add_resource(r);
+            for field in &resources[r].fields {
+                if let ValueType::Resource { res_idx: Some(target), .. } = field.ty {
+                    pending.push(target);
+                }
             }
         }
+    }
+
+    /// Every flow (with its refinements) that may write `field` of `res_idx` rows.
+    fn add_writers_of(&mut self, res_idx: usize, field: &str) {
+        let index = self.index;
+        self.context.extend(index.writers_of(res_idx, field).iter().map(|&loc| index.decl_id(loc)));
     }
 
     fn finish(mut self) -> Vec<DeclId<'s>> {
@@ -372,33 +424,49 @@ impl<'s> ContextBuilder<'_, 's> {
 /// The view's source declarations a finding depends on, beyond its own location: two views'
 /// findings are merged only if one edit would fix both, so this lists every declaration whose
 /// change (in one leaf only) could fix it in that leaf alone.
-fn finding_context<'s>(index: &ViewIndex<'s>, finding: &'s VerifyFinding, cores: &mut ContradictionCores<'s>, view_idx: usize) -> Vec<DeclId<'s>> {
+fn finding_context<'s>(index: &ViewIndex<'s>, finding: &'s VerifyFinding, cores: &mut RuleCores<'s>, view_idx: usize) -> Vec<DeclId<'s>> {
     let spec = index.spec;
     let mut ctx = ContextBuilder { index, context: Vec::new() };
     ctx.add_subject(&finding.subject);
     ctx.add_permissions_of(&finding.subject);
-    match finding.kind.as_str() {
+    // The other side of an interleaving, a write race or a lock-order cycle is as much a
+    // cause as the subject: removing a leaf's own `Mover` fixes that leaf's TOCTOU alone.
+    for flow in flows_named_in(finding) {
+        ctx.add_subject(flow);
+    }
+    ctx.add_involved_resources(finding);
+    let rule_core = match finding.kind.as_str() {
         "RULE_CONTRADICTION" => {
             let blamed = rule_names_in_message(&finding.message)
                 .next()
                 .and_then(|name| index.rules.get(name))
                 .and_then(|idxs| idxs.first().copied());
-            let core = match blamed {
-                Some(blamed) => cores.core(spec, blamed),
+            Some(match blamed {
+                Some(blamed) => cores.contradiction_core(spec, blamed),
                 // No rule is blamed: the whole rule set is contradictory.
                 None => Some((0..spec.rules.len()).collect()),
-            };
-            match core {
-                Some(rules) => rules.into_iter().for_each(|r| ctx.add_rule(r)),
-                // The core could not be computed in time: keep the finding to this view.
-                None => ctx.context.push((UNDECIDED_CORE, view_idx, 0)),
-            }
-            return ctx.finish();
+            })
         }
-        // Whether a permission is satisfiable depends on the rules and the action's permissions.
-        "DEAD_PERMISSION" => (0..spec.rules.len()).for_each(|r| ctx.add_rule(r)),
-        "CONFUSED_DEPUTY" => ctx.add_relations(),
-        _ => {}
+        // Only the rules that make the permission unsatisfiable: a leaf's unrelated rule
+        // does not make the base layer's dead permission a different finding.
+        "DEAD_PERMISSION" => Some(match index.actions.get(finding.subject.as_str()) {
+            Some(&action_idx) => cores.dead_permission_core(spec, action_idx, &finding.message),
+            None => Some((0..spec.rules.len()).collect()),
+        }),
+        _ => None,
+    };
+    match rule_core {
+        Some(Some(rules)) => rules.into_iter().for_each(|r| ctx.add_rule(r)),
+        // The core could not be computed in time: keep the finding to this view.
+        Some(None) => ctx.context.push((UNDECIDED_CORE, view_idx, 0)),
+        None => {}
+    }
+    // A contradiction's message names only rules of its core.
+    if finding.kind == "RULE_CONTRADICTION" {
+        return ctx.finish();
+    }
+    if finding.kind == "CONFUSED_DEPUTY" {
+        ctx.add_relations();
     }
     for name in finding.rule.as_deref().into_iter().chain(rule_names_in_message(&finding.message)) {
         for &r in index.rules.get(name).into_iter().flatten() {
@@ -408,41 +476,127 @@ fn finding_context<'s>(index: &ViewIndex<'s>, finding: &'s VerifyFinding, cores:
     ctx.finish()
 }
 
-/// Stands in for a contradiction core that could not be computed within its budget; paired
-/// with the view's index, it makes the finding that view's own.
-const UNDECIDED_CORE: &str = "<contradiction core not computed>";
-
-/// How long all `contradiction_core` computations of one `check` may take together. Past it,
-/// contradictions are reported per view instead of merged (more output, never a wrong merge).
-const CONTRADICTION_CORE_BUDGET: Duration = Duration::from_secs(3);
-
-/// Minimal contradiction cores, computed once per distinct rule list: leaf views share their
-/// ancestors' rules, so the same contradiction is usually blamed on the same rule declarations.
-struct ContradictionCores<'s> {
-    /// By the declarations of the rules up to (and including) the blamed one; `None` if the
-    /// budget ran out.
-    cache: HashMap<Vec<DeclId<'s>>, Option<Vec<DeclId<'s>>>>,
-    deadline: Option<Instant>,
+/// The flows a finding names besides its subject, as flow labels (`Flow :: on Branch`) quoted
+/// in its message (`'Core.Mover :: on Ok'`) or counterexample (`"Fwd :: on Ok"`).
+fn flows_named_in(finding: &VerifyFinding) -> Vec<&str> {
+    let texts = [Some(finding.message.as_str()), finding.counterexample_json.as_deref()];
+    let mut flows: Vec<&str> = texts
+        .into_iter()
+        .flatten()
+        .flat_map(|text| text.split(['\'', '"']))
+        .filter_map(|quoted| quoted.split_once(" :: ").map(|(flow, _)| flow))
+        // A segment between two quotes that is not a label has spaces before its ` :: `.
+        .filter(|flow| !flow.is_empty() && !flow.contains(char::is_whitespace))
+        .collect();
+    flows.sort_unstable();
+    flows.dedup();
+    flows
 }
 
-impl<'s> ContradictionCores<'s> {
-    fn new() -> Self {
-        ContradictionCores { cache: HashMap::new(), deadline: None }
+/// The string value of `"key":"..."` in a counterexample (flat JSON of identifiers).
+fn counterexample_string<'f>(finding: &'f VerifyFinding, key: &str) -> Option<&'f str> {
+    let json = finding.counterexample_json.as_deref()?;
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    json[start..].split('"').next()
+}
+
+impl<'s> ContextBuilder<'_, 's> {
+    /// The resources a finding's counterexample names, and per kind the flows that write the
+    /// involved cells: a write race involves every flow writing the cell, a TOCTOU every flow
+    /// that can change the row's state (the message names only the first one found).
+    fn add_involved_resources(&mut self, finding: &VerifyFinding) {
+        let index = self.index;
+        let resource = |key| counterexample_string(finding, key).and_then(|name| index.resources.get(name).copied());
+        // A dangling reference is caused by the deleted resource and by the `ref` field of the
+        // referencing one, which a leaf's `refine resource` may have added.
+        for key in ["resource", "deleted", "referencing_resource"] {
+            if let Some(r) = resource(key) {
+                self.add_resource(r);
+            }
+        }
+        match (finding.kind.as_str(), resource("resource")) {
+            ("TOCTOU_INTERLEAVING_BUG", Some(r)) => self.add_writers_of(r, "state"),
+            ("CONCURRENT_WRITE_RACE", Some(r)) => {
+                if let Some(field) = counterexample_string(finding, "field") {
+                    self.add_writers_of(r, field);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stands in for a rule core that could not be computed within its budget; paired with the
+/// view's index, it makes the finding that view's own.
+const UNDECIDED_CORE: &str = "<rule core not computed>";
+
+/// How long all rule-core computations of one `check` may take together. Past it,
+/// contradictions and dead permissions are reported per view instead of merged (more output,
+/// never a wrong merge).
+const RULE_CORE_BUDGET: Duration = Duration::from_secs(3);
+
+/// Minimal rule cores of `RULE_CONTRADICTION` and `DEAD_PERMISSION` findings, computed once
+/// per distinct set of declarations: leaf views share their ancestors' rules, so the same
+/// finding is usually caused by the same rule declarations.
+struct RuleCores<'s> {
+    /// By the declarations the core is computed from (see the callers); `None` if the budget
+    /// ran out.
+    cache: HashMap<Vec<DeclId<'s>>, Option<Vec<DeclId<'s>>>>,
+    deadline: Option<Instant>,
+    /// The verification scope, for re-checking permissions.
+    scope: usize,
+}
+
+impl<'s> RuleCores<'s> {
+    fn new(scope: usize) -> Self {
+        RuleCores { cache: HashMap::new(), deadline: None, scope }
     }
 
     /// The indexes (into `spec.rules`) of a minimal contradiction core blamed on rule `blamed`
     /// (see `minimal_contradiction_core`), or `None` when the budget is used up.
-    fn core(&mut self, spec: &'s Spec, blamed: usize) -> Option<Vec<usize>> {
+    fn contradiction_core(&mut self, spec: &'s Spec, blamed: usize) -> Option<Vec<usize>> {
         let rule_ids: Vec<DeclId<'s>> = spec.rules[..=blamed].iter().map(|r| decl_id(spec, r.loc)).collect();
-        if !self.cache.contains_key(&rule_ids) {
-            let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + CONTRADICTION_CORE_BUDGET);
+        self.cached(rule_ids.clone(), &rule_ids, |deadline| {
             let checker = RuleChecker::new(spec, deadline);
-            let core = minimal_contradiction_core(&|rules| checker.contradict(rules), blamed)
-                .map(|core| core.into_iter().map(|r| rule_ids[r]).collect());
-            self.cache.insert(rule_ids.clone(), core);
+            minimal_contradiction_core(&|rules| checker.contradict(rules), blamed)
+        })
+    }
+
+    /// The indexes (into `spec.rules`) of a minimal set of rules under which the
+    /// `DEAD_PERMISSION` finding `message` about action `action_idx` still holds (empty when
+    /// its permission is unsatisfiable on its own), or `None` when the budget is used up.
+    fn dead_permission_core(&mut self, spec: &'s Spec, action_idx: usize, message: &'s str) -> Option<Vec<usize>> {
+        let rule_ids: Vec<DeclId<'s>> = spec.rules.iter().map(|r| decl_id(spec, r.loc)).collect();
+        // Everything the answer depends on besides the rules: the finding, the action, its
+        // permissions, and the relations and groups (their declarations decide what the bodies
+        // mean). Marked by the message, so it never equals a contradiction's key.
+        let mut key: Vec<DeclId<'s>> = vec![(message, 0, 0), decl_id(spec, spec.actions[action_idx].loc)];
+        key.extend(spec.permissions.iter().filter(|p| p.action_idx == Some(action_idx)).map(|p| decl_id(spec, p.loc)));
+        key.extend(spec.relations.iter().map(|r| decl_id(spec, r.loc)));
+        key.extend(spec.groups.iter().map(|g| decl_id(spec, g.loc)));
+        key.extend(&rule_ids);
+        let scope = self.scope;
+        self.cached(key, &rule_ids, |deadline| {
+            let checker = DeadPermissionChecker::new(spec, action_idx, message, scope, deadline);
+            let all_rules: Vec<usize> = (0..spec.rules.len()).collect();
+            // No rule is known to be needed: the permission may be dead on its own.
+            let mut core = quick_xplain(&|rules| checker.still_dead(rules), &[], true, &all_rules)?;
+            core.sort_unstable();
+            Some(core)
+        })
+    }
+
+    /// The core cached under `key`, computing it with `compute` (given the deadline) the
+    /// first time. Cores are cached as declarations and mapped back to this view's indexes
+    /// through `rule_ids`, the declarations of `spec.rules` (or a prefix of them).
+    fn cached(&mut self, key: Vec<DeclId<'s>>, rule_ids: &[DeclId<'s>], compute: impl FnOnce(Instant) -> Option<Vec<usize>>) -> Option<Vec<usize>> {
+        if !self.cache.contains_key(&key) {
+            let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + RULE_CORE_BUDGET);
+            let core = compute(deadline).map(|core| core.into_iter().map(|r| rule_ids[r]).collect());
+            self.cache.insert(key.clone(), core);
         }
-        let core = self.cache[&rule_ids].as_ref()?;
-        // Map the cached declarations back to this view's rule indexes.
+        let core = self.cache[&key].as_ref()?;
         Some(core.iter().filter_map(|id| rule_ids.iter().position(|r| r == id)).collect())
     }
 }
@@ -467,6 +621,63 @@ impl<'s> RuleChecker<'s> {
             None if Instant::now() >= self.deadline => None,
             None => Some(false),
         }
+    }
+}
+
+/// Checks whether a `DEAD_PERMISSION` finding still holds under subsets of one view's rules,
+/// by verifying a copy of the view cut down to the finding's action (without its flows: the
+/// permission check reads only the permissions, the rules and what they refer to).
+struct DeadPermissionChecker<'s> {
+    /// The view with only the action and its permissions, and no rules.
+    permission_only: Spec,
+    rules: &'s [RuleDecl],
+    message: &'s str,
+    scope: usize,
+    deadline: Instant,
+}
+
+impl<'s> DeadPermissionChecker<'s> {
+    fn new(spec: &'s Spec, action_idx: usize, message: &'s str, scope: usize, deadline: Instant) -> Self {
+        let mut action = spec.actions[action_idx].clone();
+        action.calls.clear();
+        for branch in &mut action.branches {
+            branch.body.clear();
+            branch.spawns.clear();
+        }
+        let permissions = spec
+            .permissions
+            .iter()
+            .filter(|p| p.action_idx == Some(action_idx))
+            .map(|p| PermissionDecl { action_idx: Some(0), ..p.clone() })
+            .collect();
+        let permission_only = Spec {
+            source_files: spec.source_files.clone(),
+            systems: spec.systems.clone(),
+            layers: spec.layers.clone(),
+            groups: spec.groups.clone(),
+            group_closure: spec.group_closure.clone(),
+            resources: spec.resources.clone(),
+            relations: spec.relations.clone(),
+            permissions,
+            actions: vec![action],
+            ..Spec::default()
+        };
+        DeadPermissionChecker { permission_only, rules: &spec.rules, message, scope, deadline }
+    }
+
+    /// Whether the finding is reported under the rules `rule_idxs` alone: `Some(false)` also
+    /// when undecided (keeps rules in the core); `None` when the budget ran out.
+    fn still_dead(&self, rule_idxs: &[usize]) -> Option<bool> {
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        let spec = Spec { rules: rule_idxs.iter().map(|&r| self.rules[r].clone()).collect(), ..self.permission_only.clone() };
+        let opts = VerifyOptions { scope: self.scope, json_mode: false };
+        let (findings, complete) = verify_spec_collect_until(&spec, opts, self.deadline);
+        if !complete {
+            return None;
+        }
+        Some(findings.iter().any(|f| f.kind == "DEAD_PERMISSION" && f.message == self.message))
     }
 }
 
@@ -511,11 +722,11 @@ fn quick_xplain(
     Some(from_first.into_iter().chain(from_second).collect())
 }
 
-fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>]) -> Vec<DedupedView<'v, 'a>> {
+fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>], scope: usize) -> Vec<DedupedView<'v, 'a>> {
     // Contexts only matter when there is another view to compare with; computing one may
-    // re-check rule subsets (`ContradictionCores`).
+    // re-check rule subsets (`RuleCores`).
     let several_views = views.len() > 1;
-    let mut cores = ContradictionCores::new();
+    let mut cores = RuleCores::new(scope);
     let mut seen: HashSet<FindingKey<'v>> = HashSet::new();
     views
         .iter()
@@ -552,7 +763,7 @@ fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>]) -> Vec<DedupedView<'v, 'a>>
 /// Prints the reports of all `views` and returns the exit status: 1 if any view has a
 /// finding, else 0.
 pub fn print_check_results(entry_path: &str, views: &[ViewResult], scope: usize, json: bool) -> i32 {
-    let deduped = dedupe_views(views);
+    let deduped = dedupe_views(views, scope);
     let status = if deduped.iter().any(|d| !d.new_findings.is_empty()) { 1 } else { 0 };
     let text = if json {
         let reports: Vec<String> = deduped.iter().map(|d| json_view_report(entry_path, d, scope)).collect();

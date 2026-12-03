@@ -711,9 +711,8 @@ fn import_json(source: &str) -> String {
 }
 
 /// Actions and events can be deleted (with their outcomes), so a system owning them can be
-/// emptied and deleted too. A delete that breaks resolution (a child still refines the
-/// action) is rolled back. `action S.H` after a `system T` line is S's, not T's: T owns
-/// nothing and can be deleted right away.
+/// emptied and deleted too. An action a child still refines is not deleted (409). `action
+/// S.H` after a `system T` line is S's, not T's: T owns nothing and can be deleted right away.
 #[test]
 fn actions_and_events_can_be_deleted_and_then_their_system() {
     let server = Server::start();
@@ -732,7 +731,8 @@ fn actions_and_events_can_be_deleted_and_then_their_system() {
 
     let [base_action, refinement] = ids_named(&state, "actions", "S.H")[..] else { panic!("{}", state) };
     let (status, body) = delete(format!("/api/actions/{}", base_action));
-    assert_eq!(status, 400, "the child still refines it: {}", body);
+    assert_eq!(status, 409, "the child still refines it: {}", body);
+    assert!(body.contains("refine action S.H (layer child)"), "{}", body);
     assert_eq!(delete(format!("/api/actions/{}", refinement)).0, 200);
     let (status, body) = delete(format!("/api/actions/{}", base_action));
     assert_eq!(status, 200, "{}", body);
@@ -795,4 +795,224 @@ fn refused_writes_leave_the_state_sequence_alone() {
     assert_eq!(status, 400, "{}", body);
     let (_, after) = server.get_state();
     assert_eq!(seq(&after), seq(&before));
+}
+
+/// The `state_seq` member of a state response.
+fn state_seq(state: &str) -> u64 {
+    state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+}
+
+/// The JSON object (as text, up to its first nested array) of the `section` entry named `name`.
+fn object_named<'s>(state: &'s str, section: &str, name: &str) -> &'s str {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let start = tail.find(&format!("\"name\":\"{}\"", name)).unwrap_or_else(|| panic!("no {} named {}: {}", section, name, state));
+    let object = &tail[start..];
+    &object[..object.find("\"branches\":[").or_else(|| object.find('}')).unwrap()]
+}
+
+/// A reference means what it means in the layer that wrote it: the base layer's `calls F`
+/// is `Vendor.F` (the only `F` the base sees) in every view, even below a leaf that adds an
+/// unowned `F`. The state carries those resolved targets, so the studio's graphs need not
+/// (and must not) guess them from the names of the displayed view.
+#[test]
+fn state_carries_references_resolved_in_the_layer_that_wrote_them() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok spawns E { call F(r) } }\n\
+                  layer leaf refines base\ngroup G\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\nrefine action Caller { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let caller = object_named(&state, "actions", "Caller");
+    assert!(caller.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\",\"calls\":[\"Vendor.F\"]}"), "{}", caller);
+    assert!(state.contains("\"resolved\":{\"calls\":[\"Vendor.F\"],\"spawns\":[\"Vendor.E\"]}"), "{}", state);
+    assert!(state.contains("\"action_name\":\"Vendor.F\",\"resolved_action\":\"Vendor.F\""), "{}", state);
+    let leaf_f = &state[state.rfind("\"name\":\"F\"").unwrap()..];
+    assert!(leaf_f.starts_with("\"name\":\"F\",\"is_refinement\":false"), "{}", leaf_f);
+    assert!(leaf_f.contains("\"resolved\":{\"canonical_name\":\"F\""), "{}", leaf_f);
+    let refinement = &state[state.rfind("\"name\":\"Caller\"").unwrap()..];
+    assert!(refinement.contains("\"is_refinement\":true"), "{}", refinement);
+    assert!(refinement.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\""), "{}", refinement);
+}
+
+/// `bspec-rs load` into the DB of a running studio (another SQLite connection) is noticed:
+/// the studio shows the loaded spec, `state_seq` moves on, and an import based on the state
+/// shown before the load is refused instead of overwriting the loaded spec.
+#[test]
+fn specs_loaded_by_another_process_are_picked_up() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    let spec_path = server.db_path.with_extension("loaded.bspec");
+    std::fs::write(&spec_path, "layer outside\nresource Loaded { states { A } initial A }\n").unwrap();
+    let load = Command::new(env!("CARGO_BIN_EXE_bspec-rs")).arg("load").arg("--db").arg(&server.db_path).arg(&spec_path).output().expect("run load");
+    let _ = std::fs::remove_file(&spec_path);
+    assert!(load.status.success(), "{}", String::from_utf8_lossy(&load.stderr));
+
+    let (_, after) = server.get_state();
+    assert!(after.contains("\"name\":\"Loaded\"") && !after.contains("\"name\":\"Account\""), "{}", after);
+    assert!(state_seq(&after) > state_seq(&before), "{}", after);
+
+    let server_id = before.split("\"server_id\":").nth(1).unwrap().split([',', '}']).next().unwrap();
+    let json = import_json("layer stale\n");
+    let stale = format!("{},\"base_state_seq\":{},\"base_server_id\":{}}}", &json[..json.len() - 1], state_seq(&before), server_id);
+    let (status, body) = server.send_json("POST", "/api/import", &stale);
+    assert_eq!(status, 409, "{}", body);
+
+    // Writes go to the loaded spec's rows.
+    let layer = id_named(&after, "layers", "outside");
+    let (status, body) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer));
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("\"name\":\"Loaded\"") && body.contains("\"name\":\"Mine\""), "{}", body);
+}
+
+/// An action or event still referenced elsewhere (call, spawn, header list, permission,
+/// refinement, delegation) is not deleted: 409 lists the referrers. References are resolved
+/// in the layer that wrote them, so a leaf's own `F` that no reference means can go.
+#[test]
+fn referenced_actions_and_events_are_not_deleted() {
+    let server = Server::start();
+    let source = "layer base\ngroup G\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok }\n\
+                  layer leaf refines base\nsystem Cli\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\n\
+                  action User(r: R) { on Ok { spawn Vendor.E(r) } }\n\
+                  delegate to base { event Vendor.E }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let [vendor_f, leaf_f] = ids_named(&state, "actions", "F")[..] else { panic!("{}", state) };
+    let delete = |path: String| server.send_json("DELETE", &path, "{}");
+
+    let (status, body) = delete(format!("/api/actions/{}", vendor_f));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Vendor.F' is still referenced"), "{}", body);
+    assert!(body.contains("header calls in action Pay.Caller (layer base)") && body.contains("permission P (layer leaf)"), "{}", body);
+    let (status, body) = delete(format!("/api/events/{}", id_named(&state, "events", "E")));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("spawn in action Cli.User (layer leaf)") && body.contains("delegation to base (layer leaf)"), "{}", body);
+
+    let (status, body) = delete(format!("/api/actions/{}", leaf_f));
+    assert_eq!(status, 200, "the base's `calls F` means Vendor.F: {}", body);
+    let (_, state) = server.get_state();
+    assert_eq!(ids_named(&state, "actions", "F"), [vendor_f], "the refused deletes changed nothing");
+}
+
+/// `state_seq` moves only when the state changes: a delete of a missing row or a request to
+/// an unknown path changes nothing.
+#[test]
+fn writes_that_change_nothing_keep_the_state_sequence() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    assert_eq!(server.send_json("DELETE", "/api/rules/999999", "{}").0, 404);
+    assert_eq!(server.send_json("POST", "/api/nothing", "{}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/rules/999999", "{\"name\":\"R\",\"body\":\"true\"}").0, 404);
+    let (_, after) = server.get_state();
+    assert_eq!(state_seq(&after), state_seq(&before));
+}
+
+/// A `refine action` has no return type in the language, so setting one is refused rather
+/// than stored and never rendered. Spawn lists accept qualified names like call lists do.
+/// An import base without `base_state_seq` names no state to compare with: refused.
+#[test]
+fn edits_are_validated_like_the_language() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\nsystem Pay\n\
+                  action F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  layer leaf refines base\nrefine action Pay.F { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let (action, refinement) = (id_named(&state, "actions", "F"), id_named(&state, "actions", "Pay.F"));
+    let (status, body) = server.send_json("PUT", &format!("/api/actions/{}/return_type", refinement), "{\"return_type\":\"int\"}");
+    assert_eq!(status, 400, "{}", body);
+    assert_eq!(server.send_json("PUT", &format!("/api/actions/{}/return_type", action), "{\"return_type\":\"int\"}").0, 200);
+
+    let branch = format!("{{\"action_id\":{},\"category\":\"Timeout\",\"spawns_csv\":\"Pay.E\"}}", action);
+    let (status, body) = server.send_json("POST", "/api/action_branches", &branch);
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("on Timeout spawns Pay.E"), "{}", body);
+    let event = id_named(&state, "events", "E");
+    let handler = format!("{{\"event_id\":{},\"state_name\":\"A\",\"spawns_csv\":\"Pay.E\"}}", event);
+    let (status, body) = server.send_json("POST", "/api/event_handlers", &handler);
+    assert_eq!(status, 200, "{}", body);
+
+    let json = import_json(source);
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{},\"base_server_id\":1}}", &json[..json.len() - 1]));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("'base_server_id' needs 'base_state_seq'"), "{}", body);
+}
+
+/// Runs the studio's graph and flow-diagram code (`src/ui.html`) in node on a state and
+/// returns what it prints; `None` (test skipped) without node.
+fn run_ui_script(state: &str, script: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("bspec-web-ui-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    std::fs::write(&state_path, state).unwrap();
+    let harness = format!(
+        r#"
+const fs = require('fs');
+const html = fs.readFileSync({ui:?}, 'utf8');
+var STATE = JSON.parse(fs.readFileSync({state:?}, 'utf8'));
+const grab = (start, end) => {{ const i = html.indexOf(start); return html.slice(i, html.indexOf(end, i)); }};
+var GRAPH_SIM = {{ nodes: new Map(), systems: [], edges: [] }};
+var ACTIVE_FLOW_ITEM = null, FLOW_CAM = {{ x: 0, y: 0, k: 1 }};
+for (const stub of ['initCleanLayout', 'fitGraphCamera', 'wireGraphInteractions', 'drawGraphSvg', 'startGraphLoop', 'fitFlowCamera', 'wireFlowPanZoom'])
+  globalThis[stub] = () => {{}};
+for (const [start, end] of [['function getLayerByName', '// One delegated handler'], ['function canonicalMemberName', '// Compound layout'],
+                            ['function parseFlowStmts', 'function applyFlowCamera']])
+  (0, eval)(grab(start, end).replace(/^const /gm, 'var '));
+{script}
+"#,
+        ui = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.html"),
+        state = state_path.to_str().unwrap(),
+        script = script
+    );
+    let output = Command::new("node").arg("-e").arg(&harness).output();
+    let _ = std::fs::remove_dir_all(&dir);
+    match output {
+        Err(_) => {
+            eprintln!("node not found; skipping the UI check");
+            None
+        }
+        Ok(output) => {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            Some(String::from_utf8(output.stdout).unwrap())
+        }
+    }
+}
+
+/// The studio's system graph draws the edges layer resolution sees (the base layer's
+/// `calls F` goes to `Vendor.F`, not to the leaf's unowned `F`) through all 40 layers of the
+/// stack (it used to stop after 32), and its flow diagram keeps `on Timeout("")` and
+/// `on Timeout` apart, as layer resolution does.
+#[test]
+fn studio_graphs_follow_layer_resolution() {
+    let server = Server::start();
+    let mut source = String::from(
+        "layer l0\nresource R { states { A } initial A }\nsystem Vendor\naction F(r: R) { on Timeout(\"\") on Ok }\n\
+         system Pay\naction Caller(r: R) calls F { on Ok }\n",
+    );
+    for i in 1..40 {
+        source.push_str(&format!("layer l{} refines l{}\n", i, i - 1));
+    }
+    source.push_str("action F(r: R) { on Ok }\nrefine action Vendor.F { on Timeout }\n");
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(&source));
+    assert_eq!(status, 200, "{}", state);
+
+    let script = r#"
+const leaf = getLayerByName('l39');
+renderSystemGraph(leaf, {});
+console.log('chain', getChainIds('l39').length);
+for (const e of GRAPH_SIM.edges) console.log('edge', e.from, e.to);
+ACTIVE_FLOW_ITEM = 'act:Vendor.F';
+const flow = {};
+renderFlowDiagram(leaf, flow);
+console.log('flow', flow.innerHTML.includes('>on Timeout(&quot;&quot;)<'), flow.innerHTML.includes('>on Timeout<'));
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("chain 40\n"), "{}", printed);
+    assert!(printed.contains("edge act:Pay.Caller act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("edge act:Pay.Caller act:F\n"), "{}", printed);
+    assert!(printed.contains("flow true true\n"), "{}", printed);
 }

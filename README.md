@@ -32,26 +32,40 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
-unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`).
-Without it: each layer of the old spec against the same layer of the new one, and each new leaf
+unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`). A
+layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER`; a layer only the new
+spec declares is compared against the old view of its nearest ancestor the old spec has (the
+whole old spec if it has none and is a single view). Without it: each layer of the old spec against the same layer of the new one, and each new leaf
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
 layers, it is compared as a whole against every leaf view of the other (plus
-`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
+`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A spec whose only layer is
+an explicit `layer default` counts as unlayered: adding or dropping that line removes no layer. A
+change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a
 shared action, or adding a shared system to a group with its own `system` line) are listed per
 view, tagged with the view (`[layer l1]`).
 
-Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
+Without `--layer`, `check` verifies every leaf layer's view, and resolves and sema-checks the
+view of every other layer too (without verifying it), so it rejects a spec for the same errors as
+`load`. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
 - the action, event, resource or liveness property the finding is about, with every `refine` and
   `delegate` that changed it in that view, the `system` lines of its owner (a leaf's own
-  `system Vendor in ...` line counts), the resources of its parameters (with their refinements),
+  `system Vendor in ...` line counts), the resources it touches (parameters, queries, loops,
+  creates, upserts, deletes, and the resources their `ref` fields reach, with their refinements),
   every permission on the action (with the relations and groups it reads), and the actions and
-  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, or a
-  `permission P on F`, in each of two leaves gives one finding per leaf;
+  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, a
+  `permission P on F`, or a `refine resource U { email: pii key }` of a resource `F` queries, in
+  each of two leaves gives one finding per leaf;
+- the other flows a finding names (the interleaving flow of a `TOCTOU_INTERLEAVING_BUG`, the
+  racing flows of a `CONCURRENT_WRITE_RACE`, the flows of a `LOCK_ORDER_DEADLOCK` cycle), and the
+  resources its counterexample names: every flow that may change the checked row's state (TOCTOU)
+  or write the raced cell, and for a `DANGLING_REFERENCE` the resource whose `ref` field is left
+  dangling. So a leaf's own `Mover` interleaving with a base flow, or a leaf's own
+  `refine resource Card { acct : Account }`, gives that leaf its own finding;
 - for a liveness property, every flow that may change its resource's state in that view (a
   leaf's own action stranding rows breaks the property in that leaf only);
 - for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
@@ -60,8 +74,11 @@ same source declarations, i.e. one edit would fix both:
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
-  The set is computed once per distinct rule list, within a 3 s budget for the whole check;
-  past it, each view's contradiction is reported in that view.
+- for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
+  if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
+
+  Both rule sets are computed once per distinct set of declarations, within a 3 s budget for
+  the whole check; past it, each view's finding is reported in that view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -88,7 +105,8 @@ refused with `422` (too large or complex for the studio) and nothing is changed.
 another import is being checked; nothing was changed, retry later. An import replaces the whole
 spec. Other writes are served (and acknowledged) while it is checked, so a client can add
 `"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
-import on. If the spec was written since, the import is refused with `409` and nothing is changed;
+import on (`"base_server_id"` alone is a `400`). If the spec was written since (also by another
+process, e.g. `load`), the import is refused with `409` and nothing is changed;
 the studio sends the state it filled the import dialog from. Without a base, the import replaces
 edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
 
@@ -114,19 +132,35 @@ checks are not started. A write cancels verification of the previous version at 
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
 — poll again).
 
-Every state response carries `server_id` and `state_seq`; `state_seq` grows with every write, so a
-client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
+Every state response carries `server_id` and `state_seq`; `state_seq` grows whenever the state
+changes (a write that changes nothing, such as a `404` delete, keeps it), so a client can drop a
+response overtaken by a later one (same `server_id`, lower `state_seq`). The studio notices writes
+other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
+the next request sees the new spec and a new `state_seq`.
+
+Each action, `refine action` and event in the state carries `"resolved":{"canonical_name","calls"}`,
+and each branch and state handler `"resolved":{"calls","spawns"}` (header lists and body
+statements); permissions carry `"resolved_action"`. These are the canonical names
+(`Pay.F`) the references resolve to in the layer that wrote them (see Naming Rules), so a view
+that adds declarations does not change them; references that do not resolve are left out, and
+`resolved` is `null` for a layer whose rendering does not parse. For a `refine action`,
+`canonical_name` is the refined action's.
 
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `422` means an import was refused because checking it exceeded its time budget (nothing
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
-first). `DELETE /api/actions/<id>` and `DELETE /api/events/<id>` delete an action (or `refine action`)
-or event with all its outcomes or handlers; like every write, the delete is rolled back (`400`) if it
-leaves a layer unresolvable, e.g. while a child layer still refines the action. An action or event
+first); `DELETE /api/actions/<id>` or `DELETE /api/events/<id>` of an action or event that is still
+referenced: a call, spawn, header `calls`/`spawns` list, permission, `refine action` or delegation
+that resolves to it (in the layer that wrote it) and that no other declaration would answer. The
+error lists them; change or delete those first. Otherwise these delete the action (or `refine action`)
+or event with all its outcomes or handlers; like every write, a delete is rolled back (`400`) if it
+leaves a layer unresolvable. An action or event
 with a qualified name (`S.H`) is owned by the system its qualifier names, whatever `system` line
-precedes it. A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+precedes it. A path id that is not a number is `404`, like an unknown one. `spawns_csv` (branches,
+state handlers) and `calls_csv` accept qualified names (`Pay.E`).
+`PUT /api/actions/<id>/return_type` of a `refine action` is a `400`: refinements have no return type. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
@@ -166,7 +200,12 @@ variable name:
   `permission P on F` (an unowned `F` or a `Pay.F` added by a leaf does not capture a base
   reference that meant `Vendor.F`), and a reference that only a lower layer's declaration would
   match is an error. A `refine action`'s header `calls`/`spawns` and body are resolved in the
-  refining layer, preferring the refined action's system. A header `calls`/`spawns` list names
+  refining layer, preferring the refined action's system. The same holds for references to
+  resources (parameter, field, return and relation types, `query`, `for`, `create`, `upsert`,
+  `delete R by(...)`, table locks, quantifiers, liveness properties), groups (`in G`, `system S in
+  G`, `group G in P`), relations and the system of a qualified name (`action Pay.F`): one that
+  only a lower layer declares is an error ("only a lower layer declares it"), in every view. A
+  header `calls`/`spawns` list names
   each action or event once, however it is spelled (`calls Core.Send, Send` is one call).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 

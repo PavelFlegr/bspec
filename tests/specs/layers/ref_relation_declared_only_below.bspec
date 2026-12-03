@@ -1,0 +1,7 @@
+// expect: error unknown relation 'owner': only a lower layer declares it
+layer base
+resource A { states { X } }
+permission P on G(actor, a) { owner(actor, a) }
+action G(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+layer leaf refines base
+relation owner(Actor, A)

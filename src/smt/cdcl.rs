@@ -9,8 +9,12 @@
 //!
 //! Decisions only ever try to satisfy a still-unsatisfied *problem* clause (literal chosen by
 //! activity), so the search stops as soon as the input formula is satisfied and the integer check
-//! sees only the theory atoms that this partial assignment actually relies on. Unconstrained
-//! atoms of untaken disjuncts stay unassigned and cannot make the integer problem harder.
+//! sees mostly the theory atoms that this partial assignment relies on. This is not airtight:
+//! the Tseitin encoding defines each `And` gate in both directions, so a clause such as
+//! `(g | !a | !b)` must also be satisfied, and a decision on it can pick the gate `g` and force
+//! the atoms of a conjunction (every equality is one) inside a disjunct the model does not take.
+//! Such extra atoms can make the integer check give up (e.g. on near-overflow coefficients),
+//! which costs completeness (`Unknown`), never soundness.
 //!
 //! # Three-valued soundness
 //!
