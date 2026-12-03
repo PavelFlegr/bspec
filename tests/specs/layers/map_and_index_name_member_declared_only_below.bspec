@@ -1,0 +1,16 @@
+// A middle layer's `map` target and index column name a state and a field only the leaf
+// adds. The map said only "not a state in a parent layer"; the index verified in the leaf view.
+// args: --layer leaf
+// expect: error :13:47: refine error: map target: unknown state 'Closed': only a lower layer declares it
+// expect: error :14:27: semantic error: unknown field 'tier': only a lower layer declares it
+layer base
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+layer mid refines base
+refine resource Account { states { Held } map Held -> Closed }
+refine resource Account { index (balance, tier) }
+layer leaf refines mid
+refine resource Account { states { Closed } map Closed -> Frozen tier : int }

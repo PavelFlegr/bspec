@@ -1280,6 +1280,7 @@ impl<'a, 's> Parser<'a, 's> {
             };
             branches.push(Branch {
                 loc: bloc,
+                layer_idx: self.current_layer,
                 category,
                 subcode,
                 spawns,

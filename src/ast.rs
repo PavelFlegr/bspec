@@ -444,6 +444,8 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub struct Branch {
     pub loc: SrcLoc,
+    /// The layer that wrote the branch (an action's, or a `refine action`'s that added it).
+    pub layer_idx: usize,
     pub category: ErrorCategory,
     pub subcode: Option<String>,
     pub spawns: Vec<String>,
@@ -524,4 +526,51 @@ pub struct Spec {
     pub permissions: Vec<PermissionDecl>,
     pub actions: Vec<ActionDecl>,
     pub events: Vec<EventDecl>,
+    /// Filled by layer resolution, from every layer of the spec (also those outside the
+    /// resolved view): the layers that declare each field and state of each resource name.
+    pub member_layers: MemberLayers,
+}
+
+/// Which layers declare a resource's fields and states: its declaration and every `refine
+/// resource` of it. Keyed by resource name, then member name. Sema checks with it that a
+/// reference names a member its writer's layer (or an ancestor) declares.
+#[derive(Debug, Default, Clone)]
+pub struct MemberLayers {
+    pub fields: std::collections::HashMap<(String, String), Vec<usize>>,
+    pub states: std::collections::HashMap<(String, String), Vec<usize>>,
+    /// Per layer, its entry and exit time in a depth-first walk of the layer tree: layer `v`
+    /// sees layer `d` (its own or an ancestor) iff `d`'s interval contains `v`'s.
+    pub layer_span: Vec<(usize, usize)>,
+}
+
+impl MemberLayers {
+    fn sees(&self, viewer: usize, declared_in: usize) -> bool {
+        match (self.layer_span.get(viewer), self.layer_span.get(declared_in)) {
+            (Some(v), Some(d)) => d.0 <= v.0 && v.1 <= d.1,
+            _ => false,
+        }
+    }
+
+    /// True if only layers below `writer` declare `layers`' member: a reference to it
+    /// written in `writer` means nothing in `writer`'s own view.
+    fn only_below(&self, layers: Option<&Vec<usize>>, writer: usize) -> bool {
+        let Some(layers) = layers else { return false };
+        !layers.iter().any(|&d| self.sees(writer, d)) && layers.iter().any(|&d| self.sees(d, writer))
+    }
+
+    pub fn field_only_below(&self, res: &str, field: &str, writer: usize) -> bool {
+        self.only_below(self.fields.get(&(res.to_string(), field.to_string())), writer)
+    }
+
+    pub fn state_only_below(&self, res: &str, state: &str, writer: usize) -> bool {
+        self.only_below(self.states.get(&(res.to_string(), state.to_string())), writer)
+    }
+}
+
+/// The writer-layer error message for a field or state (`what`) named `name`.
+pub fn lower_layer_member_error(what: &str, name: &str) -> String {
+    format!(
+        "unknown {} '{}': only a lower layer declares it, and a layer can only refer to its own and its ancestors' declarations",
+        what, name
+    )
 }

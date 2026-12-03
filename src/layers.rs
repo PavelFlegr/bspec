@@ -99,6 +99,8 @@ pub fn resolve_layers(
     canonicalize_layer_references(&names, spec, &members, &mut errors);
     canonicalize_flow_references(&names, spec, &members, &chain, &mut errors);
     check_references_visible_to_writer(&names, spec, &layer_tree, &chain, &mut errors);
+    spec.member_layers = member_layers(spec, &layer_tree);
+    check_index_columns_visible_to_writer(&names, spec, &chain, &mut errors);
     // Built after canonicalization, so every declaration and reference has its final name.
     let declarations = DeclarationIndex::new(spec);
     for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
@@ -964,7 +966,13 @@ fn resolve_state_map(
         .iter()
         .zip(&resource.state_layer)
         .position(|(s, &layer)| s == &entry.parent_state && layer != lidx);
-    if parent_state_idx.is_none() {
+    if parent_state_idx.is_none() && spec.member_layers.state_only_below(&rr.name, &entry.parent_state, lidx) {
+        errors.push(format!(
+            "{}: refine error: map target: {}",
+            names.at(entry.loc),
+            lower_layer_member_error("state", &entry.parent_state)
+        ));
+    } else if parent_state_idx.is_none() {
         errors.push(format!(
             "{}: refine error: map target '{}' is not a state of '{}' in a parent layer of '{}'",
             names.at(entry.loc),
@@ -1622,6 +1630,53 @@ fn name_references_in_chain<'s>(spec: &'s Spec, chain: &[usize]) -> Vec<NameRefe
         }
     }
     collector.found
+}
+
+/// Which layers declare each field and state of each resource name, over the whole spec (see
+/// `MemberLayers`). Sema checks field and state references against it, where their types are
+/// known: like a resource name, a member only a lower layer declares is an error.
+fn member_layers(spec: &Spec, tree: &LayerTree) -> MemberLayers {
+    let mut members = MemberLayers {
+        layer_span: tree.entered.iter().copied().zip(tree.exited.iter().copied()).collect(),
+        ..MemberLayers::default()
+    };
+    let mut add = |res: &str, fields: &[FieldDecl], states: &[String], layer: usize| {
+        for f in fields {
+            members.fields.entry((res.to_string(), f.name.clone())).or_default().push(layer);
+        }
+        for st in states {
+            members.states.entry((res.to_string(), st.clone())).or_default().push(layer);
+        }
+    };
+    for r in &spec.resources {
+        add(&r.name, &r.fields, &r.states, r.layer_idx);
+    }
+    for rr in &spec.refine_resources {
+        add(&rr.name, &rr.added_fields, &rr.added_states, rr.layer_idx);
+    }
+    members
+}
+
+/// An index column (of a resource declaration or a `refine resource`) must be a field the
+/// index's layer sees: in a lower view the index would otherwise pick up a lower layer's field.
+fn check_index_columns_visible_to_writer(names: &SourceNames, spec: &Spec, chain: &[usize], errors: &mut Vec<String>) {
+    let indexes = (spec.resources.iter().map(|r| (&r.name, &r.indexes, r.layer_idx)))
+        .chain(spec.refine_resources.iter().map(|rr| (&rr.name, &rr.added_indexes, rr.layer_idx)));
+    for (res, indexes, layer) in indexes {
+        if !chain.contains(&layer) {
+            continue;
+        }
+        for ix in indexes {
+            for col in &ix.columns {
+                if spec.member_layers.field_only_below(res, col, layer) {
+                    let error = format!("{}: semantic error: {}", names.at(ix.loc), lower_layer_member_error("field", col));
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A reference to a resource, group, relation or system means what it means in the layer that

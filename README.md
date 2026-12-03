@@ -225,7 +225,12 @@ variable name:
   resources (parameter, field, return and relation types, `query`, `for`, `create`, `upsert`,
   `delete R by(...)`, table locks, quantifiers, liveness properties), groups (`in G`, `system S in
   G`, `group G in P`), relations and the system of a qualified name (`action Pay.F`): one that
-  only a lower layer declares is an error ("only a lower layer declares it"), in every view. A
+  only a lower layer declares is an error ("only a lower layer declares it"), in every view.
+  So are references to a field or state that only a lower layer's `refine resource` adds to a
+  resource (`a.tier`, also through a `ref` field, assigned, in a `create`/`upsert` initializer
+  or a query filter column; a state literal, an event handler `on S`, a liveness property, an
+  index column, a `map` target): a leaf may add fields and states and use them in its own
+  declarations, but a base flow or rule cannot read them. A
   header `calls`/`spawns` list names
   each action or event once, however it is spelled (`calls Core.Send, Send` is one call).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.

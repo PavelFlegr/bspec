@@ -807,9 +807,9 @@ const WRITER_LAYER_HINT: &str = "only a lower layer declares it";
 
 /// The semantic errors of several views of one spec, each reported once. Errors of an
 /// ancestor layer repeat in every view that contains it, and the same reference may fail
-/// differently per view: in the writer's own view a name only a lower layer declares is
-/// simply unknown ("undefined identifier 'Closed'"), in a lower view it is the writer-layer
-/// error. So per source location only one view's errors are kept, preferring a view that
+/// differently per view: a view that resolves a reference to a lower layer's declaration
+/// gives the writer-layer error, while a view without that declaration may report the name as
+/// simply unknown (fields and states get the writer-layer error in every view). So per source location only one view's errors are kept, preferring a view that
 /// gives the writer-layer error, which says what is actually wrong.
 #[derive(Default)]
 struct ViewErrors {
