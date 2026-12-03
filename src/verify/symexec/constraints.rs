@@ -241,8 +241,10 @@ impl ConstraintStore {
     }
 
     /// Is the conjunction of `formulas` satisfiable on its own (no stored formula)?
+    /// Only the answer counts: a model has no values (sizing one to the whole store would
+    /// make every call as expensive as the store is large).
     pub fn solve_alone(&self, formulas: Vec<BoolExpr>) -> SatResult {
-        solving::solve(formulas, self.bools, self.ints)
+        solving::solve(formulas, 0, 0)
     }
 
     fn solve(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], mentioned: &[&Val], slice: Slice) -> SatResult {

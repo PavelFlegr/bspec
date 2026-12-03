@@ -41,7 +41,8 @@ use crate::smt::{BoolExpr, LinExpr, Model, SatResult};
 use constraints::{same_bool, same_val, ConstraintStore, StoreMark};
 pub(super) use constraints::iff;
 pub(super) use effects::Cell;
-use effects::{field_cell_of, resource_type, BodyEffects};
+pub(super) use effects::BodyEffects;
+use effects::{field_cell_of, resource_type};
 use write_steps::WriteStep;
 
 /// Rule assumptions on rows reached through references are only made this many references
@@ -158,6 +159,8 @@ struct RowSlot {
     stamp: u64,
     created: bool,
     by_reference: bool,
+    /// A write or havoc through a handle may have changed the row (see `bind_reference`).
+    written_through_handle: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
@@ -166,6 +169,11 @@ struct RowSlot {
     /// it) wherever the row is used, provided the selecting statement ran (`guard`): for ruling
     /// out aliases cheaply (`select_row`).
     facts: Vec<(BoolExpr, BoolExpr)>,
+    /// `(guard, value, constant)`: the field value `value` was `constant` when the row was
+    /// selected by a `by(field == constant)` filter under `guard`. The same facts as `facts`,
+    /// kept apart so the common keyed query is ruled out without a solver call (a flow with
+    /// thousands of `by(k == N)` queries compares every pair).
+    known_constants: Vec<(BoolExpr, LinExpr, i64)>,
     /// For a handle's own row when the handle may also be an earlier row: "the handle chose
     /// this row". Other handles may only be this row where it holds; otherwise it would be a
     /// row nobody selected, a duplicate of their own.
@@ -342,6 +350,7 @@ struct ExecMark {
     static_applications: usize,
     quantifier_values: usize,
     reference_handles: usize,
+    written_references: Vec<usize>,
 }
 
 /// Relations and group membership never change during a flow: they are functions of their
@@ -415,10 +424,13 @@ pub(super) struct SymExec<'v, 'a> {
     /// Cached values defined since the start, in order, so a rollback can forget the ones whose
     /// defining formulas it drops (see `rollback`).
     cache_log: Vec<CachedDefinition>,
-    reference_handles: Vec<(usize, LinExpr, usize)>,
+    /// `(type, id, handle, written_references[type] when bound)`: the handle a reference value
+    /// resolves to, valid while no further reference row of the type was written.
+    reference_handles: Vec<(usize, LinExpr, usize, usize)>,
+    /// Per type: how many rows bound by reference were written through a handle.
+    written_references: Vec<usize>,
     next_label: Vec<i64>,
     next_stamp: u64,
-    summaries: Option<Vec<BodyEffects>>,
     /// Per type: whether some statement of the flow (or of a callee) may change its rows.
     /// Rows of the other types keep their pre-state values within a transaction window.
     /// `None` until analysed (see `analyse_changed_types`).
@@ -478,9 +490,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             read_cache: HashMap::new(),
             cache_log: Vec::new(),
             reference_handles: Vec::new(),
+            written_references: vec![0; types],
             next_label: vec![0; types],
             next_stamp: 0,
-            summaries: None,
             may_change_type: None,
             next_step_id: 0,
             distinct_rows: Vec::new(),
@@ -494,7 +506,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// Records which types `bodies` (run with `params` bound) may change; see `bind_reference`.
     pub fn analyse_changed_types(&mut self, params: &[ParamDecl], bodies: &[&[Stmt]]) {
         let spec = self.verifier.spec;
-        let summaries = self.summaries().to_vec();
+        let summaries = self.summaries();
         let outer: Vec<(String, usize)> =
             params.iter().filter_map(|p| Some((p._name.clone(), resource_type(&p.ty)?))).collect();
         let mut may_change = vec![false; spec.resources.len()];
@@ -585,7 +597,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         for (p, arg) in params.iter().zip(&spawn.args) {
             let binding = match (resource_type(&p.ty), arg) {
                 // A reference passed as the row argument.
-                (Some(ridx), Binding::Scalar(Val::Int(id))) => Binding::Row(self.bind_reference(ridx, id.clone())),
+                (Some(ridx), Binding::Scalar(Val::Int(id))) => Binding::Row(self.resolve_reference(ridx, id.clone(), true)),
                 (_, binding) => binding.clone(),
             };
             self.bindings.push((p._name.clone(), binding));
@@ -1065,13 +1077,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
             })
             .collect();
         outer.push((var_name.to_string(), ridx));
-        let summaries = self.summaries().to_vec();
+        let summaries = self.summaries();
         effects::loop_body_effects(self.verifier.spec, &summaries, outer, body)
     }
 
-    fn summaries(&mut self) -> &[BodyEffects] {
+    /// The call summaries, computed once per verification (every flow of every check uses them).
+    fn summaries(&mut self) -> Rc<Vec<BodyEffects>> {
         let spec = self.verifier.spec;
-        self.summaries.get_or_insert_with(|| effects::action_summaries(spec))
+        Rc::clone(self.verifier.call_effects.get_or_init(|| Rc::new(effects::action_summaries(spec))))
     }
 
     /// A `call`: the callee is verified on its own (it preserves the rules from any valid
@@ -1139,6 +1152,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let step = self.begin_step(handle, cells, keeps_row_local);
         for (slot, chosen) in self.handles[handle].options.clone() {
             self.pending.note_change_without_step(slot, keeps_row_local);
+            self.note_written_through_handle(slot);
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let valid_before = self.row_local_rules_hold(slot);
             for &cell in cells {
@@ -1264,6 +1278,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let step = if deletes { None } else { self.begin_step(handle, &[cell], false) };
         for ((slot, chosen), value) in self.handles[handle].options.clone().into_iter().zip(values.iter().cloned()) {
             let Some(old) = self.slots[slot].cur.get(cell) else { continue };
+            self.note_written_through_handle(slot);
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let merged = self.store.ite(&when, value, old);
             self.set_cell(slot, cell, merged, true);
@@ -1341,6 +1356,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn select_row(&mut self, ridx: usize, name: &str, require_alive: bool, filters: &[QueryFilter], guard: &BoolExpr) -> usize {
         let mut earlier = Vec::new();
         for slot in self.slots_of_type(ridx) {
+            if self.contradicts_known_constants(slot, filters, guard) {
+                continue;
+            }
             let matches = self.filters_hold(slot, filters);
             if !self.contradicts_known_facts(slot, &matches, guard) {
                 earlier.push((slot, matches));
@@ -1351,6 +1369,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
         // Facts of a handle's own row hold wherever the row is used (see `introduced_by`),
         // provided the selection ran.
         self.slots[own].facts.push((guard.clone(), own_matches.clone()));
+        for (value, constant) in self.constant_field_filters(own, filters) {
+            self.slots[own].known_constants.push((guard.clone(), value, constant));
+        }
         if earlier.is_empty() {
             self.store.constrain(BoolExpr::implies(guard.clone(), own_matches));
             return self.certain_handle(own);
@@ -1418,6 +1439,39 @@ impl<'v, 'a> SymExec<'v, 'a> {
         BoolExpr::and(holds)
     }
 
+    /// `(the row's current field value, constant)` for every `field == constant` filter.
+    fn constant_field_filters(&self, slot: usize, filters: &[QueryFilter]) -> Vec<(LinExpr, i64)> {
+        let mut out = Vec::new();
+        for f in filters {
+            let (Cell::Field(_), Val::Int(wanted)) = (f.cell, &f.value) else { continue };
+            if let (Some(Val::Int(value)), true) = (self.slots[slot].cur.get(f.cell), wanted.terms.is_empty()) {
+                out.push((value, wanted.constant));
+            }
+        }
+        out
+    }
+
+    /// Does a `field == constant` filter contradict a constant the row's unchanged field was
+    /// known to have (see `known_constants`)? A syntactic shortcut for `contradicts_known_facts`.
+    fn contradicts_known_constants(&self, slot: usize, filters: &[QueryFilter], guard: &BoolExpr) -> bool {
+        let known = &self.slots[slot].known_constants;
+        if known.is_empty() {
+            return false;
+        }
+        self.constant_field_filters(slot, filters).into_iter().any(|(value, wanted)| {
+            known.iter().any(|(fact_guard, known_value, constant)| {
+                *constant != wanted && *known_value == value && self.fact_applies(fact_guard, guard)
+            })
+        })
+    }
+
+    /// Does a fact established under `fact_guard` hold wherever a statement under `guard` runs?
+    fn fact_applies(&self, fact_guard: &BoolExpr, guard: &BoolExpr) -> bool {
+        matches!(fact_guard, BoolExpr::True)
+            || same_bool(fact_guard, guard)
+            || self.enclosing_guards.iter().any(|g| same_bool(fact_guard, g))
+    }
+
     /// Is `condition` on the row impossible given what is known about its values for sure (a
     /// cheap check on a handful of formulas, not the whole flow)? Only facts of selections that
     /// ran wherever a statement under `guard` runs count: those made unconditionally, under
@@ -1426,13 +1480,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if matches!(condition, BoolExpr::True | BoolExpr::False) {
             return matches!(condition, BoolExpr::False);
         }
-        let applies = |fact_guard: &BoolExpr| {
-            matches!(fact_guard, BoolExpr::True)
-                || same_bool(fact_guard, guard)
-                || self.enclosing_guards.iter().any(|g| same_bool(fact_guard, g))
-        };
-        let mut formulas: Vec<BoolExpr> =
-            self.slots[slot].facts.iter().filter(|(g, _)| applies(g)).map(|(_, fact)| fact.clone()).collect();
+        let mut formulas: Vec<BoolExpr> = self.slots[slot]
+            .facts
+            .iter()
+            .filter(|(g, _)| self.fact_applies(g, guard))
+            .map(|(_, fact)| fact.clone())
+            .collect();
         if formulas.is_empty() {
             return false;
         }
@@ -1458,28 +1511,45 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// The row whose id is `id` (a reference value): one of the rows bound so far with that id,
     /// or another row.
     ///
-    /// When the flow never changes rows of the type, earlier *reference* rows are not offered:
-    /// they hold their pre-state values like any other row, so treating two references as
-    /// distinct rows only forgets that equal ids read equal values (an over-approximation, sound
-    /// for every check). Without this, every rule assumption on a row adds a referenced row and
-    /// each later reference compares its id with all of them: the solver then has to decide
-    /// every pairwise id equality. Named rows (parameters, queries) stay options, so `t.src == a`
-    /// still makes `t.src.f` read `a.f`.
+    /// Earlier rows bound by reference themselves are only offered once a write through a
+    /// handle may have changed them: until then they hold valid values like any other row, so
+    /// treating two references as distinct rows only forgets that equal ids read equal values
+    /// (an over-approximation, sound for every check). Without this, every rule assumption on
+    /// a row adds a referenced row and each later reference compares its id with all of them:
+    /// the solver then has to decide every pairwise id equality. Named rows (parameters,
+    /// queries) stay options, so `t.src == a` still makes `t.src.f` read `a.f`. When a
+    /// reference row is written later, the handles resolved before are not reused (see
+    /// `note_written_through_handle`): the next read compares with the written row, and
+    /// otherwise reads the same row as before.
     fn bind_reference(&mut self, ridx: usize, id: LinExpr) -> usize {
-        if let Some(&(_, _, h)) = self.reference_handles.iter().find(|(t, i, _)| *t == ridx && *i == id) {
-            return h;
+        self.resolve_reference(ridx, id, false)
+    }
+
+    /// `bind_reference`; with `offer_every_row` for a handle kept as a binding (an event's
+    /// parameter), which later writes to reference rows cannot re-resolve.
+    fn resolve_reference(&mut self, ridx: usize, id: LinExpr, offer_every_row: bool) -> usize {
+        let written = self.written_references[ridx];
+        let cached = self.reference_handles.iter().rev().find(|(t, i, _, _)| *t == ridx && *i == id);
+        let mut own_before = None;
+        if let Some(&(_, _, h, written_then)) = cached {
+            if written_then == written && !offer_every_row {
+                return h;
+            }
+            // Read the same row as before when the id matches none of the rows offered now.
+            own_before = self.handles[h].options.last().map(|(slot, _)| *slot);
         }
-        let unchanged_type = self.may_change_type.as_ref().is_some_and(|m| !m[ridx]);
         let mut options = Vec::new();
         for slot in self.slots_of_type(ridx) {
-            if unchanged_type && self.slots[slot].by_reference {
+            let s = &self.slots[slot];
+            // The previous resolution's own row is the fallback, added last.
+            if Some(slot) == own_before || (s.by_reference && !s.written_through_handle && !offer_every_row) {
                 continue;
             }
             let same = BoolExpr::eq_lin(&id, &self.slots[slot].id);
             match same {
                 BoolExpr::True => {
                     let h = self.certain_handle(slot);
-                    self.reference_handles.push((ridx, id, h));
+                    self.reference_handles.push((ridx, id, h, written));
                     return h;
                 }
                 BoolExpr::False => {}
@@ -1488,12 +1558,44 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         let none_of_them = BoolExpr::and(options.iter().map(|(_, c)| BoolExpr::not(c.clone())).collect());
         let none_of_them = self.store.named(none_of_them);
-        let name = format!("referenced {}", self.verifier.spec.resources[ridx].name);
-        let own = self.new_slot(ridx, &name, SlotKind::Reference(id.clone()));
+        let own = match own_before {
+            Some(slot) => slot,
+            None => {
+                let name = format!("referenced {}", self.verifier.spec.resources[ridx].name);
+                self.new_slot(ridx, &name, SlotKind::Reference(id.clone()))
+            }
+        };
+        if own_before.is_some() {
+            // The fallback row was read (and assumed valid) before these rows were offered: one
+            // of them may be the same row, which then started the window with the same values.
+            // Without this a read switching to the written row would see unrelated values.
+            for (slot, same) in &options {
+                if self.slots[*slot].by_reference {
+                    let same_start = self.same_pre_values(*slot, own);
+                    self.store.constrain(BoolExpr::implies(same.clone(), same_start));
+                }
+            }
+        }
         options.push((own, none_of_them));
         let h = self.add_handle(ridx, options);
-        self.reference_handles.push((ridx, id, h));
+        self.reference_handles.push((ridx, id, h, written));
         h
+    }
+
+    /// "The two slots' window-start values are equal", cell by cell.
+    fn same_pre_values(&self, a: usize, b: usize) -> BoolExpr {
+        let (a, b) = (&self.slots[a].pre, &self.slots[b].pre);
+        let equal = a.cells().into_iter().filter_map(|cell| Some(val_equal(&a.get(cell)?, &b.get(cell)?))).collect();
+        BoolExpr::and(equal)
+    }
+
+    /// A write or havoc through a handle reached `slot` (where the handle is that row).
+    fn note_written_through_handle(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        if s.by_reference && !s.written_through_handle {
+            self.written_references[s.ridx] += 1;
+        }
+        s.written_through_handle = true;
     }
 
     fn certain_handle(&mut self, slot: usize) -> usize {
@@ -1545,9 +1647,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
             stamp,
             created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
+            written_through_handle: false,
             initial: (pre, stamp),
             last_writes: Vec::new(),
             facts: Vec::new(),
+            known_constants: Vec::new(),
             introduced_by: None,
         });
         match kind {
@@ -1675,6 +1779,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let pending = self.pending.clone();
         let rules = self.rules;
         let mut step_proofs = HashMap::new();
+        let mut unproven: Vec<(usize, Option<usize>)> = Vec::new();
         for (rule_idx, rule) in rules.iter().enumerate() {
             let candidates = if rule.row_local {
                 let mut dirty = Vec::new();
@@ -1687,7 +1792,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             } else if pending.changed_cells.iter().any(|&(t, cell)| rule.reads(t, cell)) {
                 // Rows no handle denotes only change through callees and loops (type-wide).
                 if !self.locally_checkable(rule_idx) || pending.type_havocs.contains(&rule.ridx) {
-                    self.check_rule_on(rule_idx, None, checkpoint, guard, loc);
+                    unproven.push((rule_idx, None));
                 }
                 self.slots_of_type(rule.ridx)
             } else {
@@ -1695,15 +1800,60 @@ impl<'v, 'a> SymExec<'v, 'a> {
             };
             for slot in candidates {
                 if !self.proven_by_steps(rule_idx, slot, &mut step_proofs) {
-                    self.check_rule_on(rule_idx, Some(slot), checkpoint, guard, loc);
+                    unproven.push((rule_idx, Some(slot)));
                 }
+            }
+        }
+        // First every check among distinct rows (cheap, and finds most violations), then the
+        // exact checks that are still open. One write through a handle that may be any of many
+        // rows leaves each of them to be checked, all blamed on that write: once one of them is
+        // shown to break the rule there, the others could only report that rule broken at that
+        // write again, so they are skipped, above all their exact checks (searching every
+        // aliasing).
+        let mut violated: Vec<(usize, SrcLoc)> = Vec::new();
+        let mut open = Vec::new();
+        for (rule_idx, slot) in unproven {
+            let key = (rule_idx, self.blamed_location(rule_idx, slot, checkpoint, loc));
+            if violated.contains(&key) {
+                continue;
+            }
+            match self.check_rule_on(rule_idx, slot, checkpoint, guard, loc, CheckMode::DistinctRowsFirst) {
+                Some(finding_key) => violated.push(finding_key),
+                None => open.push((rule_idx, slot)),
+            }
+        }
+        for (rule_idx, slot) in open {
+            let key = (rule_idx, self.blamed_location(rule_idx, slot, checkpoint, loc));
+            if !violated.contains(&key) {
+                self.check_rule_on(rule_idx, slot, checkpoint, guard, loc, CheckMode::Exact);
             }
         }
     }
 
+    /// Where a violation of the rule on `slot` is reported: the last write to a cell of the row
+    /// the rule reads, or (for a row changed through what it references) the flow's last write
+    /// before this commit.
+    fn blamed_location(&self, rule_idx: usize, slot: Option<usize>, checkpoint: Checkpoint, loc: SrcLoc) -> SrcLoc {
+        let own_write = slot.and_then(|s| self.last_relevant_write(&self.rules[rule_idx], s));
+        match checkpoint {
+            Checkpoint::Commit => own_write.or(self.pending.last_write).unwrap_or(loc),
+            Checkpoint::LoopIteration => loc,
+        }
+    }
+
     /// One rule check on `slot`, or on a new row distinct from every slot when `None`. Everything
-    /// allocated meanwhile is rolled back afterwards.
-    fn check_rule_on(&mut self, rule_idx: usize, slot: Option<usize>, checkpoint: Checkpoint, guard: &BoolExpr, loc: SrcLoc) {
+    /// allocated meanwhile is rolled back afterwards. With `DistinctRowsFirst`, an outcome only
+    /// the exact question could decide is left open (`None`, nothing recorded); a recorded
+    /// violation returns `(rule, blamed location)`.
+    fn check_rule_on(
+        &mut self,
+        rule_idx: usize,
+        slot: Option<usize>,
+        checkpoint: Checkpoint,
+        guard: &BoolExpr,
+        loc: SrcLoc,
+        mode: CheckMode,
+    ) -> Option<(usize, SrcLoc)> {
         let rule = &self.rules[rule_idx];
         let mark = self.mark();
         let unstepped_before = self.pending.changed_without_step.len();
@@ -1719,12 +1869,36 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let goal = BoolExpr::and(vec![guard.clone(), s.cur.alive.clone(), BoolExpr::not(holds)]);
         // Most violations need no aliasing: look for one among distinct rows first, a much
         // easier search (a model of the narrowed question is a model of the question).
-        let mut narrowed = self.distinct_rows.clone();
-        narrowed.push(goal.clone());
-        let (goals, result) = match self.store.query(&self.assumptions, &narrowed) {
-            SatResult::Sat(m) => (narrowed, SatResult::Sat(m)),
-            exact if self.distinct_rows.is_empty() => (narrowed, exact),
-            _ => (vec![goal.clone()], self.store.query(&self.assumptions, &[goal])),
+        let decided = match mode {
+            CheckMode::DistinctRowsFirst => {
+                // Narrowest first: distinct rows with pinned reference ids, then distinct rows
+                // whose references may still point at each other's rows (`t.src == b`).
+                let (pinned, distinct) = self.distinct_rows_goals();
+                let nothing_to_narrow = pinned.is_empty();
+                let mut decided = None;
+                for narrowing in [pinned, distinct] {
+                    if decided.is_some() || narrowing.is_empty() {
+                        continue;
+                    }
+                    let mut narrowed = narrowing;
+                    narrowed.push(goal.clone());
+                    if let SatResult::Sat(m) = self.store.query(&self.assumptions, &narrowed) {
+                        decided = Some((narrowed, SatResult::Sat(m)));
+                    }
+                }
+                if nothing_to_narrow {
+                    // Nothing to narrow: the question is the exact one.
+                    let goals = vec![goal.clone()];
+                    decided = Some((goals, self.store.query(&self.assumptions, &[goal.clone()])));
+                }
+                decided
+            }
+            CheckMode::Exact => Some((vec![goal.clone()], self.store.query(&self.assumptions, &[goal]))),
+        };
+        let Some((goals, result)) = decided else {
+            self.rollback(mark);
+            self.pending.changed_without_step.truncate(unstepped_before);
+            return None;
         };
         let result = match result {
             SatResult::Sat(m) => {
@@ -1740,14 +1914,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             other => other,
         };
-        // Blame the last write to a cell of the row the rule reads, or (for a row changed
-        // through what it references) the flow's last write before this commit.
-        let own_write = slot.and_then(|s| self.last_relevant_write(rule, s));
-        let loc = match checkpoint {
-            Checkpoint::Commit => own_write.or(self.pending.last_write).unwrap_or(loc),
-            Checkpoint::LoopIteration => loc,
-        };
+        let loc = self.blamed_location(rule_idx, slot, checkpoint, loc);
         let s = &self.slots[checked];
+        let violation = matches!(result, SatResult::Sat(_)).then_some((rule_idx, loc));
         self.rule_checks.push(RuleCheck {
             rule: rule_idx,
             checkpoint,
@@ -1761,6 +1930,31 @@ impl<'v, 'a> SymExec<'v, 'a> {
         });
         self.rollback(mark);
         self.pending.changed_without_step.truncate(unstepped_before);
+        violation
+    }
+
+    /// "Every row is a row of its own": each handle that may alias earlier rows chose its own
+    /// row, and every reference value is a distinct id far from the rows' labels. Ids are
+    /// only ever compared for equality, so distinct ids can as well be these constants; pinned,
+    /// the solver need not search orders among them (it decides `x != y` as `x < y or x > y`,
+    /// and a few dozen such pairs exhaust its budget).
+    ///
+    /// Returns `(with pinned ids, without)`; the second is empty when it adds nothing.
+    fn distinct_rows_goals(&self) -> (Vec<BoolExpr>, Vec<BoolExpr>) {
+        /// Far above the labels (small counts) and below the system actors (negative).
+        const DISTINCT_ID_BASE: i64 = 1 << 40;
+        let mut goals = self.distinct_rows.clone();
+        let mut pinned: Vec<&LinExpr> = Vec::new();
+        for (_, id, _, _) in &self.reference_handles {
+            let single_variable = matches!(id.terms[..], [(_, 1)]) && id.constant == 0;
+            if single_variable && !pinned.contains(&id) {
+                let value = LinExpr::constant(DISTINCT_ID_BASE + pinned.len() as i64);
+                goals.push(BoolExpr::eq_lin(id, &value));
+                pinned.push(id);
+            }
+        }
+        let unpinned = if pinned.is_empty() { Vec::new() } else { self.distinct_rows.clone() };
+        (goals, unpinned)
     }
 
     /// The location of the most recent write, since the last commit point, to a cell of `slot`
@@ -1785,6 +1979,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             static_applications: self.static_applications.len(),
             quantifier_values: self.quantifier_values.len(),
             reference_handles: self.reference_handles.len(),
+            written_references: self.written_references.clone(),
         }
     }
 
@@ -1795,6 +1990,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.static_applications.truncate(mark.static_applications);
         self.quantifier_values.truncate(mark.quantifier_values);
         self.reference_handles.truncate(mark.reference_handles);
+        self.written_references = mark.written_references;
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
         // Values defined after the mark lost their definitions with the store rollback, even on
         // handles that existed before it: using them again would read unconstrained variables.
@@ -2097,6 +2293,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
             BinaryOp::Implies => Val::Bool(BoolExpr::implies(l.into_bool(), r.into_bool())),
         }
     }
+}
+
+/// How `check_rule_on` asks its question.
+#[derive(Clone, Copy)]
+enum CheckMode {
+    /// Among distinct rows first; leave the check open when only the exact question decides.
+    DistinctRowsFirst,
+    /// The exact question (every aliasing).
+    Exact,
 }
 
 enum SlotKind {

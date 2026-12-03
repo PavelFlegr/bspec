@@ -96,6 +96,8 @@ struct Verifier<'a> {
     /// What every action and event does, through calls and spawns (shared with the passes,
     /// which also need `&mut self`).
     summary: std::rc::Rc<summary::SpecSummary>,
+    /// What a `call` of each action may change, for symbolic execution (built on first use).
+    call_effects: std::cell::OnceCell<std::rc::Rc<Vec<symexec::BodyEffects>>>,
     /// `classify_row_writes(owner, false)`, computed once per flow.
     permission_free_writes: std::collections::HashMap<FlowOwner, Vec<RowWrite>>,
 }
@@ -195,6 +197,7 @@ impl<'a> Verifier<'a> {
             deadline: None,
             stopped_at_deadline: false,
             summary: std::rc::Rc::new(summary::SpecSummary::build(spec)),
+            call_effects: std::cell::OnceCell::new(),
             permission_free_writes: std::collections::HashMap::new(),
         }
     }

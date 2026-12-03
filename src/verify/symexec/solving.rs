@@ -19,15 +19,22 @@ enum Var {
 }
 
 /// Is the conjunction of `formulas` satisfiable? Variables are numbered as in the caller's
-/// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false).
+/// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false;
+/// with fewer, it covers only those).
 pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatResult {
     let mut known: HashMap<usize, bool> = HashMap::new();
     let Some(formulas) = substitute_facts(formulas, &mut known) else { return SatResult::Unsat };
     let mut model = Model { bools: vec![false; bools], ints: vec![0; ints] };
     for (&v, &value) in &known {
-        model.bools[v] = value;
+        if let Some(slot) = model.bools.get_mut(v) {
+            *slot = value;
+        }
     }
-    for part in connected_parts(formulas) {
+    let mut clauses = Vec::with_capacity(formulas.len());
+    for f in formulas {
+        flatten_to_clauses(f, &mut clauses);
+    }
+    for part in connected_parts(clauses) {
         match solve_part(part) {
             (SatResult::Sat(part_model), renaming) => renaming.copy_into(&part_model, &mut model),
             (SatResult::Unsat, _) => return SatResult::Unsat,
@@ -94,6 +101,64 @@ fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut HashMap<usize, bool>) -
         }
     }
     Some(slots.into_iter().flatten().collect())
+}
+
+/// The largest number of clauses one formula may expand to in `clauses_of`; beyond that it
+/// is handed to the solver as it is (whose encoding adds one variable per subformula).
+const MAX_CLAUSES_PER_FORMULA: usize = 16;
+
+/// `f` as clauses (disjunctions of literals and theory atoms) when that takes at most
+/// `MAX_CLAUSES_PER_FORMULA` of them: negations pushed to the atoms, `a | (b & c)` distributed
+/// into `(a | b) & (a | c)`. The solver's encoding gives every `and`/`or` below the top its
+/// own variable, and its search then branches on those as well: an `ite` definition
+/// `(!c | x == y) & (c | x == z)` costs four such variables, and a query with dozens of them
+/// spends its budget on combinations of variables no constraint cares about.
+fn clauses_of(f: &BoolExpr, negated: bool) -> Option<Vec<Vec<BoolExpr>>> {
+    let clauses = match (f, negated) {
+        (BoolExpr::True, false) | (BoolExpr::False, true) => Vec::new(),
+        (BoolExpr::True, true) | (BoolExpr::False, false) => vec![Vec::new()],
+        (BoolExpr::Var(_) | BoolExpr::LeZero(_), false) => vec![vec![f.clone()]],
+        (BoolExpr::Var(_) | BoolExpr::LeZero(_), true) => vec![vec![BoolExpr::not(f.clone())]],
+        (BoolExpr::Not(inner), _) => return clauses_of(inner, !negated),
+        // A conjunction: the clauses of every item.
+        (BoolExpr::And(items), false) | (BoolExpr::Or(items), true) => {
+            let mut all = Vec::new();
+            for item in items {
+                all.extend(clauses_of(item, negated)?);
+                if all.len() > MAX_CLAUSES_PER_FORMULA {
+                    return None;
+                }
+            }
+            all
+        }
+        // A disjunction: one clause per choice of a clause from every item.
+        (BoolExpr::Or(items), false) | (BoolExpr::And(items), true) => {
+            let mut product: Vec<Vec<BoolExpr>> = vec![Vec::new()];
+            for item in items {
+                let item_clauses = clauses_of(item, negated)?;
+                if product.len() * item_clauses.len() > MAX_CLAUSES_PER_FORMULA {
+                    return None;
+                }
+                let mut next = Vec::with_capacity(product.len() * item_clauses.len());
+                for left in &product {
+                    for right in &item_clauses {
+                        next.push(left.iter().chain(right).cloned().collect());
+                    }
+                }
+                product = next;
+            }
+            product
+        }
+    };
+    Some(clauses)
+}
+
+/// `f` as a conjunction of flat clauses where that stays small (see `clauses_of`).
+fn flatten_to_clauses(f: BoolExpr, out: &mut Vec<BoolExpr>) {
+    match clauses_of(&f, false) {
+        Some(clauses) => out.extend(clauses.into_iter().map(BoolExpr::or)),
+        None => out.push(f),
+    }
 }
 
 fn flatten_and(f: BoolExpr, out: &mut Vec<BoolExpr>) {
@@ -257,11 +322,16 @@ impl Renaming {
 
     /// Copies a part's model into the full model (original numbering).
     fn copy_into(&self, part: &Model, full: &mut Model) {
+        // A model sized smaller than the variables (see `solve`) keeps only what fits.
         for (new, &old) in self.bools.iter().enumerate() {
-            full.bools[old] = part.bools.get(new).copied().unwrap_or(false);
+            if let Some(slot) = full.bools.get_mut(old) {
+                *slot = part.bools.get(new).copied().unwrap_or(false);
+            }
         }
         for (new, &old) in self.ints.iter().enumerate() {
-            full.ints[old] = part.ints.get(new).copied().unwrap_or(0);
+            if let Some(slot) = full.ints.get_mut(old) {
+                *slot = part.ints.get(new).copied().unwrap_or(0);
+            }
         }
     }
 }

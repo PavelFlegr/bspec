@@ -1,0 +1,63 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+// Queries in if arms and a ref-reading rule (fuzzer s393): decided in milliseconds (was 2 s,
+// INCONCLUSIVE). Reference rows are only compared with each other once written.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+    index (note)
+    index (balance)
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+    index (amount)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule FrozenZero { forall a: Account => a.state != Frozen or a.balance == 0 }
+rule Cover { forall t: Transfer => t.state != Pending or t.src.balance >= t.amount }
+rule NoteSmall { forall a: Account => a.note <= 10 }
+action Dec(d: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+            assume d.balance >= 1
+            d.balance = d.balance - 1
+        }
+    }
+}
+action W(a: Account, b: Account, o: Owner, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Owner, Transfer) {
+            if a.state == Active {
+                o.limit = 2
+                let q1 = query Account by(state == Active)
+            } else {
+                let q2 = query Account by(state == Frozen)
+            }
+            let q3 = query Account by(note == b.note)
+            let t4 = query Transfer by(amount == b.balance)
+        }
+    }
+}

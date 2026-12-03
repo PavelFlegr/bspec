@@ -2,6 +2,8 @@
 //! does not run the body itself: a `call`ed action (its summary) and the earlier iterations of a
 //! `for` loop. Over-approximating is sound: a cell listed here is only havocked.
 
+use std::collections::HashSet;
+
 use crate::ast::*;
 
 /// One cell of a row.
@@ -20,7 +22,7 @@ impl Cell {
 }
 
 /// Which rows a name in the analysed body denotes.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Origin {
     /// The row passed as the body's `i`-th parameter.
     Param(usize),
@@ -30,24 +32,27 @@ pub(super) enum Origin {
 }
 
 /// The cells a body may write and the types it may add rows to.
-#[derive(Clone, Default, PartialEq, Debug)]
-pub(super) struct BodyEffects {
+#[derive(Clone, Default, Debug)]
+pub(in crate::verify) struct BodyEffects {
     /// Cells written through the body's resource parameters.
     pub param_cells: Vec<(usize, Cell)>,
     /// Cells written on rows the body found itself, as `(type, cell)`.
     pub type_cells: Vec<(usize, Cell)>,
     /// Types the body creates rows of (new rows are valid, but rules over the type may change).
     pub created_types: Vec<usize>,
+    /// Everything listed above, for constant-time duplicate checks (summaries of long call
+    /// chains list hundreds of cells).
+    listed: HashSet<(Origin, Cell)>,
 }
 
 impl BodyEffects {
     fn add(&mut self, origin: Origin, cell: Cell) {
-        let (list, key) = match origin {
-            Origin::Param(p) => (&mut self.param_cells, p),
-            Origin::AnyOf(t) => (&mut self.type_cells, t),
-        };
-        if !list.contains(&(key, cell)) {
-            list.push((key, cell));
+        if !self.listed.insert((origin, cell)) {
+            return;
+        }
+        match origin {
+            Origin::Param(p) => self.param_cells.push((p, cell)),
+            Origin::AnyOf(t) => self.type_cells.push((t, cell)),
         }
     }
 
@@ -56,35 +61,85 @@ impl BodyEffects {
             self.created_types.push(ridx);
         }
     }
+
+    /// How many effects are listed. Summaries only grow during the fixpoint, so an unchanged
+    /// count means an unchanged summary.
+    fn size(&self) -> usize {
+        self.listed.len() + self.created_types.len()
+    }
 }
 
 /// Summaries of every action (indexed like `spec.actions`): what a `call` may change, with the
 /// cells written through each parameter kept apart so a call only havocs the caller's argument
-/// rows in those cells. Computed as a fixpoint, so (mutually) recursive calls are covered.
+/// rows in those cells. Computed as a fixpoint, so (mutually) recursive calls are covered: an
+/// action is scanned again only when the summary of an action it calls grew (a worklist; a
+/// chain of n calls takes O(n) scans, not n rounds over every action).
 pub(super) fn action_summaries(spec: &Spec) -> Vec<BodyEffects> {
-    let mut summaries = vec![BodyEffects::default(); spec.actions.len()];
-    loop {
-        let mut changed = false;
-        for (idx, action) in spec.actions.iter().enumerate() {
-            let mut scope: Vec<(String, Origin)> = Vec::new();
-            for (i, p) in action.params.iter().enumerate() {
-                if resource_type(&p.ty).is_some() {
-                    scope.push((p._name.clone(), Origin::Param(i)));
-                }
-            }
-            let mut effects = BodyEffects::default();
-            let param_types = action.params.iter().map(|p| resource_type(&p.ty)).collect();
-            let mut scanner = EffectScanner { spec, param_types, summaries: &summaries, scope, out: &mut effects };
-            for br in &action.branches {
-                scanner.scan(&br.body);
-            }
-            if effects != summaries[idx] {
-                summaries[idx] = effects;
-                changed = true;
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); spec.actions.len()];
+    for (idx, action) in spec.actions.iter().enumerate() {
+        let mut callees = Vec::new();
+        for br in &action.branches {
+            collect_callees(spec, &br.body, &mut callees);
+        }
+        for callee in callees {
+            if !callers[callee].contains(&idx) {
+                callers[callee].push(idx);
             }
         }
-        if !changed {
-            return summaries;
+    }
+    let mut summaries = vec![BodyEffects::default(); spec.actions.len()];
+    // Callees declared after their callers are common: scan from the end first.
+    let mut worklist: Vec<usize> = (0..spec.actions.len()).collect();
+    let mut queued = vec![true; spec.actions.len()];
+    while let Some(idx) = worklist.pop() {
+        queued[idx] = false;
+        let effects = scan_action(spec, &summaries, idx);
+        if effects.size() != summaries[idx].size() {
+            summaries[idx] = effects;
+            for &caller in &callers[idx] {
+                if !queued[caller] {
+                    queued[caller] = true;
+                    worklist.push(caller);
+                }
+            }
+        }
+    }
+    summaries
+}
+
+/// One action's effects, given the current summaries of the actions it calls.
+fn scan_action(spec: &Spec, summaries: &[BodyEffects], idx: usize) -> BodyEffects {
+    let action = &spec.actions[idx];
+    let mut scope: Vec<(String, Origin)> = Vec::new();
+    for (i, p) in action.params.iter().enumerate() {
+        if resource_type(&p.ty).is_some() {
+            scope.push((p._name.clone(), Origin::Param(i)));
+        }
+    }
+    let mut effects = BodyEffects::default();
+    let param_types = action.params.iter().map(|p| resource_type(&p.ty)).collect();
+    let mut scanner = EffectScanner { spec, param_types, summaries, scope, out: &mut effects };
+    for br in &action.branches {
+        scanner.scan(&br.body);
+    }
+    effects
+}
+
+/// The actions `stmts` call (by index), nested blocks included.
+fn collect_callees(spec: &Spec, stmts: &[Stmt], out: &mut Vec<usize>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                if let Some(cidx) = spec.actions.iter().position(|a| a.name == *callee) {
+                    out.push(cidx);
+                }
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_callees(spec, then_body, out);
+                collect_callees(spec, else_body, out);
+            }
+            StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => collect_callees(spec, body, out),
+            _ => {}
         }
     }
 }
@@ -214,9 +269,10 @@ impl EffectScanner<'_> {
     /// plain row name (or missing, for the bare `call X`).
     fn scan_call(&mut self, callee: &str, args: &[Expr]) {
         let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return };
-        let summary = self.summaries[cidx].clone();
+        let summaries = self.summaries;
+        let summary = &summaries[cidx];
         let callee_params = &self.spec.actions[cidx].params;
-        for (p, cell) in summary.param_cells {
+        for &(p, cell) in &summary.param_cells {
             let arg_origin = args.get(p).and_then(|arg| match &arg.kind {
                 ExprKind::Ident { name, .. } => self.origin(name),
                 _ => None,
@@ -228,10 +284,10 @@ impl EffectScanner<'_> {
             };
             self.out.add(origin, cell);
         }
-        for (t, cell) in summary.type_cells {
+        for &(t, cell) in &summary.type_cells {
             self.out.add(Origin::AnyOf(t), cell);
         }
-        for t in summary.created_types {
+        for &t in &summary.created_types {
             self.out.add_created(t);
         }
     }
