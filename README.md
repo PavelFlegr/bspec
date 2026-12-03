@@ -133,6 +133,11 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
   `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
   fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+- **Trusted groups**: gaining a group membership only widens access, except for the groups checks
+  trust by name. A system that joins `InternalSystem` (also when the group is new: without it
+  every system is external) is no longer covered by `PII_EGRESS` (`BREAKING_WEAKENED_PII_EGRESS`),
+  and a group placed under the staff group (`Staff`, else `Admin`) or `InternalSystem` exempts its
+  members from `CONFUSED_DEPUTY` (`BREAKING_WEAKENED_CONFUSED_DEPUTY`).
 
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the

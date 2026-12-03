@@ -398,8 +398,45 @@ fn removed_group_parent_is_breaking() {
     let new = format!("{ACCT}group Staff\ngroup Manager\n{PAY_BY_STAFF}");
     let run = run_diff("group-parent", &old, &new);
     assert_breaking(&run, &["[BREAKING_REMOVED_GROUP_PARENT] (Manager)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
-    // Adding a parent only grants access.
-    assert_not_breaking(&run_diff("group-parent-added", &new, &old));
+    // Adding a parent only grants access...
+    let pay_by_ops = PAY_BY_STAFF.replace("Staff", "Ops");
+    let (without_parent, with_parent) =
+        (format!("{ACCT}group Ops\ngroup Manager\n{pay_by_ops}"), format!("{ACCT}group Ops\ngroup Manager in Ops\n{pay_by_ops}"));
+    assert_not_breaking(&run_diff("group-parent-added", &without_parent, &with_parent));
+    // ...except under the staff group, whose members the confused-deputy check exempts.
+    let run = run_diff("group-parent-added-staff", &new, &old);
+    assert_breaking(&run, &["[BREAKING_WEAKENED_CONFUSED_DEPUTY] (Manager)"]);
+    assert!(!run.stdout.contains("PERMISSION"), "{}", run.stdout);
+}
+
+/// `Core.Leak` passes a `pii` field to `Analytics`; `membership` places the systems in groups.
+fn pii_spec(groups: &str) -> String {
+    format!(
+        "{groups}\n\
+         resource Account {{ states {{ Active }} iban : pii key }}\n\
+         action Analytics.Track(iban: key) {{ on Ok }}\n\
+         action Core.Leak(a: Account) {{ on Ok {{ call Analytics.Track(a.iban) }} }}\n"
+    )
+}
+
+#[test]
+fn joining_internal_system_is_a_privacy_regression() {
+    // PII_EGRESS only covers systems outside `InternalSystem`: joining it switches the check off.
+    let external = pii_spec("group InternalSystem\ngroup External\nsystem Core in InternalSystem\nsystem Analytics in External");
+    let internal = pii_spec(
+        "group InternalSystem\ngroup External\nsystem Core in InternalSystem\nsystem Analytics in External, InternalSystem",
+    );
+    let run = run_diff("pii-internal", &external, &internal);
+    assert_breaking(&run, &["[BREAKING_WEAKENED_PII_EGRESS] (Analytics)"]);
+    assert!(!run.stdout.contains("(Core)"), "Core was internal already:\n{}", run.stdout);
+    // Without an `InternalSystem` group every system is external, so adding one is a regression
+    // for the systems placed in it.
+    let no_group = pii_spec("system Core\nsystem Analytics");
+    let run = run_diff("pii-group-added", &no_group, &pii_spec("group InternalSystem\nsystem Core\nsystem Analytics in InternalSystem"));
+    assert_breaking(&run, &["[BREAKING_WEAKENED_PII_EGRESS] (Analytics)"]);
+    // Leaving the group is reported as a lost membership, not as a privacy regression.
+    let run = run_diff("pii-internal-left", &internal, &external);
+    assert!(!run.stdout.contains("PII"), "{}", run.stdout);
 }
 
 #[test]

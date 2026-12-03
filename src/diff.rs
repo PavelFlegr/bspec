@@ -18,6 +18,7 @@ pub fn diff_specs(old: &Spec, new: &Spec) -> Vec<BreakingChange> {
     diff_actions(old, new, &mut out);
     diff_events(old, new, &mut out);
     diff_access_hierarchy(old, new, &mut out);
+    diff_privileged_memberships(old, new, &mut out);
     diff_named_declarations(old, new, &mut out);
     diff_liveness(old, new, &mut out);
     out
@@ -261,6 +262,69 @@ fn diff_access_hierarchy(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) 
                     "BREAKING_REMOVED_SYSTEM_GROUP",
                     &system.name,
                     format!("System '{}' is no longer in group '{}'.", system.name, group),
+                ));
+            }
+        }
+    }
+}
+
+/// The group whose members the PII egress and confused-deputy checks trust
+/// (`summary::is_external_system`, `verify_confused_deputy`).
+const INTERNAL_SYSTEM_GROUP: &str = "InternalSystem";
+
+/// The staff group the confused-deputy check exempts: the first group named `Staff` or `Admin`,
+/// as the verifier picks it.
+fn staff_group(spec: &Spec) -> Option<&str> {
+    spec.groups.iter().map(|g| g.name.as_str()).find(|&name| name == "Staff" || name == "Admin")
+}
+
+/// Is `system` inside the `InternalSystem` group? Without such a group every system is external.
+fn is_internal_system(spec: &Spec, system: &SystemDecl) -> bool {
+    groups_containing_system(spec, system).contains(&INTERNAL_SYSTEM_GROUP)
+}
+
+/// The groups among the ones the verifier exempts from the confused-deputy check (the staff
+/// group and `InternalSystem`) that contain group `group_idx`.
+fn exempting_groups_containing(spec: &Spec, group_idx: usize) -> Vec<&str> {
+    let exempting = [staff_group(spec), Some(INTERNAL_SYSTEM_GROUP)];
+    groups_containing_group(spec, group_idx)
+        .into_iter()
+        .filter(|g| exempting.contains(&Some(*g)))
+        .collect()
+}
+
+/// Gaining a group membership only widens access, except for the groups the verifier trusts
+/// by name: a system that joins `InternalSystem` (or every system the spec puts there when it
+/// adds the group: without it all systems are external) is no longer covered by PII_EGRESS,
+/// and a group placed under the staff group or `InternalSystem` exempts its members from
+/// CONFUSED_DEPUTY. Both silently switch a privacy or authority check off, like unmarking a
+/// `pii` field.
+fn diff_privileged_memberships(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    for system in &old.systems {
+        let Some(new_system) = new.systems.iter().find(|s| s.name == system.name) else { continue };
+        if !is_internal_system(old, system) && is_internal_system(new, new_system) {
+            out.push(change(
+                "BREAKING_WEAKENED_PII_EGRESS",
+                &system.name,
+                format!(
+                    "System '{}' is now in group '{}'; PII egress checks no longer cover what is passed to it.",
+                    system.name, INTERNAL_SYSTEM_GROUP
+                ),
+            ));
+        }
+    }
+    for (old_idx, group) in old.groups.iter().enumerate() {
+        let Some(new_idx) = new.groups.iter().position(|g| g.name == group.name) else { continue };
+        let exempt_before = exempting_groups_containing(old, old_idx);
+        for exempting in exempting_groups_containing(new, new_idx) {
+            if !exempt_before.contains(&exempting) {
+                out.push(change(
+                    "BREAKING_WEAKENED_CONFUSED_DEPUTY",
+                    &group.name,
+                    format!(
+                        "Members of group '{}' are now in group '{}'; confused-deputy checks no longer cover them.",
+                        group.name, exempting
+                    ),
                 ));
             }
         }
