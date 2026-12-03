@@ -44,7 +44,9 @@ an explicit `layer default` (with no parent) counts as unlayered, with and witho
 adding or dropping that line changes nothing. An unlayered spec has the layer `default`: it is
 not removed from a layered old spec by a new unlayered one, and `--layer default` from an
 unlayered old spec to a layered one compares it against every new leaf view (as without
-`--layer`), also when the new root layer is itself named `default`. A
+`--layer`), also when the new root layer is itself named `default`; likewise `--layer default`
+from a layered old spec to an unlayered one compares every old leaf view against the whole new
+spec (without listing the old spec's other layers as removed). A
 change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a

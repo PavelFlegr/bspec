@@ -301,6 +301,12 @@ fn single_layer_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: &s
         (true, false) if new_unlayered => Ok((vec![ViewPair { old: view_of(old_unlayered), new: None }], vec![layer.to_string()])),
         // Only the old spec declares it: the layer and everything only it declared is gone.
         (true, false) => Ok((Vec::new(), vec![layer.to_string()])),
+        // A new unlayered spec's `default` layer the layered old spec lacks: as without
+        // `--layer`, the whole new spec is compared against every leaf view of the old one.
+        (false, _) if new_unlayered => {
+            let pairs = leaf_views(old_spec).into_iter().map(|old| ViewPair { old, new: None }).collect();
+            Ok((pairs, Vec::new()))
+        }
         // Only the new spec declares it: what it adds is checked against what the old spec
         // promised at its nearest ancestor, as for a new leaf without `--layer`.
         (false, _) => {

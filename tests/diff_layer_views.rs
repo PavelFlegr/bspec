@@ -273,3 +273,15 @@ fn layer_default_from_unlayered_compares_every_leaf_whatever_the_root_is_named()
         assert!(stdout.contains("[BREAKING_ADDED_RULE] (R)"), "{root}: {stdout}");
     }
 }
+
+/// `--layer default` from a layered old spec with several leaves to an unlayered new one used
+/// to compare nothing and exit 0; like without `--layer`, the new spec is compared against
+/// every old leaf view (the action `F` only leaf `l1` had is gone).
+#[test]
+fn layer_default_to_unlayered_compares_every_old_leaf() {
+    let new = "resource A { states { X } v: int }\n";
+    let (code, stdout, stderr) = diff("layer-default-to-unlayered", &["--layer", "default"], TWO_LEAVES, new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[BREAKING_REMOVED_ACTION] (F)"), "{stdout}");
+    assert!(!stdout.contains("BREAKING_REMOVED_LAYER"), "only the default layer is compared: {stdout}");
+}
