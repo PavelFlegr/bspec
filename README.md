@@ -196,7 +196,8 @@ same, and every check sees it as the bare statement it stands for:
 
 A branch also completes at a `return`, so these statements run before every `return` too (once
 per path: a returned path does not reach the end). A `return` inside a `tx` gets them inside that
-`tx`, since no statement can follow its commit there.
+`tx` for the path checks, since no statement can follow its commit there; lock order and
+dangling references see them after the body only (they hold none of the branch's locks).
 
 Such a call has no position in the branch, so it never counts as something that happens on
 every path (e.g. as the cascade covering a `delete`).

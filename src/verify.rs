@@ -2786,10 +2786,11 @@ impl<'a> Verifier<'a> {
         };
         let mut lock_walk = LockWalk::default();
 
-        // Collect all flows (actions + events), header calls and spawns included.
+        // Collect all flows (actions + events), header calls and spawns included once, after
+        // the body (`effects_last`): outside the branch's locks and commit units.
         let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
         for (aidx, act) in self.spec.actions.iter().enumerate() {
-            for (br, stmts) in act.branches.iter().zip(self.summary.branch_stmts(aidx)) {
+            for (br, stmts) in act.branches.iter().zip(self.summary.branch_stmts_effects_last(aidx)) {
                 if stmts.is_empty() {
                     continue;
                 }
@@ -2798,7 +2799,7 @@ impl<'a> Verifier<'a> {
             }
         }
         for (eidx, ev) in self.spec.events.iter().enumerate() {
-            for (h, stmts) in ev.handlers.iter().zip(self.summary.handler_stmts(eidx)) {
+            for (h, stmts) in ev.handlers.iter().zip(self.summary.handler_stmts_effects_last(eidx)) {
                 if stmts.is_empty() {
                     continue;
                 }
@@ -3126,7 +3127,7 @@ impl<'a> Verifier<'a> {
         walk.call_stack.push(callee.to_string());
         let mut raw = Vec::new();
         let cidx = self.spec.actions.iter().position(|a| a.name == callee).unwrap_or_default();
-        for stmts in self.summary.branch_stmts(cidx) {
+        for stmts in self.summary.branch_stmts_effects_last(cidx) {
             let rows = self.row_var_bindings(&callee_act.params, stmts);
             self.collect_lock_events(&rows, stmts, &key.1, walk, &mut raw);
         }

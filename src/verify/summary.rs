@@ -175,6 +175,16 @@ impl SpecSummary {
         self.action_branches[aidx].iter().map(BranchEffects::stmts)
     }
 
+    /// `BranchEffects::effects_last` of each branch of the action, in branch order.
+    pub fn branch_stmts_effects_last(&self, aidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.action_branches[aidx].iter().map(BranchEffects::effects_last)
+    }
+
+    /// `BranchEffects::effects_last` of each handler of the event, in handler order.
+    pub fn handler_stmts_effects_last(&self, eidx: usize) -> impl Iterator<Item = &[Stmt]> {
+        self.event_handlers[eidx].iter().map(BranchEffects::effects_last)
+    }
+
     /// The statements each handler of the event runs, in handler order.
     pub fn handler_stmts(&self, eidx: usize) -> impl Iterator<Item = &[Stmt]> {
         self.event_handlers[eidx].iter().map(BranchEffects::stmts)
@@ -314,6 +324,8 @@ pub(super) struct CascadeSite {
 pub(super) struct BranchEffects {
     stmts: Vec<Stmt>,
     body: Vec<Stmt>,
+    /// The body, then the header effects once, at its end only (see `effects_last`).
+    effects_last: Vec<Stmt>,
 }
 
 impl BranchEffects {
@@ -329,6 +341,14 @@ impl BranchEffects {
         &self.body
     }
 
+    /// The body, then the header effects once at its end, outside every `tx`: for walkers that
+    /// collect what a flow may do regardless of paths and must not see the effects inside a
+    /// `tx` (lock order: a header call holds none of the branch's locks; dangling references:
+    /// a header call is no cascade of the delete's commit unit).
+    pub fn effects_last(&self) -> &[Stmt] {
+        &self.effects_last
+    }
+
     fn new(body: &[Stmt], header_calls: &[&String], header_spawns: &[&String], calls_loc: SrcLoc, spawns_loc: SrcLoc) -> Self {
         let mut effects = Vec::new();
         for callee in header_calls {
@@ -340,8 +360,10 @@ impl BranchEffects {
             effects.push(Stmt { loc: spawns_loc, kind });
         }
         let mut stmts = with_effects_before_returns(body, &effects);
-        stmts.extend(effects);
-        BranchEffects { stmts, body: body.to_vec() }
+        stmts.extend(effects.iter().cloned());
+        let mut effects_last = body.to_vec();
+        effects_last.extend(effects);
+        BranchEffects { stmts, body: body.to_vec(), effects_last }
     }
 }
 
