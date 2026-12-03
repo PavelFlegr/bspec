@@ -1,0 +1,8 @@
+// A layer can only refer to its own and its ancestors' declarations: base's `call F` must not
+// be filled in by a leaf (each leaf could give it a different meaning).
+// expect: error unknown action 'F': only a lower layer declares it
+layer base
+resource A { states { X } }
+action G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }
+layer eng refines base
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
