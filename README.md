@@ -38,21 +38,30 @@ layer against the old view of its nearest ancestor the old spec has; when one sp
 layers, it is compared as a whole against every leaf view of the other (plus
 `BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
-about different declarations (each leaf removing its own `T`) are listed per view, tagged with
-the view (`[layer l1]`).
+about different declarations (each leaf removing its own `T`, tightening its own permission on a
+shared action, or adding a shared system to a group with its own `system` line) are listed per
+view, tagged with the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
 - the action, event, resource or liveness property the finding is about, with every `refine` and
-  `delegate` that changed it in that view, the resources of its parameters (with their
-  refinements), and the actions and events it calls or spawns (transitively). So a
-  `refine action F faults { Boom }` in each of two leaves gives one finding per leaf;
-- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`);
+  `delegate` that changed it in that view, the `system` lines of its owner (a leaf's own
+  `system Vendor in ...` line counts), the resources of its parameters (with their refinements),
+  every permission on the action (with the relations and groups it reads), and the actions and
+  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, or a
+  `permission P on F`, in each of two leaves gives one finding per leaf;
+- for a liveness property, every flow that may change its resource's state in that view (a
+  leaf's own action stranding rows breaks the property in that leaf only);
+- for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
+- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`), with
+  the relations and groups they read;
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
+  The set is computed once per distinct rule list, within a 3 s budget for the whole check;
+  past it, each view's contradiction is reported in that view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -151,6 +160,14 @@ variable name:
 - At most 1024 groups per layer view.
 - Systems, resources and groups share one namespace (no two with the same name), and none may be named `actor` or like a built-in type (`int`, `bool`, `key`, `Actor`).
 - An action or event declared after a `system S` line (in the same layer) is `S.Name`: `action F` there and `action Pay.F` are the same action, and messages and findings use the qualified name. A reference (`call`, `spawn`, `calls`/`spawns`, permission target, `refine action`, `delegate`) may be qualified or not: an unqualified `F` means an unowned `F` if there is one, else `S.F` when written inside a declaration of system `S`, else the only `X.F` visible; when several systems declare `F` it is an error (qualify it).
+  "Visible" means declared in the layer that wrote the reference or one of its ancestors: a
+  reference keeps the meaning it has in its own layer in every view below it. A lower layer can
+  add declarations but never redirect an ancestor's `call F`, `calls`/`spawns`, `spawn` or
+  `permission P on F` (an unowned `F` or a `Pay.F` added by a leaf does not capture a base
+  reference that meant `Vendor.F`), and a reference that only a lower layer's declaration would
+  match is an error. A `refine action`'s header `calls`/`spawns` and body are resolved in the
+  refining layer, preferring the refined action's system. A header `calls`/`spawns` list names
+  each action or event once, however it is spelled (`calls Core.Send, Send` is one call).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
 
 ## Spec Diff

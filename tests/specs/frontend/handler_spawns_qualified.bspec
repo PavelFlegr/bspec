@@ -1,0 +1,7 @@
+// An event handler's header `spawns` takes a qualified name too.
+// expect: no-finding EVENT_SPAWN_CYCLE
+system Pay
+system Led
+resource O { states { P } initial P }
+event Led.E(o: O) { on P }
+event Pay.E(o: O) { on P spawns Led.E }

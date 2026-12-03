@@ -1,0 +1,7 @@
+// `calls Core.Send, Send` lists one action twice; it used to be counted twice (120ms > 100ms).
+// expect: ok
+group InternalSystem
+system Core in InternalSystem
+resource Account { states { Active } initial Active balance : int }
+action Core.Send(n: int) timeout 60ms { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Core.Pay(a: Account) timeout 100ms calls Core.Send, Send { on NotFound on ResourceUnavailable on Timeout on Ok }
