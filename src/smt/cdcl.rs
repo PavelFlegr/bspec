@@ -38,6 +38,8 @@
 //! problem clause is satisfied and `check_lia` returned integers satisfying every assigned atom.
 //! Running out of work, a deadline or cancellation always answers `Unknown`.
 
+use std::collections::BTreeSet;
+
 use super::cancellation;
 use super::simplex::{self, BoundSpec, IncrementalLra, LiaResult, LinConstraint, LraExplained};
 use super::{Model, SatResult};
@@ -61,6 +63,41 @@ pub(super) fn solve(cnf: Cnf, work_budget: usize) -> SatResult {
 }
 
 type ClauseId = usize;
+
+/// An unsatisfied problem clause with its best decision candidate `lit` (see
+/// `Search::pick_decision`). Ordered best first: highest `(activity, occurrences)` of the
+/// candidate, then the first clause.
+#[derive(Clone, Copy, Debug)]
+struct OpenClause {
+    activity: f64,
+    occurrences: u32,
+    slot: usize,
+    lit: i32,
+}
+
+impl Ord for OpenClause {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .activity
+            .total_cmp(&self.activity)
+            .then(other.occurrences.cmp(&self.occurrences))
+            .then(self.slot.cmp(&other.slot))
+    }
+}
+
+impl PartialOrd for OpenClause {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OpenClause {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OpenClause {}
 
 /// Where a clause came from, which decides what may be concluded from it (see module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,15 +175,18 @@ struct Search {
     clauses: Vec<Clause>,
     /// Problem clauses with two or more literals: the clauses decisions try to satisfy.
     problem_clauses: Vec<ClauseId>,
-    /// Per problem clause (parallel to `problem_clauses`): a literal that satisfied it last time,
-    /// checked first so that already-satisfied clauses are skipped in O(1).
-    satisfied_hint: Vec<i32>,
-    /// Slots (indices into `problem_clauses`) still unsatisfied at the last decision. Until the
-    /// next backtrack the trail only grows, so no other clause can become unsatisfied and
-    /// `pick_decision` only needs to look at these.
-    open_slots: Vec<usize>,
-    /// Set by backtracking: `open_slots` may miss clauses, rescan them all.
+    /// The unsatisfied problem clauses (by slot, an index into `problem_clauses`), best decision
+    /// candidate first (see `pick_decision`). Until the next backtrack the trail only grows, so
+    /// only clauses with a literal assigned since `open_order_trail` can change.
+    open_order: BTreeSet<OpenClause>,
+    /// Per slot, its entry in `open_order` (`None`: satisfied).
+    open_entry: Vec<Option<OpenClause>>,
+    /// The trail length `open_order` reflects.
+    open_order_trail: usize,
+    /// Set by backtracking and by activity changes: `open_order` is rebuilt from scratch.
     open_slots_stale: bool,
+    /// Per literal index: the slots of the problem clauses containing it.
+    problem_slots_of: Vec<Vec<usize>>,
     /// Per literal index: how many problem clauses contain it (a decision tie-break).
     problem_occurrences: Vec<u32>,
     /// `watches[lit_index(l)]`: clauses watching literal `l` (visited when `l` becomes false).
@@ -219,9 +259,11 @@ impl Search {
             bool_to_sat,
             clauses: Vec::new(),
             problem_clauses: Vec::new(),
-            satisfied_hint: Vec::new(),
-            open_slots: Vec::new(),
+            open_order: BTreeSet::new(),
+            open_entry: Vec::new(),
+            open_order_trail: 0,
             open_slots_stale: true,
+            problem_slots_of: Vec::new(),
             problem_occurrences: vec![0; 2 * n],
             watches: vec![Vec::new(); 2 * n],
             learned_count: 0,
@@ -264,7 +306,6 @@ impl Search {
                     }
                     let id = self.attach_clause(lits, ClauseKind::Problem);
                     self.problem_clauses.push(id);
-                    self.satisfied_hint.push(0);
                 }
             }
         }
@@ -649,6 +690,8 @@ impl Search {
     }
 
     fn bump_activity(&mut self, var: usize) {
+        // Decision candidates are ordered by activity.
+        self.open_slots_stale = true;
         self.activity[var] += self.activity_increment;
         if self.activity[var] > 1e100 {
             for a in &mut self.activity {
@@ -740,54 +783,79 @@ impl Search {
     /// a chain of 1000 implications takes 5 decisions instead of 3000.
     /// `None` once every problem clause is satisfied.
     fn pick_decision(&mut self) -> Option<i32> {
-        let slots = if self.open_slots_stale {
-            (0..self.problem_clauses.len()).collect()
+        if self.open_slots_stale {
+            self.rebuild_open_order();
         } else {
-            std::mem::take(&mut self.open_slots)
-        };
-        let mut still_open = Vec::with_capacity(slots.len());
-        let mut best: Option<(i32, f64, u32)> = None;
-        for slot in slots {
-            let hint = self.satisfied_hint[slot];
-            if hint != 0 && self.value(hint) == Some(true) {
-                continue;
-            }
-            let lits = &self.clauses[self.problem_clauses[slot]].lits;
-            let mut candidate: Option<(i32, f64, u32)> = None;
-            let mut satisfied_by = 0;
-            for &lit in lits {
-                match self.value(lit) {
-                    Some(true) => {
-                        satisfied_by = lit;
-                        break;
+            while self.open_order_trail < self.trail.len() {
+                let lit = self.trail[self.open_order_trail];
+                self.open_order_trail += 1;
+                for index in [lit_index(lit), lit_index(-lit)] {
+                    for i in 0..self.problem_slots_of[index].len() {
+                        let slot = self.problem_slots_of[index][i];
+                        self.refresh_open_clause(slot);
                     }
-                    Some(false) => {}
-                    None => {
-                        let key = (self.activity[var_of(lit)], self.problem_occurrences[lit_index(lit)]);
-                        let better = candidate.is_none_or(|(best_lit, best_act, best_count)| {
-                            key > (best_act, best_count) || (key == (best_act, best_count) && var_of(lit) > var_of(best_lit))
-                        });
-                        if better {
-                            candidate = Some((lit, key.0, key.1));
-                        }
-                    }
-                }
-            }
-            if satisfied_by != 0 {
-                self.satisfied_hint[slot] = satisfied_by;
-                continue;
-            }
-            still_open.push(slot);
-            // Across clauses only a strictly better key wins: ties stay with the first clause.
-            if let Some((lit, act, count)) = candidate {
-                if best.is_none_or(|(_, best_act, best_count)| (act, count) > (best_act, best_count)) {
-                    best = Some((lit, act, count));
                 }
             }
         }
-        self.open_slots = still_open;
+        self.open_order.first().map(|open| open.lit)
+    }
+
+    /// `open_order` from scratch, for the current assignment and activities.
+    fn rebuild_open_order(&mut self) {
+        if self.problem_slots_of.is_empty() {
+            self.problem_slots_of = vec![Vec::new(); self.problem_occurrences.len()];
+            for (slot, &id) in self.problem_clauses.iter().enumerate() {
+                for &lit in &self.clauses[id].lits {
+                    self.problem_slots_of[lit_index(lit)].push(slot);
+                }
+            }
+        }
+        self.open_entry = (0..self.problem_clauses.len()).map(|slot| self.open_clause(slot)).collect();
+        // Collected at once (sorted, then built in bulk), much faster than inserting each.
+        self.open_order = self.open_entry.iter().flatten().copied().collect();
+        self.open_order_trail = self.trail.len();
         self.open_slots_stale = false;
-        best.map(|(lit, _, _)| lit)
+    }
+
+    /// Re-files one problem clause in `open_order` after an assignment to one of its literals.
+    fn refresh_open_clause(&mut self, slot: usize) {
+        if let Some(old) = self.open_entry[slot].take() {
+            self.open_order.remove(&old);
+        }
+        let entry = self.open_clause(slot);
+        if let Some(open) = entry {
+            self.open_order.insert(open);
+        }
+        self.open_entry[slot] = entry;
+    }
+
+    /// The clause's best decision candidate: its unassigned literal with the highest
+    /// `(activity, occurrences, variable)`; `None` once it is satisfied.
+    fn open_clause(&self, slot: usize) -> Option<OpenClause> {
+        let mut best: Option<OpenClause> = None;
+        for &lit in &self.clauses[self.problem_clauses[slot]].lits {
+            match self.value(lit) {
+                Some(true) => return None,
+                Some(false) => {}
+                None => {
+                    let candidate = OpenClause {
+                        activity: self.activity[var_of(lit)],
+                        occurrences: self.problem_occurrences[lit_index(lit)],
+                        slot,
+                        lit,
+                    };
+                    let better = best.is_none_or(|b| {
+                        let key = (candidate.activity, candidate.occurrences);
+                        let best_key = (b.activity, b.occurrences);
+                        key > best_key || (key == best_key && var_of(lit) > var_of(b.lit))
+                    });
+                    if better {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+        best
     }
 
     /* ---- theory ---- */
