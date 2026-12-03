@@ -4594,14 +4594,14 @@ impl<'a> Verifier<'a> {
     ) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Assume { cond } => path.conditions.push((cond.clone(), true)),
+                StmtKind::Assume { cond } => path.assume(cond),
                 StmtKind::If { cond, then_body, else_body } => {
                     // Each arm starts from the path before the `if` (the then-arm's writes are
                     // set aside while the else-arm runs); afterwards either arm may have run, so
                     // the path keeps both arms' writes. Done in place: copying the path per arm
                     // made `written` grow threefold per `if`.
                     let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
-                    path.conditions.push((cond.clone(), true));
+                    path.assume(cond);
                     self.classify_block(then_body, rows, params, env, path, run, out);
                     path.conditions.truncate(conditions_before);
                     let then_written = path.written.split_off(written_before);
@@ -4721,11 +4721,14 @@ impl<'a> Verifier<'a> {
         let Some(fidx) = self.spec.resources[ridx].fields.iter().position(|f| f.name == field) else {
             return ArgWrite::Debit; // `.state`
         };
-        let reads_other_written = path.written.iter().any(|(v, f)| !(v == target && f == field) && Self::expr_reads_field(value, v, f));
-        if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int
-            || !Self::expr_reads_field(value, target, field)
-            || reads_other_written
-        {
+        if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int || !Self::expr_reads_field(value, target, field) {
+            return ArgWrite::Debit;
+        }
+        // Rows a concrete run pinned to slots are known apart; the relaxed run's slots are
+        // placeholders (rebound below), so there any two rows of a type may be one.
+        let aliasing = WrittenCells { rows, env, concrete_rows: !run.abstract_row_atoms };
+        let value_reads_written = aliasing.reads_written(self.spec, &path.written, value, Some((target, field)));
+        if value_reads_written && run.abstract_row_atoms {
             return ArgWrite::Debit;
         }
         let old_value = Expr {
@@ -4744,8 +4747,17 @@ impl<'a> Verifier<'a> {
             ty: ValueType::Int,
             origin_layer: value.origin_layer,
         };
-        let conditions: Vec<&(Expr, bool)> =
-            path.conditions.iter().filter(|(cond, _)| !path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f))).collect();
+        let kept_conditions: Vec<usize> =
+            (0..path.conditions.len()).filter(|&i| !aliasing.reads_written(self.spec, &path.written, &path.conditions[i].0, None)).collect();
+        let conditions: Vec<&(Expr, bool)> = kept_conditions.iter().map(|&i| &path.conditions[i]).collect();
+        if value_reads_written {
+            // The value is not the pre-state's, so nothing bounds it: a debit, unless this
+            // run's aliasing cannot reach the write at all (e.g. `assume a != c` with a == c).
+            return match self.conditions_satisfiable(env, &conditions) {
+                SatResult::Unsat => ArgWrite::Credit,
+                SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
+            };
+        }
         let reads_param = |k: usize| {
             let name = &params[k]._name;
             name == target || Self::expr_mentions_ident(value, name) || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
@@ -4769,14 +4781,13 @@ impl<'a> Verifier<'a> {
             return ArgWrite::Credit;
         }
         // The query reads only the rows of the parameters it mentions (and, under the
-        // permission, those the permission mentions): aliasings that agree on them agree.
-        let query_rows: Option<Vec<usize>> = run.param_rows.as_ref().map(|param_rows| {
-            (0..params.len())
-                .filter(|&k| run.permission_params[k] || reads_param(k))
-                .map(|k| param_rows[k])
-                .collect()
+        // permission, those the permission mentions) and assumes the conditions kept above
+        // (which ones depends on the aliasing too): aliasings that agree on both agree.
+        let query_key: Option<QueryKey> = run.param_rows.as_ref().map(|param_rows| {
+            let rows = (0..params.len()).filter(|&k| run.permission_params[k] || reads_param(k)).map(|k| param_rows[k]).collect();
+            (ordinal, rows, kept_conditions.clone())
         });
-        if let Some(write) = query_rows.as_ref().and_then(|q| run.memo.by_query_rows.get(&(ordinal, q.clone()))) {
+        if let Some(write) = query_key.as_ref().and_then(|key| run.memo.by_query.get(key)) {
             return *write;
         }
         let can_decrease = self.write_can_decrease(env, &conditions, value, &old_value);
@@ -4784,10 +4795,22 @@ impl<'a> Verifier<'a> {
             SatResult::Unsat => ArgWrite::Credit,
             SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
         };
-        if let Some(q) = query_rows {
-            run.memo.by_query_rows.insert((ordinal, q), write);
+        if let Some(key) = query_key {
+            run.memo.by_query.insert(key, write);
         }
         write
+    }
+
+    /// Can the `(condition, holds)` pairs hold together (under the assertions in force)?
+    fn conditions_satisfiable(&mut self, env: &mut Env, conditions: &[&(Expr, bool)]) -> SatResult {
+        self.solver.push();
+        for (cond, holds) in conditions {
+            let c = self.eval_expr(env, cond).into_bool();
+            self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
+        }
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     /// Can `value` be below `old_value` (the cell's value before the write) when the
@@ -5329,8 +5352,77 @@ struct WriteMemo {
     /// A result no further aliasing can change: a debit (some aliasing shows one; results
     /// join by `max`), or a credit proved without the permission.
     settled: Vec<Option<ArgWrite>>,
-    /// Query results by write and the rows of the parameters the query reads.
-    by_query_rows: std::collections::HashMap<(usize, Vec<usize>), ArgWrite>,
+    /// Query results by `QueryKey`.
+    by_query: std::collections::HashMap<QueryKey, ArgWrite>,
+}
+
+/// What decides a write's classification query in one run: the write's ordinal, the rows of
+/// the parameters the query reads, and the indices of the path conditions it assumes.
+type QueryKey = (usize, Vec<usize>, Vec<usize>);
+
+/// The cells a classification path already wrote, seen from one run's aliasing: a read of
+/// `x.f` is not the pre-state's value when some written `y.f` may be the same cell, i.e. `x`
+/// and `y` are the same variable or two rows of one type this run does not keep apart. (By
+/// name alone, `c.bonus = 0 - 5` would leave a read of `a.bonus` looking untouched although
+/// `a` may be `c`.)
+struct WrittenCells<'r> {
+    /// The flow's row variables and their types.
+    rows: &'r [(String, usize)],
+    env: &'r Env,
+    /// Whether parameter rows bound to constant slots are the rows they denote (two
+    /// different slots: two different rows).
+    concrete_rows: bool,
+}
+
+/// How two row names relate under one run's aliasing.
+#[derive(Clone, Copy, PartialEq)]
+enum RowAlias {
+    Same,
+    Maybe,
+    Distinct,
+}
+
+impl WrittenCells<'_> {
+    /// Whether `expr` reads a cell in `written`. `assigned` is the cell being assigned: reading
+    /// it (under any name that is surely the same row) is consistent with the old value the
+    /// write is compared with, so it does not count.
+    fn reads_written(&self, spec: &Spec, written: &[(String, String)], expr: &Expr, assigned: Option<(&str, &str)>) -> bool {
+        written.iter().any(|(written_row, written_field)| {
+            self.rows.iter().any(|(read_row, _)| {
+                Verifier::expr_reads_field(expr, read_row, written_field)
+                    && self.alias(spec, read_row, written_row) != RowAlias::Distinct
+                    && !assigned.is_some_and(|(target, field)| field == written_field && self.alias(spec, read_row, target) == RowAlias::Same)
+            })
+        })
+    }
+
+    /// `x` and `y` are row variables, or (for `delete R by(key)`) a resource name standing
+    /// for any row of it.
+    fn alias(&self, spec: &Spec, x: &str, y: &str) -> RowAlias {
+        if x == y {
+            return RowAlias::Same;
+        }
+        let type_of = |name: &str| Verifier::row_var_res(self.rows, name).or_else(|| spec.resources.iter().position(|r| r.name == name));
+        if type_of(x).is_none() || type_of(x) != type_of(y) {
+            return RowAlias::Distinct;
+        }
+        match (self.concrete_slot(x), self.concrete_slot(y)) {
+            (Some(sx), Some(sy)) if sx == sy => RowAlias::Same,
+            (Some(_), Some(_)) => RowAlias::Distinct,
+            _ => RowAlias::Maybe,
+        }
+    }
+
+    /// The slot a row variable is pinned to in a concrete run.
+    fn concrete_slot(&self, name: &str) -> Option<i64> {
+        if !self.concrete_rows {
+            return None;
+        }
+        match self.env.vars.iter().rev().find(|(n, _)| n == name) {
+            Some((_, Val::Int(slot))) if slot.terms.is_empty() => Some(slot.constant),
+            _ => None,
+        }
+    }
 }
 
 impl WriteMemo {
@@ -5367,6 +5459,20 @@ struct RowWrite {
 struct WritePath {
     conditions: Vec<(Expr, bool)>,
     written: Vec<(String, String)>,
+}
+
+impl WritePath {
+    /// Adds a condition that holds on the path, one conjunct at a time: a conjunct reading a
+    /// written cell is dropped later (see `WrittenCells`) without taking the others with it.
+    fn assume(&mut self, cond: &Expr) {
+        match &cond.kind {
+            ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
+                self.assume(lhs);
+                self.assume(rhs);
+            }
+            _ => self.conditions.push((cond.clone(), true)),
+        }
+    }
 }
 
 /// Lock acquisition order across all flows.
