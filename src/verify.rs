@@ -1344,21 +1344,32 @@ impl<'a> Verifier<'a> {
                             );
                         }
                     } else {
-                        // If this event handler transitions the primary resource to another state whose handler is a no-op,
-                        // then duplicate delivery of the same event hits the new state and does nothing -> provably idempotent!
-                        let transitions_to_noop =
-                            Self::find_state_transition(&h.body, &primary_var).is_some_and(|next_st| {
-                                next_st != h.state_name
-                                    && handlers.iter().any(|oh| {
-                                        oh.state_name == next_st
-                                            && oh.body.is_empty()
-                                            && oh.calls.is_empty()
-                                            && oh.spawns.is_empty()
-                                    })
-                            });
-                        if !transitions_to_noop {
-                            let flow = Self::event_handler_flow(&self.spec.events[eidx], h);
-                            self.check_flow_idempotency(&flow);
+                        // A handler that moves the primary row into a state whose handler does
+                        // nothing is idempotent by dispatch: redelivery hits the no-op handler.
+                        match self.dispatch_idempotency(&params, h, &handlers, &primary_var) {
+                            DispatchIdempotency::NoOpOnRedelivery => {}
+                            DispatchIdempotency::SplitTx(txs) => self.report(
+                                "SPLIT_TX_IDEMPOTENCY_HAZARD",
+                                &ev_name,
+                                Some(&h_label),
+                                h.loc,
+                                &format!(
+                                    "Event '{}' relies on moving '{}' out of '{}' to make redelivery a no-op, but commits side effects in an earlier transaction ({}). A crash between them makes redelivery repeat those effects; make the state change in the same `tx` as the effects.",
+                                    ev_name,
+                                    primary_var,
+                                    h.state_name,
+                                    txs.join(" -> ")
+                                ),
+                                Some(format!(
+                                    "{{\"dispatch_state\":{},\"sequential_txs\":[{}]}}",
+                                    json_escape_str(&h.state_name),
+                                    txs.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                                )),
+                            ),
+                            DispatchIdempotency::NotShown => {
+                                let flow = Self::event_handler_flow(&self.spec.events[eidx], h);
+                                self.check_flow_idempotency(&flow);
+                            }
                         }
                     }
                 }
@@ -1902,6 +1913,77 @@ impl<'a> Verifier<'a> {
                 _ => {}
             }
         }
+        found
+    }
+
+    /// Whether duplicate delivery of handler `h` is a no-op by dispatch: the handler leaves the
+    /// primary row in another state whose handler does nothing. Requires that
+    /// - the transition is unconditional and the name still means the parameter (not rebound),
+    /// - no call that receives the row may (transitively) change its state again, and
+    /// - every side effect commits with the transition or after it: effects committed in an
+    ///   earlier transaction are repeated when a crash before the transition causes redelivery.
+    fn dispatch_idempotency(
+        &self,
+        params: &[ParamDecl],
+        h: &EventHandler,
+        handlers: &[EventHandler],
+        primary_var: &str,
+    ) -> DispatchIdempotency {
+        let rebound = self.row_var_bindings(params, &h.body).iter().filter(|(v, _)| v == primary_var).count() > 1;
+        let Some(next_state) = Self::find_state_transition(&h.body, primary_var) else {
+            return DispatchIdempotency::NotShown;
+        };
+        let next_is_noop = handlers
+            .iter()
+            .any(|oh| oh.state_name == next_state && oh.body.is_empty() && oh.calls.is_empty() && oh.spawns.is_empty());
+        if rebound || next_state == h.state_name || !next_is_noop || self.passes_row_to_state_writer(&h.body, primary_var) {
+            return DispatchIdempotency::NotShown;
+        }
+        // `find_state_transition` succeeded, so the last top-level statement assigning the
+        // state holds the final transition.
+        let Some(transition_at) = h.body.iter().rposition(|st| Self::assigns_state_anywhere(std::slice::from_ref(st), primary_var))
+        else {
+            return DispatchIdempotency::NotShown;
+        };
+        if self.has_side_effects(&h.body[..transition_at]) {
+            return DispatchIdempotency::SplitTx(Self::max_sequential_txs(&h.body));
+        }
+        DispatchIdempotency::NoOpOnRedelivery
+    }
+
+    /// Whether some call in `stmts` passes `var` to an action that may write its state.
+    fn passes_row_to_state_writer(&self, stmts: &[Stmt], var: &str) -> bool {
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } = &st.kind {
+                found |= args.iter().enumerate().any(|(i, arg)| {
+                    matches!(&arg.kind, ExprKind::Ident { name, .. } if name == var)
+                        && self.param_fields_written(callee, i).iter().any(|f| f == "state")
+                });
+            }
+        });
+        found
+    }
+
+    /// Whether `stmts` write rows, spawn events, or call actions that have bodies.
+    fn has_side_effects(&self, stmts: &[Stmt]) -> bool {
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            found |= match &st.kind {
+                StmtKind::Assign { .. }
+                | StmtKind::Create { .. }
+                | StmtKind::Upsert { .. }
+                | StmtKind::Delete { .. }
+                | StmtKind::Spawn { .. } => true,
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => self
+                    .spec
+                    .actions
+                    .iter()
+                    .find(|a| a.name == *callee)
+                    .is_none_or(|a| a.branches.iter().any(|b| !b.body.is_empty() || !b.spawns.is_empty())),
+                _ => false,
+            }
+        });
         found
     }
 
@@ -3914,6 +3996,16 @@ struct LockGraph {
     edge_flows: Vec<(usize, usize, String, SrcLoc)>,
     /// `(resource, flow, loc)`: a second row of the same type locked inside an enclosing tx.
     same_type_nested: Vec<(usize, String, SrcLoc)>,
+}
+
+/// Outcome of `Verifier::dispatch_idempotency`.
+enum DispatchIdempotency {
+    /// Redelivery finds the row in a state whose handler does nothing.
+    NoOpOnRedelivery,
+    /// The transition commits after other effects (the handler's transactions, in order).
+    SplitTx(Vec<String>),
+    /// Dispatch does not show idempotency; the flow is checked by double execution.
+    NotShown,
 }
 
 /// A `delete` inside one commit unit and the `(if, arm)` guards it runs under.

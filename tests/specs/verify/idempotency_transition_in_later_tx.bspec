@@ -1,0 +1,20 @@
+// The count is committed before the transition's tx: a crash in between redelivers into Pending.
+// expect: finding SPLIT_TX_IDEMPOTENCY_HAZARD
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "Count" locks(o) {
+            o.count = o.count + 1
+        }
+        tx "Finish" locks(o) {
+            o.state = Done
+        }
+    }
+    on Done
+}
