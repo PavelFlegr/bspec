@@ -1,0 +1,15 @@
+// Caller in layer 'b' was owned by 'Payments' from sibling 'a' and reported as an
+// unauthorized system call; on its own (as in an imported file) it is unowned and clean.
+// args: --layer b
+// expect: ok
+layer root
+group Staff
+system Ledger
+resource A { states { X, Y } }
+permission P on Ledger.Post(actor, a) { actor == Ledger or actor in Staff }
+action Ledger.Post(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+layer a refines root
+system Payments
+action Pay(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Ledger.Post(a) } }
+layer b refines root
+action Caller(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Ledger.Post(a) } }

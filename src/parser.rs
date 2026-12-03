@@ -481,6 +481,10 @@ impl<'a, 's> Parser<'a, 's> {
             None
         };
         self.seen_layer_line = true;
+        // A `system` line owns the unqualified actions and events after it only up to the
+        // next `layer` line; otherwise a system of one layer would claim declarations of a
+        // sibling (or reopened ancestor) layer and drag itself into that layer's view.
+        self.current_system = None;
         if let Some(idx) = self.spec.layers.iter().position(|l| l.name == name) {
             // Reopening a layer: `refines` may be added or repeated, but never changed.
             let existing = &self.spec.layers[idx];

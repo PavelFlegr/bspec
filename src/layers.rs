@@ -595,17 +595,13 @@ fn assign_qualified_owners(names: &SourceNames, spec: &mut Spec, chain: &[usize]
     }
 }
 
-/// Keeps the per-layer system entries declared in the active chain (plus any that a visible
-/// action/event belongs to), merges entries with the same name into one actor whose groups
-/// are the union of the visible memberships, and remaps the `system_idx` references.
+/// Keeps the per-layer system entries declared in the active chain, merges entries with the
+/// same name into one actor whose groups are the union of the visible memberships, and
+/// remaps the `system_idx` references. Every visible action/event is owned by a system of
+/// the chain: a `system` line only applies within its own layer, and qualified names are
+/// resolved against the chain only (`assign_qualified_owners`).
 fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
-    let owner_of_visible = |sidx: usize| {
-        spec.actions.iter().any(|a| a.system_idx == Some(sidx))
-            || spec.events.iter().any(|e| e.system_idx == Some(sidx))
-    };
-    let keep: Vec<bool> = (0..spec.systems.len())
-        .map(|sidx| chain.contains(&spec.systems[sidx].layer_idx) || owner_of_visible(sidx))
-        .collect();
+    let keep: Vec<bool> = spec.systems.iter().map(|s| chain.contains(&s.layer_idx)).collect();
 
     let old_systems = std::mem::take(&mut spec.systems);
     let mut new_index = vec![None; old_systems.len()];
