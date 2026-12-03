@@ -38,11 +38,23 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             } else {
                 r.initial_state_idx = Some(0);
             }
+        } else if let Some(ref init_name) = r.initial_state {
+            errors.push(fmt_err(
+                names,
+                r.loc,
+                format!("initial state '{}' given for resource '{}', which has no states", init_name, r.name),
+            ));
         }
         for f in &mut r.fields {
             resolve_type(names, f.loc, &mut f.ty, &res_names, &mut errors);
         }
         for ix in &r.indexes {
+            report_duplicates(
+                names,
+                &format!("column in index on resource '{}'", r.name),
+                ix.columns.iter().map(|c| (c.as_str(), ix.loc)),
+                &mut errors,
+            );
             if ix.columns.is_empty() {
                 errors.push(fmt_err(
                     names,
@@ -471,6 +483,25 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
             names,
             &format!("parameter of event '{}'", e.name),
             e.params.iter().map(|p| (p._name.as_str(), p.loc)),
+            errors,
+        );
+        // Only the first handler for a state would ever run.
+        report_duplicates(
+            names,
+            &format!("handler in event '{}'", e.name),
+            e.handlers.iter().map(|h| (h.state_name.as_str(), h.loc)),
+            errors,
+        );
+    }
+    for a in &spec.actions {
+        crate::layers::check_duplicate_branches(names, &format!("action '{}'", a.name), &a.branches, errors);
+    }
+    for p in &spec.permissions {
+        // Parameters carry no individual location; report them at the permission.
+        report_duplicates(
+            names,
+            &format!("parameter of permission '{}'", p.name),
+            p.param_names.iter().map(|n| (n.as_str(), p.loc)),
             errors,
         );
     }
@@ -1195,6 +1226,13 @@ fn check_stmt_list(
                 res_name,
                 fields,
             } => {
+                // A repeated initializer would silently override the first one.
+                report_duplicates(
+                    names,
+                    &format!("field initializer in '{}'", res_name),
+                    fields.iter().map(|(f, val)| (f.as_str(), val.loc)),
+                    errors,
+                );
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     let r = &ctx.resources[ridx];
                     for (fname, val) in fields.iter_mut() {
@@ -1253,7 +1291,15 @@ fn check_stmt_list(
                             format!("unknown resource '{}' in `delete ... by(...)`", target_name),
                         ));
                     }
-                    check_expr(names, ctx, sc, kexpr, None, errors);
+                    // The key is an opaque primary-key value; anything else names no row.
+                    let key_ty = check_expr(names, ctx, sc, kexpr, None, errors);
+                    if !matches!(key_ty, ValueType::Unknown | ValueType::Key | ValueType::Int) {
+                        errors.push(fmt_err(
+                            names,
+                            kexpr.loc,
+                            format!("`delete {} by(...)` needs a key or int value", target_name),
+                        ));
+                    }
                 } else if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
                     errors.push(fmt_err(
                         names,
