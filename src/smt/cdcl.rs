@@ -16,6 +16,10 @@
 //! Such extra atoms can make the integer check give up (e.g. on near-overflow coefficients),
 //! which costs completeness (`Unknown`), never soundness.
 //!
+//! The one exception are *preferred* literals (`Solver::prefer_value`): they are decided first,
+//! in order, wherever the clauses still allow them. They are ordinary decisions (conflicts undo
+//! them and learn clauses implied by the input alone), so they only steer which model is found.
+//!
 //! # Three-valued soundness
 //!
 //! The integer check can give up (`LiaResult::Unknown`). The search then adds an
@@ -54,12 +58,15 @@ pub(super) struct Cnf {
     pub theory: Vec<Option<(LinConstraint, LinConstraint)>>,
     /// SAT variable of each original boolean variable, for building the model.
     pub bool_to_sat: Vec<i32>,
+    /// Literals decided first, in this order, wherever the clauses allow (`Solver::prefer_value`).
+    pub preferred: Vec<i32>,
 }
 
 /// Decides `cnf` within `work_budget` units (one per decision or conflict, one per simplex pivot).
 pub(super) fn solve(cnf: Cnf, work_budget: usize) -> SatResult {
-    let Cnf { num_sat_vars, num_int_vars, clauses, theory, bool_to_sat } = cnf;
+    let Cnf { num_sat_vars, num_int_vars, clauses, theory, bool_to_sat, preferred } = cnf;
     let mut search = Search::new(num_sat_vars, num_int_vars, theory, bool_to_sat, work_budget);
+    search.preferred = preferred;
     search.run(clauses)
 }
 
@@ -258,6 +265,8 @@ struct Search {
     iterations: usize,
     /// An `UnknownBlock` clause was added: an exhausted search no longer proves `Unsat`.
     theory_gave_up: bool,
+    /// Literals to decide before any other (see `Cnf::preferred`).
+    preferred: Vec<i32>,
 }
 
 impl Search {
@@ -316,6 +325,7 @@ impl Search {
             uncharged_visits: 0,
             iterations: 0,
             theory_gave_up: false,
+            preferred: Vec::new(),
         }
     }
 
@@ -820,6 +830,9 @@ impl Search {
     /// a chain of 1000 implications takes 5 decisions instead of 3000.
     /// `None` once every problem clause is satisfied.
     fn pick_decision(&mut self) -> Option<i32> {
+        if let Some(&lit) = self.preferred.iter().find(|&&lit| self.value(lit).is_none()) {
+            return Some(lit);
+        }
         // Many clauses to re-file: rebuilding is cheaper (and gives the same order).
         let changes = self.open_unassigned.len() + self.open_bumped.len() + self.trail.len() - self.open_order_trail;
         if changes > self.problem_clauses.len() / 4 {

@@ -97,6 +97,10 @@ pub(in crate::verify) struct ConstraintStore {
     /// queries. Any link is a valid constraint, so an entry left over from rolled-back links
     /// costs at most time.
     needed_links: RefCell<HashSet<usize>>,
+    /// Id variables some query needed unpinned (the pins contradicted its question, see
+    /// `LinkedQuery`): later queries of the flow leave them free from the start. Pins only
+    /// narrow a question, so an entry costs at most a round of links.
+    unpinned_ids: RefCell<HashSet<usize>>,
     /// Per `ite` output variable `v`: `(base, lo, hi)` with `base + lo <= v <= base + hi`,
     /// as stated by its definition (see `ite`).
     offsets: HashMap<usize, (LinExpr, i64, i64)>,
@@ -106,10 +110,6 @@ pub(in crate::verify) struct ConstraintStore {
     /// Which variables the stored formulas connect, maintained as items are added.
     components: VarComponents,
 }
-
-/// Work budget of the quick search without pins (see `LinkedQuery`): a tenth of the solver's
-/// full budget.
-const QUICK_SEARCH_WORK: usize = 20_000;
 
 /// How many `ite`s deep `offset_range` follows recorded offsets.
 const MAX_OFFSET_DEPTH: usize = 4;
@@ -362,8 +362,11 @@ impl ConstraintStore {
             open_links.into_iter().partition(|(idx, _)| needed.contains(idx))
         };
         formulas.extend(needed_before.into_iter().map(|(_, link)| link.formula.clone()));
-        let id_pins = self.distinct_id_pins(&open_links, &mandatory);
-        LinkedQuery { store: self, formulas, open_links, id_pins, pin_tries: 0 }.solve()
+        let unpinned = self.unpinned_ids.borrow();
+        let mut id_pins = self.distinct_id_pins(&open_links, &mandatory);
+        id_pins.retain(|(v, _)| !unpinned.contains(v));
+        drop(unpinned);
+        LinkedQuery { store: self, formulas, open_links, id_pins, broke_before: Vec::new() }.solve()
     }
 
     /// Is integer variable `v` defined by other variables (an `ite`, a read)?
@@ -371,12 +374,11 @@ impl ConstraintStore {
         self.definition_of.get(Var::Int(v).index()).is_some_and(|&item| item < self.items.len())
     }
 
-    /// "The rows of the open links have distinct ids", as pins of their free id variables to
-    /// distinct constants (see `LinkedQuery`). Ids are only compared for equality, so distinct
-    /// ids may as well be these constants, which the solver substitutes before searching. Ids
-    /// defined by other variables (an `ite` of two references) are left alone: pinning them
-    /// could contradict their definition.
-    fn distinct_id_pins(&self, open_links: &[(usize, &Link)], mandatory: &[&BoolExpr]) -> Vec<BoolExpr> {
+    /// "The rows of the open links have distinct ids": distinct constants for their free id
+    /// variables (see `LinkedQuery`). Ids are only compared for equality, so distinct ids may as
+    /// well be these constants. Ids defined by other variables (an `ite` of two references) are
+    /// left alone: pinning them could contradict their definition.
+    fn distinct_id_pins(&self, open_links: &[(usize, &Link)], mandatory: &[&BoolExpr]) -> Vec<(usize, i64)> {
         /// Far above row labels (small counts), below system actors (negative), and apart from
         /// the ids a rule check pins itself (`distinct_rows_goals`).
         const DISTINCT_ID_BASE: i64 = 1 << 41;
@@ -403,7 +405,7 @@ impl ConstraintStore {
         pinned_vars
             .iter()
             .enumerate()
-            .map(|(k, &v)| BoolExpr::eq_lin(&LinExpr::var(v), &LinExpr::constant(DISTINCT_ID_BASE + k as i64)))
+            .map(|(k, &v)| (v, DISTINCT_ID_BASE + k as i64))
             .collect()
     }
 
@@ -519,117 +521,93 @@ impl ConstraintStore {
 /// The solver picks values freely, and unconstrained integers tend to come out equal (0): left
 /// alone, a model makes many pairs of reference rows the same row, each pair a further round of
 /// solving. Most questions have a model where those rows are distinct, so the query is first
-/// asked with the free ids of its links pinned to distinct constants (`id_pins`). Where the
-/// question needs some rows to be one row, the pins contradict it: then a short search without
-/// them decides most questions, and otherwise as many pins as the question allows are kept
-/// (`satisfiable_pins`). Any model is only returned once every open link holds in it, and an
-/// UNSAT answer is only taken without pins: pins only narrow the question.
+/// asked with the free ids of its links pinned to distinct constants (`id_pins`), which the
+/// solver substitutes (a small problem). Where the question needs some rows to be one row, the
+/// pins contradict it: then the question is asked without pins, the search trying the pinned
+/// values first (`Solver::prefer_value`). That answer is exact, and its model shows which pins
+/// the question allows: the others are dropped (for the later queries of the flow too, see
+/// `ConstraintStore::unpinned_ids`) and the next round substitutes the rest again. Any model is
+/// only returned once every open link holds in it, and an UNSAT answer is only taken without
+/// pins: pins only narrow the question.
 struct LinkedQuery<'s> {
     store: &'s ConstraintStore,
     formulas: Vec<BoolExpr>,
     /// Links not stated yet, with their index in `ConstraintStore::links`.
     open_links: Vec<(usize, &'s Link)>,
-    id_pins: Vec<BoolExpr>,
-    /// Solves spent looking for satisfiable pins (bounded per query).
-    pin_tries: usize,
+    /// `(id variable, value)` substituted.
+    id_pins: Vec<(usize, i64)>,
+    /// Free unpinned ids that broke a link in an earlier round (see `state_broken_links`).
+    broke_before: Vec<usize>,
 }
 
 impl LinkedQuery<'_> {
     fn solve(mut self) -> SatResult {
         loop {
-            let question: Vec<BoolExpr> = self.formulas.iter().chain(&self.id_pins).cloned().collect();
-            let model = match solving::solve(question, self.store.bools, self.store.ints) {
-                SatResult::Sat(model) => model,
-                _ if !self.id_pins.is_empty() => match self.ask_with_fewer_pins() {
-                    Ok(Some(model)) => model,
-                    Ok(None) => continue,
-                    Err(decided) => return decided,
-                },
-                decided => return decided,
-            };
+            if !self.id_pins.is_empty() {
+                let pins = self.id_pins.iter().map(|&(v, value)| BoolExpr::eq_lin(&LinExpr::var(v), &LinExpr::constant(value)));
+                let question: Vec<BoolExpr> = self.formulas.iter().cloned().chain(pins).collect();
+                if let SatResult::Sat(model) = solving::solve(question, self.store.bools, self.store.ints) {
+                    if !self.state_broken_links(&model) {
+                        return SatResult::Sat(model);
+                    }
+                    continue;
+                }
+            }
+            let answer = solving::solve_preferring(self.formulas.clone(), self.store.bools, self.store.ints, &self.id_pins);
+            let SatResult::Sat(model) = answer else { return answer };
+            let mut unpinned = self.store.unpinned_ids.borrow_mut();
+            self.id_pins.retain(|&(v, value)| {
+                let kept = model.ints.get(v) == Some(&value);
+                if !kept {
+                    unpinned.insert(v);
+                }
+                kept
+            });
+            drop(unpinned);
             if !self.state_broken_links(&model) {
                 return SatResult::Sat(model);
             }
         }
     }
 
-    /// After the pins contradicted the question: a short search without pins, then the pins the
-    /// question allows. `Err` with the answer when one of them decides it; `Ok(Some(model))` to
-    /// check the links in; `Ok(None)` to ask again (with links just stated, or without pins).
-    fn ask_with_fewer_pins(&mut self) -> Result<Option<Model>, SatResult> {
-        let pins = std::mem::take(&mut self.id_pins);
-        let quick = match solving::solve_within(self.formulas.clone(), self.store.bools, self.store.ints, QUICK_SEARCH_WORK) {
-            SatResult::Unsat => return Err(SatResult::Unsat),
-            SatResult::Sat(model) if self.links_hold(&model) => return Err(SatResult::Sat(model)),
-            SatResult::Sat(model) => Some(model),
-            SatResult::Unknown => None,
-        };
-        let Some((kept, model)) = self.satisfiable_pins(pins) else { return Ok(quick) };
-        self.id_pins = kept;
-        Ok(Some(model))
-    }
-
-    fn links_hold(&self, model: &Model) -> bool {
-        self.open_links.iter().all(|(_, link)| Verifier::eval_model_bool(model, &link.formula))
-    }
-
     /// States the links `model` breaks; false if it breaks none. A broken link's pair of rows
     /// is the same row in this model: all of that pair's links are stated at once (one round
-    /// per cell would re-solve once per cell).
+    /// per cell would re-solve once per cell). Pinned ids are distinct, so one of the two is
+    /// not pinned. A free unpinned id may be any of the rows (a query's row): once it broke
+    /// links with a second row, the links of every pair with that id are stated, instead of a
+    /// round per row it can be. Only the directly broken ones are remembered as needed by
+    /// later queries.
     fn state_broken_links(&mut self, model: &Model) -> bool {
-        let broken_ids: Vec<BoolExpr> = self
-            .open_links
-            .iter()
-            .filter(|(_, link)| !Verifier::eval_model_bool(model, &link.formula))
-            .map(|(_, link)| link.same_id.clone())
-            .collect();
-        if broken_ids.is_empty() {
+        let broken: Vec<&Link> =
+            self.open_links.iter().filter(|(_, link)| !Verifier::eval_model_bool(model, &link.formula)).map(|(_, link)| *link).collect();
+        if broken.is_empty() {
             return false;
         }
-        let (broken, holding): (Vec<(usize, &Link)>, Vec<(usize, &Link)>) = std::mem::take(&mut self.open_links)
-            .into_iter()
-            .partition(|(_, link)| broken_ids.iter().any(|ids| same_bool(ids, &link.same_id)));
-        self.store.needed_links.borrow_mut().extend(broken.iter().map(|(idx, _)| *idx));
-        self.formulas.extend(broken.into_iter().map(|(_, link)| link.formula.clone()));
-        self.open_links = holding;
-        true
-    }
-
-    /// Most of `pins` (which together contradict the question), with a model of the question
-    /// and them: pins are dropped one at a time, each time the one that makes the shortest
-    /// prefix of the remaining pins contradict the question (found by bisection), so mostly
-    /// the ids the question needs to be equal to others are freed. At most `MAX_PIN_TRIES`
-    /// solves per query; `None` if they do not suffice.
-    fn satisfiable_pins(&mut self, mut pins: Vec<BoolExpr>) -> Option<(Vec<BoolExpr>, Model)> {
-        const MAX_PIN_TRIES: usize = 24;
-        loop {
-            // `pins` contradicts the question; `pins[..low]` does not (`low = 0`: assumed).
-            let (mut low, mut high) = (0, pins.len());
-            while high - low > 1 {
-                let middle = (low + high) / 2;
-                match self.solve_with_pins(&pins[..middle], MAX_PIN_TRIES)? {
-                    SatResult::Sat(_) => low = middle,
-                    _ => high = middle,
+        let direct: Vec<BoolExpr> = broken.iter().map(|link| link.same_id.clone()).collect();
+        let mut wandering = Vec::new();
+        for link in &broken {
+            for id in &link.ids {
+                let ([(v, 1)], 0) = (&id.terms[..], id.constant) else { continue };
+                if self.id_pins.iter().any(|&(p, _)| p == *v) || self.store.is_defined(*v) {
+                    continue;
+                }
+                if self.broke_before.contains(v) {
+                    wandering.push(*v);
+                } else {
+                    self.broke_before.push(*v);
                 }
             }
-            if high == 0 {
-                return None;
-            }
-            pins.remove(high - 1);
-            if let SatResult::Sat(model) = self.solve_with_pins(&pins, MAX_PIN_TRIES)? {
-                return Some((pins, model));
-            }
         }
-    }
-
-    /// The question with `pins`, if fewer than `max_tries` such solves were spent.
-    fn solve_with_pins(&mut self, pins: &[BoolExpr], max_tries: usize) -> Option<SatResult> {
-        if self.pin_tries >= max_tries {
-            return None;
-        }
-        self.pin_tries += 1;
-        let question: Vec<BoolExpr> = self.formulas.iter().chain(pins).cloned().collect();
-        Some(solving::solve(question, self.store.bools, self.store.ints))
+        let with_wandering_id = |link: &Link| link.ids.iter().any(|id| matches!((&id.terms[..], id.constant), ([(v, 1)], 0) if wandering.contains(v)));
+        let (stated, holding): (Vec<(usize, &Link)>, Vec<(usize, &Link)>) = std::mem::take(&mut self.open_links)
+            .into_iter()
+            .partition(|(_, link)| direct.iter().any(|ids| same_bool(ids, &link.same_id)) || with_wandering_id(link));
+        let mut needed = self.store.needed_links.borrow_mut();
+        needed.extend(stated.iter().filter(|(_, link)| direct.iter().any(|ids| same_bool(ids, &link.same_id))).map(|(idx, _)| *idx));
+        drop(needed);
+        self.formulas.extend(stated.into_iter().map(|(_, link)| link.formula.clone()));
+        self.open_links = holding;
+        true
     }
 }
 

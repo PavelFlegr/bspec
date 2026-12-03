@@ -315,6 +315,8 @@ pub struct Solver {
     num_int_vars: usize,
     assertions: Vec<BoolExpr>,
     scopes: Vec<(usize, usize, usize)>,
+    /// Preferred values of integer variables (see `prefer_value`).
+    preferred: Vec<(usize, i64)>,
 }
 
 impl Solver {
@@ -324,7 +326,14 @@ impl Solver {
             num_int_vars: 0,
             assertions: Vec::new(),
             scopes: Vec::new(),
+            preferred: Vec::new(),
         }
+    }
+
+    /// Asks the search to try `var == value` before anything else (in the order of these
+    /// calls). Not a constraint: the answer is the same, only the model found may differ.
+    pub fn prefer_value(&mut self, var: usize, value: i64) {
+        self.preferred.push((var, value));
     }
 
     pub fn fresh_bool(&mut self) -> usize {
@@ -376,10 +385,20 @@ impl Solver {
             let lit = cnf.encode(a);
             cnf.add_clause(vec![lit]);
         }
+        let mut preferred = Vec::with_capacity(2 * self.preferred.len());
+        for &(var, value) in &self.preferred {
+            let x = LinExpr::var(var);
+            let v = LinExpr::constant(value);
+            for atom in [BoolExpr::le(&x, &v), BoolExpr::ge(&x, &v)] {
+                preferred.push(cnf.encode(&atom));
+            }
+        }
         if cnf.saw_overflow {
             return SatResult::Unknown;
         }
-        cdcl::solve(cnf.finish(), work_budget)
+        let mut cnf = cnf.finish();
+        cnf.preferred = preferred;
+        cdcl::solve(cnf, work_budget)
     }
 }
 
@@ -432,6 +451,7 @@ impl CnfBuilder {
             clauses: self.clauses,
             theory: self.theory,
             bool_to_sat: self.bool_to_sat,
+            preferred: Vec::new(),
         }
     }
 
@@ -842,3 +862,4 @@ mod tests {
         }
     }
 }
+

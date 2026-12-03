@@ -27,11 +27,12 @@ enum Var {
 /// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false;
 /// with fewer, it covers only those).
 pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatResult {
-    solve_within(formulas, bools, ints, usize::MAX)
+    solve_preferring(formulas, bools, ints, &[])
 }
 
-/// `solve` with each part's search limited to `work_budget` (see `Solver::check_sat_within`).
-pub(super) fn solve_within(formulas: Vec<BoolExpr>, bools: usize, ints: usize, work_budget: usize) -> SatResult {
+/// `solve`, with the search trying `var == value` for each of `preferred` first (see
+/// `Solver::prefer_value`): the same answer, but a model takes those values where it can.
+pub(super) fn solve_preferring(formulas: Vec<BoolExpr>, bools: usize, ints: usize, preferred: &[(usize, i64)]) -> SatResult {
     let mut known = Facts::default();
     let Some(formulas) = substitute_facts(formulas, &mut known) else { return SatResult::Unsat };
     let mut model = Model { bools: vec![false; bools], ints: vec![0; ints] };
@@ -49,11 +50,20 @@ pub(super) fn solve_within(formulas: Vec<BoolExpr>, bools: usize, ints: usize, w
     for f in formulas {
         flatten_to_clauses(f, &mut clauses);
     }
+    let mut placed = vec![false; preferred.len()];
     for part in connected_parts(clauses) {
-        match solve_part(part, work_budget) {
+        match solve_part(part, preferred, &mut placed) {
             (SatResult::Sat(part_model), renaming) => renaming.copy_into(&part_model, &mut model),
             (SatResult::Unsat, _) => return SatResult::Unsat,
             (SatResult::Unknown, _) => return SatResult::Unknown,
+        }
+    }
+    // A preferred variable no formula mentions takes its value as it is.
+    for (&(v, value), placed) in preferred.iter().zip(placed) {
+        if !placed && !known.ints.contains_key(&v) {
+            if let Some(slot) = model.ints.get_mut(v) {
+                *slot = value;
+            }
         }
     }
     SatResult::Sat(model)
@@ -342,10 +352,16 @@ fn vars_of(e: &BoolExpr, out: &mut Vec<Var>) {
 
 /// Solves one part with its variables renumbered densely (the solver sizes its search state
 /// by the number of variables, and a long flow allocates thousands).
-fn solve_part(part: Vec<BoolExpr>, work_budget: usize) -> (SatResult, Renaming) {
+fn solve_part(part: Vec<BoolExpr>, preferred: &[(usize, i64)], placed: &mut [bool]) -> (SatResult, Renaming) {
     let mut renaming = Renaming::default();
     let formulas: Vec<BoolExpr> = part.iter().map(|f| renaming.bool_expr(f)).collect();
     let mut solver = Solver::new();
+    for (&(v, value), placed) in preferred.iter().zip(placed) {
+        if let Some(&new) = renaming.new_index.get(&Var::Int(v)) {
+            solver.prefer_value(new, value);
+            *placed = true;
+        }
+    }
     for _ in 0..renaming.bools.len() {
         solver.fresh_bool();
     }
@@ -355,7 +371,7 @@ fn solve_part(part: Vec<BoolExpr>, work_budget: usize) -> (SatResult, Renaming) 
     for f in formulas {
         solver.assert(f);
     }
-    (solver.check_sat_within(work_budget), renaming)
+    (solver.check_sat(), renaming)
 }
 
 #[derive(Default)]
