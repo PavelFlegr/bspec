@@ -2447,9 +2447,13 @@ impl<'a> Verifier<'a> {
     /// statements it dominates), a `state` filter of the query that bound the row, or event
     /// dispatch. Calls inside a `tx` run within its atomic section and do not yield. A write is
     /// an assignment, a `delete`, or passing the row to a call that (transitively) writes it.
-    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, scan: &mut StaleCheckScan) {
+    ///
+    /// Returns whether the block can fall through: a path that hit a `return` ends there, so
+    /// what it did (e.g. a header call run before the `return`) does not reach later statements.
+    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, scan: &mut StaleCheckScan) -> bool {
         for st in stmts {
             match &st.kind {
+                StmtKind::Return { .. } => return false,
                 StmtKind::Assume { cond } => {
                     let mut vars = Vec::new();
                     Self::collect_checked_state_vars(cond, &mut vars);
@@ -2458,16 +2462,22 @@ impl<'a> Verifier<'a> {
                 StmtKind::If { cond, then_body, else_body } => {
                     let mut vars = Vec::new();
                     Self::collect_checked_state_vars(cond, &mut vars);
-                    let mut arms = Vec::new();
+                    // The state after the `if` joins the arms that fall through.
+                    let mut after: Option<StateChecks> = None;
                     for arm in [then_body, else_body] {
                         let mut arm_checks = checks.clone();
                         vars.iter().for_each(|v| arm_checks.check(v));
-                        self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan);
-                        arms.push(arm_checks);
+                        if self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan) {
+                            match &mut after {
+                                None => after = Some(arm_checks),
+                                Some(joined) => joined.merge(&arm_checks),
+                            }
+                        }
                     }
-                    let else_checks = arms.pop().unwrap_or_default();
-                    *checks = arms.pop().unwrap_or_default();
-                    checks.merge(&else_checks);
+                    match after {
+                        Some(joined) => *checks = joined,
+                        None => return false,
+                    }
                 }
                 StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                     for (arg, param_idx) in args.iter().zip(0..) {
@@ -2497,7 +2507,11 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 StmtKind::Create { var_name: Some(var), .. } | StmtKind::Upsert { var_name: Some(var), .. } => checks.forget(var),
-                StmtKind::Tx { body, .. } => self.scan_stale_state_checks(body, true, checks, scan),
+                StmtKind::Tx { body, .. } => {
+                    if !self.scan_stale_state_checks(body, true, checks, scan) {
+                        return false;
+                    }
+                }
                 StmtKind::ForQuery { var_name, filter_cols, body, .. } => {
                     let filters_state = filter_cols.iter().any(|c| c == "state");
                     *checks = self.scan_loop_stale_checks(st.loc, var_name, filters_state, body, in_tx, checks, scan);
@@ -2505,6 +2519,7 @@ impl<'a> Verifier<'a> {
                 _ => {}
             }
         }
+        true
     }
 
     /// Scans a `for` loop for stale writes and returns the state after it. An iteration starts
@@ -2540,11 +2555,15 @@ impl<'a> Verifier<'a> {
             if filters_state {
                 iteration.check(var_name);
             }
-            self.scan_stale_state_checks(body, in_tx, &mut iteration, scan);
+            // An iteration that returns starts no further one and does not leave the loop
+            // normally: only completed iterations carry their state on.
+            let completed = self.scan_stale_state_checks(body, in_tx, &mut iteration, scan);
             // The loop variable is out of scope after the body.
             iteration.forget(var_name);
             let mut next = entry.clone();
-            next.merge(&iteration);
+            if completed {
+                next.merge(&iteration);
+            }
             if next == entry {
                 // Zero or more iterations: the fixpoint already joins the state before the loop.
                 scan.loop_entries.insert(key, entry.clone());

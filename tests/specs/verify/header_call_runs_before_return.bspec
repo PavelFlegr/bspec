@@ -1,0 +1,43 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: no-finding TOCTOU_INTERLEAVING_BUG
+// The header `calls Reopen` also runs on the path that ends in `return 1` (where o.count > 1000
+// always holds), so a duplicate may count again. The header call before the return does not
+// reach the tx after the `if`, so that write is no TOCTOU.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Reopen(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+action Finish(o: Order) -> int idempotent calls Reopen {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            assume o.state == Pending
+            assume o.count > 1000
+            o.count = o.count + 1
+            o.state = Done
+        }
+        if o.count > 100 {
+            return 1
+        }
+        tx "G" locks(o) {
+            o.count = o.count + 0
+        }
+    }
+}
