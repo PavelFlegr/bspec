@@ -308,7 +308,16 @@ impl<'a, 's> Parser<'a, 's> {
                 }
             }
         }
-        if let Some(idx) = self.spec.systems.iter().position(|s| s.name == name) {
+        // Each layer gets its own entry for a system so that group memberships added in one
+        // layer (`system Pay in Ops`) never leak into the views of its ancestors or siblings;
+        // `resolve_layers` merges the entries visible in the verified chain.
+        let current_layer = self.current_layer;
+        if let Some(idx) = self
+            .spec
+            .systems
+            .iter()
+            .position(|s| s.name == name && s.layer_idx == current_layer)
+        {
             self.current_system = Some(idx);
             for g in groups {
                 if !self.spec.systems[idx].groups.contains(&g) {

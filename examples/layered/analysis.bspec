@@ -90,6 +90,7 @@ event ReconciliationRequired(t: Transfer) idempotent {
     on Reconciling {
         call Ledger.PostTransfer
         tx "MarkSettled" locks(t) {
+            assume t.state == Reconciling
             t.state = Settled
         }
     }

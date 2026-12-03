@@ -1,0 +1,4 @@
+// Unbounded quantifier nesting made verification time explode (~3x per level).
+// expect: error quantifiers nested too deeply (limit 4)
+resource A { states { X } v: int }
+rule R { forall a0: A => forall a1: A => forall a2: A => forall a3: A => forall a4: A => true }

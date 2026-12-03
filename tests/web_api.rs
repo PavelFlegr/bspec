@@ -25,10 +25,10 @@ impl Server {
             NEXT_ID.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = std::fs::remove_file(&db_path);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
-            .args(["serve", "--port", "0", "--db"])
-            .arg(&db_path)
-            .stdout(Stdio::piped())
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bspec-rs"));
+        command.args(["serve", "--port", "0", "--db"]).arg(&db_path).stdout(Stdio::piped());
+        kill_when_test_thread_exits(&mut command);
+        let mut child = command
             .spawn()
             .expect("start bspec-rs serve");
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -64,6 +64,16 @@ impl Server {
         (status, body)
     }
 
+    /// Sends raw request bytes and returns the whole response, headers included.
+    fn send_raw_full(&self, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.write_all(request).expect("write request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        String::from_utf8(response).expect("response is UTF-8")
+    }
+
     fn get_state(&self) -> (u16, String) {
         self.send_raw(format!("GET /api/state HTTP/1.1\r\nHost: {}\r\n\r\n", self.host()).as_bytes())
     }
@@ -86,6 +96,29 @@ impl Server {
         rest.split(',').next().unwrap().parse().unwrap()
     }
 }
+
+/// `Drop` alone is not enough: dev builds use the Cranelift backend, where a panic aborts
+/// the test process without unwinding, so a failing test would leave its server running.
+/// The kernel kills the server when the thread that spawned it exits, however it exits.
+#[cfg(target_os = "linux")]
+fn kill_when_test_thread_exits(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: u64 = 9;
+    // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_when_test_thread_exits(_command: &mut Command) {}
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -193,14 +226,32 @@ fn utf8_text_round_trips_unchanged() {
 }
 
 #[test]
-fn control_characters_are_escaped_in_json_output() {
+fn control_characters_in_fragments_are_rejected_and_errors_stay_valid_json() {
     let server = Server::start();
     let layer_id = server.first_layer_id();
     let json = format!("{{\"layer_id\":{},\"name\":\"Ctl\",\"body\":\"true // a\\u0001b\\u001fc\"}}", layer_id);
     let (status, body) = server.send_json("POST", "/api/rules", &json);
-    assert_eq!(status, 200, "{}", body);
-    assert!(body.contains("a\\u0001b\\u001fc"), "control chars not escaped: {}", body);
-    assert!(!body.bytes().any(|b| b < 0x20), "raw control character in JSON output");
+    assert_eq!(status, 400, "{}", body);
+    assert!(!body.bytes().any(|b| b < 0x20), "raw control character in JSON output: {:?}", body);
+}
+
+/// A NUL inside a comment used to truncate the stored text on read-back, so a second rule
+/// could close the dangling comment and inject a live `rule INJECTED`.
+#[test]
+fn nul_byte_cannot_smuggle_spec_source() {
+    let server = Server::start();
+    let layer_id = server.first_layer_id();
+    let with_nul = format!("{{\"layer_id\":{},\"name\":\"A\",\"body\":\"true /* \\u0000 */\"}}", layer_id);
+    assert_eq!(server.send_json("POST", "/api/rules", &with_nul).0, 400);
+    let closer = format!(
+        "{{\"layer_id\":{},\"name\":\"B\",\"body\":\"true // */ }} rule INJECTED {{ false\"}}",
+        layer_id
+    );
+    server.send_json("POST", "/api/rules", &closer);
+    // `rule INJECTED { false }` would contradict every other rule if it were live.
+    let (_, state) = server.get_state();
+    assert!(!state.contains("RULE_CONTRADICTION"), "injected rule went live: {}", state);
+    assert!(!state.contains("\"ok\":false"), "spec no longer verifies: {}", state);
 }
 
 #[test]
@@ -232,4 +283,135 @@ fn malformed_json_is_rejected() {
     ] {
         assert_eq!(server.send_json("POST", "/api/rules", &bad).0, 400, "accepted {:?}", bad);
     }
+}
+
+#[test]
+fn import_refuses_specs_that_do_not_check() {
+    let server = Server::start();
+    let typo = "layer product\\nresource R { states { A, B } initial A }\\n\
+                layer eng refines product\\nrefine resource R { states { C } map C -> A map Typo -> B }\\n";
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", typo));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("Typo"), "{}", body);
+    let (_, state) = server.get_state();
+    assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
+}
+
+/// A client that trickles bytes slowly enough to dodge any per-read timeout must still be
+/// cut off once the whole-request deadline passes, freeing its connection slot.
+#[test]
+fn slow_trickling_request_hits_the_request_deadline() {
+    let server = Server::start();
+    let mut slow = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let started = std::time::Instant::now();
+    let mut response = Vec::new();
+    for byte in b"GET /api/state HTTP/1.1\r\nX-Slow: ".iter().chain(std::iter::repeat(&b'a')) {
+        if slow.write_all(&[*byte]).is_err() {
+            break;
+        }
+        let mut buf = [0u8; 512];
+        match slow.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                break;
+            }
+            Err(_) => {} // nothing yet; keep trickling (one byte per ~1.1 s)
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(25), "slow request was never cut off");
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(14), "cut off too early: {:?}", elapsed);
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.is_empty() || text.contains(" 408 "), "{}", text);
+}
+
+/// Id of the JSON object whose `"name"` member is `name`, searching from `section`.
+fn id_named(state: &str, section: &str, name: &str) -> i64 {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let before = tail.split(&format!("\"name\":\"{}\"", name)).next().unwrap();
+    before.rsplit("\"id\":").next().unwrap().split(',').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn writes_that_break_the_whole_spec_are_rolled_back() {
+    let server = Server::start();
+    let (status, body) = server.send_json("POST", "/api/layers", "{\"name\":\"selfy\",\"parent_name\":\"selfy\"}");
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("change rejected"), "{}", body);
+
+    let (_, state) = server.get_state();
+    let base_account = id_named(&state, "resources", "Account");
+    let json = format!("{{\"resource_id\":{},\"name\":\"Gone\",\"mapped_to\":\"Active\"}}", base_account);
+    let (status, body) = server.send_json("POST", "/api/resource_states", &json);
+    assert_eq!(status, 400, "{}", body);
+
+    let (_, state) = server.get_state();
+    assert!(!state.contains("selfy") && !state.contains("\"Gone\""), "{}", state);
+    assert!(!state.contains("\"ok\":false"), "seed layers should still verify: {}", state);
+}
+
+#[test]
+fn layers_can_be_deleted_leaves_first() {
+    let server = Server::start();
+    let (_, state) = server.get_state();
+    let product = id_named(&state, "layers", "product");
+    let engineering = id_named(&state, "layers", "engineering");
+    // `analysis` still refines `product`, so deleting it would break resolution.
+    assert_eq!(server.send_json("DELETE", &format!("/api/layers/{}", product), "{}").0, 400);
+    let (status, body) = server.send_json("DELETE", &format!("/api/layers/{}", engineering), "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("\"name\":\"engineering\""), "{}", body);
+    assert_eq!(server.send_json("DELETE", &format!("/api/layers/{}", engineering), "{}").0, 404);
+}
+
+#[test]
+fn updates_and_deletes_of_missing_rows_are_404() {
+    let server = Server::start();
+    assert_eq!(server.send_json("PUT", "/api/rules/999999", "{\"name\":\"R\",\"body\":\"true\"}").0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/rules/999999", "{}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/action_branches/999999", "{\"body_txt\":\"\"}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/actions/999999/faults", "{\"faults_csv\":\"\"}").0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/delegations/999999", "{}").0, 404);
+}
+
+#[test]
+fn layer_count_and_import_size_are_capped() {
+    let server = Server::start();
+    let mut source = String::from("layer l0\\nresource R { states { A } initial A }\\n");
+    for i in 1..=64 {
+        source.push_str(&format!("layer l{} refines l{}\\n", i, i - 1));
+    }
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", source));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("at most 64"), "{}", body);
+
+    let huge = format!("{{\"bspec\":\"{}\"}}", "/".repeat(1024 * 1024 + 1));
+    let (status, body) = server.send_json("POST", "/api/import", &huge);
+    assert_eq!(status, 400, "{}", body);
+}
+
+/// Verification results are reused until the spec changes, so repeated GETs do not
+/// re-verify (the cached report keeps its original timing).
+#[test]
+fn state_reads_reuse_cached_verification() {
+    let server = Server::start();
+    let timings = |state: &str| -> Vec<String> {
+        state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
+    };
+    let first = timings(&server.get_state().1);
+    let second = timings(&server.get_state().1);
+    assert_eq!(first.len(), 3);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn responses_forbid_framing() {
+    let server = Server::start();
+    let response = server.send_raw_full(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    let head = response.split("\r\n\r\n").next().unwrap();
+    assert!(head.contains("X-Frame-Options: DENY"), "{}", head);
+    assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'"), "{}", head);
 }

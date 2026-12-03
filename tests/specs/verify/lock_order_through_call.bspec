@@ -1,0 +1,49 @@
+// Pay holds Account while calling Post, which locks Ledger; Audit locks Ledger then Account.
+// expect: finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Ledger {
+    total : int
+}
+action Post(l: Ledger) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" locks(l) {
+            l.total = l.total + 1
+        }
+    }
+}
+action Pay(a: Account, l: Ledger) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(a) {
+            a.balance = a.balance + 1
+            call Post(l)
+        }
+    }
+}
+action Audit(a: Account, l: Ledger) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "L" locks(l) {
+            l.total = l.total + 0
+            tx "A2" locks(a) {
+                a.balance = a.balance + 0
+            }
+        }
+    }
+}

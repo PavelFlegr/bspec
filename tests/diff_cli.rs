@@ -110,3 +110,130 @@ fn removed_layer_is_breaking() {
     let run = run_diff("layer", old, new);
     assert_breaking(&run, &["[BREAKING_REMOVED_LAYER] (eng)"]);
 }
+
+/// Exit status contract: 0 = no breaking changes, 1 = breaking changes, 2 = could not diff.
+#[test]
+fn diff_errors_exit_2_not_1() {
+    let unparsable = run_diff("parse-error", "resource R { states { A } initial A }\n", "resource R {\n");
+    assert_eq!(unparsable.exit_code, Some(2), "{}{}", unparsable.stdout, unparsable.stderr);
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["diff", "/nonexistent/old.bspec", "/nonexistent/new.bspec"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+}
+
+/// Runs `bspec-rs check <args> <spec>` on a temp file; returns (exit code, stdout).
+fn run_check(case: &str, args: &[&str], src: &str) -> (Option<i32>, String) {
+    let dir = std::env::temp_dir().join(format!("bspec-check-{}-{}", std::process::id(), case));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("spec.bspec");
+    std::fs::write(&path, src).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs")).arg("check").args(args).arg(&path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Exit status contract: 0 = verified, 1 = findings, 2 = could not check.
+#[test]
+fn check_exit_codes_and_json_errors() {
+    let (code, _) = run_check("ok", &[], "resource R { states { A } initial A }\n");
+    assert_eq!(code, Some(0));
+    let (code, _) = run_check("findings", &[], "resource R { states { A } initial A }\nrule Never { false }\n");
+    assert_eq!(code, Some(1));
+
+    let (code, stdout) = run_check("parse-json", &["--json"], "resource R {\n");
+    assert_eq!(code, Some(2), "{}", stdout);
+    assert!(stdout.trim_start().starts_with("{\"file\":"), "{}", stdout);
+    assert!(stdout.contains("\"errors\":[\""), "{}", stdout);
+
+    let (code, stdout) = run_check("sema-json", &["--json"], "resource R { states { A } initial Missing }\n");
+    assert_eq!(code, Some(2), "{}", stdout);
+    assert!(stdout.contains("\"errors\":[\""), "{}", stdout);
+}
+
+fn assert_not_breaking(run: &DiffRun) {
+    assert_eq!(run.exit_code, Some(0), "expected no breaking changes\n{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("no breaking changes"), "{}", run.stdout);
+}
+
+const ACCT: &str = "resource Acct { states { A, B } initial A  k : key  n : int  index(k) }\n";
+
+#[test]
+fn tightened_or_new_rules_are_breaking() {
+    let old = format!("{ACCT}rule Pos {{ forall a: Acct => a.n >= 0 }}\n");
+    let new = format!(
+        "{ACCT}rule Pos {{ forall a: Acct => a.n >= 100 }}\n\
+         rule Cap {{ forall a: Acct => a.n <= 5000 }}\n"
+    );
+    let run = run_diff("rule-tighten", &old, &new);
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (Pos)", "[BREAKING_ADDED_RULE] (Cap)"]);
+}
+
+#[test]
+fn rules_implied_by_old_rules_are_not_breaking() {
+    // Loosened rule, renamed bound variable, a new rule the old ones imply, a new rule about a
+    // state that did not exist (no old row can be in it), and a rule over a new resource.
+    let old = format!(
+        "{ACCT}rule Pos {{ forall a: Acct => a.n >= 100 }}\n\
+         rule Same {{ forall a: Acct => a.state == A -> a.n > 1 }}\n"
+    );
+    let new = "resource Acct { states { A, B, Frozen } initial A  k : key  n : int  index(k) }\n\
+               resource Fresh { states { X } initial X  m : int }\n\
+               rule Pos { forall a: Acct => a.n >= 0 }\n\
+               rule Same { forall other: Acct => other.state == A -> other.n > 1 }\n\
+               rule Implied { forall x: Acct => x.n > 50 and x.n + 1 > 0 }\n\
+               rule NeverFrozen { forall x: Acct => x.state != Frozen }\n\
+               rule FreshPos { forall f: Fresh => f.m > 0 }\n";
+    assert_not_breaking(&run_diff("rule-implied", &old, new));
+}
+
+#[test]
+fn unprovable_rule_change_is_reported_conservatively() {
+    // Pairwise (nested quantifier) rules are outside the per-row encoding.
+    let old = format!("{ACCT}rule Distinct {{ forall a: Acct => a.n >= 0 }}\n");
+    let new = format!("{ACCT}rule Distinct {{ forall a: Acct => forall b: Acct => a.k == b.k -> a.n == b.n }}\n");
+    let run = run_diff("rule-unproven", &old, &new);
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (Distinct) Business rule 'Distinct' changed; could not prove"]);
+}
+
+#[test]
+fn tightened_permissions_are_breaking() {
+    let base = "group Staff\ngroup Admin\nrelation owner(Actor, Acct)\n\
+                action Pay(a: Acct, amount: int) { on Ok on Unauthorized }\n\
+                action Open(a: Acct) { on Ok on Unauthorized }\n";
+    let old = format!("{ACCT}{base}permission P on Pay(actor, a, amount) {{ actor in Staff or owner(actor, a) }}\n");
+    let new = format!(
+        "{ACCT}{base}permission P on Pay(actor, a, amount) {{ actor in Staff or (owner(actor, a) and amount < 100) }}\n\
+         permission Q on Open(actor, a) {{ actor in Admin }}\n"
+    );
+    let run = run_diff("perm-tighten", &old, &new);
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_PERMISSION] (Pay)", "[BREAKING_TIGHTENED_PERMISSION] (Open)"]);
+}
+
+#[test]
+fn loosened_permissions_are_not_breaking() {
+    let base = "group Staff\nrelation owner(Actor, Acct)\n\
+                action Pay(a: Acct, amount: int) { on Ok on Unauthorized }\n";
+    let old = format!("{ACCT}{base}permission P on Pay(actor, a, amount) {{ owner(actor, a) and amount < 100 }}\n");
+    // Renamed parameters, a weaker condition, and an extra alternative permission.
+    let new = format!(
+        "{ACCT}{base}permission P on Pay(who, acct, amt) {{ owner(who, acct) and amt < 1000 }}\n\
+         permission P2 on Pay(actor, a, amount) {{ actor in Staff }}\n"
+    );
+    assert_not_breaking(&run_diff("perm-loosen", &old, &new));
+}
+
+#[test]
+fn new_unique_index_is_breaking() {
+    let old = "resource U { states { X } initial X  email : key  org : key  index(email) }\n";
+    let made_unique = "resource U { states { X } initial X  email : key  org : key  unique index(email) }\n";
+    assert_breaking(&run_diff("unique-made", old, made_unique), &["[BREAKING_ADDED_UNIQUE_INDEX] (U) unique index (email)"]);
+    let new_unique = "resource U { states { X } initial X  email : key  org : key  index(email)  unique index(org) }\n";
+    assert_breaking(&run_diff("unique-new", old, new_unique), &["[BREAKING_ADDED_UNIQUE_INDEX] (U) unique index (org)"]);
+    // Uniqueness on `email` already implies uniqueness on `(email, org)`.
+    let old_unique = "resource U { states { X } initial X  email : key  org : key  unique index(email) }\n";
+    let wider = "resource U { states { X } initial X  email : key  org : key  unique index(email)  unique index(org, email) }\n";
+    assert_not_breaking(&run_diff("unique-wider", old_unique, wider));
+}

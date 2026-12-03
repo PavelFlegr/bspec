@@ -298,6 +298,11 @@ impl Solver {
 
 /* ---- Tseitin CNF + DPLL(T) ---- */
 
+/// Total work one `check_sat` may spend before answering Unknown. One unit is one DPLL node or
+/// one simplex pivot (in LRA pruning, core minimization, or branch-and-bound), so every query
+/// terminates promptly no matter how many boolean assignments it would otherwise visit.
+const MAX_SEARCH_WORK: usize = 200_000;
+
 /// Signed literal: positive `v` means `var(v) == true`, negative `-v` means `var(v) == false`.
 /// SAT variables are 1-indexed (`1..=num_sat_vars`).
 struct CnfBuilder {
@@ -313,6 +318,8 @@ struct CnfBuilder {
     theory: Vec<Option<(LinConstraint, LinConstraint)>>,
     /// Some atom's arithmetic overflowed, so the formula cannot be decided.
     saw_overflow: bool,
+    /// Remaining units of `MAX_SEARCH_WORK`.
+    work_left: usize,
 }
 
 impl CnfBuilder {
@@ -332,7 +339,22 @@ impl CnfBuilder {
             lin_to_lit: HashMap::new(),
             theory,
             saw_overflow: false,
+            work_left: MAX_SEARCH_WORK,
         }
+    }
+
+    /// Consumes one unit of search work; false once the budget is exhausted.
+    fn spend_work(&mut self) -> bool {
+        if self.work_left == 0 {
+            return false;
+        }
+        self.work_left -= 1;
+        true
+    }
+
+    /// LRA check that counts against the search budget (an exhausted budget answers Unknown).
+    fn check_lra_budgeted(&mut self, constraints: &[LinConstraint]) -> LraResult {
+        simplex::check_lra_within(self.num_int_vars, constraints, &mut self.work_left)
     }
 
     fn fresh_sat_var(&mut self) -> i32 {
@@ -442,6 +464,9 @@ impl CnfBuilder {
         // Set when an integer check gave up: an exhausted search then proves nothing.
         let mut incomplete = false;
         loop {
+            if !self.spend_work() {
+                return SatResult::Unknown;
+            }
             let cur_level = decisions.len();
             let mut conflict_lvl = match self.explore_node(cur_level, &mut search, &mut incomplete) {
                 NodeOutcome::Sat(model) => return SatResult::Sat(model),
@@ -508,7 +533,7 @@ impl CnfBuilder {
         // minimal UNSAT core learning + backjumping. An Unknown relaxation just skips pruning.
         if search.active_lin.len() > lin_before_propagation {
             let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-            if simplex::check_lra(self.num_int_vars, &cs) == LraResult::Infeasible {
+            if self.check_lra_budgeted(&cs) == LraResult::Infeasible {
                 return NodeOutcome::Conflict(self.learn_theory_conflict(&search.active_lin));
             }
         }
@@ -518,7 +543,7 @@ impl CnfBuilder {
         }
 
         let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-        match simplex::check_lia(self.num_int_vars, &cs) {
+        match simplex::check_lia_within(self.num_int_vars, &cs, &mut self.work_left) {
             LiaResult::Sat(ints) => {
                 let bools = (0..self.num_orig_bools)
                     .map(|i| search.assign[self.bool_to_sat[i] as usize].unwrap_or(false))
@@ -530,9 +555,12 @@ impl CnfBuilder {
                 NodeOutcome::Conflict(max_lvl)
             }
             LiaResult::Unknown => {
-                // Keep searching other branches (chronologically), but never claim UNSAT.
+                // Never claim UNSAT from here on, but do block this theory assignment: otherwise
+                // every assignment of unrelated booleans re-runs the same failing integer search,
+                // exponentially often. The blocking clause may cut off models, which is fine
+                // because `incomplete` already downgrades an exhausted search to Unknown.
                 *incomplete = true;
-                NodeOutcome::Conflict(cur_level)
+                NodeOutcome::Conflict(self.block_theory_assignment(&search.active_lin))
             }
         }
     }
@@ -646,7 +674,7 @@ impl CnfBuilder {
                 .map(|(_, (c, _, _))| c.clone())
                 .collect();
             // Drop a constraint only when the rest is *proven* infeasible, so the lemma stays sound.
-            if simplex::check_lra(self.num_int_vars, &subset) != LraResult::Infeasible {
+            if self.check_lra_budgeted(&subset) != LraResult::Infeasible {
                 keep[i] = true;
             }
         }
@@ -661,6 +689,17 @@ impl CnfBuilder {
         }
         if !lemma.is_empty() {
             self.clauses.push(lemma);
+        }
+        max_lvl
+    }
+
+    /// Learns a clause forbidding the current set of active theory literals (the integer check
+    /// on exactly these gave up) and returns the highest decision level among them.
+    fn block_theory_assignment(&mut self, active_lin: &[(LinConstraint, i32, usize)]) -> usize {
+        let blocking_clause: Vec<i32> = active_lin.iter().map(|&(_, lit, _)| -lit).collect();
+        let max_lvl = active_lin.iter().map(|&(_, _, lvl)| lvl).max().unwrap_or(0);
+        if !blocking_clause.is_empty() {
+            self.clauses.push(blocking_clause);
         }
         max_lvl
     }
@@ -756,6 +795,77 @@ mod tests {
         let x = LinExpr::var(s.fresh_int());
         s.assert(BoolExpr::eq_lin(&x.scale(4).scale(4611686018427387904), &int(0)));
         s.assert(BoolExpr::neq_lin(&x, &int(0)));
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    /// Integer constraints over four fresh vars (one bounded) on which branch-and-bound exhausts
+    /// its node budget, so `check_lia` answers Unknown. Returns the vars and the constraints.
+    fn undecidable_core(s: &mut Solver) -> (Vec<LinExpr>, BoolExpr) {
+        let vars: Vec<LinExpr> = (0..4).map(|_| LinExpr::var(s.fresh_int())).collect();
+        let row = |coeffs: [i64; 4]| vars.iter().zip(coeffs).fold(int(0), |acc, (v, k)| acc.add(&v.scale(k)));
+        let in_range = |coeffs: [i64; 4], lo: i64, hi: i64| {
+            BoolExpr::and(vec![BoolExpr::ge(&row(coeffs), &int(lo)), BoolExpr::le(&row(coeffs), &int(hi))])
+        };
+        let core = BoolExpr::and(vec![
+            BoolExpr::le(&vars[0], &int(4)),
+            BoolExpr::le(&row([187, 51, -123, 179]), &int(551)),
+            in_range([119, 70, 28, -151], -482, -480),
+            in_range([-192, -102, -106, 31], 492, 493),
+            in_range([-36, -139, 126, 106], 222, 223),
+        ]);
+        (vars, core)
+    }
+
+    #[test]
+    fn undecidable_core_is_unknown_to_lia() {
+        let mut s = Solver::new();
+        let (_, core) = undecidable_core(&mut s);
+        s.assert(core);
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    #[test]
+    fn theory_unknown_is_not_retried_for_every_boolean_assignment() {
+        // Twelve unrelated `a | b` clauses: the old DPLL re-ran the failing integer search for
+        // each of their 3^12 satisfying assignments (~4x slower per clause).
+        let mut s = Solver::new();
+        let (_, core) = undecidable_core(&mut s);
+        s.assert(core);
+        for _ in 0..12 {
+            let (a, b) = (s.fresh_bool(), s.fresh_bool());
+            s.assert(BoolExpr::or(vec![BoolExpr::Var(a), BoolExpr::Var(b)]));
+        }
+        let started = std::time::Instant::now();
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn theory_unknown_with_varying_atoms_stops_at_work_budget() {
+        // Each clause adds a distinct (irrelevant) theory atom, so every boolean assignment yields
+        // a new active constraint set; only the global work budget bounds the search.
+        let mut s = Solver::new();
+        let (vars, core) = undecidable_core(&mut s);
+        s.assert(core);
+        for i in 0..24 {
+            let b = s.fresh_bool();
+            let irrelevant_bound = BoolExpr::le(&vars[i % 4], &int(100 + i as i64));
+            s.assert(BoolExpr::or(vec![irrelevant_bound, BoolExpr::Var(b)]));
+        }
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    #[test]
+    fn theory_unknown_is_never_reported_unsat() {
+        // The only alternative to the undecidable core is infeasible: the search exhausts every
+        // branch, yet one branch gave up, so the answer must stay Unknown.
+        let mut s = Solver::new();
+        let (vars, core) = undecidable_core(&mut s);
+        let flag = s.fresh_bool();
+        let infeasible = BoolExpr::and(vec![BoolExpr::le(&vars[1], &int(-1)), BoolExpr::ge(&vars[1], &int(0))]);
+        s.assert(BoolExpr::or(vec![BoolExpr::and(vec![BoolExpr::Var(flag), core]), infeasible]));
+        let other = s.fresh_bool();
+        s.assert(BoolExpr::or(vec![BoolExpr::Var(flag), BoolExpr::Var(other)]));
         assert!(matches!(s.check_sat(), SatResult::Unknown));
     }
 

@@ -38,11 +38,23 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             } else {
                 r.initial_state_idx = Some(0);
             }
+        } else if let Some(ref init_name) = r.initial_state {
+            errors.push(fmt_err(
+                names,
+                r.loc,
+                format!("initial state '{}' given for resource '{}', which has no states", init_name, r.name),
+            ));
         }
         for f in &mut r.fields {
             resolve_type(names, f.loc, &mut f.ty, &res_names, &mut errors);
         }
         for ix in &r.indexes {
+            report_duplicates(
+                names,
+                &format!("column in index on resource '{}'", r.name),
+                ix.columns.iter().map(|c| (c.as_str(), ix.loc)),
+                &mut errors,
+            );
             if ix.columns.is_empty() {
                 errors.push(fmt_err(
                     names,
@@ -473,6 +485,25 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
             e.params.iter().map(|p| (p._name.as_str(), p.loc)),
             errors,
         );
+        // Only the first handler for a state would ever run.
+        report_duplicates(
+            names,
+            &format!("handler in event '{}'", e.name),
+            e.handlers.iter().map(|h| (h.state_name.as_str(), h.loc)),
+            errors,
+        );
+    }
+    for a in &spec.actions {
+        crate::layers::check_duplicate_branches(names, &format!("action '{}'", a.name), &a.branches, errors);
+    }
+    for p in &spec.permissions {
+        // Parameters carry no individual location; report them at the permission.
+        report_duplicates(
+            names,
+            &format!("parameter of permission '{}'", p.name),
+            p.param_names.iter().map(|n| (n.as_str(), p.loc)),
+            errors,
+        );
     }
 }
 
@@ -593,9 +624,16 @@ impl LookupCtx {
     }
 }
 
+/// Deepest allowed nesting of `forall`/`exists`. The verifier instantiates each quantifier
+/// once per row in scope, so cost grows as scope^depth (8^4 rows at the largest scope);
+/// deeper nesting makes verification take minutes instead of failing fast.
+const MAX_QUANTIFIER_DEPTH: usize = 4;
+
 struct Scope {
     items: Vec<(String, ValueType)>,
     allow_permitted: bool,
+    /// Number of quantifiers enclosing the expression being checked.
+    quantifier_depth: usize,
 }
 
 impl Scope {
@@ -603,6 +641,7 @@ impl Scope {
         Self {
             items: Vec::new(),
             allow_permitted,
+            quantifier_depth: 0,
         }
     }
 
@@ -804,12 +843,17 @@ fn check_expr(
         }
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::Eq | BinaryOp::Neq => {
-                let lt = check_expr(names, ctx, sc, lhs, None, errors);
-                let hint = match lt {
-                    ValueType::State { res_idx } => Some(res_idx),
-                    _ => None,
+                // A bare state literal takes its resource from the other side, so check the
+                // other side first when the literal is on the left (`Active == a.state`).
+                let (lt, rt) = if is_unbound_name(ctx, sc, lhs) {
+                    let rt = check_expr(names, ctx, sc, rhs, None, errors);
+                    let lt = check_expr(names, ctx, sc, lhs, state_hint(&rt), errors);
+                    (lt, rt)
+                } else {
+                    let lt = check_expr(names, ctx, sc, lhs, None, errors);
+                    let rt = check_expr(names, ctx, sc, rhs, state_hint(&lt), errors);
+                    (lt, rt)
                 };
-                let rt = check_expr(names, ctx, sc, rhs, hint, errors);
                 if lt != ValueType::Unknown && rt != ValueType::Unknown && lt != rt {
                     errors.push(fmt_err(
                         names,
@@ -878,6 +922,18 @@ fn check_expr(
             body,
             ..
         } => {
+            if sc.quantifier_depth >= MAX_QUANTIFIER_DEPTH {
+                errors.push(fmt_err(
+                    names,
+                    loc,
+                    format!(
+                        "quantifiers nested too deeply (limit {}): verification cost grows exponentially with depth",
+                        MAX_QUANTIFIER_DEPTH
+                    ),
+                ));
+                // Report once per too-deep chain instead of once per extra level.
+                return ValueType::Unknown;
+            }
             if let Some(ridx) = ctx.resources.iter().position(|r| &r.name == res_name) {
                 *res_idx = Some(ridx);
                 let saved = sc.items.len();
@@ -888,7 +944,9 @@ fn check_expr(
                         res_idx: Some(ridx),
                     },
                 );
+                sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
+                sc.quantifier_depth -= 1;
                 sc.items.truncate(saved);
                 if bt != ValueType::Unknown && bt != ValueType::Bool {
                     errors.push(fmt_err(
@@ -910,6 +968,25 @@ fn check_expr(
     };
     expr.ty = ty.clone();
     ty
+}
+
+/// The resource whose state literals are valid next to a value of type `ty`.
+fn state_hint(ty: &ValueType) -> Option<usize> {
+    match ty {
+        ValueType::State { res_idx } => Some(*res_idx),
+        _ => None,
+    }
+}
+
+/// True for an identifier that is neither a variable in scope nor a system, i.e. one that
+/// can only be a state literal (whose resource may need a hint to be unambiguous).
+fn is_unbound_name(ctx: &LookupCtx, sc: &Scope, expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident { name, .. } => {
+            name != "permitted" && sc.lookup(name).is_none() && !ctx.systems.iter().any(|s| s == name)
+        }
+        _ => false,
+    }
 }
 
 /// True for integer expressions built only from literals, e.g. `3`, `-2`, `(4 + 1) * 2`.
@@ -1149,6 +1226,13 @@ fn check_stmt_list(
                 res_name,
                 fields,
             } => {
+                // A repeated initializer would silently override the first one.
+                report_duplicates(
+                    names,
+                    &format!("field initializer in '{}'", res_name),
+                    fields.iter().map(|(f, val)| (f.as_str(), val.loc)),
+                    errors,
+                );
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     let r = &ctx.resources[ridx];
                     for (fname, val) in fields.iter_mut() {
@@ -1207,7 +1291,15 @@ fn check_stmt_list(
                             format!("unknown resource '{}' in `delete ... by(...)`", target_name),
                         ));
                     }
-                    check_expr(names, ctx, sc, kexpr, None, errors);
+                    // The key is an opaque primary-key value; anything else names no row.
+                    let key_ty = check_expr(names, ctx, sc, kexpr, None, errors);
+                    if !matches!(key_ty, ValueType::Unknown | ValueType::Key | ValueType::Int) {
+                        errors.push(fmt_err(
+                            names,
+                            kexpr.loc,
+                            format!("`delete {} by(...)` needs a key or int value", target_name),
+                        ));
+                    }
                 } else if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
                     errors.push(fmt_err(
                         names,

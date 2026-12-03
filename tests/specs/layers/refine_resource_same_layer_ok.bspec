@@ -1,0 +1,8 @@
+// Refining a resource in the same non-root layer that declares it used to demand a map to
+// a parent state that cannot exist; such states are plain states of this layer.
+// expect: ok
+layer product
+resource A { states { X, Y } }
+layer eng refines product
+resource B { states { P } }
+refine resource B { states { Q } }

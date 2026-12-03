@@ -477,7 +477,7 @@ pub struct EventDecl {
     pub handlers: Vec<EventHandler>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Spec {
     /// Paths of all parsed files, indexed by `SrcLoc::file`.
     pub source_files: Vec<String>,

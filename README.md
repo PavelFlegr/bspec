@@ -24,11 +24,20 @@ cargo build --release
 ./target/release/bspec-rs check --json examples/layered/engineering.bspec
 ```
 
+Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
+(findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
+I/O, parse or semantic errors). With `check --json`, such errors are also printed on stdout as
+`{"file":...,"scope":...,"errors":[...],"findings":[],"finding_count":0}`.
+
 ### Web Studio (SQLite + Live Verification)
 ```bash
 ./target/release/bspec-rs serve --port 8090 --db bspec.db
 # Open http://127.0.0.1:8090
 ```
+
+`load` and `/api/import` only store specs whose every layer passes layer resolution and semantic
+checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
+they would leave the spec unparsable or its layers unresolvable.
 
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable.
@@ -36,7 +45,7 @@ cargo build --release
 - `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
 - `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
-- `UNMAPPED_REFINEMENT_STATE`: checks that every new state added by a lower layer either maps to a parent state (`map Child -> Parent`) or is explicitly delegated upward.
+- `UNMAPPED_REFINEMENT_STATE`: checks that every new state a lower layer adds to an ancestor's resource maps to a parent state (`map Child -> Parent`).
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
 - `INVARIANT_VIOLATION`: unbounded check that every action branch and event handler, started from any state satisfying the rules, leaves every row satisfying them. Every `forall v: R => ...` conjunct of a rule is checked, including bodies that read other rows through `ref` fields; rules with `exists` or nested quantifiers are reported as `INCONCLUSIVE` when a flow changes their rows. The flow model:
   - Parameters and other rows of the same type may be the same row (`f(a, a)`); exclude it with `assume a != b` where that matters.

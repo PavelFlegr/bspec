@@ -47,8 +47,14 @@ extern "C" {
     fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+    fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
+    fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
 }
+
+/// Upper bound on layers per spec. Every layer view re-parses the whole spec, so the
+/// cost of verifying grows with the square of the layer count.
+pub const MAX_LAYERS: usize = 64;
 
 pub enum BindVal<'a> {
     Int(i64),
@@ -280,6 +286,7 @@ impl Db {
                 idempotency_key  TEXT NOT NULL DEFAULT '',
                 distributed_lock TEXT NOT NULL DEFAULT '',
                 timeout_ms       INTEGER NOT NULL DEFAULT 0,
+                best_effort      INTEGER NOT NULL DEFAULT 0,
                 params_decl      TEXT NOT NULL DEFAULT '',
                 return_type      TEXT NOT NULL DEFAULT '',
                 faults_csv       TEXT NOT NULL DEFAULT '',
@@ -301,6 +308,7 @@ impl Db {
                 name            TEXT NOT NULL,
                 idempotent      INTEGER NOT NULL DEFAULT 0,
                 idempotency_key TEXT NOT NULL DEFAULT '',
+                distributed_lock TEXT NOT NULL DEFAULT '',
                 params_decl     TEXT NOT NULL,
                 calls_csv       TEXT NOT NULL DEFAULT ''
             );
@@ -322,7 +330,28 @@ impl Db {
                 categories    TEXT NOT NULL DEFAULT ''
             );
             "#,
-        )
+        )?;
+        self.add_missing_columns()
+    }
+
+    /// Upgrades databases created before a column existed: `CREATE TABLE IF NOT EXISTS`
+    /// leaves an old table untouched, so newer columns are added here.
+    fn add_missing_columns(&self) -> Result<(), String> {
+        const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
+            ("actions", "best_effort", "INTEGER NOT NULL DEFAULT 0"),
+            ("events", "distributed_lock", "TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (table, column, declaration) in ADDED_COLUMNS {
+            let present = self.query(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?", table),
+                &[BindVal::Text(column)],
+                |r| r.int(0),
+            )?[0] > 0;
+            if !present {
+                self.exec(&format!("ALTER TABLE {} ADD COLUMN {} {};", table, column, declaration))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn seed_if_empty(&self) -> Result<(), String> {
@@ -337,15 +366,26 @@ impl Db {
         self.in_transaction(|| self.insert_banking_example())
     }
 
-    /// Runs `body` in a transaction; any error, including a failed COMMIT, rolls back
-    /// so the connection is never left inside an open transaction.
-    fn in_transaction(&self, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        self.exec("BEGIN TRANSACTION;")?;
-        let result = body().and_then(|_| self.exec("COMMIT;"));
+    /// Runs `body` in a transaction; any error, including a failed commit, rolls back
+    /// so the connection is never left inside an open transaction. Uses a savepoint so
+    /// calls nest: the web server wraps each write request in one, and an import inside
+    /// it opens another.
+    pub fn in_transaction<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.exec("SAVEPOINT bspec_tx;")?;
+        let result = body().and_then(|value| self.exec("RELEASE bspec_tx;").map(|_| value));
         if result.is_err() {
-            let _ = self.exec("ROLLBACK;");
+            let _ = self.exec("ROLLBACK TO bspec_tx; RELEASE bspec_tx;");
         }
         result
+    }
+
+    /// Rows changed by the last INSERT/UPDATE/DELETE (rows matched, for an UPDATE).
+    pub fn changes(&self) -> i64 {
+        unsafe { sqlite3_changes(self.handle) as i64 }
+    }
+
+    pub fn layer_count(&self) -> Result<usize, String> {
+        Ok(self.query("SELECT COUNT(*) FROM layers", &[], |r| r.int(0))?[0] as usize)
     }
 
     fn insert_banking_example(&self) -> Result<(), String> {
@@ -526,7 +566,7 @@ impl Db {
             "INSERT INTO events (layer_id, system_name, name, idempotent, params_decl, calls_csv) VALUES (?, 'Payments', 'ReconciliationRequired', 1, 't: Transfer', '')",
             &[BindVal::Int(anal)],
         )?;
-        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" locks(t) {\n    t.state = Settled\n}";
+        let rec_flow = "call Ledger.PostTransfer\ntx \"MarkSettled\" locks(t) {\n    assume t.state == Reconciling\n    t.state = Settled\n}";
         for (ord, st, body) in [
             (0, "Pending", ""),
             (1, "Reconciling", rec_flow),
@@ -594,11 +634,6 @@ impl Db {
         Ok(())
     }
 
-    /// Atomically replaces all spec data in SQLite from a parsed `Spec` AST.
-    pub fn replace_from_spec(&self, spec: &Spec) -> Result<(), String> {
-        self.in_transaction(|| self.replace_from_spec_inner(spec))
-    }
-
     /// Like `replace_from_spec`, but `accept` runs inside the transaction (it sees the new
     /// contents) and an error from it rolls the replacement back.
     pub fn replace_from_spec_if(
@@ -609,6 +644,28 @@ impl Db {
         self.in_transaction(|| {
             self.replace_from_spec_inner(spec)?;
             accept()
+        })
+    }
+
+    /// Imports a parsed spec, replacing all data, but only if it is valid: every layer view
+    /// of the input must pass layer resolution and sema (`parse_fresh` re-parses the same
+    /// input), and the stored copy must render back into a spec that passes them too.
+    /// Storing an invalid spec would silently "fix" it, e.g. by dropping a `map` of a typo.
+    pub fn import_checked(
+        &self,
+        label: &str,
+        spec: &Spec,
+        parse_fresh: impl Fn() -> Result<Spec, String>,
+    ) -> Result<(), String> {
+        let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
+        if explicit_layers > MAX_LAYERS {
+            return Err(format!("spec has {} layers; at most {} are supported", explicit_layers, MAX_LAYERS));
+        }
+        check_layer_views(label, parse_fresh, ViewCheck::Semantics).map_err(|e| format!("spec rejected: {}", e))?;
+        self.replace_from_spec_if(spec, || {
+            let stored = self.render_all_bspec()?;
+            check_layer_views("stored spec", || parse_source("stored.bspec", &stored), ViewCheck::Semantics)
+                .map_err(|e| format!("internal error: the stored spec no longer checks: {}", e))
         })
     }
 
@@ -793,7 +850,7 @@ impl Db {
             let dlock = act.distributed_lock.as_deref().unwrap_or("");
             let tms = act.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
@@ -802,6 +859,7 @@ impl Db {
                     BindVal::Text(ikey),
                     BindVal::Text(dlock),
                     BindVal::Int(tms),
+                    BindVal::Int(if act.best_effort { 1 } else { 0 }),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
@@ -833,7 +891,7 @@ impl Db {
             let dlock = ra.distributed_lock.as_deref().unwrap_or("");
             let tms = ra.timeout_ms.unwrap_or(0) as i64;
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
@@ -841,6 +899,7 @@ impl Db {
                     BindVal::Text(ikey),
                     BindVal::Text(dlock),
                     BindVal::Int(tms),
+                    BindVal::Int(if ra.best_effort { 1 } else { 0 }),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],
@@ -872,14 +931,16 @@ impl Db {
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
             let ikey = ev.idempotency_key.as_deref().unwrap_or("");
+            let dlock = ev.distributed_lock.as_deref().unwrap_or("");
             let eid = self.execute(
-                "INSERT INTO events (layer_id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO events (layer_id, system_name, name, idempotent, idempotency_key, distributed_lock, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(ev.layer_idx)),
                     BindVal::Text(sys_name),
                     BindVal::Text(&ev.name),
                     BindVal::Int(if ev.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
+                    BindVal::Text(dlock),
                     BindVal::Text(&params),
                     BindVal::Text(&ccsv),
                 ],
@@ -1119,11 +1180,11 @@ impl Db {
 
         // Actions & Refinements
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv FROM actions WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.int(7), r.text(8), r.text(9), r.text(10), r.text(11)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
-        for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
@@ -1136,13 +1197,8 @@ impl Db {
             } else {
                 String::new()
             };
-            let ser_clause = if dlock.trim().is_empty() {
-                String::new()
-            } else if dlock.starts_with("self:") {
-                " serialized".to_string()
-            } else {
-                format!(" serialized(\"{}\")", dlock.trim())
-            };
+            let ser_clause = serialized_clause(&name, &dlock);
+            let best_effort_clause = if best_effort { " best_effort" } else { "" };
             let to_clause = if timeout_ms > 0 {
                 format!(" timeout {}ms", timeout_ms)
             } else {
@@ -1164,9 +1220,9 @@ impl Db {
                 format!(" calls {}", calls_csv.trim())
             };
             if is_ref {
-                out.push_str(&format!("refine action {}{}{}{}{}{} {{\n", name, idem_clause, ser_clause, to_clause, faults_clause, calls_clause));
+                out.push_str(&format!("refine action {}{}{}{}{}{}{} {{\n", name, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, to_clause, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
             }
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
@@ -1197,11 +1253,11 @@ impl Db {
 
         // Events
         let events = self.query(
-            "SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv FROM events WHERE layer_id = ? ORDER BY id",
+            "SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv, distributed_lock FROM events WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.text(7)),
         )?;
-        for (eid, sys_name, name, is_idem, idem_key, params, calls_csv) in events {
+        for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
             if !sys_name.trim().is_empty() {
                 out.push_str(&format!("system {}\n", sys_name.trim()));
             }
@@ -1219,7 +1275,8 @@ impl Db {
             } else {
                 format!(" calls {}", calls_csv.trim())
             };
-            out.push_str(&format!("event {}({}){}{} {{\n", name, params, idem_clause, calls_clause));
+            let ser_clause = serialized_clause(&name, &dlock);
+            out.push_str(&format!("event {}({}){}{}{} {{\n", name, params, idem_clause, ser_clause, calls_clause));
             let handlers = self.query(
                 "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(eid)],
@@ -1260,6 +1317,62 @@ impl Db {
     }
 }
 
+/* ---- Which specs may be stored ---- */
+
+/// The views a spec is checked under: each explicit layer, or the whole spec (`None`) when
+/// it declares no layers.
+pub fn layer_views(spec: &Spec) -> Vec<Option<String>> {
+    let explicit: Vec<Option<String>> = spec
+        .layers
+        .iter()
+        .filter(|l| !l.is_implicit)
+        .map(|l| Some(l.name.clone()))
+        .collect();
+    if explicit.is_empty() {
+        vec![None]
+    } else {
+        explicit
+    }
+}
+
+/// How thoroughly `check_layer_views` checks each view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewCheck {
+    /// Parse and resolve layers: the spec is well-formed enough to render and edit.
+    Structure,
+    /// Additionally run sema: the spec means what it says (e.g. no `map` of an unknown state).
+    Semantics,
+}
+
+/// Checks every layer view of a spec. `parse_fresh` must return a newly parsed spec on
+/// each call because layer resolution rewrites the spec it is given.
+pub fn check_layer_views(
+    label: &str,
+    parse_fresh: impl Fn() -> Result<Spec, String>,
+    depth: ViewCheck,
+) -> Result<(), String> {
+    let views = layer_views(&parse_fresh()?);
+    for view in views {
+        let mut spec = parse_fresh()?;
+        let mut errors = crate::layers::resolve_layers(label, &mut spec, view.as_deref()).err().unwrap_or_default();
+        if errors.is_empty() && depth == ViewCheck::Semantics {
+            errors = crate::sema::sema_check(label, &mut spec).err().unwrap_or_default();
+        }
+        if !errors.is_empty() {
+            let layer = view.as_deref().map(|v| format!("layer '{}': ", v)).unwrap_or_default();
+            return Err(format!("{}{}", layer, errors.join("; ")));
+        }
+    }
+    Ok(())
+}
+
+/// Parses rendered or imported source text into a fresh spec.
+pub fn parse_source(label: &str, source: &str) -> Result<Spec, String> {
+    let mut spec = Spec::default();
+    crate::parser::parse_into_spec(label, source, &mut spec)?;
+    Ok(spec)
+}
+
 pub struct Row {
     stmt: *mut Sqlite3Stmt,
 }
@@ -1269,17 +1382,18 @@ impl Row {
         unsafe { sqlite3_column_int64(self.stmt, col) }
     }
 
+    /// Reads the full stored text. The length comes from `sqlite3_column_bytes` rather than
+    /// a NUL terminator, so text containing NUL reads back exactly as it was written.
     pub fn opt_text(&self, col: c_int) -> Option<String> {
+        // Per the SQLite docs, call column_text before column_bytes so the length refers
+        // to the UTF-8 representation.
         let ptr = unsafe { sqlite3_column_text(self.stmt, col) };
         if ptr.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(ptr as *const c_char) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            return None;
         }
+        let len = unsafe { sqlite3_column_bytes(self.stmt, col) }.max(0) as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
     pub fn text(&self, col: c_int) -> String {
@@ -1294,6 +1408,19 @@ pub struct LayerRow {
     pub parent_name: Option<String>,
     pub subsystem: String,
     pub _sort_order: i64,
+}
+
+/// Renders a stored `distributed_lock`. The parser stores a bare `serialized` as
+/// `self:<name>`, so only that exact value may be written back in the bare form.
+fn serialized_clause(decl_name: &str, distributed_lock: &str) -> String {
+    let lock = distributed_lock.trim();
+    if lock.is_empty() {
+        String::new()
+    } else if lock == format!("self:{}", decl_name) {
+        " serialized".to_string()
+    } else {
+        format!(" serialized(\"{}\")", lock)
+    }
 }
 
 fn format_value_type(ty: &ValueType) -> String {
@@ -1398,16 +1525,12 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     None => lines.push(format!("{}delete {}", pad, target_name)),
                 }
             }
-            StmtKind::Query { var_name, res_name, filter_cols, .. } => {
+            StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
                 let prefix = match var_name {
                     Some(v) => format!("{}let {} = query {}", pad, v, res_name),
                     None => format!("{}query {}", pad, res_name),
                 };
-                if filter_cols.is_empty() {
-                    lines.push(prefix);
-                } else {
-                    lines.push(format!("{} by({})", prefix, filter_cols.join(", ")));
-                }
+                lines.push(format!("{}{}", prefix, format_query_filter(filter_cols, filter_values)));
             }
             StmtKind::Assume { cond } => {
                 lines.push(format!("{}assume {}", pad, format_expr(cond)));
@@ -1434,12 +1557,8 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                 block.push_str(&format!("{}}}", pad));
                 lines.push(block);
             }
-            StmtKind::ForQuery { var_name, res_name, filter_cols, body, .. } => {
-                let by_cl = if filter_cols.is_empty() {
-                    String::new()
-                } else {
-                    format!(" by({})", filter_cols.join(", "))
-                };
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => {
+                let by_cl = format_query_filter(filter_cols, filter_values);
                 let mut block = format!("{}for {} in query {}{} {{\n", pad, var_name, res_name, by_cl);
                 let fb = format_stmts(body, indent + 1);
                 if !fb.is_empty() {
@@ -1472,6 +1591,23 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// ` by(col, col2 == value, ...)`, or nothing without filters. The compared values are
+/// part of the query's meaning, so they must survive the round trip.
+fn format_query_filter(filter_cols: &[String], filter_values: &[Option<Expr>]) -> String {
+    if filter_cols.is_empty() {
+        return String::new();
+    }
+    let filters: Vec<String> = filter_cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| match filter_values.get(i) {
+            Some(Some(value)) => format!("{} == {}", col, format_expr(value)),
+            _ => col.clone(),
+        })
+        .collect();
+    format!(" by({})", filters.join(", "))
 }
 
 fn format_expr(e: &Expr) -> String {
@@ -1515,7 +1651,168 @@ fn format_expr(e: &Expr) -> String {
             ..
         } => {
             let kw = if *is_forall { "forall" } else { "exists" };
-            format!("{} {}: {} => {}", kw, var_name, res_name, format_expr(body))
+            // Parenthesized because a quantifier body extends as far right as possible:
+            // `(forall a: A => p) and q` must not re-parse as `forall a: A => (p and q)`.
+            format!("({} {}: {} => {})", kw, var_name, res_name, format_expr(body))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_with_nul_reads_back_in_full() {
+        let db = Db::open(":memory:").unwrap();
+        let stored = "true /* \u{0} */ tail";
+        let read = db
+            .query("SELECT ?", &[BindVal::Text(stored)], |r| r.text(0))
+            .unwrap();
+        assert_eq!(read, vec![stored.to_string()]);
+    }
+}
+
+/// Round trip through the DB: every spec in the repo that checks without errors must
+/// check the same way (same findings per layer view) after being stored and re-rendered,
+/// and every spec that does not check must be refused by `import_checked`.
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    type ViewOutcome = Result<Vec<(String, String)>, String>;
+
+    fn collect_specs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_specs(&path, out);
+            } else if path.extension().is_some_and(|e| e == "bspec") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Findings (kind, subject) of one view, or the first resolution/sema error.
+    fn check_view(source: &str, view: Option<&str>) -> ViewOutcome {
+        let mut spec = parse_source("spec.bspec", source)?;
+        crate::layers::resolve_layers("spec.bspec", &mut spec, view).map_err(|e| e.join("; "))?;
+        crate::sema::sema_check("spec.bspec", &mut spec).map_err(|e| e.join("; "))?;
+        let options = crate::verify::VerifyOptions { scope: 3, json_mode: false };
+        let mut findings: Vec<(String, String)> = crate::verify::verify_spec_collect("spec.bspec", &spec, options)
+            .into_iter()
+            .map(|f| (f.kind, f.subject))
+            .collect();
+        findings.sort();
+        Ok(findings)
+    }
+
+    /// Outcomes keyed by view; an unlayered spec is stored as one layer named `default`.
+    fn check_all_views(source: &str) -> Vec<(String, ViewOutcome)> {
+        let spec = parse_source("spec.bspec", source).expect("parses");
+        layer_views(&spec)
+            .into_iter()
+            .map(|view| {
+                let key = view.clone().unwrap_or_else(|| "default".to_string());
+                (key, check_view(source, view.as_deref()))
+            })
+            .collect()
+    }
+
+    fn round_trip(path: &Path) -> Result<(), String> {
+        let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let Ok(spec) = parse_source("spec.bspec", &source) else { return Ok(()) };
+        if !spec.imports.is_empty() {
+            return Ok(()); // imports are resolved relative to the file by the CLI, not here
+        }
+        let original = check_all_views(&source);
+        let db = Db::open(":memory:")?;
+        let imported = db.import_checked("spec.bspec", &spec, || parse_source("spec.bspec", &source));
+        if original.iter().any(|(_, outcome)| outcome.is_err()) {
+            return match imported {
+                Err(_) => Ok(()),
+                Ok(()) => Err(format!("invalid spec was imported: {:?}", original)),
+            };
+        }
+        imported.map_err(|e| format!("valid spec was refused: {}", e))?;
+        let rendered = db.render_all_bspec()?;
+        let after = check_all_views(&rendered);
+        if after != original {
+            return Err(format!("outcome changed\n  before: {:?}\n  after:  {:?}\n--- rendered ---\n{}", original, after, rendered));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_specs_check_the_same_as_their_source() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut specs = Vec::new();
+        collect_specs(&root.join("tests/specs"), &mut specs);
+        collect_specs(&root.join("examples"), &mut specs);
+        specs.push(root.join("tests/db_round_trip.bspec"));
+        specs.sort();
+        // Deeply nested test specs need more stack than a test thread has by default.
+        let failures = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                specs
+                    .iter()
+                    .filter_map(|p| round_trip(p).err().map(|e| format!("{}: {}", p.display(), e)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(failures.is_empty(), "{} spec(s) changed meaning:\n{}", failures.len(), failures.join("\n\n"));
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_and_query_filters_survive_the_db() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/db_round_trip.bspec")).unwrap();
+        let spec = parse_source("rt.bspec", &source).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("rt.bspec", &spec, || parse_source("rt.bspec", &source)).unwrap();
+        let rendered = db.render_all_bspec().unwrap();
+        for expected in [
+            "action Notify(x: int) best_effort",
+            "event Tick(r: R) serialized",
+            "query R by(k == x)",
+            "((exists a: Account => (a.balance < 0)) -> false)",
+        ] {
+            assert!(rendered.contains(expected), "missing `{}` in:\n{}", expected, rendered);
+        }
+    }
+
+    #[test]
+    fn invalid_spec_is_not_imported() {
+        let source = "layer product\nresource R { states { A, B } initial A }\n\
+                      layer eng refines product\nrefine resource R { states { C } map C -> A map Typo -> B }\n";
+        let spec = parse_source("typo.bspec", source).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let err = db.import_checked("typo.bspec", &spec, || parse_source("typo.bspec", source)).unwrap_err();
+        assert!(err.contains("Typo"), "{}", err);
+    }
+
+    #[test]
+    fn old_databases_gain_new_columns() {
+        let path = std::env::temp_dir().join(format!("bspec-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            // Simulate the schema before these columns existed.
+            db.exec("ALTER TABLE actions DROP COLUMN best_effort; ALTER TABLE events DROP COLUMN distributed_lock;").unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        db.query("SELECT best_effort FROM actions", &[], |r| r.int(0)).unwrap();
+        db.query("SELECT distributed_lock FROM events", &[], |r| r.text(0)).unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

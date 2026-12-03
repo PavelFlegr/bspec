@@ -56,6 +56,7 @@ pub fn field_name_list(field: &str, value: &str) -> Result<(), String> {
 
 /// A resource field type: `[pii|secret] [ref] TypeName`.
 pub fn field_type(value: &str) -> Result<(), String> {
+    no_control_chars("field_type", value)?;
     let mut words: Vec<&str> = value.split_whitespace().collect();
     if matches!(words.first(), Some(&("pii" | "secret"))) {
         words.remove(0);
@@ -65,6 +66,7 @@ pub fn field_type(value: &str) -> Result<(), String> {
 
 /// An action return type: empty (void) or `[ref] TypeName`.
 pub fn return_type(value: &str) -> Result<(), String> {
+    no_control_chars("return_type", value)?;
     let words: Vec<&str> = value.split_whitespace().collect();
     if words.is_empty() {
         return Ok(());
@@ -111,12 +113,24 @@ pub fn delegation_item(kind: &str, name: &str, categories: &str) -> Result<(), S
 
 /// A rule body: exactly one bspec expression.
 pub fn expression(field: &str, value: &str) -> Result<(), String> {
+    no_control_chars(field, value)?;
     parser::check_expr_fragment(value).map_err(|e| format!("invalid {}: {}", field, e))
 }
 
 /// A flow body: statements of one `{ ... }` block (empty is allowed).
 pub fn statements(field: &str, value: &str) -> Result<(), String> {
+    no_control_chars(field, value)?;
     parser::check_stmts_fragment(value).map_err(|e| format!("invalid {}: {}", field, e))
+}
+
+/// Rejects control characters other than tab and line breaks. They have no place in spec
+/// text, and a NUL in particular once let a comment end early when the text was read back
+/// through a C string, turning the rest of a fragment into live spec source.
+fn no_control_chars(field: &str, value: &str) -> Result<(), String> {
+    match value.chars().find(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        Some(c) => Err(format!("{} must not contain control character U+{:04X}", field, c as u32)),
+        None => Ok(()),
+    }
 }
 
 fn type_words(field: &str, words: &[&str], original: &str) -> Result<(), String> {
@@ -169,6 +183,15 @@ mod tests {
         assert!(expression("body", "true }\n}\nlayer zzz").is_err());
         assert!(expression("body", "true } rule evil { false").is_err());
         assert!(expression("body", "true /*").is_err());
+    }
+
+    #[test]
+    fn control_characters_are_rejected_but_whitespace_is_not() {
+        assert!(expression("body", "true /* \u{0} */").is_err());
+        assert!(expression("body", "true // a\u{1}b").is_err());
+        assert!(statements("body_txt", "acc.balance = 1 // \u{7f}").is_err());
+        assert!(expression("body", "true and\r\n\tfalse").is_ok());
+        assert!(field_type("ref\u{b}Account").is_err());
     }
 
     #[test]

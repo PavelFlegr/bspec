@@ -1,0 +1,7 @@
+// `refine action` in a parent layer used to apply to an action declared by a child.
+// expect: error unknown action 'Do' (not declared in layer 'product' or an ancestor)
+layer product
+resource A { states { X, Y } }
+refine action Do { on Ok }
+layer eng refines product
+action Do(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }

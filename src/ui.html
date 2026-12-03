@@ -242,13 +242,14 @@ async function api(method, path, body) {
   const data = await r.json();
   if (!r.ok) {
     alert(data.error || 'Request failed');
-    return;
+    return false;
   }
   STATE = data;
   if (!ACTIVE_LAYER && STATE.layers.length) {
     ACTIVE_LAYER = STATE.layers[0].name;
   }
   render();
+  return true;
 }
 
 function setViewMode(m) {
@@ -2009,7 +2010,10 @@ function renderVerifyPanel(layer) {
 }
 
 function selectLayer(name) { ACTIVE_LAYER = name; render(); }
-function resetDb() { api('POST', '/api/reset'); }
+function resetDb() {
+  if (!confirm('Reset the database to the banking example? All current layers and edits are discarded.')) return;
+  api('POST', '/api/reset');
+}
 async function runOptimize() {
   const r = await fetch('/api/optimize', {
     method: 'POST',
@@ -2047,7 +2051,8 @@ function loadImportFile(input) {
 async function submitImport() {
   const bspec = document.getElementById('importText').value;
   if (!bspec.trim()) return;
-  await api('POST', '/api/import', { bspec });
+  if (!confirm('Replace the entire database with this spec? All current layers and edits are discarded.')) return;
+  if (!await api('POST', '/api/import', { bspec })) return;
   ACTIVE_LAYER = STATE?.layers?.[0]?.name || null;
   GRAPH_SIM.nodes = new Map();
   GRAPH_SIM.layerKey = '';

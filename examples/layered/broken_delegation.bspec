@@ -1,6 +1,6 @@
 // Intentional layering/delegation bugs:
 //  1. Engineering delegates `PaymentRailRejected` to `analysis`, which never handles it (UNHANDLED_DELEGATION).
-//  2. Engineering adds state `Account.Suspended` without `map` or `delegate` (UNMAPPED_REFINEMENT_STATE).
+//  2. Engineering adds state `Account.Suspended` without a `map` (UNMAPPED_REFINEMENT_STATE).
 
 import "analysis.bspec"
 

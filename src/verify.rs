@@ -830,8 +830,12 @@ impl<'a> Verifier<'a> {
     /// arguments of one type may be distinct rows or the same row, so every aliasing is tried.
     fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> SatResult {
         let params = self.spec.actions[action_idx].params.clone();
+        let relevant = self.params_mentioned_by_permissions(action_idx, params.len());
+        let Some(assignments) = self.param_row_assignments(&params, &relevant) else {
+            return SatResult::Unknown;
+        };
         let mut outcome = SatResult::Unsat;
-        for rows in self.param_row_assignments(&params) {
+        for rows in assignments {
             match self.check_action_permitted_with_rows(action_idx, &actor_expr, &params, &rows) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
@@ -841,17 +845,42 @@ impl<'a> Verifier<'a> {
         outcome
     }
 
+    /// `mentioned[k]`: some permission of the action refers to argument `k`.
+    fn params_mentioned_by_permissions(&self, action_idx: usize, param_count: usize) -> Vec<bool> {
+        (0..param_count)
+            .map(|k| {
+                self.spec.permissions.iter().filter(|p| p.action_idx == Some(action_idx)).any(|perm| {
+                    perm.param_names.get(k + 1).is_some_and(|name| Self::expr_mentions_ident(&perm.body, name))
+                })
+            })
+            .collect()
+    }
+
     /// Row choices for every resource argument (`rows[k]`, unused for other types): the
-    /// cartesian product of each resource type's aliasings (see `row_aliasings`).
-    fn param_row_assignments(&self, params: &[ParamDecl]) -> Vec<Vec<usize>> {
+    /// cartesian product of each resource type's aliasings (see `row_aliasings`) over the
+    /// `relevant` arguments. Each choice costs an SMT query, so only arguments a query
+    /// constrains need distinguishing: the others sit on row 0 of their type, which is either
+    /// the first relevant argument's row or a row the argument needs anyway, so it adds no
+    /// constraint. `None` when more than `MAX_ROW_ASSIGNMENTS` choices remain; callers
+    /// report the check as inconclusive rather than hang.
+    fn param_row_assignments(&self, params: &[ParamDecl], relevant: &[bool]) -> Option<Vec<Vec<usize>>> {
+        let positions_by_type: Vec<Vec<usize>> = (0..self.spec.resources.len())
+            .map(|ridx| {
+                (0..params.len())
+                    .filter(|&k| relevant[k])
+                    .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
+                    .collect()
+            })
+            .collect();
+        let total = positions_by_type
+            .iter()
+            .fold(1usize, |acc, positions| acc.saturating_mul(row_aliasing_count(positions.len(), self.opts.scope)));
+        if total > MAX_ROW_ASSIGNMENTS {
+            return None;
+        }
+
         let mut assignments = vec![vec![0usize; params.len()]];
-        for ridx in 0..self.spec.resources.len() {
-            let positions: Vec<usize> = (0..params.len())
-                .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
-                .collect();
-            if positions.is_empty() {
-                continue;
-            }
+        for positions in positions_by_type.iter().filter(|p| !p.is_empty()) {
             let aliasings = row_aliasings(positions.len(), self.opts.scope);
             let mut extended = Vec::with_capacity(assignments.len() * aliasings.len());
             for base in &assignments {
@@ -865,7 +894,7 @@ impl<'a> Verifier<'a> {
             }
             assignments = extended;
         }
-        assignments
+        Some(assignments)
     }
 
     fn check_action_permitted_with_rows(
@@ -1053,50 +1082,74 @@ impl<'a> Verifier<'a> {
         })
     }
 
+    /// Reports a cycle in the spawn/call graph over events and actions that contains at least
+    /// one `spawn`: an event that (directly, or through the actions it calls) spawns itself
+    /// again loops forever. Cycles made only of calls are action call cycles, which
+    /// `verify_action_call_cycles` reports as ACTION_CALL_CYCLE (events cannot be called).
     fn verify_event_spawn_cycles(&mut self) {
-        let n = self.spec.events.len();
-        if n == 0 {
+        let graph = self.spawn_call_graph();
+        let Some(cycle) = graph.spawn_edges.iter().find_map(|&(from, to)| {
+            // A spawn edge closes a cycle when its source is reachable again from its target.
+            graph_path(&graph.adj, to, from).map(|mut path| {
+                path.push(to);
+                path
+            })
+        }) else {
             return;
-        }
-        // Build adjacency list from event index -> spawned event indices.
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, ev) in self.spec.events.iter().enumerate() {
-            for h in &ev.handlers {
-                for sp in &h.spawns {
-                    if let Some(j) = self.spec.events.iter().position(|e| &e.name == sp) {
-                        if !adj[i].contains(&j) {
-                            adj[i].push(j);
-                        }
-                    }
+        };
+        let names: Vec<&str> = cycle.iter().map(|&node| graph.node_names[node].as_str()).collect();
+        let path = names.join(" -> ");
+        // The cycle starts at a spawned event (`to` of the closing spawn edge).
+        let ev = &self.spec.events[cycle[0]];
+        self.report(
+            "EVENT_SPAWN_CYCLE",
+            &ev.name,
+            None,
+            ev.loc,
+            &format!("Cyclic event spawning detected: {}", path),
+            Some(format!("{{\"cycle\":{}}}", json_escape_str(&path))),
+        );
+    }
+
+    /// Nodes `0..events.len()` are events, the rest actions (offset by the event count).
+    /// Edges are `spawn E` (to an event) and `call A` (to an action) from every handler/branch.
+    fn spawn_call_graph(&self) -> SpawnCallGraph {
+        let n_events = self.spec.events.len();
+        let event_node = |name: &str| self.spec.events.iter().position(|e| e.name == name);
+        let action_node = |name: &str| self.spec.actions.iter().position(|a| a.name == name).map(|i| n_events + i);
+        let mut graph = SpawnCallGraph {
+            adj: vec![Vec::new(); n_events + self.spec.actions.len()],
+            spawn_edges: Vec::new(),
+            node_names: self.spec.events.iter().map(|e| e.name.clone()).chain(self.spec.actions.iter().map(|a| a.name.clone())).collect(),
+        };
+        let mut add_edges = |from: usize, spawns: &[String], calls: &[String]| {
+            for to in spawns.iter().filter_map(|name| event_node(name)) {
+                if !graph.adj[from].contains(&to) {
+                    graph.adj[from].push(to);
+                }
+                if !graph.spawn_edges.contains(&(from, to)) {
+                    graph.spawn_edges.push((from, to));
                 }
             }
-        }
-
-        // Standard 3-color DFS (0=unvisited, 1=visiting, 2=done) to detect spawn cycles.
-        let mut color = vec![0u8; n];
-        let mut stack: Vec<usize> = Vec::new();
-        for start in 0..n {
-            if color[start] != 0 {
-                continue;
+            for to in calls.iter().filter_map(|name| action_node(name)) {
+                if !graph.adj[from].contains(&to) {
+                    graph.adj[from].push(to);
+                }
             }
-            if let Some(cycle) = dfs_cycle(start, &adj, &mut color, &mut stack) {
-                let names: Vec<&str> = cycle
-                    .iter()
-                    .map(|&idx| self.spec.events[idx].name.as_str())
-                    .collect();
-                let path = names.join(" -> ");
-                let ev = &self.spec.events[cycle[0]];
-                self.report(
-                    "EVENT_SPAWN_CYCLE",
-                    &ev.name,
-                    None,
-                    ev.loc,
-                    &format!("Cyclic event spawning detected: {}", path),
-                    Some(format!("{{\"cycle\":{}}}", json_escape_str(&path))),
-                );
-                break;
+        };
+        for (i, ev) in self.spec.events.iter().enumerate() {
+            add_edges(i, &[], &ev.calls);
+            for h in &ev.handlers {
+                add_edges(i, &h.spawns, &h.calls);
             }
         }
+        for (i, act) in self.spec.actions.iter().enumerate() {
+            add_edges(n_events + i, &[], &act.calls);
+            for br in &act.branches {
+                add_edges(n_events + i, &br.spawns, &[]);
+            }
+        }
+        graph
     }
 
     /* ---- Check 4: Idempotency & Race Condition Verification ---- */
@@ -1778,7 +1831,9 @@ impl<'a> Verifier<'a> {
             ExprKind::RelCall { arg0, arg1, .. } => {
                 Self::expr_mentions_ident(arg0, target) || Self::expr_mentions_ident(arg1, target)
             }
-            _ => false,
+            ExprKind::InGroup { actor, .. } => Self::expr_mentions_ident(actor, target),
+            ExprKind::Quant { var_name, body, .. } => var_name != target && Self::expr_mentions_ident(body, target),
+            ExprKind::IntLit(_) | ExprKind::BoolLit(_) => false,
         }
     }
 
@@ -1840,40 +1895,101 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The state `primary_var` is unconditionally left in when the handler finishes: the last
+    /// `primary_var.state = X` on the handler's straight-line path (top level or inside `tx`).
+    /// Transitions under `if` / `for` may not run, and an early `return` in a branch may skip
+    /// a later transition, so neither counts.
     fn find_state_transition(stmts: &[Stmt], primary_var: &str) -> Option<String> {
+        if Self::has_conditional_return(stmts) {
+            return None;
+        }
         let mut found = None;
-        walk_stmts(stmts, &mut |st| {
-            if let StmtKind::Assign { target_name, field_name, value } = &st.kind {
-                if found.is_none() && target_name == primary_var && field_name == "state" {
-                    if let ExprKind::Ident { name, .. } = &value.kind {
-                        found = Some(name.clone());
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assign { target_name, field_name, value } if target_name == primary_var && field_name == "state" => {
+                    found = match &value.kind {
+                        ExprKind::Ident { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                }
+                StmtKind::Tx { body, .. } => {
+                    if let Some(inner) = Self::find_state_transition(body, primary_var) {
+                        found = Some(inner);
+                    } else if Self::assigns_state_anywhere(body, primary_var) {
+                        found = None;
                     }
                 }
+                StmtKind::If { .. } | StmtKind::ForQuery { .. } => {
+                    // A conditional transition after the unconditional one may leave another state.
+                    if Self::assigns_state_anywhere(std::slice::from_ref(st), primary_var) {
+                        found = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn has_conditional_return(stmts: &[Stmt]) -> bool {
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::If { .. } | StmtKind::ForQuery { .. } = st.kind {
+                walk_stmts(std::slice::from_ref(st), &mut |inner| {
+                    found |= matches!(inner.kind, StmtKind::Return { .. })
+                });
             }
         });
         found
+    }
+
+    fn assigns_state_anywhere(stmts: &[Stmt], var: &str) -> bool {
+        let mut assigns = false;
+        walk_stmts(stmts, &mut |st| {
+            assigns |= matches!(&st.kind, StmtKind::Assign { target_name, field_name, .. } if target_name == var && field_name == "state")
+        });
+        assigns
     }
 
     /* ---- Check 6: Multi-Step Concurrent Interleavings (TOCTOU) & Liveness (~>) ---- */
 
     fn verify_interleavings_and_liveness(&mut self) {
         // 6a. Collect all state-mutating / deleting flows per resource type
+        /// One action branch or event handler body.
+        struct Flow {
+            label: String,
+            params: Vec<ParamDecl>,
+            body: Vec<Stmt>,
+            /// The event's primary parameter: handler dispatch (`on Active { ... }`) is itself
+            /// a state check made before the body runs.
+            dispatch_var: Option<String>,
+        }
         let mut res_mutators: Vec<(usize, String, String)> = Vec::new(); // (ridx, flow_name, effect_desc)
-        let mut flows: Vec<(String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new(); // (flow label, params, body)
+        let mut flows: Vec<Flow> = Vec::new();
         for act in &self.spec.actions {
             for br in act.branches.iter().filter(|b| !b.body.is_empty()) {
-                let label = format!("{} :: on {}", act.name, br.category.as_str());
-                flows.push((label, act.params.clone(), br.body.clone()));
+                flows.push(Flow {
+                    label: format!("{} :: on {}", act.name, br.category.as_str()),
+                    params: act.params.clone(),
+                    body: br.body.clone(),
+                    dispatch_var: None,
+                });
             }
         }
         for ev in &self.spec.events {
+            let dispatch_var = Self::event_primary_param(ev).map(|(name, _)| name);
             for h in ev.handlers.iter().filter(|h| !h.body.is_empty()) {
-                flows.push((format!("{} :: on {}", ev.name, h.state_name), ev.params.clone(), h.body.clone()));
+                flows.push(Flow {
+                    label: format!("{} :: on {}", ev.name, h.state_name),
+                    params: ev.params.clone(),
+                    body: h.body.clone(),
+                    dispatch_var: dispatch_var.clone(),
+                });
             }
         }
-        for (label, params, body) in &flows {
+        for Flow { label, params, body, .. } in &flows {
             let mut effects = Vec::new();
-            Self::collect_state_effects(params, body, &mut effects);
+            self.collect_state_effects(params, body, &mut effects);
             for (ridx, new_state) in effects {
                 let effect = match new_state {
                     Some(st) => format!("sets state = {}", self.spec.resources[ridx].states[st]),
@@ -1888,17 +2004,18 @@ impl<'a> Verifier<'a> {
         // If Flow A checks/assumes `p.state` BEFORE a remote `call` yield point, and then mutates `p`
         // AFTER the yield point without re-checking `p.state` inside the post-yield `tx`,
         // AND some Flow B can mutate/delete resource `R` during the yield -> TOCTOU_INTERLEAVING_BUG!
-        for (label, params, body) in &flows {
+        for Flow { label, params, body, dispatch_var } in &flows {
             let (subject, branch) = label.split_once(" :: ").unwrap_or((label.as_str(), ""));
+            let row_vars = self.row_var_bindings(params, body);
             let mut stale = Vec::new();
-            Self::scan_stale_state_checks(body, &mut YieldScan::default(), &mut stale);
+            let mut scan = YieldScan { checked: dispatch_var.iter().cloned().collect(), yield_call: None };
+            Self::scan_stale_state_checks(body, &mut scan, &mut stale);
             for (mv, ycallee, loc) in stale {
-                let Some(ValueType::Resource { name: rname, res_idx: Some(ridx) }) =
-                    params.iter().find(|p| p._name == mv).map(|p| &p.ty)
-                else {
+                let Some(&(_, ridx)) = row_vars.iter().find(|(v, _)| *v == mv) else {
                     continue;
                 };
-                let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| rr == ridx) else {
+                let rname = &self.spec.resources[ridx].name;
+                let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| *rr == ridx) else {
                     continue;
                 };
                 self.report(
@@ -2024,30 +2141,68 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// `(ridx, Some(new_state))` for every `param.state = State` and `(ridx, None)` for every
-    /// `delete param`, anywhere in the body.
-    fn collect_state_effects(params: &[ParamDecl], stmts: &[Stmt], out: &mut Vec<(usize, Option<usize>)>) {
-        let param_res = |name: &str| {
-            params.iter().find(|p| p._name == name).and_then(|p| match p.ty {
-                ValueType::Resource { res_idx: Some(ridx), .. } => Some(ridx),
-                _ => None,
-            })
-        };
+    /// `(ridx, Some(new_state))` for every `row.state = State` and `(ridx, None)` for every
+    /// `delete`, anywhere in the body. Rows bound by loops, queries, creates, upserts and call
+    /// results count as much as parameters: any of them can be the row another flow checked.
+    fn collect_state_effects(&self, params: &[ParamDecl], stmts: &[Stmt], out: &mut Vec<(usize, Option<usize>)>) {
+        let row_vars = self.row_var_bindings(params, stmts);
+        let row_res = |name: &str| row_vars.iter().rev().find(|(v, _)| v == name).map(|&(_, ridx)| ridx);
         walk_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Assign { target_name, field_name, value } if field_name == "state" => {
                 if let (Some(ridx), ExprKind::Ident { state_val_idx: Some(to_st), .. }) =
-                    (param_res(target_name), &value.kind)
+                    (row_res(target_name), &value.kind)
                 {
                     out.push((ridx, Some(*to_st)));
                 }
             }
             StmtKind::Delete { target_name, by_key: None } => {
-                if let Some(ridx) = param_res(target_name) {
+                if let Some(ridx) = row_res(target_name) {
+                    out.push((ridx, None));
+                }
+            }
+            // `delete Res by(key)` names the resource type itself.
+            StmtKind::Delete { target_name, by_key: Some(_) } => {
+                if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *target_name) {
                     out.push((ridx, None));
                 }
             }
             _ => {}
         });
+    }
+
+    /// `(variable, resource)` for every row variable of a flow: resource parameters plus rows
+    /// bound anywhere in the body (`for x in query`, `let x = query/create/upsert`, and
+    /// `let x = call F(...)` when F returns a resource). Flat rather than scoped: a shadowed
+    /// name resolves to its latest binding, which is good enough for these syntactic checks.
+    fn row_var_bindings(&self, params: &[ParamDecl], stmts: &[Stmt]) -> Vec<(String, usize)> {
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let mut bindings: Vec<(String, usize)> = params
+            .iter()
+            .filter_map(|p| match p.ty {
+                ValueType::Resource { res_idx: Some(ridx), .. } => Some((p._name.clone(), ridx)),
+                _ => None,
+            })
+            .collect();
+        walk_stmts(stmts, &mut |st| {
+            let bound = match &st.kind {
+                StmtKind::ForQuery { var_name, res_name, .. }
+                | StmtKind::Query { var_name: Some(var_name), res_name, .. }
+                | StmtKind::Create { var_name: Some(var_name), res_name, .. }
+                | StmtKind::Upsert { var_name: Some(var_name), res_name, .. } => {
+                    resource_named(res_name).map(|ridx| (var_name.clone(), ridx))
+                }
+                StmtKind::LetCall { var_name, callee, .. } => {
+                    let callee_returns = self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref());
+                    match callee_returns {
+                        Some(ValueType::Resource { res_idx: Some(ridx), .. }) => Some((var_name.clone(), *ridx)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            bindings.extend(bound);
+        });
+        bindings
     }
 
     /// Finds `(var, yield_callee, loc)` where `var.state` was checked (`assume` / `if`) before a
@@ -2350,7 +2505,8 @@ impl<'a> Verifier<'a> {
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
             let mut local_res: Vec<(String, usize)> = Vec::new();
-            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut locks);
+            let mut call_stack = vec![subject.clone()];
+            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut call_stack, &mut locks);
 
             // 8b. Dual-write / missing transactional outbox check
             let has_tx_write = Self::stmts_have_tx_write(body);
@@ -2470,15 +2626,18 @@ impl<'a> Verifier<'a> {
                 .filter_map(|b| b.category.fault_name().map(|s| s.to_string()))
                 .collect();
 
-            // Collect all non-best-effort call targets from this action's branches (and header `calls`)
+            // Callees whose faults propagate: every non-best-effort body call, plus header
+            // `calls X` that the body never makes (header-only callees have no call site that
+            // could mark them best-effort). `act.calls` also lists body callees, hence the filter.
             let mut strict_calls: Vec<String> = Vec::new();
-            let branches_clone = self.spec.actions[aidx].branches.clone();
-            let mut has_any_body_call = false;
-            for br in &branches_clone {
-                Self::collect_strict_calls(&br.body, &mut strict_calls, &mut has_any_body_call);
+            let mut body_callees: Vec<String> = Vec::new();
+            for br in &self.spec.actions[aidx].branches {
+                Self::collect_body_callees(&br.body, &mut strict_calls, &mut body_callees);
             }
-            if !has_any_body_call {
-                strict_calls = act_calls.clone();
+            for callee in act_calls {
+                if !body_callees.contains(&callee) && !strict_calls.contains(&callee) {
+                    strict_calls.push(callee);
+                }
             }
 
             for callee_name in &strict_calls {
@@ -2513,12 +2672,15 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_strict_calls(stmts: &[Stmt], out: &mut Vec<String>, saw_any: &mut bool) {
+    /// Adds every callee of the body to `all` and the non-best-effort ones to `strict`.
+    fn collect_body_callees(stmts: &[Stmt], strict: &mut Vec<String>, all: &mut Vec<String>) {
         walk_stmts(stmts, &mut |st| {
             if let StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } = &st.kind {
-                *saw_any = true;
-                if !*best_effort && !out.contains(callee) {
-                    out.push(callee.clone());
+                if !all.contains(callee) {
+                    all.push(callee.clone());
+                }
+                if !*best_effort && !strict.contains(callee) {
+                    strict.push(callee.clone());
                 }
             }
         });
@@ -2546,6 +2708,8 @@ impl<'a> Verifier<'a> {
     }
 
     /// `outer_locks` holds `(resource, lock variable)` for every row locked by enclosing `tx`s.
+    /// `call_stack` lists the flow and the actions being followed through calls (cycle guard).
+    #[allow(clippy::too_many_arguments)]
     fn collect_lock_edges(
         &self,
         flow_label: &str,
@@ -2553,6 +2717,7 @@ impl<'a> Verifier<'a> {
         local_res: &mut Vec<(String, usize)>,
         stmts: &[Stmt],
         outer_locks: &[(usize, String)],
+        call_stack: &mut Vec<String>,
         graph: &mut LockGraph,
     ) {
         for st in stmts {
@@ -2585,23 +2750,62 @@ impl<'a> Verifier<'a> {
                             cur_held.push((ridx, l.clone()));
                         }
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, call_stack, graph);
                 }
                 StmtKind::If { then_body, else_body, .. } => {
-                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, graph);
-                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, call_stack, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, call_stack, graph);
                 }
                 StmtKind::ForQuery { var_name, res_name, body, .. } => {
                     let saved = local_res.len();
                     if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
                         local_res.push((var_name.clone(), ridx));
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, call_stack, graph);
                     local_res.truncate(saved);
+                }
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } if !outer_locks.is_empty() => {
+                    self.collect_callee_lock_edges(flow_label, callee, args, outer_locks, call_stack, graph);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// A call made inside a `tx` keeps the caller's row locks held while the callee runs, so
+    /// every lock the callee (transitively) takes is ordered after them. Held rows passed as
+    /// arguments are renamed to the callee's parameter (re-locking the same row is no
+    /// conflict); the others get names no callee variable can have.
+    fn collect_callee_lock_edges(
+        &self,
+        flow_label: &str,
+        callee: &str,
+        args: &[Expr],
+        held: &[(usize, String)],
+        call_stack: &mut Vec<String>,
+        graph: &mut LockGraph,
+    ) {
+        let Some(callee_act) = self.spec.actions.iter().find(|a| a.name == callee) else { return };
+        if call_stack.iter().any(|c| c == callee) {
+            return; // Call cycle: reported as ACTION_CALL_CYCLE; its locks were already followed.
+        }
+        let held_in_callee: Vec<(usize, String)> = held
+            .iter()
+            .map(|(ridx, var)| {
+                let passed_as = args.iter().zip(&callee_act.params).find_map(|(arg, param)| match &arg.kind {
+                    ExprKind::Ident { name, .. } if name == var => Some(param._name.clone()),
+                    _ => None,
+                });
+                (*ridx, passed_as.unwrap_or_else(|| format!("{}::{}", call_stack.len(), var)))
+            })
+            .collect();
+        let callee_label = format!("{} -> {}", flow_label, callee);
+        call_stack.push(callee.to_string());
+        for br in callee_act.branches.iter().filter(|b| !b.body.is_empty()) {
+            let mut callee_locals = Vec::new();
+            self.collect_lock_edges(&callee_label, &callee_act.params, &mut callee_locals, &br.body, &held_in_callee, call_stack, graph);
+        }
+        call_stack.pop();
     }
 
     /// Whether some assignment, create, upsert or delete runs inside a `tx`.
@@ -3298,13 +3502,20 @@ impl<'a> Verifier<'a> {
         out
     }
 
-    /// The solver could neither prove nor refute a check (search budget exhausted or integer
-    /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
     /// `CONFUSED_DEPUTY`: an action with effects whose permission lets a non-staff,
-    /// non-internal actor through while that actor holds no `Actor -> R` relation to ANY of the
-    /// action's `R` arguments. Checking per resource type (not per parameter) keeps actions like
-    /// `Transfer(src, dst)` clean: authority over `src` is what licenses touching `dst`.
-    /// Every argument gets its own symbolic row, so arguments never silently alias one another.
+    /// non-internal actor through while that actor has no authority over an argument row it
+    /// mutates. Authority is an `Actor -> R` relation, the row's `ref Actor` field naming the
+    /// actor, or an `Actor -> Actor` relation to that field's actor (e.g. a delegate).
+    ///
+    /// Per resource type `R`, which arguments need authority depends on what the action does:
+    /// - every argument it debits (any write other than `x.f = x.f + e`: overwrites, state
+    ///   changes, deletes) needs its own authority, since owning one row must not license
+    ///   draining another;
+    /// - when it only credits (`x.f = x.f + e`), authority over any one `R` argument suffices,
+    ///   which keeps `Transfer(src, dst)` guarded by `owner(actor, src)` clean;
+    /// - when it writes no `R` argument directly, all `R` arguments count as accessed.
+    ///
+    /// Types with no notion of ownership (no such relation or field) are skipped.
     fn verify_confused_deputy(&mut self) {
         let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
         let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
@@ -3319,6 +3530,7 @@ impl<'a> Verifier<'a> {
             if perms_for_act.is_empty() || !has_effects {
                 continue;
             }
+            let writes = self.arg_writes(aidx);
 
             let mut checked_types: Vec<usize> = Vec::new();
             for p in &params {
@@ -3327,78 +3539,142 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 checked_types.push(ridx);
-                let ownership_rels: Vec<usize> = (0..self.spec.relations.len())
-                    .filter(|&i| {
-                        let rel = &self.spec.relations[i];
-                        rel.left_type == ValueType::Actor
-                            && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
-                    })
-                    .collect();
-                if ownership_rels.is_empty() {
+                if !self.resource_has_ownership(ridx) {
                     continue;
                 }
-
-                // Try every way same-type arguments can coincide (distinct rows or aliases), as
-                // concrete rows the actor is unrelated to; concrete rows keep the SMT query small.
                 let typed_positions: Vec<usize> = (0..params.len())
                     .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
                     .collect();
-                let mut unrelated_access = SatResult::Unsat;
-                for rows in self.param_row_assignments(&params) {
-                    match self.unrelated_actor_permitted(&params, &perms_for_act, &ownership_rels, &typed_positions, &rows, staff_gidx, internal_gidx) {
-                        SatResult::Unsat => continue,
-                        other => {
-                            let is_sat = matches!(other, SatResult::Sat(_));
-                            unrelated_access = other;
-                            if is_sat {
-                                break;
-                            }
-                        }
+                let debited: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] == ArgWrite::Debit).collect();
+                let written: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] != ArgWrite::None).collect();
+                // Each entry is one requirement: the actor must have authority over some row in it.
+                let requirements: Vec<Vec<usize>> = if !debited.is_empty() {
+                    debited.iter().map(|&k| vec![k]).collect()
+                } else if !written.is_empty() {
+                    vec![written]
+                } else {
+                    vec![typed_positions]
+                };
+
+                let mut exposed_args: Vec<String> = Vec::new();
+                let mut undecided = false;
+                for unowned in &requirements {
+                    match self.unrelated_actor_permitted_any_aliasing(aidx, &params, &perms_for_act, ridx, unowned, staff_gidx, internal_gidx) {
+                        SatResult::Sat(_) => exposed_args.extend(unowned.iter().map(|&k| params[k]._name.clone())),
+                        SatResult::Unknown => undecided = true,
+                        SatResult::Unsat => {}
                     }
                 }
-
-                let typed_args: Vec<String> = params
-                    .iter()
-                    .filter(|a| matches!(a.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
-                    .map(|a| a._name.clone())
-                    .collect();
-                match unrelated_access {
-                    SatResult::Unknown => self.report_inconclusive(&act_name, None, act_loc, "confused-deputy"),
-                    SatResult::Unsat => {}
-                    SatResult::Sat(_) => {
-                        let args = typed_args.join("', '");
-                        let args_json: Vec<String> = typed_args.iter().map(|a| json_escape_str(a)).collect();
-                        self.report(
-                            "CONFUSED_DEPUTY",
-                            &act_name,
-                            None,
-                            act_loc,
-                            &format!(
-                                "Confused-deputy risk: a non-staff actor with no ownership/authorization relation to '{}' ({}) can invoke '{}' and mutate/access it.",
-                                args, rname, act_name
-                            ),
-                            Some(format!(
-                                "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
-                                json_escape_str(&act_name),
-                                args_json.join(","),
-                                json_escape_str(rname)
-                            )),
-                        );
-                    }
+                if !exposed_args.is_empty() {
+                    let args = exposed_args.join("', '");
+                    let args_json: Vec<String> = exposed_args.iter().map(|a| json_escape_str(a)).collect();
+                    self.report(
+                        "CONFUSED_DEPUTY",
+                        &act_name,
+                        None,
+                        act_loc,
+                        &format!(
+                            "Confused-deputy risk: a non-staff actor with no ownership/authorization over '{}' ({}) can invoke '{}' and mutate/access it.",
+                            args, rname, act_name
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
+                            json_escape_str(&act_name),
+                            args_json.join(","),
+                            json_escape_str(rname)
+                        )),
+                    );
+                } else if undecided {
+                    self.report_inconclusive(&act_name, None, act_loc, "confused-deputy");
                 }
             }
         }
     }
 
-    /// Can a non-staff, non-internal actor (slot 0) with no ownership relation to the checked
-    /// arguments (`typed_positions`, at rows `rows[k]`) pass any of the action's permissions?
+    /// Whether actors can own rows of the resource at all: an `Actor -> R` relation or a
+    /// `ref Actor` field.
+    fn resource_has_ownership(&self, ridx: usize) -> bool {
+        let has_owner_relation = self.spec.relations.iter().any(|rel| {
+            rel.left_type == ValueType::Actor && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+        });
+        has_owner_relation || self.spec.resources[ridx].fields.iter().any(|f| f.ty == ValueType::Actor)
+    }
+
+    /// How each argument of the action is written directly in its bodies (strongest write wins).
+    fn arg_writes(&self, action_idx: usize) -> Vec<ArgWrite> {
+        let act = &self.spec.actions[action_idx];
+        let mut writes = vec![ArgWrite::None; act.params.len()];
+        let mut record = |name: &str, write: ArgWrite| {
+            if let Some(k) = act.params.iter().position(|p| p._name == name) {
+                writes[k] = writes[k].max(write);
+            }
+        };
+        for br in &act.branches {
+            walk_stmts(&br.body, &mut |st| match &st.kind {
+                StmtKind::Assign { target_name, field_name, value } => {
+                    let write = if Self::is_field_increment(value, target_name, field_name) {
+                        ArgWrite::Credit
+                    } else {
+                        ArgWrite::Debit
+                    };
+                    record(target_name, write);
+                }
+                StmtKind::Delete { target_name, by_key: None } => record(target_name, ArgWrite::Debit),
+                _ => {}
+            });
+        }
+        writes
+    }
+
+    /// `var.field + e` or `e + var.field`: the write only adds to the row's current value.
+    fn is_field_increment(value: &Expr, var: &str, field: &str) -> bool {
+        let is_own_field = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Field { target, field: f, .. }
+                if f == field && matches!(&target.kind, ExprKind::Ident { name, .. } if name == var))
+        };
+        matches!(&value.kind, ExprKind::Binary { op: BinaryOp::Add, lhs, rhs } if is_own_field(lhs) || is_own_field(rhs))
+    }
+
+    /// `unrelated_actor_permitted` over every aliasing of the arguments that matter.
+    #[allow(clippy::too_many_arguments)]
+    fn unrelated_actor_permitted_any_aliasing(
+        &mut self,
+        action_idx: usize,
+        params: &[ParamDecl],
+        perms_for_act: &[usize],
+        ridx: usize,
+        unowned: &[usize],
+        staff_gidx: Option<usize>,
+        internal_gidx: Option<usize>,
+    ) -> SatResult {
+        // Same-type arguments may be distinct rows or aliases; concrete rows keep queries small.
+        let mut relevant = self.params_mentioned_by_permissions(action_idx, params.len());
+        for &k in unowned {
+            relevant[k] = true;
+        }
+        let Some(assignments) = self.param_row_assignments(params, &relevant) else {
+            return SatResult::Unknown;
+        };
+        let mut outcome = SatResult::Unsat;
+        for rows in assignments {
+            match self.unrelated_actor_permitted(params, perms_for_act, ridx, unowned, &rows, staff_gidx, internal_gidx) {
+                SatResult::Sat(m) => return SatResult::Sat(m),
+                SatResult::Unknown => outcome = SatResult::Unknown,
+                SatResult::Unsat => {}
+            }
+        }
+        outcome
+    }
+
+    /// Can a non-staff, non-internal actor (slot 0) without authority over any of the `unowned`
+    /// arguments (resource `ridx`, at rows `rows[k]`) pass any of the action's permissions?
     #[allow(clippy::too_many_arguments)]
     fn unrelated_actor_permitted(
         &mut self,
         params: &[ParamDecl],
         perms_for_act: &[usize],
-        ownership_rels: &[usize],
-        typed_positions: &[usize],
+        ridx: usize,
+        unowned: &[usize],
         rows: &[usize],
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
@@ -3410,10 +3686,9 @@ impl<'a> Verifier<'a> {
         if let Some(ig) = internal_gidx {
             self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
         }
-        for &rel_i in ownership_rels {
-            for &k in typed_positions {
-                self.solver.assert(BoolExpr::not(BoolExpr::Var(self.rel_holds[rel_i][0][rows[k]])));
-            }
+        for &k in unowned {
+            let no_authority = BoolExpr::not(self.actor_has_authority_over(0, ridx, rows[k]));
+            self.solver.assert(no_authority);
         }
         let mut arg_vals = Vec::with_capacity(params.len());
         for (k, ap) in params.iter().enumerate() {
@@ -3445,6 +3720,41 @@ impl<'a> Verifier<'a> {
         result
     }
 
+    /// Actor slot `actor` has authority over row `row` of resource `ridx`: some `Actor -> R`
+    /// relation holds, a `ref Actor` field of the row is the actor, or some `Actor -> Actor`
+    /// relation links the actor to such a field's actor.
+    fn actor_has_authority_over(&self, actor: usize, ridx: usize, row: usize) -> BoolExpr {
+        let mut grants = Vec::new();
+        for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+            if rel.left_type == ValueType::Actor
+                && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+            {
+                grants.push(BoolExpr::Var(self.rel_holds[rel_i][actor][row]));
+            }
+        }
+        for (fidx, field) in self.spec.resources[ridx].fields.iter().enumerate() {
+            if field.ty != ValueType::Actor {
+                continue;
+            }
+            let Val::Int(field_actor) = self.pre[ridx].fields[fidx][row].clone() else { continue };
+            grants.push(BoolExpr::eq_lin(&field_actor, &LinExpr::constant(actor as i64)));
+            for (rel_i, rel) in self.spec.relations.iter().enumerate() {
+                if rel.left_type != ValueType::Actor || rel.right_type != ValueType::Actor {
+                    continue;
+                }
+                for other in 0..self.actor_count {
+                    grants.push(BoolExpr::and(vec![
+                        BoolExpr::eq_lin(&field_actor, &LinExpr::constant(other as i64)),
+                        BoolExpr::Var(self.rel_holds[rel_i][actor][other]),
+                    ]));
+                }
+            }
+        }
+        BoolExpr::or(grants)
+    }
+
+    /// The solver could neither prove nor refute a check (search budget exhausted or integer
+    /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
     fn report_inconclusive(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, check: &str) {
         self.report(
             "INCONCLUSIVE",
@@ -3563,6 +3873,52 @@ fn worst_retry_chains(
     best
 }
 
+/// Who spawns or calls whom, over events and actions (see `spawn_call_graph`).
+struct SpawnCallGraph {
+    adj: Vec<Vec<usize>>,
+    /// `(from, to)` for every `spawn` edge; the rest of `adj` are call edges.
+    spawn_edges: Vec<(usize, usize)>,
+    node_names: Vec<String>,
+}
+
+/// A shortest path `from -> ... -> to` (both included), by breadth-first search.
+fn graph_path(adj: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> {
+    let mut parent: Vec<Option<usize>> = vec![None; adj.len()];
+    let mut visited = vec![false; adj.len()];
+    let mut queue = std::collections::VecDeque::from([from]);
+    visited[from] = true;
+    while let Some(node) = queue.pop_front() {
+        if node == to {
+            let mut path = vec![to];
+            let mut cur = to;
+            while let Some(prev) = parent[cur] {
+                path.push(prev);
+                cur = prev;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &next in &adj[node] {
+            if !visited[next] {
+                visited[next] = true;
+                parent[next] = Some(node);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+/// How an action writes one of its arguments, ordered by severity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ArgWrite {
+    None,
+    /// Only `x.f = x.f + e`.
+    Credit,
+    /// Any other assignment, a state change, or a delete.
+    Debit,
+}
+
 /// Lock acquisition order across all flows.
 struct LockGraph {
     /// `adj[a]` contains `b` when some flow locks a `b` row while holding an `a` row.
@@ -3646,6 +4002,25 @@ pub fn json_escape_str(s: &str) -> String {
 
 fn json_escape_print(s: &str) {
     print!("{}", json_escape_str(s));
+}
+
+/// Upper bound on the argument aliasings one permission check enumerates (one SMT query
+/// each, ~0.1 ms): beyond it the check is reported INCONCLUSIVE instead of running for minutes.
+const MAX_ROW_ASSIGNMENTS: usize = 2048;
+
+/// `row_aliasings(count, scope).len()` without building them: partitions of `count`
+/// arguments into at most `scope` rows (a sum of Stirling numbers of the second kind).
+fn row_aliasing_count(count: usize, scope: usize) -> usize {
+    // partitions[k]: ways to split the arguments seen so far into exactly k rows.
+    let mut partitions = vec![0usize; scope + 1];
+    partitions[0] = 1;
+    for _ in 0..count {
+        for k in (1..=scope).rev() {
+            partitions[k] = k.saturating_mul(partitions[k]).saturating_add(partitions[k - 1]);
+        }
+        partitions[0] = 0;
+    }
+    partitions.iter().fold(0usize, |acc, &n| acc.saturating_add(n))
 }
 
 /// Every way `count` arguments can be assigned rows `0..scope`, up to renaming rows

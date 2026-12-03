@@ -1,0 +1,25 @@
+// Constructs the DB once dropped or rewrote: action best_effort, event serialized,
+// query filter values, i64::MIN literals, double negation and quantifiers inside binaries.
+layer product
+system Svc
+resource R { states { A, B } initial A  k : key  n : int  index(k) }
+action Notify(x: int) best_effort {
+    on Ok
+    on Unauthorized on ResourceUnavailable on Timeout
+}
+system Svc
+event Tick(r: R) serialized {
+    on A { r.n = 1 }
+    on B
+}
+action Do(x: key) -> R {
+    on Ok {
+        let r = query R by(k == x)
+        return r
+    }
+    on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout
+}
+resource Account { states { Active } initial Active  balance : int }
+rule R1 { forall a: Account => a.balance >= -9223372036854775808 }
+rule R2 { forall a: Account => a.balance - -1 >= 0 or !(a.balance > 3) }
+rule R3 { (exists a: Account => a.balance < 0) -> false }

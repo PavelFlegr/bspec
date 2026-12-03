@@ -1,0 +1,18 @@
+// An unconditional transition to a no-op state makes a duplicate delivery harmless.
+// expect: no-finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Process(o: Order, flag: bool) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            o.state = Done
+        }
+    }
+    on Done
+}
