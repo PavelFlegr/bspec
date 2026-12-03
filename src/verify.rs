@@ -826,11 +826,58 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Can `actor_expr` pass some permission of the action for some arguments? Resource
+    /// arguments of one type may be distinct rows or the same row, so every aliasing is tried.
     fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> SatResult {
-        let act = &self.spec.actions[action_idx];
-        let mut param_vals = Vec::with_capacity(act.params.len());
-        let mut res_seen = vec![0usize; self.spec.resources.len()];
-        for p in &act.params {
+        let params = self.spec.actions[action_idx].params.clone();
+        let mut outcome = SatResult::Unsat;
+        for rows in self.param_row_assignments(&params) {
+            match self.check_action_permitted_with_rows(action_idx, &actor_expr, &params, &rows) {
+                SatResult::Sat(m) => return SatResult::Sat(m),
+                SatResult::Unknown => outcome = SatResult::Unknown,
+                SatResult::Unsat => {}
+            }
+        }
+        outcome
+    }
+
+    /// Row choices for every resource argument (`rows[k]`, unused for other types): the
+    /// cartesian product of each resource type's aliasings (see `row_aliasings`).
+    fn param_row_assignments(&self, params: &[ParamDecl]) -> Vec<Vec<usize>> {
+        let mut assignments = vec![vec![0usize; params.len()]];
+        for ridx in 0..self.spec.resources.len() {
+            let positions: Vec<usize> = (0..params.len())
+                .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
+                .collect();
+            if positions.is_empty() {
+                continue;
+            }
+            let aliasings = row_aliasings(positions.len(), self.opts.scope);
+            let mut extended = Vec::with_capacity(assignments.len() * aliasings.len());
+            for base in &assignments {
+                for rows in &aliasings {
+                    let mut next = base.clone();
+                    for (i, &k) in positions.iter().enumerate() {
+                        next[k] = rows[i];
+                    }
+                    extended.push(next);
+                }
+            }
+            assignments = extended;
+        }
+        assignments
+    }
+
+    fn check_action_permitted_with_rows(
+        &mut self,
+        action_idx: usize,
+        actor_expr: &LinExpr,
+        params: &[ParamDecl],
+        rows: &[usize],
+    ) -> SatResult {
+        self.solver.push();
+        let mut param_vals = Vec::with_capacity(params.len());
+        for (k, p) in params.iter().enumerate() {
             match p.ty {
                 ValueType::Bool => param_vals.push(Val::Bool(BoolExpr::Var(self.solver.fresh_bool()))),
                 ValueType::Actor => {
@@ -840,11 +887,9 @@ impl<'a> Verifier<'a> {
                     param_vals.push(Val::Int(LinExpr::var(v)));
                 }
                 ValueType::Resource { res_idx: Some(ridx), .. } => {
-                    let slot = res_seen[ridx].min(self.opts.scope - 1);
-                    res_seen[ridx] += 1;
-                    let ex = self.pre[ridx].exists[slot].clone();
+                    let ex = self.pre[ridx].exists[rows[k]].clone();
                     self.solver.assert(ex);
-                    param_vals.push(Val::Int(LinExpr::constant(slot as i64)));
+                    param_vals.push(Val::Int(LinExpr::constant(rows[k] as i64)));
                 }
                 _ => param_vals.push(Val::Int(LinExpr::var(self.solver.fresh_int()))),
             }
@@ -862,7 +907,9 @@ impl<'a> Verifier<'a> {
             perm_clauses.push(self.eval_expr(&mut env, &perm.body).into_bool());
         }
         self.solver.assert(BoolExpr::or(perm_clauses));
-        self.solver.check_sat()
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     fn verify_action_call_cycles(&mut self) {
@@ -3050,122 +3097,7 @@ impl<'a> Verifier<'a> {
         self.verify_dead_branches();
 
         // 10c. Confused-Deputy / Privilege Escalation (`CONFUSED_DEPUTY`)
-        // If `spec.relations` declares an `Actor -> R` ownership relation, and an action with a permission
-        // mutates `p: R` (or calls a privileged system action with `p`) while allowing a non-Staff/non-InternalSystem
-        // actor who holds NO `Actor -> R` relation to pass the permission -> CONFUSED_DEPUTY!
-        let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
-        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
-        for aidx in 0..self.spec.actions.len() {
-            let act_name = self.spec.actions[aidx].name.clone();
-            let act_loc = self.spec.actions[aidx].loc;
-            let params = self.spec.actions[aidx].params.clone();
-            let branches = self.spec.actions[aidx].branches.clone();
-            let perms_for_act: Vec<usize> = self
-                .spec
-                .permissions
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.action_idx == Some(aidx))
-                .map(|(i, _)| i)
-                .collect();
-            if perms_for_act.is_empty() {
-                continue;
-            }
-            let has_effects = branches.iter().any(|b| !b.body.is_empty());
-            if !has_effects {
-                continue;
-            }
-
-            for (pidx, p) in params.iter().enumerate() {
-                let ValueType::Resource {
-                    name: ref rname,
-                    res_idx: Some(ridx),
-                } = p.ty
-                else {
-                    continue;
-                };
-                // Find all `Actor -> R` relations in spec
-                let rels_for_r: Vec<usize> = self
-                    .spec
-                    .relations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rel)| {
-                        rel.left_type == ValueType::Actor
-                            && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if rels_for_r.is_empty() {
-                    continue;
-                }
-                // Check via SMT if actor=0 (generic non-staff, non-internal actor) with NO relation to slot 0 of R
-                // can still satisfy the action's permission!
-                self.solver.push();
-                if let Some(sg) = staff_gidx {
-                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[sg][0])));
-                }
-                if let Some(ig) = internal_gidx {
-                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
-                }
-                for &rel_i in &rels_for_r {
-                    self.solver.assert(BoolExpr::not(BoolExpr::Var(self.rel_holds[rel_i][0][0])));
-                }
-                // Evaluate permission(actor=0, param[pidx]=0, other params = fresh/0)
-                let mut perm_disj = Vec::new();
-                for &pi in &perms_for_act {
-                    let perm = &self.spec.permissions[pi];
-                    let mut env = Env::new();
-                    env.push(&perm.param_names[0], Val::Int(LinExpr::constant(0)));
-                    for (k, ap) in params.iter().enumerate() {
-                        let pname = &perm.param_names[k + 1];
-                        let val = match ap.ty {
-                            ValueType::Bool => Val::Bool(BoolExpr::Var(self.solver.fresh_bool())),
-                            ValueType::Resource { .. } => {
-                                if k == pidx {
-                                    Val::Int(LinExpr::constant(0))
-                                } else {
-                                    Val::Int(LinExpr::constant((k % self.opts.scope) as i64))
-                                }
-                            }
-                            ValueType::Actor => {
-                                let v = self.solver.fresh_int();
-                                Self::assert_domain(&mut self.solver, v, self.actor_count);
-                                Val::Int(LinExpr::var(v))
-                            }
-                            _ => Val::Int(LinExpr::var(self.solver.fresh_int())),
-                        };
-                        env.push(pname, val);
-                    }
-                    let b = self.eval_expr(&mut env, &perm.body).into_bool();
-                    perm_disj.push(b);
-                }
-                self.solver.assert(BoolExpr::or(perm_disj));
-                let unrelated_access = self.solver.check_sat();
-                if matches!(unrelated_access, SatResult::Unknown) {
-                    self.report_inconclusive(&act_name, None, act_loc, "confused-deputy");
-                }
-                if let SatResult::Sat(_) = unrelated_access {
-                    self.report(
-                        "CONFUSED_DEPUTY",
-                        &act_name,
-                        None,
-                        act_loc,
-                        &format!(
-                            "Confused-deputy risk: a non-staff actor with no ownership/authorization relation to '{}' ({}) can invoke '{}' and mutate/access it.",
-                            p._name, rname, act_name
-                        ),
-                        Some(format!(
-                            "{{\"action\":{},\"param\":{},\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
-                            json_escape_str(&act_name),
-                            json_escape_str(&p._name),
-                            json_escape_str(rname)
-                        )),
-                    );
-                }
-                self.solver.pop();
-            }
-        }
+        self.verify_confused_deputy();
 
         // 10d. PII / Sensitive Data Egress (`PII_EGRESS`)
         // Flag any call to an external system (not in `InternalSystem`) that passes a `pii`/`secret` field!
@@ -3381,6 +3313,151 @@ impl<'a> Verifier<'a> {
 
     /// The solver could neither prove nor refute a check (search budget exhausted or integer
     /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
+    /// `CONFUSED_DEPUTY`: an action with effects whose permission lets a non-staff,
+    /// non-internal actor through while that actor holds no `Actor -> R` relation to ANY of the
+    /// action's `R` arguments. Checking per resource type (not per parameter) keeps actions like
+    /// `Transfer(src, dst)` clean: authority over `src` is what licenses touching `dst`.
+    /// Every argument gets its own symbolic row, so arguments never silently alias one another.
+    fn verify_confused_deputy(&mut self) {
+        let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
+        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        for aidx in 0..self.spec.actions.len() {
+            let act_name = self.spec.actions[aidx].name.clone();
+            let act_loc = self.spec.actions[aidx].loc;
+            let params = self.spec.actions[aidx].params.clone();
+            let perms_for_act: Vec<usize> = (0..self.spec.permissions.len())
+                .filter(|&i| self.spec.permissions[i].action_idx == Some(aidx))
+                .collect();
+            let has_effects = self.spec.actions[aidx].branches.iter().any(|b| !b.body.is_empty());
+            if perms_for_act.is_empty() || !has_effects {
+                continue;
+            }
+
+            let mut checked_types: Vec<usize> = Vec::new();
+            for p in &params {
+                let ValueType::Resource { name: ref rname, res_idx: Some(ridx) } = p.ty else { continue };
+                if checked_types.contains(&ridx) {
+                    continue;
+                }
+                checked_types.push(ridx);
+                let ownership_rels: Vec<usize> = (0..self.spec.relations.len())
+                    .filter(|&i| {
+                        let rel = &self.spec.relations[i];
+                        rel.left_type == ValueType::Actor
+                            && matches!(rel.right_type, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx)
+                    })
+                    .collect();
+                if ownership_rels.is_empty() {
+                    continue;
+                }
+
+                // Try every way same-type arguments can coincide (distinct rows or aliases), as
+                // concrete rows the actor is unrelated to; concrete rows keep the SMT query small.
+                let typed_positions: Vec<usize> = (0..params.len())
+                    .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
+                    .collect();
+                let mut unrelated_access = SatResult::Unsat;
+                for rows in self.param_row_assignments(&params) {
+                    match self.unrelated_actor_permitted(&params, &perms_for_act, &ownership_rels, &typed_positions, &rows, staff_gidx, internal_gidx) {
+                        SatResult::Unsat => continue,
+                        other => {
+                            let is_sat = matches!(other, SatResult::Sat(_));
+                            unrelated_access = other;
+                            if is_sat {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let typed_args: Vec<String> = params
+                    .iter()
+                    .filter(|a| matches!(a.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
+                    .map(|a| a._name.clone())
+                    .collect();
+                match unrelated_access {
+                    SatResult::Unknown => self.report_inconclusive(&act_name, None, act_loc, "confused-deputy"),
+                    SatResult::Unsat => {}
+                    SatResult::Sat(_) => {
+                        let args = typed_args.join("', '");
+                        let args_json: Vec<String> = typed_args.iter().map(|a| json_escape_str(a)).collect();
+                        self.report(
+                            "CONFUSED_DEPUTY",
+                            &act_name,
+                            None,
+                            act_loc,
+                            &format!(
+                                "Confused-deputy risk: a non-staff actor with no ownership/authorization relation to '{}' ({}) can invoke '{}' and mutate/access it.",
+                                args, rname, act_name
+                            ),
+                            Some(format!(
+                                "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
+                                json_escape_str(&act_name),
+                                args_json.join(","),
+                                json_escape_str(rname)
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Can a non-staff, non-internal actor (slot 0) with no ownership relation to the checked
+    /// arguments (`typed_positions`, at rows `rows[k]`) pass any of the action's permissions?
+    #[allow(clippy::too_many_arguments)]
+    fn unrelated_actor_permitted(
+        &mut self,
+        params: &[ParamDecl],
+        perms_for_act: &[usize],
+        ownership_rels: &[usize],
+        typed_positions: &[usize],
+        rows: &[usize],
+        staff_gidx: Option<usize>,
+        internal_gidx: Option<usize>,
+    ) -> SatResult {
+        self.solver.push();
+        if let Some(sg) = staff_gidx {
+            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[sg][0])));
+        }
+        if let Some(ig) = internal_gidx {
+            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
+        }
+        for &rel_i in ownership_rels {
+            for &k in typed_positions {
+                self.solver.assert(BoolExpr::not(BoolExpr::Var(self.rel_holds[rel_i][0][rows[k]])));
+            }
+        }
+        let mut arg_vals = Vec::with_capacity(params.len());
+        for (k, ap) in params.iter().enumerate() {
+            let val = match ap.ty {
+                ValueType::Bool => Val::Bool(BoolExpr::Var(self.solver.fresh_bool())),
+                ValueType::Resource { res_idx: Some(_), .. } => Val::Int(LinExpr::constant(rows[k] as i64)),
+                ValueType::Actor => {
+                    let v = self.solver.fresh_int();
+                    Self::assert_domain(&mut self.solver, v, self.actor_count);
+                    Val::Int(LinExpr::var(v))
+                }
+                _ => Val::Int(LinExpr::var(self.solver.fresh_int())),
+            };
+            arg_vals.push(val);
+        }
+        let mut any_permission = Vec::new();
+        for &pi in perms_for_act {
+            let perm = &self.spec.permissions[pi];
+            let mut env = Env::new();
+            env.push(&perm.param_names[0], Val::Int(LinExpr::constant(0)));
+            for (k, val) in arg_vals.iter().enumerate() {
+                env.push(&perm.param_names[k + 1], val.clone());
+            }
+            any_permission.push(self.eval_expr(&mut env, &perm.body).into_bool());
+        }
+        self.solver.assert(BoolExpr::or(any_permission));
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
+    }
+
     fn report_inconclusive(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, check: &str) {
         self.report(
             "INCONCLUSIVE",
@@ -3582,4 +3659,25 @@ pub fn json_escape_str(s: &str) -> String {
 
 fn json_escape_print(s: &str) {
     print!("{}", json_escape_str(s));
+}
+
+/// Every way `count` arguments can be assigned rows `0..scope`, up to renaming rows
+/// (restricted growth strings): `[0, 0]` (aliased) and `[0, 1]` (distinct) for two arguments.
+fn row_aliasings(count: usize, scope: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut current = Vec::with_capacity(count);
+    fn extend(count: usize, scope: usize, current: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if current.len() == count {
+            out.push(current.clone());
+            return;
+        }
+        let next_new_row = current.iter().max().map_or(0, |m| m + 1);
+        for row in 0..=next_new_row.min(scope - 1) {
+            current.push(row);
+            extend(count, scope, current, out);
+            current.pop();
+        }
+    }
+    extend(count, scope, &mut current, &mut out);
+    out
 }

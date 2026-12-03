@@ -314,8 +314,8 @@ fn resource_typed_params(params: &[ParamDecl]) -> HashMap<String, String> {
 
 /// Sorts `tx locks(...)` by resource type (stable, so same-type locks keep their order),
 /// recursing into nested blocks. This gives every flow the same type-level acquisition
-/// order, which is what LOCK_ORDER_DEADLOCK checks. It cannot order two rows of the same
-/// type (e.g. `locks(from, to)` on two Accounts); that still needs key-ordered locking at runtime.
+/// order, which is what LOCK_ORDER_DEADLOCK checks. Rows of the same type inside one
+/// `locks(from, to)` need no reordering: the language acquires them in primary-key order.
 fn canonicalize_lock_order(
     target: &str,
     stmts: &mut [Stmt],
@@ -349,7 +349,7 @@ fn canonicalize_lock_order(
                             pass: "CANONICALIZE_LOCK_ORDER".to_string(),
                             target: target.to_string(),
                             description: format!(
-                                "Reordered locks in `tx` '{}' from ({}) to ({}) so resource types are acquired in one global order (rows of the same type are not ordered)",
+                                "Reordered locks in `tx` '{}' from ({}) to ({}) so resource types are acquired in one global order (rows of one type in a single `locks(...)` are acquired in key order)",
                                 label.as_deref().unwrap_or("tx"),
                                 before.join(", "),
                                 locks.join(", ")

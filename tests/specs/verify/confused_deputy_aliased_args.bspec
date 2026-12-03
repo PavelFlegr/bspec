@@ -1,0 +1,27 @@
+// The permission only passes when both arguments are the same row; that row is still unguarded.
+// Needs the aliasing case (src == dst), which distinct-row checking alone would miss.
+// expect: finding CONFUSED_DEPUTY
+// expect: no-finding DEAD_PERMISSION
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Touch(actor, a, b) { actor in Customer and a == b }
+action Touch(a: Account, b: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Touch" locks(a) {
+            a.balance = a.balance + 1
+        }
+    }
+}

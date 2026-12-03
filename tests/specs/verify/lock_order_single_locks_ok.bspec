@@ -1,0 +1,31 @@
+// Both rows in one `locks(...)` are acquired in key order, so swapped arguments cannot deadlock.
+// expect: no-finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Transfer(src: Account, dst: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(src, dst) {
+                dst.state = Frozen
+        }
+    }
+}
+action Reverse(src: Account, dst: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(dst, src) {
+                src.state = Frozen
+        }
+    }
+}

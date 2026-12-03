@@ -1,0 +1,26 @@
+// Neither account is guarded: any customer can move money between strangers' accounts.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst, n) { actor in Customer and src != dst }
+action Move(src: Account, dst: Account, n: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(src, dst) {
+            src.balance = src.balance - n
+            dst.balance = dst.balance + n
+        }
+    }
+}

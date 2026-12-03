@@ -38,3 +38,8 @@ cargo build --release
 - `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
 - `UNMAPPED_REFINEMENT_STATE`: checks that every new state added by a lower layer either maps to a parent state (`map Child -> Parent`) or is explicitly delegated upward.
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
+
+## Locking Semantics
+- `tx locks(a, b, ...)` acquires all listed rows atomically **in primary-key order** (an implementation of the spec must sort the rows by key before locking). Concurrent calls with swapped arguments therefore cannot deadlock against each other.
+- Nested `tx locks(...)` blocks acquire their rows in nesting order. Locking a row while holding another row of the same type is reported as `LOCK_ORDER_DEADLOCK`, because callers choose the row order; merge them into one `locks(a, b)`.
+- Rows of different types must be locked in one global type order across all flows (also `LOCK_ORDER_DEADLOCK`); `bspec-rs optimize` canonicalizes that order.
