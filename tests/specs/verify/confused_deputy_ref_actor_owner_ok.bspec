@@ -1,0 +1,26 @@
+// The permission checks the `holder: ref Actor` field (directly or through a delegate relation).
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    holder : ref Actor
+}
+relation member(Actor, Actor)
+permission P on Wipe(actor, a) { actor in Customer and (a.holder == actor or member(actor, a.holder)) }
+action Wipe(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" locks(a) {
+            a.balance = 0
+        }
+    }
+}
