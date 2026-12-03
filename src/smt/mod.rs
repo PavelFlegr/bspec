@@ -299,9 +299,9 @@ impl Solver {
 /* ---- Tseitin CNF + DPLL(T) ---- */
 
 /// Total work one `check_sat` may spend before answering Unknown. One unit is one DPLL node or
-/// one simplex check (an LRA check, or one branch-and-bound node of an LIA check), so every
-/// query terminates promptly no matter how many boolean assignments it would otherwise visit.
-const MAX_SEARCH_WORK: usize = 100_000;
+/// one simplex pivot (in LRA pruning, core minimization, or branch-and-bound), so every query
+/// terminates promptly no matter how many boolean assignments it would otherwise visit.
+const MAX_SEARCH_WORK: usize = 200_000;
 
 /// Signed literal: positive `v` means `var(v) == true`, negative `-v` means `var(v) == false`.
 /// SAT variables are 1-indexed (`1..=num_sat_vars`).
@@ -354,10 +354,7 @@ impl CnfBuilder {
 
     /// LRA check that counts against the search budget (an exhausted budget answers Unknown).
     fn check_lra_budgeted(&mut self, constraints: &[LinConstraint]) -> LraResult {
-        if !self.spend_work() {
-            return LraResult::Unknown;
-        }
-        simplex::check_lra(self.num_int_vars, constraints)
+        simplex::check_lra_within(self.num_int_vars, constraints, &mut self.work_left)
     }
 
     fn fresh_sat_var(&mut self) -> i32 {
