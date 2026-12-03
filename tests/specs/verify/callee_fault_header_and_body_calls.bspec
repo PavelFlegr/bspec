@@ -1,0 +1,22 @@
+// Header `calls Rail` still counts when the body has an unrelated best-effort call.
+// expect: finding UNHANDLED_CALLEE_FAULT
+subsystem S
+layer test
+action Rail() faults { RailDown } {
+    on RailDown
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Log() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Pay() calls Rail {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Log() best_effort
+    }
+}

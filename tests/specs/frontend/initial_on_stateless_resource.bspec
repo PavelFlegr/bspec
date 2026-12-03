@@ -1,0 +1,2 @@
+// expect: error initial state 'Foo' given for resource 'B', which has no states
+resource B { initial Foo v: int }

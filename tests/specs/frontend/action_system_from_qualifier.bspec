@@ -1,0 +1,10 @@
+// `Payments.Caller` belongs to Payments even though the last `system` line names Ledger;
+// it used to take Ledger as caller and hide the unauthorized cross-system call.
+// expect: finding UNAUTHORIZED_SYSTEM_CALL
+group Staff
+system Payments
+system Ledger
+resource A { states { X, Y } }
+permission P on Ledger.Post(actor, a) { actor == Ledger or actor in Staff }
+action Ledger.Post(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+action Payments.Caller(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Ledger.Post(a) } }

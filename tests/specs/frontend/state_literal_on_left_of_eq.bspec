@@ -1,0 +1,8 @@
+// A state literal on the left of ==/!= used to get no resource hint and was reported as
+// ambiguous when two resources share the state name; the reversed comparison worked.
+// expect: ok
+resource A { states { Active, Closed } }
+resource B { states { Active, Done } }
+rule R1 { forall a: A => a.state == Active or true }
+rule R2 { forall a: A => Active == a.state or true }
+rule R3 { forall b: B => Active != b.state or true }

@@ -1,6 +1,7 @@
 use crate::ast::*;
 
-/// Composes layers up to `target_layer` (or the deepest leaf layer if `None`),
+/// Composes layers up to `target_layer` (or the only leaf layer if `None`; several leaves
+/// are then an error, see `leaf_layer_names`),
 /// applies `refine resource` / `refine action`, validates `map state` and
 /// `delegate to` completeness, and computes per-action `required_env_faults`.
 pub fn resolve_layers(
@@ -29,7 +30,6 @@ pub fn resolve_layers(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let n_layers = spec.layers.len();
 
     // 2. Resolve target layer index (default: deepest leaf layer).
     let target_idx = if let Some(name) = target_layer_name {
@@ -41,17 +41,22 @@ pub fn resolve_layers(
             }
         }
     } else {
-        // Pick the deepest layer in the refinement chain.
-        let mut best_idx = 0;
-        let mut best_depth = 0;
-        for i in 0..n_layers {
-            let d = layer_depth(&spec.layers, i);
-            if d >= best_depth {
-                best_depth = d;
-                best_idx = i;
+        // Without a target there must be exactly one leaf view; picking one of several would
+        // silently leave the other leaves (and their ancestors' content) unverified.
+        let leaves = leaf_layer_indices(&spec.layers);
+        match leaves.as_slice() {
+            [only] => *only,
+            _ => {
+                let leaf_names: Vec<&str> = leaves.iter().map(|&i| spec.layers[i].name.as_str()).collect();
+                errors.push(format!(
+                    "{}: layer error: the spec has {} leaf layers ({}); choose one with --layer",
+                    names.fallback(),
+                    leaves.len(),
+                    leaf_names.join(", ")
+                ));
+                return Err(errors);
             }
         }
-        best_idx
     };
 
     // Build ordered chain from root -> ... -> target_idx.
@@ -160,86 +165,11 @@ pub fn resolve_layers(
     }
 
     // 5. Apply `refine resource` in chain order (root -> target) and verify every new state
-    //    is either mapped to a parent state or delegated upward.
+    //    is mapped to a parent state.
     let refines_res = std::mem::take(&mut spec.refine_resources);
     for &lidx in &chain {
         for rr in refines_res.iter().filter(|r| r.layer_idx == lidx) {
-            let Some(ridx) = spec
-                .resources
-                .iter()
-                .position(|r| r.name == rr.name && in_chain(r.layer_idx))
-            else {
-                errors.push(format!(
-                    "{}: refine error: unknown resource '{}'",
-                    names.at(rr.loc),
-                    rr.name
-                ));
-                continue;
-            };
-
-            let parent_layer = spec.layers[lidx].parent_idx;
-            check_map_sources(&names, rr, &mut errors);
-
-            // Add new states
-            for st_name in &rr.added_states {
-                if spec.resources[ridx].states.contains(st_name) {
-                    continue;
-                }
-                let mapped_parent_idx = if let Some(entry) =
-                    rr.state_maps.iter().find(|m| &m.child_state == st_name)
-                {
-                    // Map targets must be states of an ancestor layer, never states added by
-                    // this layer (including those from an earlier `refine` block of it).
-                    let resource = &spec.resources[ridx];
-                    let parent_state_idx = resource
-                        .states
-                        .iter()
-                        .zip(&resource.state_layer)
-                        .position(|(s, &layer)| s == &entry.parent_state && layer != lidx);
-                    if parent_state_idx.is_none() {
-                        errors.push(format!(
-                            "{}: refine error: map target '{}' is not a state of '{}' in a parent layer of '{}'",
-                            names.at(entry.loc),
-                            entry.parent_state,
-                            rr.name,
-                            spec.layers[lidx].name
-                        ));
-                    }
-                    parent_state_idx
-                } else {
-                    // Check if explicitly delegated to parent layer
-                    let delegated_up = parent_layer.map_or(false, |p| {
-                        is_state_delegated(spec, lidx, p, &rr.name, st_name)
-                    });
-                    if !delegated_up && parent_layer.is_some() {
-                        errors.push(format!(
-                            "{}: UNMAPPED_REFINEMENT_STATE: state '{}.{}' added in layer '{}' must either `map {} -> <parent_state>` or be delegated to '{}'",
-                            names.at(rr.loc),
-                            rr.name,
-                            st_name,
-                            spec.layers[lidx].name,
-                            st_name,
-                            spec.layers[parent_layer.unwrap()].name
-                        ));
-                    }
-                    None
-                };
-
-                spec.resources[ridx].states.push(st_name.clone());
-                spec.resources[ridx].state_layer.push(lidx);
-                spec.resources[ridx].state_parent_map.push(mapped_parent_idx);
-            }
-
-            // Add new fields
-            for f in &rr.added_fields {
-                if !spec.resources[ridx].fields.iter().any(|ef| ef.name == f.name) {
-                    spec.resources[ridx].fields.push(f.clone());
-                }
-            }
-            // Add new indexes
-            for ix in &rr.added_indexes {
-                spec.resources[ridx].indexes.push(ix.clone());
-            }
+            apply_refine_resource(&names, spec, lidx, rr, &mut errors);
         }
     }
 
@@ -247,18 +177,22 @@ pub fn resolve_layers(
     let refines_act = std::mem::take(&mut spec.refine_actions);
     for &lidx in &chain {
         for ra in refines_act.iter().filter(|a| a.layer_idx == lidx) {
+            // Only declarations of this layer or an ancestor can be refined; a descendant's
+            // declaration is not part of this layer's view.
             let Some(aidx) = spec
                 .actions
                 .iter()
-                .position(|a| a.name == ra.name && in_chain(a.layer_idx))
+                .position(|a| a.name == ra.name && is_ancestor_or_same(&spec.layers, lidx, a.layer_idx))
             else {
                 errors.push(format!(
-                    "{}: refine error: unknown action '{}'",
+                    "{}: refine error: unknown action '{}' (not declared in layer '{}' or an ancestor)",
                     names.at(ra.loc),
-                    ra.name
+                    ra.name,
+                    spec.layers[lidx].name
                 ));
                 continue;
             };
+            check_duplicate_branches(&names, &format!("refine action '{}'", ra.name), &ra.branches, &mut errors);
             if ra.idempotent {
                 spec.actions[aidx].idempotent = true;
             }
@@ -314,6 +248,7 @@ pub fn resolve_layers(
     spec.events.retain(|e| in_chain(e.layer_idx));
     spec.relations.retain(|r| in_chain(r.layer_idx));
     spec.groups.retain(|g| in_chain(g.layer_idx));
+    assign_qualified_owners(&names, spec, &chain, &mut errors);
     retain_visible_systems(spec, &chain);
 
     // 8. Compute `required_faults` for each action in `target_idx`.
@@ -418,6 +353,167 @@ fn check_refinement_cycles(names: &SourceNames, spec: &Spec, errors: &mut Vec<St
     }
 }
 
+/// Applies one `refine resource` block of layer `lidx`: adds its states (each mapped to a
+/// state of an ancestor layer), fields and indexes to the resource it refines.
+fn apply_refine_resource(
+    names: &SourceNames,
+    spec: &mut Spec,
+    lidx: usize,
+    rr: &RefineResourceDecl,
+    errors: &mut Vec<String>,
+) {
+    let Some(ridx) = spec
+        .resources
+        .iter()
+        .position(|r| r.name == rr.name && is_ancestor_or_same(&spec.layers, lidx, r.layer_idx))
+    else {
+        errors.push(format!(
+            "{}: refine error: unknown resource '{}' (not declared in layer '{}' or an ancestor)",
+            names.at(rr.loc),
+            rr.name,
+            spec.layers[lidx].name
+        ));
+        return;
+    };
+    check_map_entries(names, &spec.resources[ridx], rr, errors);
+
+    // A resource declared in this very layer has no parent version, so its extra states
+    // need no map: they are plain states of this layer, like those in the declaration.
+    let declared_here = spec.resources[ridx].layer_idx == lidx;
+    if declared_here {
+        if let Some(entry) = rr.state_maps.first() {
+            errors.push(format!(
+                "{}: refine error: `map {}` has no parent state to map to: '{}' is declared in this layer ('{}')",
+                names.at(entry.loc),
+                entry.child_state,
+                rr.name,
+                spec.layers[lidx].name
+            ));
+        }
+    }
+
+    for st_name in &rr.added_states {
+        if spec.resources[ridx].states.contains(st_name) {
+            continue;
+        }
+        let mapped_parent_idx = if declared_here {
+            None
+        } else {
+            resolve_state_map(names, spec, lidx, ridx, rr, st_name, errors)
+        };
+        let resource = &mut spec.resources[ridx];
+        resource.states.push(st_name.clone());
+        resource.state_layer.push(lidx);
+        resource.state_parent_map.push(mapped_parent_idx);
+    }
+
+    for f in &rr.added_fields {
+        match spec.resources[ridx].fields.iter().find(|ef| ef.name == f.name) {
+            None => spec.resources[ridx].fields.push(f.clone()),
+            // Re-listing a field with its existing type is harmless; a different type would
+            // otherwise be dropped silently and the layer's flows checked against the old one.
+            Some(existing) if existing.ty != f.ty => errors.push(format!(
+                "{}: refine error: field '{}.{}' is already declared with a different type",
+                names.at(f.loc),
+                rr.name,
+                f.name
+            )),
+            Some(_) => {}
+        }
+    }
+    for ix in &rr.added_indexes {
+        spec.resources[ridx].indexes.push(ix.clone());
+    }
+}
+
+/// Finds the parent state a new state `st_name` of a refined resource maps to. Map targets
+/// must be states of an ancestor layer, never states added by this layer (including those
+/// from an earlier `refine` block of it).
+fn resolve_state_map(
+    names: &SourceNames,
+    spec: &Spec,
+    lidx: usize,
+    ridx: usize,
+    rr: &RefineResourceDecl,
+    st_name: &str,
+    errors: &mut Vec<String>,
+) -> Option<usize> {
+    let Some(entry) = rr.state_maps.iter().find(|m| m.child_state == st_name) else {
+        // Delegating a new state upward cannot work: the ancestor would have to declare it,
+        // and then it would not be new here. So every new state needs a map.
+        errors.push(format!(
+            "{}: UNMAPPED_REFINEMENT_STATE: state '{}.{}' added in layer '{}' must `map {} -> <parent_state>` to a state of an ancestor layer",
+            names.at(rr.loc),
+            rr.name,
+            st_name,
+            spec.layers[lidx].name,
+            st_name
+        ));
+        return None;
+    };
+    let resource = &spec.resources[ridx];
+    let parent_state_idx = resource
+        .states
+        .iter()
+        .zip(&resource.state_layer)
+        .position(|(s, &layer)| s == &entry.parent_state && layer != lidx);
+    if parent_state_idx.is_none() {
+        errors.push(format!(
+            "{}: refine error: map target '{}' is not a state of '{}' in a parent layer of '{}'",
+            names.at(entry.loc),
+            entry.parent_state,
+            rr.name,
+            spec.layers[lidx].name
+        ));
+    }
+    parent_state_idx
+}
+
+/// Rejects `map` entries that would otherwise be ignored silently: a state mapped twice,
+/// a map for a state the refinement does not list, or for a listed state that already
+/// exists (it is not new, so it keeps its original meaning).
+fn check_map_entries(names: &SourceNames, resource: &ResourceDecl, rr: &RefineResourceDecl, errors: &mut Vec<String>) {
+    check_map_sources(names, rr, errors);
+    for (i, entry) in rr.state_maps.iter().enumerate() {
+        if rr.state_maps[..i].iter().any(|m| m.child_state == entry.child_state) {
+            errors.push(format!(
+                "{}: refine error: state '{}' is mapped more than once in `refine resource {}`",
+                names.at(entry.loc),
+                entry.child_state,
+                rr.name
+            ));
+        } else if resource.states.contains(&entry.child_state) {
+            errors.push(format!(
+                "{}: refine error: `map {}`: '{}.{}' already exists, so it is not a new state to map",
+                names.at(entry.loc),
+                entry.child_state,
+                rr.name,
+                entry.child_state
+            ));
+        }
+    }
+}
+
+/// Two `on` branches with the same category and subcode make one unreachable; in a
+/// `refine action` only the last would survive.
+pub fn check_duplicate_branches(names: &SourceNames, owner: &str, branches: &[Branch], errors: &mut Vec<String>) {
+    for (i, br) in branches.iter().enumerate() {
+        let duplicate = branches[..i]
+            .iter()
+            .any(|eb| eb.category == br.category && eb.subcode == br.subcode);
+        if duplicate {
+            let subcode = br.subcode.as_ref().map(|s| format!("(\"{}\")", s)).unwrap_or_default();
+            errors.push(format!(
+                "{}: duplicate branch `on {}{}` in {}",
+                names.at(br.loc),
+                br.category.as_str(),
+                subcode,
+                owner
+            ));
+        }
+    }
+}
+
 /// Every `map X -> Y` must name a state this refinement adds; otherwise it is a typo
 /// that would be silently ignored.
 fn check_map_sources(names: &SourceNames, rr: &RefineResourceDecl, errors: &mut Vec<String>) {
@@ -433,8 +529,49 @@ fn check_map_sources(names: &SourceNames, rr: &RefineResourceDecl, errors: &mut 
     }
 }
 
-/// Keeps systems declared in the active chain (plus any that a visible action/event belongs
-/// to) and remaps the `system_idx` references accordingly.
+/// An action or event named `Sys.Name` belongs to system `Sys`, whatever `system` line
+/// precedes it; only unqualified names take the owner from the preceding `system` line.
+fn assign_qualified_owners(names: &SourceNames, spec: &mut Spec, chain: &[usize], errors: &mut Vec<String>) {
+    let systems = &spec.systems;
+    let owner_of = |decl_name: &str, loc: SrcLoc, errors: &mut Vec<String>| -> Option<Option<usize>> {
+        let (sys_name, _) = decl_name.split_once('.')?;
+        let found = systems
+            .iter()
+            .position(|s| s.name == sys_name && chain.contains(&s.layer_idx));
+        if found.is_none() {
+            errors.push(format!(
+                "{}: unknown system '{}' in '{}' (declare `system {}` in this layer or an ancestor)",
+                names.at(loc),
+                sys_name,
+                decl_name,
+                sys_name
+            ));
+        }
+        Some(found)
+    };
+    let mut action_owners = Vec::new();
+    for a in &spec.actions {
+        action_owners.push(owner_of(&a.name, a.loc, errors));
+    }
+    let mut event_owners = Vec::new();
+    for e in &spec.events {
+        event_owners.push(owner_of(&e.name, e.loc, errors));
+    }
+    for (a, owner) in spec.actions.iter_mut().zip(action_owners) {
+        if let Some(sidx) = owner {
+            a.system_idx = sidx;
+        }
+    }
+    for (e, owner) in spec.events.iter_mut().zip(event_owners) {
+        if let Some(sidx) = owner {
+            e.system_idx = sidx;
+        }
+    }
+}
+
+/// Keeps the per-layer system entries declared in the active chain (plus any that a visible
+/// action/event belongs to), merges entries with the same name into one actor whose groups
+/// are the union of the visible memberships, and remaps the `system_idx` references.
 fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
     let owner_of_visible = |sidx: usize| {
         spec.actions.iter().any(|a| a.system_idx == Some(sidx))
@@ -444,19 +581,27 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
         .map(|sidx| chain.contains(&spec.systems[sidx].layer_idx) || owner_of_visible(sidx))
         .collect();
 
-    let mut new_index = vec![None; spec.systems.len()];
-    let mut next = 0;
-    for (old, &kept) in keep.iter().enumerate() {
-        if kept {
-            new_index[old] = Some(next);
-            next += 1;
+    let old_systems = std::mem::take(&mut spec.systems);
+    let mut new_index = vec![None; old_systems.len()];
+    for (old, sys) in old_systems.into_iter().enumerate() {
+        if !keep[old] {
+            continue;
+        }
+        match spec.systems.iter().position(|s| s.name == sys.name) {
+            Some(merged) => {
+                for g in sys.groups {
+                    if !spec.systems[merged].groups.contains(&g) {
+                        spec.systems[merged].groups.push(g);
+                    }
+                }
+                new_index[old] = Some(merged);
+            }
+            None => {
+                new_index[old] = Some(spec.systems.len());
+                spec.systems.push(sys);
+            }
         }
     }
-    let mut old_idx = 0;
-    spec.systems.retain(|_| {
-        old_idx += 1;
-        keep[old_idx - 1]
-    });
     for a in &mut spec.actions {
         a.system_idx = a.system_idx.and_then(|s| new_index[s]);
     }
@@ -465,16 +610,21 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
     }
 }
 
-fn layer_depth(layers: &[LayerDecl], mut idx: usize) -> usize {
-    let mut d = 0;
-    while let Some(p) = layers[idx].parent_idx {
-        d += 1;
-        idx = p;
-        if d > layers.len() {
-            break;
-        }
-    }
-    d
+/// Layers that no other layer refines, in declaration order.
+fn leaf_layer_indices(layers: &[LayerDecl]) -> Vec<usize> {
+    (0..layers.len())
+        .filter(|&i| !layers.iter().any(|l| l.parent_name.as_deref() == Some(layers[i].name.as_str())))
+        .collect()
+}
+
+/// Names of the leaf layers of a parsed (not yet resolved) spec. Every layer is an ancestor
+/// of some leaf, so verifying each leaf view checks every layer's declarations. A spec
+/// without `layer` lines has no names here and is verified as one view.
+pub fn leaf_layer_names(spec: &Spec) -> Vec<String> {
+    leaf_layer_indices(&spec.layers)
+        .into_iter()
+        .map(|i| spec.layers[i].name.clone())
+        .collect()
 }
 
 fn is_ancestor_or_same(layers: &[LayerDecl], mut child: usize, target: usize) -> bool {
@@ -542,32 +692,6 @@ fn layer_or_ancestor_has_state(
         if rr.name == res_name && is_ancestor_or_same(&spec.layers, layer_idx, rr.layer_idx) {
             if rr.added_states.iter().any(|s| s == state_name) {
                 return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_state_delegated(
-    spec: &Spec,
-    from_layer: usize,
-    target_layer: usize,
-    res_name: &str,
-    state_name: &str,
-) -> bool {
-    for d in &spec.delegates {
-        if d.from_layer == from_layer && d.target_layer_idx == Some(target_layer) {
-            for item in &d.items {
-                if let DelegateItem::State {
-                    res_name: rn,
-                    state_name: sn,
-                    ..
-                } = item
-                {
-                    if rn == res_name && sn == state_name {
-                        return true;
-                    }
-                }
             }
         }
     }

@@ -1,0 +1,6 @@
+// A second map for the same state used to be ignored silently.
+// expect: error state 'Z' is mapped more than once in `refine resource A`
+layer product
+resource A { states { X, Y } }
+layer eng refines product
+refine resource A { states { Z } map Z -> X map Z -> Y }

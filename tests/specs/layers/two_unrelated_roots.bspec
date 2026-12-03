@@ -1,0 +1,7 @@
+// Two unrelated root layers are both leaves, and both views are verified.
+// expect: finding RULE_CONTRADICTION
+layer billing
+resource A { states { X } v: int }
+rule BROKEN { forall a: A => a.v > 0 and a.v < 0 }
+layer shipping
+resource B { states { Y } }

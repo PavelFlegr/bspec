@@ -1,0 +1,21 @@
+// The transition to the no-op state Done only happens when `flag`; a duplicate delivery
+// while still Pending increments count again.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Process(o: Order, flag: bool) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            if flag {
+                o.state = Done
+            }
+        }
+    }
+    on Done
+}

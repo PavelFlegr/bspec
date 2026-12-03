@@ -1,0 +1,7 @@
+// Duplicate branches in a `refine action` used to collapse silently (only the last kept).
+// expect: error duplicate branch `on Ok` in refine action 'Do'
+layer product
+resource A { states { X, Y } v: int }
+action Do(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines product
+refine action Do { on Ok on Ok { assume a.v > 0 } }
