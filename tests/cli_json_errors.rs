@@ -34,3 +34,28 @@ fn usage_errors_without_json_keep_stdout_empty() {
     assert_eq!(code, Some(2));
     assert!(stdout.is_empty(), "{:?}", stdout);
 }
+
+/// Writing diagnostics to a full or closed stderr used to panic (exit 101) before the JSON
+/// report reached stdout.
+#[test]
+fn unwritable_stderr_does_not_lose_the_report() {
+    let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+        return; // not Linux
+    };
+    let dir = std::env::temp_dir().join(format!("bspec-cli-stderr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("bad.bspec");
+    std::fs::write(&spec, "resource A { states { X } }\naction F(a: Nope) { on Ok }\n").unwrap();
+    for args in [&["--json", spec.to_str().unwrap()][..], &["--json", "--bogus"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+            .arg("check")
+            .args(args)
+            .stderr(full.try_clone().unwrap())
+            .output()
+            .expect("run bspec-rs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(2), "{:?}: {}", args, stdout);
+        assert!(stdout.contains("\"errors\":["), "{:?}: {}", args, stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

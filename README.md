@@ -28,6 +28,11 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
 
+`diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
+unlayered side is compared as a whole); without it, each layer of the old spec against the same
+layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
+of the new one. A change found in several views is listed once.
+
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and the rules they depend
