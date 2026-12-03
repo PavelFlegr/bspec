@@ -4432,6 +4432,7 @@ impl<'a> Verifier<'a> {
         let mut run = ClassifyRun {
             param_rows: None,
             abstract_row_atoms: false,
+            debits_conclusive: true,
             permission_params: match owner {
                 FlowOwner::Action(aidx) if with_permission => self.params_mentioned_by_permissions(aidx, params.len()),
                 _ => vec![false; params.len()],
@@ -4447,15 +4448,25 @@ impl<'a> Verifier<'a> {
             // run per aliasing.
             if has_credit_candidate && !run.memo.all_settled() {
                 run.abstract_row_atoms = true;
+                run.debits_conclusive = false;
                 run.param_rows = Some(vec![0; params.len()]); // rebound per write (see `classify_assignment`)
                 let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
                 run.abstract_row_atoms = false;
-                for (ordinal, w) in writes.iter().enumerate() {
-                    if w.write == ArgWrite::Credit {
-                        run.memo.settled[ordinal] = Some(ArgWrite::Credit);
-                    }
-                }
+                run.debits_conclusive = true;
+                run.memo.settle_credits(&writes);
             }
+        }
+        // Credits that hold whichever rows the arguments are, but need what the relaxed run
+        // drops (e.g. a permission that reads a row's state): one run with symbolic rows proves
+        // them for every aliasing at once, instead of one query per aliasing. Its debits
+        // prove nothing (a concrete aliasing also knows which rows are apart, so it keeps more
+        // conditions), so they are left to the runs below.
+        if runs.len() > 1 && (run.memo.settled.is_empty() || !run.memo.all_settled()) && !self.out_of_time() {
+            run.debits_conclusive = false;
+            run.param_rows = None;
+            let writes = self.classify_row_writes_at(owner, &permissions, &mut run);
+            run.debits_conclusive = true;
+            run.memo.settle_credits(&writes);
         }
         let mut combined: Option<Vec<RowWrite>> = None;
         for rows in runs {
@@ -4694,7 +4705,7 @@ impl<'a> Verifier<'a> {
                         Some(write) => write,
                         None => {
                             let write = self.classify_assignment(rows, params, env, path, run, ordinal, target_name, field_name, value);
-                            if !run.abstract_row_atoms {
+                            if run.debits_conclusive {
                                 run.memo.record(ordinal, write);
                             }
                             write
@@ -5484,6 +5495,10 @@ struct ClassifyRun {
     /// Assume the permissions with every atom that reads a row argument replaced by an
     /// unknown truth value: weaker, so only credits are conclusive (see `classify_row_writes`).
     abstract_row_atoms: bool,
+    /// Whether a debit this run finds is final (see `WriteMemo::settled`): not in the runs
+    /// that only try to settle credits early (relaxed permission, or symbolic rows ahead of
+    /// the concrete aliasings).
+    debits_conclusive: bool,
     /// Parameters the assumed permissions mention.
     permission_params: Vec<bool>,
     memo: WriteMemo,
@@ -5616,6 +5631,18 @@ impl WriteMemo {
         }
         if write == ArgWrite::Debit {
             self.settled[ordinal] = Some(ArgWrite::Debit);
+        }
+    }
+
+    /// Settles the credits of a run whose debits are inconclusive.
+    fn settle_credits(&mut self, writes: &[RowWrite]) {
+        if self.settled.len() < writes.len() {
+            self.settled.resize(writes.len(), None);
+        }
+        for (ordinal, w) in writes.iter().enumerate() {
+            if w.write == ArgWrite::Credit {
+                self.settled[ordinal] = Some(ArgWrite::Credit);
+            }
         }
     }
 
