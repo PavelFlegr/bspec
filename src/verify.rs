@@ -90,9 +90,6 @@ struct Verifier<'a> {
     /// Some liveness transition query came back Unknown (edge kept, result not proven).
     liveness_undecided: std::cell::Cell<bool>,
     collected: Vec<VerifyFinding>,
-    /// `param_writes[action][param]`: fields the action may write (directly or through calls)
-    /// on that row parameter; a state change or delete is recorded as `state`.
-    param_writes: Vec<Vec<Vec<String>>>,
     /// Checks stop being started once this passes (see `verify_spec_collect_until`).
     deadline: Option<std::time::Instant>,
     stopped_at_deadline: bool,
@@ -195,7 +192,6 @@ impl<'a> Verifier<'a> {
             nonlinear_seen: std::cell::Cell::new(false),
             liveness_undecided: std::cell::Cell::new(false),
             collected: Vec::new(),
-            param_writes: param_field_writes(spec),
             deadline: None,
             stopped_at_deadline: false,
             summary: std::rc::Rc::new(summary::SpecSummary::build(spec)),
@@ -1909,14 +1905,11 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Fields `call callee(...)` may write on the row passed as argument `param_idx`.
-    fn param_fields_written(&self, callee: &str, param_idx: usize) -> &[String] {
-        self.spec
-            .actions
-            .iter()
-            .position(|a| a.name == callee)
-            .and_then(|a| self.param_writes[a].get(param_idx))
-            .map_or(&[], |fields| fields.as_slice())
+    /// The cells `call callee(...)` may write (directly or through its calls) on the row
+    /// passed as argument `param_idx`.
+    fn param_cells_written(&self, callee: &str, param_idx: usize) -> Vec<symexec::Cell> {
+        let Some(callee) = self.summary.action_named(self.spec, callee) else { return Vec::new() };
+        callee.writes.iter().filter(|(row, _)| *row == summary::RowRef::Param(param_idx)).map(|&(_, cell)| cell).collect()
     }
 
     /// The resource name of a row variable, or the name itself when it is not a row (a
@@ -2136,7 +2129,7 @@ impl<'a> Verifier<'a> {
             if let StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } = &st.kind {
                 found |= args.iter().enumerate().any(|(i, arg)| {
                     matches!(&arg.kind, ExprKind::Ident { name, .. } if name == var)
-                        && self.param_fields_written(callee, i).iter().any(|f| f == "state")
+                        && self.param_cells_written(callee, i).iter().any(|c| matches!(c, symexec::Cell::State | symexec::Cell::Alive))
                 });
             }
         });
@@ -2482,7 +2475,7 @@ impl<'a> Verifier<'a> {
                     for (arg, param_idx) in args.iter().zip(0..) {
                         let ExprKind::Ident { name, .. } = &arg.kind else { continue };
                         if let Some(yield_call) = checks.stale_since(name) {
-                            if !self.param_fields_written(callee, param_idx).is_empty() {
+                            if !self.param_cells_written(callee, param_idx).is_empty() {
                                 scan.out.push(StaleWrite { var: name.clone(), yield_call, via_call: Some(callee.clone()), loc: st.loc });
                             }
                         }
@@ -5283,68 +5276,6 @@ struct StaleWrite {
     yield_call: String,
     via_call: Option<String>,
     loc: SrcLoc,
-}
-
-/// Propagates a per-parameter summary of every action through its calls until nothing
-/// changes: when action A passes its parameter `p` as argument `i` of `call B(...)`, B's summary
-/// for its parameter `i` is joined into A's summary for `p`. `join` returns whether it changed
-/// the target. Terminates for call cycles because summaries only grow.
-fn propagate_param_summaries<T: Clone>(spec: &Spec, summaries: &mut [Vec<T>], join: impl Fn(&mut T, &T) -> bool) {
-    let action_idx = |name: &str| spec.actions.iter().position(|a| a.name == name);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (caller, act) in spec.actions.iter().enumerate() {
-            for br in &act.branches {
-                walk_stmts(&br.body, &mut |st| {
-                    let (StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. }) = &st.kind else { return };
-                    let Some(callee) = action_idx(callee) else { return };
-                    for (i, arg) in args.iter().enumerate() {
-                        let ExprKind::Ident { name, .. } = &arg.kind else { continue };
-                        let Some(p) = act.params.iter().position(|p| p._name == *name) else { continue };
-                        let Some(from) = summaries[callee].get(i).cloned() else { continue };
-                        changed |= join(&mut summaries[caller][p], &from);
-                    }
-                });
-            }
-        }
-    }
-}
-
-/// See `Verifier::param_writes`.
-fn param_field_writes(spec: &Spec) -> Vec<Vec<Vec<String>>> {
-    let mut writes: Vec<Vec<Vec<String>>> = spec
-        .actions
-        .iter()
-        .map(|act| {
-            let mut per_param = vec![Vec::new(); act.params.len()];
-            for br in &act.branches {
-                walk_stmts(&br.body, &mut |st| {
-                    let (target, field) = match &st.kind {
-                        StmtKind::Assign { target_name, field_name, .. } => (target_name, field_name.as_str()),
-                        StmtKind::Delete { target_name, by_key: None } => (target_name, "state"),
-                        _ => return,
-                    };
-                    if let Some(p) = act.params.iter().position(|p| p._name == *target) {
-                        if !per_param[p].iter().any(|f| f == field) {
-                            per_param[p].push(field.to_string());
-                        }
-                    }
-                });
-            }
-            per_param
-        })
-        .collect();
-    propagate_param_summaries(spec, &mut writes, |into, from| {
-        let before = into.len();
-        for f in from {
-            if !into.contains(f) {
-                into.push(f.clone());
-            }
-        }
-        into.len() != before
-    });
-    writes
 }
 
 /// The statement blocks nested directly in `st` (if/else arms, tx and for-loop bodies).

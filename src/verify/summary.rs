@@ -39,14 +39,6 @@ pub(super) struct Cascade {
     pub field: usize,
 }
 
-impl Cascade {
-    /// Whether the cascade deletes every `referencing` row whose `field` points at the row
-    /// passed as parameter `param`.
-    pub fn covers(&self, referencing: usize, field: usize, param: usize) -> bool {
-        self.referencing == referencing && self.param.is_none_or(|p| p == param && self.field == field)
-    }
-}
-
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(super) struct FlowSummary {
     /// Cells the flow writes before it returns: its own writes and those of its callees.
@@ -81,15 +73,6 @@ impl FlowSummary {
     /// Whether the flow writes or creates rows before it returns (it commits them by then).
     pub fn commits_writes(&self) -> bool {
         !self.writes.is_empty() || !self.creates.is_empty()
-    }
-
-    /// Whether the flow may, now or later, write a cell `cell` of some row of type `ridx`
-    /// (any row: rows of the same type may alias). `params` are the flow's parameters.
-    pub fn may_write_type_cell(&self, spec: &Spec, params: &[ParamDecl], ridx: usize, cell: Cell) -> bool {
-        self.writes
-            .iter()
-            .chain(&self.later_writes)
-            .any(|&(row, c)| c == cell && row_type(spec, params, row) == Some(ridx))
     }
 
     fn absorb(&mut self, other: &FlowSummary) {
@@ -176,10 +159,6 @@ impl SpecSummary {
 
     pub fn action_named(&self, spec: &Spec, name: &str) -> Option<&FlowSummary> {
         spec.actions.iter().position(|a| a.name == name).map(|i| &self.actions[i])
-    }
-
-    pub fn event_named(&self, spec: &Spec, name: &str) -> Option<&FlowSummary> {
-        spec.events.iter().position(|e| e.name == name).map(|i| &self.events[i])
     }
 
     /// The summary of one branch or handler body with the given header lists (which also
@@ -557,19 +536,8 @@ pub(super) struct LoopCascade<'s> {
     /// The row name the filter compares the `ref` field with; `None` for an unfiltered loop.
     pub target: Option<&'s str>,
     pub referencing: usize,
-    /// The filtered `ref` field (meaningless, and 0, for an unfiltered loop: see `covers`).
+    /// The filtered `ref` field (meaningless, and 0, for an unfiltered loop).
     pub field: usize,
-}
-
-impl LoopCascade<'_> {
-    /// Whether the cascade deletes every `referencing` row whose `field` points at `row`.
-    pub fn covers(&self, referencing: usize, field: usize, row: Option<&str>) -> bool {
-        self.referencing == referencing
-            && match self.target {
-                None => true,
-                Some(target) => self.field == field && row == Some(target),
-            }
-    }
 }
 
 pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<'s>> {
