@@ -413,7 +413,7 @@ fn apply_refine_resource(
     }
 
     for f in &rr.added_fields {
-        match spec.resources[ridx].fields.iter().find(|ef| ef.name == f.name) {
+        match spec.resources[ridx].fields.iter_mut().find(|ef| ef.name == f.name) {
             None => spec.resources[ridx].fields.push(f.clone()),
             // Re-listing a field with its existing type is harmless; a different type would
             // otherwise be dropped silently and the layer's flows checked against the old one.
@@ -423,7 +423,10 @@ fn apply_refine_resource(
                 rr.name,
                 f.name
             )),
-            Some(_) => {}
+            // Marking a field `pii` tightens it for this layer's view (and its descendants'),
+            // e.g. once engineering knows the value is an email address. A refinement that
+            // omits `pii` keeps the marking: lower layers can never loosen it.
+            Some(existing) => existing.is_pii |= f.is_pii,
         }
     }
     for ix in &rr.added_indexes {
