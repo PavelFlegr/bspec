@@ -844,3 +844,35 @@ fn writes_that_change_nothing_keep_the_state_sequence() {
     let (_, after) = server.get_state();
     assert_eq!(state_seq(&after), state_seq(&before));
 }
+
+/// A `refine action` has no return type in the language, so setting one is refused rather
+/// than stored and never rendered. Spawn lists accept qualified names like call lists do.
+/// An import base without `base_state_seq` names no state to compare with: refused.
+#[test]
+fn edits_are_validated_like_the_language() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\nsystem Pay\n\
+                  action F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  layer leaf refines base\nrefine action Pay.F { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let (action, refinement) = (id_named(&state, "actions", "F"), id_named(&state, "actions", "Pay.F"));
+    let (status, body) = server.send_json("PUT", &format!("/api/actions/{}/return_type", refinement), "{\"return_type\":\"int\"}");
+    assert_eq!(status, 400, "{}", body);
+    assert_eq!(server.send_json("PUT", &format!("/api/actions/{}/return_type", action), "{\"return_type\":\"int\"}").0, 200);
+
+    let branch = format!("{{\"action_id\":{},\"category\":\"Timeout\",\"spawns_csv\":\"Pay.E\"}}", action);
+    let (status, body) = server.send_json("POST", "/api/action_branches", &branch);
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("on Timeout spawns Pay.E"), "{}", body);
+    let event = id_named(&state, "events", "E");
+    let handler = format!("{{\"event_id\":{},\"state_name\":\"A\",\"spawns_csv\":\"Pay.E\"}}", event);
+    let (status, body) = server.send_json("POST", "/api/event_handlers", &handler);
+    assert_eq!(status, 200, "{}", body);
+
+    let json = import_json(source);
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{},\"base_server_id\":1}}", &json[..json.len() - 1]));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("'base_server_id' needs 'base_state_seq'"), "{}", body);
+}
+

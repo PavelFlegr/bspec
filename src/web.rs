@@ -345,9 +345,14 @@ fn import_request(body: &str) -> Result<(String, Option<ImportBase>), String> {
         Some(JsonVal::Num(n)) if *n >= 0 => Ok(Some(*n as u64)),
         Some(_) => Err(format!("'{}' must be a non-negative integer", key)),
     };
-    let base = optional_count("base_state_seq")?
-        .map(|state_seq| Ok::<_, String>(ImportBase::ClientSaw { state_seq, server_id: optional_count("base_server_id")? }))
-        .transpose()?;
+    let server_id = optional_count("base_server_id")?;
+    let base = match optional_count("base_state_seq")? {
+        Some(state_seq) => Some(ImportBase::ClientSaw { state_seq, server_id }),
+        // A server id alone names no state to compare with; ignoring it would replace the
+        // spec unchecked while the client believes it asked for the check.
+        None if server_id.is_some() => return Err("'base_server_id' needs 'base_state_seq'".to_string()),
+        None => None,
+    };
     Ok((source, base))
 }
 
@@ -691,6 +696,11 @@ fn changed_or_not_found(db: &Db) -> Routed {
     }
 }
 
+/// Whether action row `id` is a `refine action` (`None`: no such row).
+fn is_refinement(db: &Db, id: i64) -> Result<Option<bool>, String> {
+    Ok(db.query("SELECT is_refinement FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.int(0) != 0)?.into_iter().next())
+}
+
 /// Deletes a system that owns no actions or events. Those are rendered under a `system X`
 /// line, which declares the system again: deleting it from under them would "succeed" while
 /// the system stayed (minus its groups). They must be deleted first.
@@ -942,6 +952,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
                 let obj = parse_json_object(body)?;
                 let return_type = opt_str(&obj, "return_type").unwrap_or_default();
                 validate::return_type(&return_type)?;
+                // `refine action` has no return type in the language, so it would be stored
+                // but never rendered (nor checked).
+                if is_refinement(db, id)? == Some(true) {
+                    return Err("a `refine action` has no return type; set it on the action it refines".to_string());
+                }
                 db.execute(
                     "UPDATE actions SET return_type = ? WHERE id = ?",
                     &[BindVal::Text(&return_type), BindVal::Int(id)],
@@ -977,7 +992,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         validate::identifier("category", &category)?;
         validate::subcode(&subcode)?;
-        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::qualified_name_list("spawns_csv", &spawns_csv)?;
         validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM action_branches WHERE action_id = ?",
@@ -1054,7 +1069,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         validate::identifier("state_name", &state_name)?;
         validate::qualified_name_list("calls_csv", &calls_csv)?;
-        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::qualified_name_list("spawns_csv", &spawns_csv)?;
         validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM event_handlers WHERE event_id = ?",

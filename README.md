@@ -88,7 +88,7 @@ refused with `422` (too large or complex for the studio) and nothing is changed.
 another import is being checked; nothing was changed, retry later. An import replaces the whole
 spec. Other writes are served (and acknowledged) while it is checked, so a client can add
 `"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
-import on. If the spec was written since (also by another
+import on (`"base_server_id"` alone is a `400`). If the spec was written since (also by another
 process, e.g. `load`), the import is refused with `409` and nothing is changed;
 the studio sends the state it filled the import dialog from. Without a base, the import replaces
 edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
@@ -129,7 +129,9 @@ first). `DELETE /api/actions/<id>` and `DELETE /api/events/<id>` delete an actio
 or event with all its outcomes or handlers; like every write, the delete is rolled back (`400`) if it
 leaves a layer unresolvable, e.g. while a child layer still refines the action. An action or event
 with a qualified name (`S.H`) is owned by the system its qualifier names, whatever `system` line
-precedes it. A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+precedes it. A path id that is not a number is `404`, like an unknown one. `spawns_csv` (branches,
+state handlers) and `calls_csv` accept qualified names (`Pay.E`).
+`PUT /api/actions/<id>/return_type` of a `refine action` is a `400`: refinements have no return type. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
