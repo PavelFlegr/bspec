@@ -32,11 +32,15 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
-unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`).
-Without it: each layer of the old spec against the same layer of the new one, and each new leaf
+unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`). A
+layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER`; a layer only the new
+spec declares is compared against the old view of its nearest ancestor the old spec has (the
+whole old spec if it has none and is a single view). Without it: each layer of the old spec against the same layer of the new one, and each new leaf
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
 layers, it is compared as a whole against every leaf view of the other (plus
-`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
+`BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A spec whose only layer is
+an explicit `layer default` counts as unlayered: adding or dropping that line removes no layer. A
+change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a
 shared action, or adding a shared system to a group with its own `system` line) are listed per
