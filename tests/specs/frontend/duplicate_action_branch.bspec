@@ -1,0 +1,9 @@
+// Two `on Ok` branches: the second (which breaks NONNEG) was never verified.
+// expect: error duplicate branch `on Ok` in action 'F'
+resource A { states { X, Y } v: int }
+rule NONNEG { forall a: A => a.v >= 0 }
+action F(a: A) {
+  on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict
+  on Ok
+  on Ok { tx locks(a) { a.v = -5 } }
+}

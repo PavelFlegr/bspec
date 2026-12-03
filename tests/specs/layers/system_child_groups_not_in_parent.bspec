@@ -1,0 +1,11 @@
+// Group memberships added to a system in a child layer must not reach the parent view,
+// where the group does not exist.
+// args: --layer product
+// expect: ok
+layer product
+system Pay
+resource A { states { X, Y } }
+action Pay.Do(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines product
+group Ops
+system Pay in Ops

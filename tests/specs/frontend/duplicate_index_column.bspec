@@ -1,0 +1,2 @@
+// expect: error duplicate column in index on resource 'B': 'v'
+resource B { states { P } v: int index (v, v) }

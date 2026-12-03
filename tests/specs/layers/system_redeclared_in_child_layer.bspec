@@ -1,0 +1,14 @@
+// A system first mentioned in a child layer used to belong to that layer, and the child's
+// `in Ops` leaked into the parent: the product view failed with undefined 'Pay'.
+// args: --layer product
+// expect: ok
+layer eng refines product
+group Ops
+system Pay in Ops
+layer product
+group Staff
+system Pay
+resource A { states { X, Y } }
+system Api
+permission P on Api.Do(actor, a) { actor == Pay or actor in Staff }
+action Api.Do(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }

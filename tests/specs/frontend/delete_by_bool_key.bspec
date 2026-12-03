@@ -1,0 +1,3 @@
+// expect: error `delete A by(...)` needs a key or int value
+resource A { states { X, Y } v: int k: key }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok { tx locks(a) { delete A by(true) } } }

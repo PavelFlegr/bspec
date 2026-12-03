@@ -1,0 +1,8 @@
+// A semantic error in a non-chosen sibling leaf used to go unreported (exit 0).
+// expect: error resource 'A' has no field 'nosuch'
+layer product
+resource A { states { X, Y } v: int }
+layer analysis refines product
+action Bad(a: A) { on Ok { a.nosuch = 1 } }
+layer ops refines product
+rule FINE { true }

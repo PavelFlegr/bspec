@@ -1,5 +1,6 @@
 mod ast;
 mod db;
+mod deep_stack;
 mod diff;
 mod layers;
 mod lexer;
@@ -133,6 +134,12 @@ fn diff_all_layers(old_path: &str, new_path: &str) -> Vec<diff::BreakingChange> 
 }
 
 fn main() {
+    // Every command parses and checks specs recursively; give it a stack deep enough for
+    // the parser's maximum nesting (the web server's request handling inherits it too).
+    deep_stack::run_with_deep_stack(run_command);
+}
+
+fn run_command() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
@@ -373,30 +380,73 @@ fn main() {
         }
     }
 
-    let display_name = if let Some(ref l) = target_layer {
-        format!("{} [layer={}]", paths[0], l)
-    } else if spec.layers.len() > 1 {
-        format!("{} [layers={}]", paths[0], spec.layers.len())
+    let views = check_views(&spec, target_layer.as_deref());
+    let resolved = resolve_views_or_exit(&paths[0], &spec, &views);
+
+    // Several views (one per leaf layer) in JSON mode form one array of per-view reports.
+    let as_json_array = opts.json_mode && resolved.len() > 1;
+    if as_json_array {
+        println!("[");
+    }
+    let mut total_findings = 0;
+    for (i, (display_name, view_spec)) in resolved.iter().enumerate() {
+        if as_json_array && i > 0 {
+            println!(",");
+        }
+        total_findings += verify::verify_spec(display_name, view_spec, opts);
+    }
+    if as_json_array {
+        println!("]");
+    }
+    if total_findings > 0 {
+        process::exit(1);
+    }
+}
+
+/// The layer views `check` verifies: the requested layer, or else every leaf layer, since
+/// verifying only one leaf would leave its siblings' declarations unchecked.
+fn check_views(spec: &ast::Spec, target_layer: Option<&str>) -> Vec<Option<String>> {
+    if let Some(layer) = target_layer {
+        return vec![Some(layer.to_string())];
+    }
+    let leaves = layers::leaf_layer_names(spec);
+    if leaves.len() > 1 {
+        leaves.into_iter().map(Some).collect()
     } else {
-        paths[0].clone()
-    };
+        vec![None]
+    }
+}
 
-    if let Err(errs) = layers::resolve_layers(&display_name, &mut spec, target_layer.as_deref()) {
-        for e in errs {
+/// Resolves and sema-checks each view of `spec`; on any error prints all of them (once each,
+/// since ancestor-layer errors repeat in every descendant view) and exits.
+fn resolve_views_or_exit(path: &str, spec: &ast::Spec, views: &[Option<String>]) -> Vec<(String, ast::Spec)> {
+    let mut resolved = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for view in views {
+        let display_name = match view {
+            Some(layer) => format!("{} [layer={}]", path, layer),
+            None if spec.layers.len() > 1 => format!("{} [layers={}]", path, spec.layers.len()),
+            None => path.to_string(),
+        };
+        let mut view_spec = spec.clone();
+        let view_errors = layers::resolve_layers(&display_name, &mut view_spec, view.as_deref())
+            .and_then(|_| sema::sema_check(&display_name, &mut view_spec))
+            .err()
+            .unwrap_or_default();
+        if view_errors.is_empty() {
+            resolved.push((display_name, view_spec));
+        }
+        for e in view_errors {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        for e in errors {
             eprintln!("{}", e);
         }
         process::exit(1);
     }
-
-    if let Err(errs) = sema::sema_check(&display_name, &mut spec) {
-        for e in errs {
-            eprintln!("{}", e);
-        }
-        process::exit(1);
-    }
-
-    let findings = verify::verify_spec(&display_name, &spec, opts);
-    if findings > 0 {
-        process::exit(1);
-    }
+    resolved
 }

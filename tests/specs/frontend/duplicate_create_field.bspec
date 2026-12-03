@@ -1,0 +1,3 @@
+// expect: error duplicate field initializer in 'A': 'v'
+resource A { states { X, Y } v: int k: key }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { create A { v: 1, v: 2 } } }

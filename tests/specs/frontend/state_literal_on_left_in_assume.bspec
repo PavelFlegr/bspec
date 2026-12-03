@@ -1,0 +1,5 @@
+// Same as state_literal_on_left_of_eq, inside a flow `assume`.
+// expect: ok
+resource A { states { Active, Closed } }
+resource B { states { Active, Done } }
+action Do(a: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok { tx locks(a) { assume Active != a.state } } }
