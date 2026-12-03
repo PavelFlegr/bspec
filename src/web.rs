@@ -105,7 +105,7 @@ struct DbJob {
 
 pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     let db = Db::open(db_path)?;
-    db.seed_if_empty()?;
+    db.seed_if_new()?;
 
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {} failed: {}", addr, e))?;
@@ -812,7 +812,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
                 BindVal::Int(action_id),
                 BindVal::Int(max_ord + 1),
                 BindVal::Text(&category),
-                BindVal::Text(&subcode),
+                // The API's empty subcode means "none"; `on X("")` can only be imported.
+                BindVal::OptText(Some(subcode.as_str()).filter(|s| !s.is_empty())),
                 BindVal::Text(&spawns_csv),
                 BindVal::Text(&body_txt),
             ],
@@ -1308,13 +1309,13 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
         let branches = db.query(
             "SELECT id, category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
             &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
+            |r| (r.int(0), r.text(1), r.opt_text(2), r.text(3), r.text(4)),
         )?;
         for (bi, (bid, cat, sub, sp, body_txt)) in branches.iter().enumerate() {
             if bi > 0 { out.push(','); }
             out.push_str(&format!(
                 "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
-                bid, json_escape_str(cat), json_escape_str(sub), json_escape_str(sp), json_escape_str(body_txt)
+                bid, json_escape_str(cat), sub.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()), json_escape_str(sp), json_escape_str(body_txt)
             ));
         }
         out.push_str("]}");

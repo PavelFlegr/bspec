@@ -527,7 +527,7 @@ function render() {
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
         ${a.branches.map(b => `<div style="display:flex;flex-direction:column;gap:3px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
+            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode != null ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
               <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>
             <button class="btn small" style="padding:1px 7px;font-size:11px;" data-click="flow-modal" data-kind="branch" data-id="${b.id}" data-title="${esc(a.name)} :: on ${esc(b.category)}">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
           </div>
@@ -1768,11 +1768,11 @@ function renderFlowDiagram(cur, container) {
       for (const b of a.branches || []) {
         const bObj = {
           id: b.id, layer: lname,
-          label: b.subcode ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
-          category: b.category, subcode: b.subcode || '',
+          label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
+          category: b.category, subcode: b.subcode ?? '',
           body_txt: b.body_txt || (b.spawns_csv ? b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).map(x => `spawn ${x}`).join('\n') : ''),
         };
-        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode || ''));
+        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode ?? ''));
         if (pos >= 0) entry.branches[pos] = bObj;
         else {
           const okPos = entry.branches.findIndex(eb => eb.category === 'Ok');
