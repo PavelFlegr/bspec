@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 
 use super::super::Val;
-use crate::smt::{BoolExpr, LinExpr, SatResult, Solver};
+use super::solving;
+use crate::smt::{BoolExpr, LinExpr, SatResult};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Var {
@@ -41,7 +42,13 @@ pub(in crate::verify) struct ConstraintStore {
     bools: usize,
     ints: usize,
     items: Vec<Item>,
+    /// Per `ite` output variable `v`: `(base, lo, hi)` with `base + lo <= v <= base + hi`,
+    /// as stated by its definition (see `ite`).
+    offsets: HashMap<usize, (LinExpr, i64, i64)>,
 }
+
+/// How many `ite`s deep `offset_range` follows recorded offsets.
+const MAX_OFFSET_DEPTH: usize = 4;
 
 impl ConstraintStore {
     pub fn fresh_bool(&mut self) -> BoolExpr {
@@ -102,9 +109,10 @@ impl ConstraintStore {
         }
     }
 
-    /// `cond ? then_val : else_val`. When the two integers differ by a constant (a guarded
-    /// `x = x + k`), the result's bounds are stated as well: the solver then proves facts like
-    /// "a chain of guarded increments never decreases" without splitting on every guard.
+    /// `cond ? then_val : else_val`. When the two integers differ by a bounded amount (a guarded
+    /// `x = x + k`, or an `if` arm that ran such writes), the result's bounds relative to
+    /// `else_val` are stated as well: the solver then proves facts like "a chain of guarded
+    /// increments never decreases" without splitting on every guard.
     pub fn ite(&mut self, cond: &BoolExpr, then_val: Val, else_val: Val) -> Val {
         match cond {
             BoolExpr::True => return then_val,
@@ -121,11 +129,13 @@ impl ConstraintStore {
                     BoolExpr::implies(cond.clone(), BoolExpr::eq_lin(&out, &a)),
                     BoolExpr::implies(BoolExpr::not(cond.clone()), BoolExpr::eq_lin(&out, &b)),
                 ];
-                let delta = a.sub(&b);
-                if delta.terms.is_empty() && !delta.overflowed {
-                    let (low, high) = (delta.constant.min(0), delta.constant.max(0));
+                if let Some((lo, hi)) = self.offset_range(&a, &b, MAX_OFFSET_DEPTH) {
+                    let (low, high) = (lo.min(0), hi.max(0));
                     parts.push(BoolExpr::ge(&out, &b.add_constant(low)));
                     parts.push(BoolExpr::le(&out, &b.add_constant(high)));
+                    if let [(v, 1)] = out.terms[..] {
+                        self.offsets.insert(v, (b.clone(), low, high));
+                    }
                 }
                 let out = Val::Int(out);
                 self.define(&[&out], BoolExpr::and(parts));
@@ -148,6 +158,24 @@ impl ConstraintStore {
         }
     }
 
+    /// Bounds `(lo, hi)` on `e - base` implied by the definitions: `e - base` is constant, or
+    /// `e` is `v + k` for an `ite` output `v` whose recorded base is in turn bounded relative to
+    /// `base`.
+    fn offset_range(&self, e: &LinExpr, base: &LinExpr, depth: usize) -> Option<(i64, i64)> {
+        let delta = e.sub(base);
+        if delta.overflowed {
+            return None;
+        }
+        if delta.terms.is_empty() {
+            return Some((delta.constant, delta.constant));
+        }
+        let [(v, 1)] = e.terms[..] else { return None };
+        let (inner_base, lo, hi) = self.offsets.get(&v)?;
+        let (base_lo, base_hi) = self.offset_range(inner_base, base, depth.checked_sub(1)?)?;
+        let shift = |bound: i64, base_bound: i64| bound.checked_add(base_bound)?.checked_add(e.constant);
+        Some((shift(*lo, base_lo)?, shift(*hi, base_hi)?))
+    }
+
     pub fn mark(&self) -> StoreMark {
         StoreMark(self.items.len())
     }
@@ -159,64 +187,82 @@ impl ConstraintStore {
 
     /// Is `assumptions && goals` satisfiable together with the relevant stored formulas?
     pub fn query(&self, assumptions: &[BoolExpr], goals: &[BoolExpr]) -> SatResult {
+        self.query_mentioning(assumptions, goals, &[])
+    }
+
+    /// Like `query`, but a model also gives meaningful values to `mentioned` (the definitions
+    /// they depend on are kept even if the question does not need them; for counterexamples).
+    pub fn query_mentioning(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], mentioned: &[&Val]) -> SatResult {
+        self.solve(assumptions, goals, mentioned, Slice::Connected)
+    }
+
+    /// Is `assumptions && goals` unsatisfiable even with only the definitions of the boolean
+    /// variables they use (path conditions), every integer value left unknown? A much smaller
+    /// problem than `query`'s: `true` proves `query` UNSAT too (it only drops formulas),
+    /// `false` proves nothing.
+    pub fn refuted_by_conditions(&self, assumptions: &[BoolExpr], goals: &[BoolExpr]) -> bool {
+        matches!(self.solve(assumptions, goals, &[], Slice::Conditions), SatResult::Unsat)
+    }
+
+    fn solve(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], mentioned: &[&Val], slice: Slice) -> SatResult {
         let mandatory: Vec<&BoolExpr> = assumptions.iter().chain(goals).collect();
-        let keep = self.relevant_items(&mandatory);
-        let mut solver = Solver::new();
-        for _ in 0..self.bools {
-            solver.fresh_bool();
+        let mut seeds = Vec::new();
+        for f in &mandatory {
+            bool_vars(f, &mut seeds);
         }
-        for _ in 0..self.ints {
-            solver.fresh_int();
+        for v in mentioned {
+            val_vars(v, &mut seeds);
         }
-        for (item, kept) in self.items.iter().zip(keep) {
-            if kept {
-                solver.assert(item.formula.clone());
-            }
-        }
-        for f in mandatory {
-            solver.assert(f.clone());
-        }
-        solver.check_sat()
+        let keep = self.relevant_items(&seeds, slice);
+        let kept_formulas = self.items.iter().zip(&keep).filter(|(_, &k)| k).map(|(item, _)| &item.formula);
+        let formulas: Vec<BoolExpr> = kept_formulas.chain(mandatory.iter().copied()).cloned().collect();
+        solving::solve(formulas, self.bools, self.ints)
     }
 
     /// The items a query needs. Constraints: those connected to the mandatory formulas through
     /// shared variables (following definitions in both directions, since constraining a
     /// defined variable constrains its inputs). Definitions: those whose outputs some kept
     /// formula mentions.
-    fn relevant_items(&self, mandatory: &[&BoolExpr]) -> Vec<bool> {
+    fn relevant_items(&self, seeds: &[Var], slice: Slice) -> Vec<bool> {
         let mut components = VarComponents::default();
         let mut item_vars: Vec<Vec<usize>> = Vec::with_capacity(self.items.len());
         let mut definition_of: HashMap<usize, usize> = HashMap::new();
+        let mut defines_bool: Vec<bool> = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             let mut vars = Vec::new();
             bool_vars(&item.formula, &mut vars);
             let vars: Vec<usize> = vars.into_iter().map(|v| components.index(v)).collect();
             components.connect(&vars);
             for &v in &item.defines {
+                let is_bool = matches!(v, Var::Bool(_));
                 let v = components.index(v);
                 definition_of.insert(v, idx);
+                if defines_bool.len() <= v {
+                    defines_bool.resize(v + 1, false);
+                }
+                defines_bool[v] = is_bool;
             }
             item_vars.push(vars);
         }
-        let mut needed: Vec<usize> = Vec::new();
-        for f in mandatory {
-            let mut vars = Vec::new();
-            bool_vars(f, &mut vars);
-            needed.extend(vars.into_iter().map(|v| components.index(v)));
-        }
+        let mut needed: Vec<usize> = seeds.iter().map(|&v| components.index(v)).collect();
         let query_roots: std::collections::HashSet<usize> = needed.iter().map(|&v| components.root(v)).collect();
 
         let mut keep = vec![false; self.items.len()];
-        for (idx, item) in self.items.iter().enumerate() {
-            let connected = item_vars[idx].first().is_some_and(|&v| query_roots.contains(&components.root(v)));
-            if item.defines.is_empty() && connected {
-                keep[idx] = true;
-                needed.extend(item_vars[idx].iter().copied());
+        if slice == Slice::Connected {
+            for (idx, item) in self.items.iter().enumerate() {
+                let connected = item_vars[idx].first().is_some_and(|&v| query_roots.contains(&components.root(v)));
+                if item.defines.is_empty() && connected {
+                    keep[idx] = true;
+                    needed.extend(item_vars[idx].iter().copied());
+                }
             }
         }
         let mut seen = vec![false; components.len()];
         while let Some(v) = needed.pop() {
             if std::mem::replace(&mut seen[v], true) {
+                continue;
+            }
+            if slice == Slice::Conditions && !defines_bool.get(v).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(&idx) = definition_of.get(&v) {
@@ -228,6 +274,15 @@ impl ConstraintStore {
         }
         keep
     }
+}
+
+/// Which stored formulas a query keeps.
+#[derive(Clone, Copy, PartialEq)]
+enum Slice {
+    /// Definitions the question uses and every constraint connected to it: the exact answer.
+    Connected,
+    /// Only the definitions of the boolean variables the question uses, transitively.
+    Conditions,
 }
 
 /// Union-find over the variables of the stored formulas.
@@ -281,6 +336,13 @@ fn bool_vars(e: &BoolExpr, out: &mut Vec<Var>) {
 
 fn lin_vars(l: &LinExpr, out: &mut Vec<Var>) {
     out.extend(l.terms.iter().map(|&(v, _)| Var::Int(v)));
+}
+
+fn val_vars(v: &Val, out: &mut Vec<Var>) {
+    match v {
+        Val::Bool(b) => bool_vars(b, out),
+        Val::Int(l) => lin_vars(l, out),
+    }
 }
 
 pub(in crate::verify) fn iff(a: BoolExpr, b: BoolExpr) -> BoolExpr {

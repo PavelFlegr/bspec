@@ -29,8 +29,11 @@
 
 mod constraints;
 mod effects;
+mod solving;
+mod write_steps;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::{Val, Verifier};
 use crate::ast::*;
@@ -39,6 +42,7 @@ use constraints::{same_val, ConstraintStore, StoreMark};
 pub(super) use constraints::iff;
 pub(super) use effects::Cell;
 use effects::{field_cell_of, resource_type, BodyEffects};
+use write_steps::WriteStep;
 
 /// Rule assumptions on rows reached through references are only made this many references
 /// deep (dropping an assumption is sound; it only weakens the pre-state).
@@ -56,6 +60,8 @@ pub(super) struct InvariantRule {
     /// `(type, cell)` for every cell the body reads, plus the existence of every read type: the
     /// rule's truth on a row can only change when one of these changes.
     pub read_cells: Vec<(usize, Cell)>,
+    /// Types the body reads through references (not through `var` itself).
+    pub foreign_types: Vec<usize>,
 }
 
 impl InvariantRule {
@@ -71,7 +77,17 @@ impl InvariantRule {
                 read_cells.push((t, Cell::Alive));
             }
         }
-        InvariantRule { name: name.to_string(), var: var.to_string(), ridx, body: body.clone(), row_local, read_cells }
+        let mut foreign_types = Vec::new();
+        collect_reference_read_types(body, var, &mut foreign_types);
+        InvariantRule {
+            name: name.to_string(),
+            var: var.to_string(),
+            ridx,
+            body: body.clone(),
+            row_local,
+            read_cells,
+            foreign_types,
+        }
     }
 
     /// Can a change of `cell` on a row of type `ridx` change whether the rule holds?
@@ -229,6 +245,12 @@ struct PendingChecks {
     changed_cells: Vec<(usize, Cell)>,
     /// Where the flow last assigned a cell (the location to blame for rows it changed indirectly).
     last_write: Option<SrcLoc>,
+    /// Changes made through handles, for proving the checks write by write (`write_steps`).
+    steps: Vec<Rc<WriteStep>>,
+    /// `(slot, keeps row-local rules)`: rows changed other than by a step.
+    changed_without_step: Vec<(usize, bool)>,
+    /// Types whose unbound rows a callee or loop changed.
+    type_havocs: Vec<usize>,
 }
 
 impl PendingChecks {
@@ -247,6 +269,7 @@ impl PendingChecks {
             push_unique_pair(&mut self.changed_cells, entry);
         }
         self.last_write = self.last_write.or(other.last_write);
+        self.union_steps(other);
     }
 }
 
@@ -310,6 +333,11 @@ pub(super) struct SymExec<'v, 'a> {
     bindings: Vec<(String, Binding)>,
     /// `guard -> cond` for every `assume` (kept apart so checks can use a prefix of them).
     pub assumptions: Vec<BoolExpr>,
+    /// `(slot, guard && handle is slot -> cond on slot's values)` for every `assume` and every
+    /// row a handle it reads may be: what the assumption says about that row (`write_steps`).
+    focused_assumptions: Vec<(usize, BoolExpr)>,
+    /// Collects the handles read while evaluating an `assume` condition.
+    handles_read: Option<Vec<usize>>,
     pub cell_writes: Vec<CellWrite>,
     pub state_writes: Vec<StateWrite>,
     pub if_points: Vec<IfPoint>,
@@ -364,6 +392,9 @@ pub(super) struct SymExec<'v, 'a> {
     /// Rows of the other types keep their pre-state values within a transaction window.
     /// `None` until analysed (see `analyse_changed_types`).
     may_change_type: Option<Vec<bool>>,
+    next_step_id: u64,
+    /// "The handle is a row of its own", per handle that may alias earlier rows.
+    distinct_rows: Vec<BoolExpr>,
 }
 
 impl<'v, 'a> SymExec<'v, 'a> {
@@ -378,6 +409,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             slot_views: HashMap::new(),
             bindings: Vec::new(),
             assumptions: Vec::new(),
+            focused_assumptions: Vec::new(),
+            handles_read: None,
             cell_writes: Vec::new(),
             state_writes: Vec::new(),
             if_points: Vec::new(),
@@ -410,6 +443,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             next_stamp: 0,
             summaries: None,
             may_change_type: None,
+            next_step_id: 0,
+            distinct_rows: Vec::new(),
         }
     }
 
@@ -550,8 +585,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let guard = &self.path_guard(guard);
         match &st.kind {
             StmtKind::Assume { cond } => {
+                self.handles_read = Some(Vec::new());
                 let holds = self.eval(cond).into_bool();
+                let handles = self.handles_read.take().unwrap_or_default();
                 self.assumptions.push(BoolExpr::implies(guard.clone(), holds));
+                if self.check_rules {
+                    self.focus_assumption(cond, guard, &handles);
+                }
             }
             StmtKind::Assign { target_name, field_name, value } => {
                 // Sema guarantees assignment targets are resource variables, which are always bound.
@@ -560,15 +600,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 if cell == Cell::State {
                     self.record_state_write(handle, value, guard);
                 }
-                self.assign(handle, cell, value, st.loc);
+                self.assign(handle, cell, value, guard, st.loc);
             }
             StmtKind::Create { var_name, res_name, fields } => {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
                 let name = var_name.clone().unwrap_or_else(|| format!("new {}", res_name));
                 let slot = self.new_slot(ridx, &name, SlotKind::Created);
                 let handle = self.certain_handle(slot);
-                self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True)], st.loc);
-                self.apply_initializers(handle, fields, st.loc);
+                self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True)], guard, st.loc);
+                self.apply_initializers(handle, fields, guard, st.loc);
                 self.bind_optional(var_name, Binding::Row(handle));
             }
             StmtKind::Upsert { var_name, res_name, fields } => {
@@ -579,13 +619,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 else {
                     return;
                 };
-                self.upsert(handle, fields, st.loc);
+                self.upsert(handle, fields, guard, st.loc);
                 self.bind_optional(var_name, Binding::Row(handle));
             }
             StmtKind::Delete { target_name, by_key: None } => {
                 if let Some(handle) = self.lookup_row(target_name) {
                     let count = self.handles[handle].options.len();
-                    self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::False); count], st.loc);
+                    self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::False); count], guard, st.loc);
                 }
             }
             StmtKind::Delete { target_name, by_key: Some(_) } => {
@@ -874,7 +914,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 None => None,
             };
             match handle {
-                Some(h) => self.havoc_handle_cells(h, &cells, loc),
+                Some(h) => self.havoc_handle_cells(h, &cells, guard, loc),
                 None => type_cells.extend(cells.into_iter().map(|c| (ptype, c))),
             }
         }
@@ -885,8 +925,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// The handle's row gets unknown values in `cells`, staying valid if it was.
-    fn havoc_handle_cells(&mut self, handle: usize, cells: &[Cell], loc: SrcLoc) {
+    fn havoc_handle_cells(&mut self, handle: usize, cells: &[Cell], guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
+        // The havoc keeps the row-local rules (constrained below) unless it may revive a row.
+        let step = self.begin_step(handle, cells, !cells.contains(&Cell::Alive));
         for (slot, chosen) in self.handles[handle].options.clone() {
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let valid_before = self.row_local_rules_hold(slot);
@@ -900,6 +942,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let valid_after = self.row_local_rules_hold(slot);
             self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![when, valid_before]), valid_after));
         }
+        self.finish_step(step, guard, None);
         for &cell in cells {
             self.note_type_changed(ridx, cell);
         }
@@ -924,10 +967,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 }
                 let valid_after = self.row_local_rules_hold(slot);
                 self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![live, valid_before]), valid_after));
+                // A havocked existence could revive a deleted (invalid) row.
+                self.pending.note_change_without_step(slot, !cells.contains(&Cell::Alive));
             }
             for &cell in &cells {
                 self.note_type_changed(ridx, cell);
             }
+            push_unique(&mut self.pending.type_havocs, ridx);
             self.type_wide_changes.push(TypeWideChange::Havoc { ridx, cells, guard: guard.clone() });
         }
     }
@@ -946,7 +992,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
 
     /// `upsert R {...}`: an existing row is updated, or (if none matches, or the matching row
     /// was deleted) a new row starts in the initial state. A duplicate run finds the row.
-    fn upsert(&mut self, handle: usize, fields: &[(String, Expr)], loc: SrcLoc) {
+    fn upsert(&mut self, handle: usize, fields: &[(String, Expr)], guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
         if let (false, Some(initial)) = (self.replaying, self.verifier.spec.resources[ridx].initial_state_idx) {
             let no_match = self.store.fresh_bool();
@@ -957,17 +1003,17 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let old_state = cur.state.clone().map_or(Val::Int(LinExpr::constant(0)), Val::Int);
                 values.push(self.store.ite(&is_new, Val::Int(LinExpr::constant(initial as i64)), old_state));
             }
-            self.write(handle, Cell::State, values, loc);
+            self.write(handle, Cell::State, values, guard, loc);
         }
         let count = self.handles[handle].options.len();
-        self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True); count], loc);
-        self.apply_initializers(handle, fields, loc);
+        self.write(handle, Cell::Alive, vec![Val::Bool(BoolExpr::True); count], guard, loc);
+        self.apply_initializers(handle, fields, guard, loc);
     }
 
-    fn apply_initializers(&mut self, handle: usize, fields: &[(String, Expr)], loc: SrcLoc) {
+    fn apply_initializers(&mut self, handle: usize, fields: &[(String, Expr)], guard: &BoolExpr, loc: SrcLoc) {
         for (fname, value) in fields {
             if let Some(cell) = field_cell_of(self.verifier.spec, self.handles[handle].ridx, fname) {
-                self.assign(handle, cell, value, loc);
+                self.assign(handle, cell, value, guard, loc);
             }
         }
     }
@@ -982,7 +1028,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// handle's own reads taken from that row: `x.n = x.n + 1` then updates row `r` to
     /// `r.n + 1` rather than to "whatever x reads, plus one", which keeps chains of writes
     /// through possibly-aliased handles easy for the solver.
-    fn assign(&mut self, handle: usize, cell: Cell, value: &Expr, loc: SrcLoc) {
+    fn assign(&mut self, handle: usize, cell: Cell, value: &Expr, guard: &BoolExpr, loc: SrcLoc) {
         let options: Vec<usize> = self.handles[handle].options.iter().map(|(s, _)| *s).collect();
         let values = if options.len() == 1 {
             vec![self.eval(value)]
@@ -997,13 +1043,17 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 })
                 .collect()
         };
-        self.write(handle, cell, values, loc);
+        self.write(handle, cell, values, guard, loc);
     }
 
     /// Stores `values[i]` into the cell of the handle's i-th possible row, where it is the row.
-    fn write(&mut self, handle: usize, cell: Cell, values: Vec<Val>, loc: SrcLoc) {
+    /// `guard` is the statement's path condition (for the write step).
+    fn write(&mut self, handle: usize, cell: Cell, values: Vec<Val>, guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
-        for ((slot, chosen), value) in self.handles[handle].options.clone().into_iter().zip(values) {
+        // Deleting a row cannot make a rule fail (rules only constrain existing rows).
+        let deletes = cell == Cell::Alive && values.iter().all(|v| matches!(v, Val::Bool(BoolExpr::False)));
+        let step = if deletes { None } else { self.begin_step(handle, &[cell], false) };
+        for ((slot, chosen), value) in self.handles[handle].options.clone().into_iter().zip(values.iter().cloned()) {
             let Some(old) = self.slots[slot].cur.get(cell) else { continue };
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let merged = self.store.ite(&when, value, old);
@@ -1011,6 +1061,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             self.slots[slot].note_write(cell, loc);
             self.cell_writes.push(CellWrite { slot, cell, loc });
         }
+        self.finish_step(step, guard, Some((cell, &values)));
         self.pending.last_write = Some(loc);
         self.note_type_changed(ridx, cell);
     }
@@ -1074,6 +1125,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         options.push((own, self.store.fresh_bool()));
         let chosen: Vec<BoolExpr> = options.iter().map(|(_, c)| c.clone()).collect();
         self.constrain_exactly_one(&chosen);
+        self.distinct_rows.push(chosen.last().expect("own option").clone());
         if require_alive {
             for (slot, chosen) in &options {
                 let alive = self.slots[*slot].cur.alive.clone();
@@ -1213,6 +1265,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             match &self.type_wide_changes[change_idx] {
                 TypeWideChange::Havoc { ridx: t, cells, guard } if *t == ridx => {
                     let (cells, guard) = (cells.clone(), guard.clone());
+                    self.pending.note_change_without_step(slot, !cells.contains(&Cell::Alive));
                     for cell in cells {
                         let Some(old) = self.slots[slot].cur.get(cell) else { continue };
                         let unknown = self.store.fresh_like(&old);
@@ -1297,22 +1350,29 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn check_pending_rules(&mut self, checkpoint: Checkpoint, guard: &BoolExpr, loc: SrcLoc) {
         let pending = self.pending.clone();
         let rules = self.rules;
+        let mut step_proofs = HashMap::new();
         for (rule_idx, rule) in rules.iter().enumerate() {
-            if rule.row_local {
+            let candidates = if rule.row_local {
                 let mut dirty = Vec::new();
                 for &(slot, cell) in &pending.dirty_cells {
                     if self.slots[slot].ridx == rule.ridx && rule.reads(rule.ridx, cell) {
                         push_unique(&mut dirty, slot);
                     }
                 }
-                for slot in dirty {
-                    self.check_rule_on(rule_idx, Some(slot), checkpoint, guard, loc);
-                }
+                dirty
             } else if pending.changed_cells.iter().any(|&(t, cell)| rule.reads(t, cell)) {
-                for slot in self.slots_of_type(rule.ridx) {
+                // Rows no handle denotes only change through callees and loops (type-wide).
+                if !self.locally_checkable(rule_idx) || pending.type_havocs.contains(&rule.ridx) {
+                    self.check_rule_on(rule_idx, None, checkpoint, guard, loc);
+                }
+                self.slots_of_type(rule.ridx)
+            } else {
+                Vec::new()
+            };
+            for slot in candidates {
+                if !self.proven_by_steps(rule_idx, slot, &mut step_proofs) {
                     self.check_rule_on(rule_idx, Some(slot), checkpoint, guard, loc);
                 }
-                self.check_rule_on(rule_idx, None, checkpoint, guard, loc);
             }
         }
     }
@@ -1322,6 +1382,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn check_rule_on(&mut self, rule_idx: usize, slot: Option<usize>, checkpoint: Checkpoint, guard: &BoolExpr, loc: SrcLoc) {
         let rule = &self.rules[rule_idx];
         let mark = self.mark();
+        let unstepped_before = self.pending.changed_without_step.len();
         let checked = match slot {
             Some(s) => s,
             None => {
@@ -1332,7 +1393,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let holds = self.rule_holds_on(rule, checked, false);
         let s = &self.slots[checked];
         let goal = BoolExpr::and(vec![guard.clone(), s.cur.alive.clone(), BoolExpr::not(holds)]);
-        let result = self.store.query(&self.assumptions, &[goal]);
+        // Most violations need no aliasing: look for one among distinct rows first, a much
+        // easier search (a model of the narrowed question is a model of the question).
+        let mut narrowed = self.distinct_rows.clone();
+        narrowed.push(goal.clone());
+        let result = match self.store.query(&self.assumptions, &narrowed) {
+            SatResult::Sat(m) if !self.distinct_rows.is_empty() => SatResult::Sat(m),
+            _ => self.store.query(&self.assumptions, &[goal]),
+        };
         // Blame the last write to a cell of the row the rule reads, or (for a row changed
         // through what it references) the flow's last write before this commit.
         let own_write = slot.and_then(|s| self.last_relevant_write(rule, s));
@@ -1353,6 +1421,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             after: s.cur.clone(),
         });
         self.rollback(mark);
+        self.pending.changed_without_step.truncate(unstepped_before);
     }
 
     /// The location of the most recent write, since the last commit point, to a cell of `slot`
@@ -1410,6 +1479,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn read_cell(&mut self, handle: usize, cell: Cell) -> Option<Val> {
         if self.tracking_reads {
             self.observed_since_rebase = true;
+        }
+        if let Some(handles) = &mut self.handles_read {
+            push_unique(handles, handle);
         }
         let pre = self.reading_pre_state;
         let values_of = |slot: &RowSlot| if pre { slot.pre.get(cell) } else { slot.cur.get(cell) };
@@ -1739,6 +1811,32 @@ fn collect_read_cells(e: &Expr, out: &mut Vec<(usize, Cell)>) {
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_read_cells(lhs, out);
             collect_read_cells(rhs, out);
+        }
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => {}
+    }
+}
+
+/// Types of the fields `e` reads through something other than the variable `var` itself
+/// (`var.r.f` reads type `R` through the reference `var.r`).
+fn collect_reference_read_types(e: &Expr, var: &str, out: &mut Vec<usize>) {
+    match &e.kind {
+        ExprKind::Field { target, res_idx, .. } => {
+            let through_var = matches!(&target.kind, ExprKind::Ident { name, .. } if name == var);
+            if let (false, Some(t)) = (through_var, res_idx) {
+                push_unique(out, *t);
+            }
+            collect_reference_read_types(target, var, out);
+        }
+        ExprKind::Quant { body, .. } => collect_reference_read_types(body, var, out),
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            collect_reference_read_types(arg0, var, out);
+            collect_reference_read_types(arg1, var, out);
+        }
+        ExprKind::InGroup { actor, .. } => collect_reference_read_types(actor, var, out),
+        ExprKind::Unary { operand, .. } => collect_reference_read_types(operand, var, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_reference_read_types(lhs, var, out);
+            collect_reference_read_types(rhs, var, out);
         }
         ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => {}
     }

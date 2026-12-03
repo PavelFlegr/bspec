@@ -1,0 +1,211 @@
+//! Proving commit checks write by write.
+//!
+//! The direct check at a commit point asks whether a row's final value can break a rule. With
+//! handles that may alias each other, that value is an `ite` over every write of every handle
+//! that may be the row, and the solver has to search the aliasings (exponential in the number of
+//! same-typed handles). Most writes, however, preserve the rules on their own: `x.n = x.n - 5`
+//! under `assume x.n >= 5`. So every write records a *step* per row the handle may denote:
+//! whether the rule holds on that row just before and just after the write, given that the
+//! handle is that row and the statement runs. If every step on a row preserves the rule, the
+//! row (valid at the start of the transaction window) is valid at the commit point, whatever
+//! the aliasing: a step changes its row only where the handle is that row, and branch merges
+//! pick values some path computed. Only when a step cannot be proven is the row checked
+//! directly. Each step query fixes the aliasing choice, so unit propagation alone usually
+//! refutes it.
+//!
+//! This applies to rules whose truth on a row depends on that row's cells alone, plus rows of
+//! types the flow never changes (`locally_checkable`). Changes not made by a step (a callee
+//! changing rows it finds itself, earlier loop iterations) mark the row for a direct check.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::{Cell, PendingChecks, RowValues, SymExec};
+use crate::ast::Expr;
+use crate::smt::BoolExpr;
+use crate::verify::Val;
+
+/// One statement's change to one row its handle may denote.
+pub(super) struct WriteStep {
+    id: u64,
+    slot: usize,
+    /// The statement runs and its handle is `slot`.
+    when: BoolExpr,
+    rules: Vec<StepRule>,
+}
+
+/// Whether one rule holds on the row before and after a step (`alive -> rule`).
+struct StepRule {
+    rule: usize,
+    before: BoolExpr,
+    /// On the values the statement wrote, as expressions of the row's old values (no `ite`);
+    /// `None` when they are unknown (a havoc whose effect on this rule is not known).
+    after_written: Option<BoolExpr>,
+}
+
+/// The rule values before a change, per row, until the change is done (`finish_step`).
+pub(super) struct StepStart {
+    rows: Vec<RowBeforeStep>,
+}
+
+struct RowBeforeStep {
+    /// Index into the handle's options.
+    option: usize,
+    slot: usize,
+    chosen: BoolExpr,
+    values: RowValues,
+    /// `(rule, holds before)`
+    before: Vec<(usize, BoolExpr)>,
+}
+
+impl PendingChecks {
+    pub(super) fn union_steps(&mut self, other: &PendingChecks) {
+        let known: std::collections::HashSet<u64> = self.steps.iter().map(|s| s.id).collect();
+        for step in &other.steps {
+            if !known.contains(&step.id) {
+                self.steps.push(Rc::clone(step));
+            }
+        }
+        for &(slot, keeps_row_local) in &other.changed_without_step {
+            self.note_change_without_step(slot, keeps_row_local);
+        }
+        for &t in &other.type_havocs {
+            if !self.type_havocs.contains(&t) {
+                self.type_havocs.push(t);
+            }
+        }
+    }
+
+    /// A change to `slot` that no step describes; `keeps_row_local` when it is known to
+    /// preserve the row-local rules (havocs constrain them, see `havoc_type_cells`).
+    pub(super) fn note_change_without_step(&mut self, slot: usize, keeps_row_local: bool) {
+        match self.changed_without_step.iter_mut().find(|(s, _)| *s == slot) {
+            Some(entry) => entry.1 &= keeps_row_local,
+            None => self.changed_without_step.push((slot, keeps_row_local)),
+        }
+    }
+}
+
+impl SymExec<'_, '_> {
+    /// Does whether `rule` holds on a row depend only on that row's cells (and on rows of
+    /// types this flow never changes, which keep their values within a transaction window)?
+    pub(super) fn locally_checkable(&self, rule_idx: usize) -> bool {
+        let rule = &self.rules[rule_idx];
+        rule.row_local
+            || rule.foreign_types.iter().all(|&t| {
+                t != rule.ridx && self.may_change_type.as_ref().is_some_and(|may_change| !may_change[t])
+            })
+    }
+
+    /// Records the rule values on the handle's rows before a change of `cells`; `None` when no
+    /// rule needs a step. Created rows are skipped: they are always checked directly. With
+    /// `keeps_row_local`, the change is known to preserve the row-local rules (a havoc
+    /// constrained to), so only the other rules need a step.
+    pub(super) fn begin_step(&mut self, handle: usize, cells: &[Cell], keeps_row_local: bool) -> Option<StepStart> {
+        if !self.check_rules {
+            return None;
+        }
+        let ridx = self.handles[handle].ridx;
+        let rules: Vec<usize> = (0..self.rules.len())
+            .filter(|&r| {
+                let rule = &self.rules[r];
+                rule.ridx == ridx
+                    && cells.iter().any(|&c| rule.reads(ridx, c))
+                    && self.locally_checkable(r)
+                    && !(keeps_row_local && rule.row_local)
+            })
+            .collect();
+        if rules.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for (option, (slot, chosen)) in self.handles[handle].options.clone().into_iter().enumerate() {
+            if self.slots[slot].created {
+                continue;
+            }
+            let values = self.slots[slot].cur.clone();
+            let before = rules.iter().map(|&r| (r, self.invariant_on_values(r, slot, &values))).collect();
+            rows.push(RowBeforeStep { option, slot, chosen, values, before });
+        }
+        Some(StepStart { rows })
+    }
+
+    /// Ends a step begun by `begin_step`. `written` is the cell a write stored and its value
+    /// per option of the handle (`None` for havocs).
+    pub(super) fn finish_step(&mut self, start: Option<StepStart>, guard: &BoolExpr, written: Option<(Cell, &[Val])>) {
+        let Some(StepStart { rows }) = start else { return };
+        for row in rows {
+            let written_values = written.and_then(|(cell, values)| {
+                let mut after = row.values.clone();
+                after.set(cell, values.get(row.option)?.clone());
+                Some(after)
+            });
+            let mut rules = Vec::new();
+            for (rule, before) in row.before {
+                let after_written = written_values.as_ref().map(|v| self.invariant_on_values(rule, row.slot, v));
+                rules.push(StepRule { rule, before, after_written });
+            }
+            self.next_step_id += 1;
+            let when = BoolExpr::and(vec![guard.clone(), row.chosen]);
+            self.pending.steps.push(Rc::new(WriteStep { id: self.next_step_id, slot: row.slot, when, rules }));
+        }
+    }
+
+    /// `alive -> rule` on the row, as if it held `values`.
+    fn invariant_on_values(&mut self, rule_idx: usize, slot: usize, values: &RowValues) -> BoolExpr {
+        let rules = self.rules;
+        let actual = std::mem::replace(&mut self.slots[slot].cur, values.clone());
+        let holds = self.rule_holds_on(&rules[rule_idx], slot, false);
+        self.slots[slot].cur = actual;
+        BoolExpr::implies(values.alive.clone(), holds)
+    }
+
+    /// Records what an `assume` says about each row a handle it reads may be: the condition
+    /// evaluated with the handle's reads taken from that row (as `assign` evaluates values).
+    pub(super) fn focus_assumption(&mut self, cond: &Expr, guard: &BoolExpr, handles: &[usize]) {
+        for &handle in handles {
+            for (slot, chosen) in self.handles[handle].options.clone() {
+                let saved = self.focus.replace((handle, slot));
+                let holds = self.eval(cond).into_bool();
+                self.focus = saved;
+                let when = BoolExpr::and(vec![guard.clone(), chosen]);
+                self.focused_assumptions.push((slot, BoolExpr::implies(when, holds)));
+            }
+        }
+    }
+
+    /// Is `rule` known to hold on `slot` because every change since the last commit point
+    /// preserved it? `proofs` caches step results for the current checkpoint.
+    pub(super) fn proven_by_steps(&mut self, rule_idx: usize, slot: usize, proofs: &mut HashMap<(u64, usize), bool>) -> bool {
+        if !self.locally_checkable(rule_idx) || self.slots[slot].created {
+            return false;
+        }
+        let row_local = self.rules[rule_idx].row_local;
+        let unexplained = self.pending.changed_without_step.iter().any(|&(s, keeps_row_local)| s == slot && !(row_local && keeps_row_local));
+        if unexplained {
+            return false;
+        }
+        let steps: Vec<Rc<WriteStep>> = self.pending.steps.iter().filter(|step| step.slot == slot).cloned().collect();
+        for step in steps {
+            let Some(r) = step.rules.iter().find(|r| r.rule == rule_idx) else {
+                // The step changed no cell the rule reads.
+                continue;
+            };
+            // A small problem: the written values and what the `assume`s say about this row,
+            // every other value unknown (fewer hypotheses only make a proof stronger). When it
+            // does not suffice, the direct check decides, with the whole flow in view.
+            let proven = *proofs.entry((step.id, rule_idx)).or_insert_with(|| {
+                r.after_written.as_ref().is_some_and(|after| {
+                    let about_row: Vec<BoolExpr> =
+                        self.focused_assumptions.iter().filter(|(s, _)| *s == slot).map(|(_, a)| a.clone()).collect();
+                    let broken = [step.when.clone(), r.before.clone(), BoolExpr::not(after.clone())];
+                    self.store.refuted_by_conditions(&about_row, &broken)
+                })
+            });
+            if !proven {
+                return false;
+            }
+        }
+        true
+    }
+}
