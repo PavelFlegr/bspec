@@ -330,6 +330,55 @@ fn relations_and_groups_in<'e>(expr: &'e Expr, out: &mut Vec<&'e str>) {
     }
 }
 
+/// Declarations besides relations and groups that decide what a rule or permission body means
+/// in a view: the `system` lines (with lower layers' lines adding the system to groups) of
+/// the systems it names, every system's lines if it tests group membership (`x in G` holds
+/// for an actor that is a system of `G`), and the declaration and refinements (`map`s) of
+/// the resources whose state literals it uses.
+fn body_meaning_decls(spec: &Spec, expr: &Expr, out: &mut Vec<SrcLoc>) {
+    fn system_lines(sys: &crate::ast::SystemDecl, out: &mut Vec<SrcLoc>) {
+        out.push(sys.loc);
+        out.extend(&sys.redeclared_at);
+    }
+    match &expr.kind {
+        ExprKind::Ident { system_idx, state_res_idx, .. } => {
+            if let Some(sys) = system_idx.and_then(|i| spec.systems.get(i)) {
+                system_lines(sys, out);
+            }
+            if let Some(r) = state_res_idx.and_then(|r| spec.resources.get(r)) {
+                out.push(r.loc);
+                out.extend(&r.refined_at);
+            }
+        }
+        ExprKind::InGroup { actor, .. } => {
+            spec.systems.iter().for_each(|sys| system_lines(sys, out));
+            body_meaning_decls(spec, actor, out);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            body_meaning_decls(spec, arg0, out);
+            body_meaning_decls(spec, arg1, out);
+        }
+        ExprKind::Field { target, .. } => body_meaning_decls(spec, target, out),
+        ExprKind::Unary { operand, .. } => body_meaning_decls(spec, operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            body_meaning_decls(spec, lhs, out);
+            body_meaning_decls(spec, rhs, out);
+        }
+        ExprKind::Quant { body, .. } => body_meaning_decls(spec, body, out),
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) => {}
+    }
+}
+
+/// `body_meaning_decls` of every body, as declaration ids, sorted and without repeats.
+fn meaning_decl_ids<'s>(spec: &'s Spec, bodies: impl Iterator<Item = &'s Expr>) -> Vec<DeclId<'s>> {
+    let mut locs = Vec::new();
+    bodies.for_each(|body| body_meaning_decls(spec, body, &mut locs));
+    let mut ids: Vec<DeclId<'s>> = locs.into_iter().map(|loc| decl_id(spec, loc)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// The context of one finding, collected as declaration locations.
 struct ContextBuilder<'i, 's> {
     index: &'i ViewIndex<'s>,
@@ -354,6 +403,9 @@ impl<'s> ContextBuilder<'_, 's> {
             let decls = index.relations.get(name).into_iter().chain(index.groups.get(name)).flatten();
             self.context.extend(decls.map(|&loc| index.decl_id(loc)));
         }
+        let mut meaning = Vec::new();
+        body_meaning_decls(self.index.spec, body, &mut meaning);
+        meaning.into_iter().for_each(|loc| self.add(loc));
     }
 
     fn add_rule(&mut self, rule_idx: usize) {
@@ -659,7 +711,9 @@ impl<'s> RuleCores<'s> {
     /// The indexes (into `spec.rules`) of a minimal contradiction core blamed on rule `blamed`
     /// (see `minimal_contradiction_core`), or `None` when the budget is used up.
     fn contradiction_core(&mut self, spec: &'s Spec, blamed: usize) -> Option<Vec<usize>> {
-        let question = vec![("<contradiction>", 0, 0), decl_id(spec, spec.rules[blamed].loc)];
+        let mut question = vec![("<contradiction>", 0, 0), decl_id(spec, spec.rules[blamed].loc)];
+        // What the candidate rules mean in this view (systems' group lines, state maps).
+        question.extend(meaning_decl_ids(spec, spec.rules[..=blamed].iter().map(|r| &r.body)));
         // The core may use only the rules up to the blamed one (it is blamed because the
         // rules before it are satisfiable together).
         let rule_ids: Vec<DeclId<'s>> = spec.rules[..=blamed].iter().map(|r| decl_id(spec, r.loc)).collect();
@@ -686,6 +740,9 @@ impl<'s> RuleCores<'s> {
         question.extend(permissions.iter().map(|&p| decl_id(spec, spec.permissions[p].loc)));
         question.extend(spec.relations.iter().map(|r| decl_id(spec, r.loc)));
         question.extend(spec.groups.iter().map(|g| decl_id(spec, g.loc)));
+        // What the permissions and rules mean in this view (systems' group lines, state maps).
+        let bodies = permissions.iter().map(|&p| &spec.permissions[p].body).chain(spec.rules.iter().map(|r| &r.body));
+        question.extend(meaning_decl_ids(spec, bodies));
         // "Permission 'P' of ..." is about permission `P` alone (another one admits callers,
         // with any subset of the rules too); otherwise no permission admits anyone.
         let only = name_quoted_after(message, "Permission '")

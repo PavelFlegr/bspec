@@ -33,7 +33,8 @@ I/O, parse, layer-resolution or semantic errors).
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
 unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`). A
-layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER`; a layer only the new
+layer only the old spec declares is reported as `BREAKING_REMOVED_LAYER` (also when the new spec
+is unlayered, as without `--layer`: its view is then also compared against the whole new spec); a layer only the new
 spec declares is compared against the old view of its nearest ancestor the old spec has (the
 whole old spec if it has none and is a single view). Without it: each layer of the old spec against the same layer of the new one, and each new leaf
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
@@ -43,7 +44,7 @@ an explicit `layer default` (with no parent) counts as unlayered, with and witho
 adding or dropping that line changes nothing. An unlayered spec has the layer `default`: it is
 not removed from a layered old spec by a new unlayered one, and `--layer default` from an
 unlayered old spec to a layered one compares it against every new leaf view (as without
-`--layer`). A
+`--layer`), also when the new root layer is itself named `default`. A
 change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a
@@ -77,14 +78,19 @@ same source declarations, i.e. one edit would fix both:
 - for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
 - the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`), with
   the relations and groups they read;
+- for every rule and permission in the context, what decides its meaning per view: the `system`
+  lines of the systems it names (`actor == Pay`), every system's lines if it tests group
+  membership (`x in G`), and the declaration and refinements (`map`s) of the resources whose
+  state literals it uses. So a base contradiction or dead permission that each leaf causes with
+  its own `system Pay in InternalSystem` line is reported once per leaf;
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
 - for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
   if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
 
-  A minimal set found in one view is reused by every later view that has all its rules (so the
-  views agree on it). They are computed within a budget of 4000 satisfiability checks for the
+  A minimal set found in one view is reused by every later view that has all its rules and
+  gives them the same meaning (so the views agree on it). They are computed within a budget of 4000 satisfiability checks for the
   whole check (a count, not a time limit, so the output does not depend on timing); past it,
   each view's finding is reported in that view.
 - for `DEAD_BRANCH`, `LIVENESS_VIOLATION`, `CONFUSED_DEPUTY`, `INVARIANT_VIOLATION`,
@@ -225,7 +231,12 @@ variable name:
   resources (parameter, field, return and relation types, `query`, `for`, `create`, `upsert`,
   `delete R by(...)`, table locks, quantifiers, liveness properties), groups (`in G`, `system S in
   G`, `group G in P`), relations and the system of a qualified name (`action Pay.F`): one that
-  only a lower layer declares is an error ("only a lower layer declares it"), in every view. A
+  only a lower layer declares is an error ("only a lower layer declares it"), in every view.
+  So are references to a field or state that only a lower layer's `refine resource` adds to a
+  resource (`a.tier`, also through a `ref` field, assigned, in a `create`/`upsert` initializer
+  or a query filter column; a state literal, an event handler `on S`, a liveness property, an
+  index column, a `map` target): a leaf may add fields and states and use them in its own
+  declarations, but a base flow or rule cannot read them. A
   header `calls`/`spawns` list names
   each action or event once, however it is spelled (`calls Core.Send, Send` is one call).
 - Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
@@ -304,6 +315,6 @@ every path (e.g. as the cascade covering a `delete`).
 - `TIMEOUT_BUDGET_EXCEEDED`: an action's `timeout` is not longer than the downstream time its slowest path can wait: per call (header `calls` included), the callee's timeout times its attempts (`retries` + 1); a callee without a timeout costs its own critical path (it waits for its callees). `if` arms take the longer arm.
 - `N_PLUS_ONE_LOOP`: a call, `query`, nested `for ... in query`, or `tx` inside a `for ... in query` loop runs once per row.
 - `CONFUSED_DEPUTY`: a non-staff, non-`InternalSystem` actor that passes an action's permission must have authority over the rows the action debits (or, when it only credits, over some row it writes). Authority means: some `Actor -> R` relation holds between the actor and the row (**every** such relation in the spec counts as ownership, e.g. `watcher(Actor, Account)` too), a `ref Actor` field of the row is the actor, or an `Actor -> Actor` relation links the actor to that field's actor.
-  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`. Conditions and values reading a cell the path already wrote — itself, through a call that may write it, through an `upsert` (which may update any row of its type), or as the same field of another row of the type that may be the same row (`c.bonus = 0 - 5` then reading `a.bonus`, unless `assume a != c`, reading `x.acct.bonus` through a `ref` field, or `y.bonus` through a quantifier variable `y`, which ranges over every row) — are not the pre-state's: such conditions (per `and`-conjunct of an `assume`) do not count and such a value is a debit. Conditions that read rows count only in the stretch of the flow they were read in: an `assume` or `if` read before a top-level `tx`, or in an earlier one, proves nothing inside it (other flows may have changed those rows in between; check them inside the `tx` that writes); conditions on parameters stay. A path ends at a `return`: what an `if` arm that returns wrote (header calls before the `return` included) does not affect the statements after the `if`, where the arm's condition is known not to hold. A called action's writes are classified without the caller's permission (it acts for whoever calls it).
+  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`. Conditions and values reading a cell the path already wrote — itself, through a call that may write it, through an `upsert` (which may update any row of its type), or as the same field of another row of the type that may be the same row (`c.bonus = 0 - 5` then reading `a.bonus`, unless `assume a != c`, reading `x.acct.bonus` through a `ref` field, or `y.bonus` through a quantifier variable `y`, which ranges over every row) — are not the pre-state's: such conditions (per `and`-conjunct of an `assume`) do not count and such a value is a debit. Conditions that read rows count only in the stretch of the flow they were read in: an `assume` or `if` read before a top-level `tx`, or in an earlier one, proves nothing inside it (other flows may have changed those rows in between; check them inside the `tx` that writes); conditions on parameters stay. A call made outside a `tx` to an action that commits (runs a `tx` or writes rows, also through its own calls) is such a commit point too, and a `for` loop whose body commits makes conditions read before the loop stale in its body (from the second iteration the body runs after a commit; the first iteration is treated alike). The same holds for the permission, which is checked when the action starts: its `and`-conjuncts that read row fields (`src.bonus >= 0`) count only before the flow's first `tx`, while conjuncts on parameters, groups and relations (`owner(actor, src)`, `n > 0`) hold throughout. A path ends at a `return`: what an `if` arm that returns wrote (header calls before the `return` included) does not affect the statements after the `if`, where the arm's condition is known not to hold. A called action's writes are classified without the caller's permission (it acts for whoever calls it).
   - A row passed to a `call` or `spawn` is debited when the callee or event (transitively, through its own calls and spawns) debits that parameter. Passing `c.acct` (a `ref` field of a row parameter) makes the row it points at an argument too: the actor needs authority over that row (e.g. `owner(actor, c.acct)` in the permission).
   - Rows the caller selects by value (`query`, `for ... in query`, `let x = call`, `delete R by(key)`, a `ref` field of such a row) cannot be related to the actor by a permission, so debiting such rows of an owned resource is reported whenever a non-staff actor passes the permission. This includes rows a called action or spawned event selects and debits itself, and the row parameters a header `calls X` / `spawns X` (no arguments: any rows) leaves for the target to debit. Take the row as a parameter instead. Created and upserted rows do not count.

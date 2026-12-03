@@ -1,0 +1,19 @@
+// A middle layer's `refine action` body assigns a field only the leaf adds: an error in the
+// leaf view too (the body is checked in its own layer, not the refined action's).
+// args: --layer leaf
+// expect: error :15:27: semantic error: unknown field 'tier': only a lower layer declares it
+layer base
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Pay(a: Account) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok }
+layer mid refines base
+refine action Pay {
+    on Timeout {
+        tx "t" locks(a) { a.tier = 0 }
+    }
+}
+layer leaf refines mid
+refine resource Account { tier : int }

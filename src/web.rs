@@ -165,16 +165,20 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
 fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
     #[cfg(test)]
     state_cache.test_hooks.run_before_transaction();
+    // Lock contention earlier tasks hit says nothing about this one (see `db_error_response`).
+    db.take_contention();
     let writes = task.writes();
     let begun = if writes { db.begin_write() } else { db.begin_read() };
     if let Err(e) = begun {
-        return Reply::Done(db_error_response("500 Internal Server Error", &e));
+        return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
     }
+    // What clients were told before the task, put back if its transaction is thrown away.
+    let published = state_cache.published();
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         // Inside the transaction: a commit by another connection after this check would have
         // to wait for the transaction to end.
         if let Err(e) = state_cache.notice_external_writes(db) {
-            return Reply::Done(db_error_response("500 Internal Server Error", &e));
+            return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
         }
         #[cfg(test)]
         state_cache.test_hooks.run_inside_transaction();
@@ -190,7 +194,7 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
         Ok(reply) => reply,
         Err(_) => {
             db.rollback();
-            state_cache.forget_snapshot();
+            state_cache.discard_task(published);
             return Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"));
         }
     };
@@ -202,19 +206,23 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
     match db.commit() {
         Ok(()) => reply,
         Err(e) => {
-            // Not committed, so the snapshot taken after the write shows a spec that is not stored.
+            // Not committed, so the snapshot taken after the write shows a spec that is not
+            // stored, and the `state_seq` it took must not count as a change.
             db.rollback();
-            state_cache.forget_snapshot();
-            Reply::Done(db_error_response("500 Internal Server Error", &e))
+            state_cache.discard_task(published);
+            Reply::Done(db_error_response("500 Internal Server Error", &e, db))
         }
     }
 }
 
-/// An error response for a DB failure; `status` unless another connection held a lock the
+/// An error response for a failed task; `status` unless another connection held a lock the
 /// request needed. Then the whole request was rolled back (or never started), so it is a
 /// 503: "not applied, retry", as for a request the server was too busy to start.
-fn db_error_response(status: &'static str, message: &str) -> Response {
-    if db::is_contention(message) {
+///
+/// Contention is asked of `db`, never read from `message`: validation errors quote the
+/// request (a rule named "x [lock contention]"), which must not turn a 400 into a 503.
+fn db_error_response(status: &'static str, message: &str, db: &Db) -> Response {
+    if db.take_contention() {
         Response::error(
             "503 Service Unavailable",
             &format!("the database is locked by another process; the request was not applied, try again later ({})", message),
@@ -324,11 +332,19 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
     let is_head = request.method == "HEAD";
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
+        // Served here, not by the DB thread: the page is static, so it must load while the
+        // DB is locked by another process or busy with a long task.
+        None if is_ui_page(&request) => Response { status: "200 OK", content_type: "text/html", body: UI_HTML.to_string() },
         None if request.method == "POST" && request.path == "/api/optimize" => optimize(request, jobs, verifier),
         None if request.method == "POST" && request.path == "/api/import" => import_spec(request, jobs, verifier),
         None => finish(run_on_db_thread(DbTask::Http(request), jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier),
     };
     write_response_by(&mut stream, &response, !is_head, Instant::now() + RESPONSE_DEADLINE);
+}
+
+/// Whether `request` asks for the studio page (HEAD is answered like GET).
+fn is_ui_page(request: &Request) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD") && matches!(request.path.as_str(), "/" | "/index.html")
 }
 
 fn finish(reply: Reply, verifier: &VerifyService) -> Response {
@@ -470,13 +486,12 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
             apply_write(request, db, state_cache)?
         };
         Ok::<_, String>(match routed {
-            Routed::Html(page) => Reply::Done(Response { status: "200 OK", content_type: "text/html", body: page }),
             Routed::State => Reply::State(state_cache.state(db, request.shown_layer.as_deref(), String::new())?),
             Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
             Routed::Conflict(msg) => Reply::Done(Response::error("409 Conflict", &msg)),
         })
     })();
-    outcome.unwrap_or_else(|msg| Reply::Done(db_error_response("400 Bad Request", &msg)))
+    outcome.unwrap_or_else(|msg| Reply::Done(db_error_response("400 Bad Request", &msg, db)))
 }
 
 /// Runs a state-changing request in a transaction that is rolled back if the change breaks
@@ -734,7 +749,6 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// What a routed request produced. Responses that carry the spec state are rendered by the
 /// caller, after a write's transaction has been checked and committed.
 enum Routed {
-    Html(String),
     /// The full state JSON.
     State,
     NotFound(String),
@@ -819,9 +833,6 @@ fn delete_member(db: &Db, kind: MemberKind, id: i64, references: Option<&SpecRef
 
 /// `references`: where the spec's references point before the request (for writes).
 fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&SpecReferences>) -> Result<Routed, String> {
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        return Ok(Routed::Html(UI_HTML.to_string()));
-    }
     if method == "GET" && path == "/api/state" {
         return Ok(Routed::State);
     }
@@ -1229,7 +1240,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
 fn current_version(db: &Db, state_cache: &mut StateCache) -> Reply {
     match state_cache.snapshot(db) {
         Ok(snapshot) => Reply::Version(snapshot.version),
-        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     }
 }
 
@@ -1249,20 +1260,20 @@ fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer:
                         "the spec changed while it was being optimized; nothing was changed, optimize again",
                     ))
                 }
-                Err(NotApplied::Failed(e)) => return Reply::Done(db_error_response("500 Internal Server Error", &e)),
+                Err(NotApplied::Failed(e)) => return Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
             }
         }
     };
     match state_cache.state(db, shown_layer, opt_changes_json(changes)) {
         Ok(state) => Reply::State(state),
-        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     }
 }
 
 fn current_state_seq(db: &Db, state_cache: &mut StateCache) -> Reply {
     match state_cache.snapshot(db) {
         Ok(snapshot) => Reply::StateSeq(snapshot.seq),
-        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     }
 }
 
@@ -1273,7 +1284,7 @@ fn current_state_seq(db: &Db, state_cache: &mut StateCache) -> Reply {
 fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: ImportBase, db: &Db, state_cache: &mut StateCache) -> Reply {
     let current_seq = match state_cache.snapshot(db) {
         Ok(snapshot) => snapshot.seq,
-        Err(e) => return Reply::Done(db_error_response("500 Internal Server Error", &e)),
+        Err(e) => return Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     };
     let overwritten_writes = match base {
         ImportBase::ClientSaw { state_seq, server_id } => {
@@ -1290,11 +1301,11 @@ fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: Impo
     };
     state_cache.forget_snapshot();
     if let Err(e) = import::apply(db, prepared) {
-        return Reply::Done(db_error_response("500 Internal Server Error", &e));
+        return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
     }
     match state_cache.state(db, shown_layer, format!("\"overwritten_writes\":{}", overwritten_writes)) {
         Ok(state) => Reply::State(state),
-        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     }
 }
 
@@ -1380,9 +1391,32 @@ impl TestHooks {
     }
 }
 
+/// The numbering a `StateCache` gave out: what the next snapshot's `state_seq` and source
+/// generation are counted from.
+struct Published {
+    seq: u64,
+    latest_state: Option<(Arc<Vec<String>>, Arc<String>)>,
+    latest_version: Option<SourceVersion>,
+}
+
 impl StateCache {
     fn forget_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    fn published(&self) -> Published {
+        Published { seq: self.seq, latest_state: self.latest_state.clone(), latest_version: self.latest_version.clone() }
+    }
+
+    /// Forgets what a task whose transaction was rolled back saw, numbering included: a
+    /// snapshot of its write advanced `state_seq` (and the source generation) for a spec
+    /// that was never stored, and the next read, seeing the old spec again, would advance
+    /// it once more, so clients would see a change that did not happen.
+    fn discard_task(&mut self, published: Published) {
+        self.forget_snapshot();
+        self.seq = published.seq;
+        self.latest_state = published.latest_state;
+        self.latest_version = published.latest_version;
     }
 
     /// Drops the snapshot if another process committed to the DB since it was last looked
@@ -2268,11 +2302,12 @@ mod tests {
             let attempt = std::rc::Rc::new(std::cell::RefCell::new(None));
             let record = std::rc::Rc::clone(&attempt);
             cache.test_hooks.inside_transaction = Some(Box::new(move || {
-                *record.borrow_mut() = Some(other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]));
+                let outcome = other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]);
+                *record.borrow_mut() = Some((outcome, other.take_contention()));
             }));
             assert_eq!(status_of(run_db_task(http(method, path, &body), &db, &mut cache)), "state", "{} {}", method, path);
-            let outcome = attempt.borrow_mut().take().expect("hook ran");
-            assert!(outcome.as_ref().is_err_and(|e| db::is_contention(e)), "{} {}: {:?}", method, path, outcome);
+            let (outcome, contended) = attempt.borrow_mut().take().expect("hook ran");
+            assert!(outcome.is_err() && contended, "{} {}: {:?}", method, path, outcome);
         }
         assert!(!db.render_all_bspec().unwrap().contains("calls F"));
         file.other_process().execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]).expect("unlocked after the tasks");
@@ -2301,6 +2336,50 @@ mod tests {
 
         other.rollback();
         assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "state");
+    }
+
+    /// A request whose text looks like the old contention marker is still a bad request:
+    /// contention used to be read from the error message, which quotes the request.
+    #[test]
+    fn request_text_cannot_make_an_error_look_like_lock_contention() {
+        let file = TempDb::new("forged-contention");
+        let db = file.open_with(TWO_ACTIONS);
+        let mut cache = StateCache::default();
+        let rule = "{\"layer_id\":1,\"name\":\"x [lock contention]\",\"body\":\"no_such_name > 0\"}";
+        let reply = run_db_task(http("POST", "/api/rules", rule), &db, &mut cache);
+        assert_eq!(status_of(reply), "400 Bad Request");
+    }
+
+    fn state_seq_of(reply: Reply) -> u64 {
+        match reply {
+            Reply::State(state) => state.snapshot.seq,
+            other => panic!("expected a state, got {}", status_of(other)),
+        }
+    }
+
+    /// A write whose COMMIT fails (another process is still reading) changed nothing, so the
+    /// `state_seq` must not move: it used to keep the step the write's snapshot took, and the
+    /// next read stepped again, so clients saw two changes where there was none.
+    #[test]
+    fn a_failed_commit_leaves_the_state_sequence_alone() {
+        let file = TempDb::new("failed-commit");
+        let db = file.open_with(TWO_ACTIONS);
+        db.exec("PRAGMA busy_timeout = 50;").unwrap();
+        let mut cache = StateCache::default();
+        let seq = state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache));
+
+        // A reader's shared lock lets the write begin but not commit.
+        let other = file.other_process();
+        other.begin_read().unwrap();
+        other.layer_count().unwrap();
+        let rule = "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}";
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "503 Service Unavailable");
+        other.rollback();
+
+        assert_eq!(state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), seq);
+        assert!(!db.render_all_bspec().unwrap().contains("Mine"), "the write was not committed");
+        // The next real change is the next step.
+        assert_eq!(state_seq_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), seq + 1);
     }
 
     #[test]

@@ -144,7 +144,12 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         if let Some(ridx) = ctx.resources.iter().position(|r| r.name == lv.res_name) {
             lv.res_idx = Some(ridx);
             let r = &ctx.resources[ridx];
-            if let Some(sidx) = r.states.iter().position(|s| s == &lv.from_state) {
+            let below = |st: &str| ctx.members.state_only_below(&r.name, st, lv.layer_idx);
+            for st in std::iter::once(&lv.from_state).chain(&lv.target_states).filter(|st| below(st)) {
+                errors.push(fmt_err(names, lv.loc, lower_layer_member_error("state", st)));
+            }
+            if below(&lv.from_state) {
+            } else if let Some(sidx) = r.states.iter().position(|s| s == &lv.from_state) {
                 lv.from_state_idx = Some(sidx);
             } else {
                 errors.push(fmt_err(
@@ -157,7 +162,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 ));
             }
             for ts in &lv.target_states {
-                if let Some(tidx) = r.states.iter().position(|s| s == ts) {
+                if below(ts) {
+                } else if let Some(tidx) = r.states.iter().position(|s| s == ts) {
                     lv.target_state_idxs.push(tidx);
                 } else {
                     errors.push(fmt_err(
@@ -289,7 +295,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !br.body.is_empty() {
-                let mut sc = Scope::for_flow();
+                let mut sc = Scope::for_flow(br.layer_idx);
                 sc.push("actor", ValueType::Actor, act.loc);
                 for p in &act.params {
                     sc.push(&p._name, p.ty.clone(), p.loc);
@@ -342,7 +348,11 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         });
         for h in &mut ev.handlers {
             if let Some(ridx) = primary_res {
+                let state_below = ctx.members.state_only_below(&ctx.resources[ridx].name, &h.state_name, ev.layer_idx);
                 match ctx.resources[ridx].states.iter().position(|s| s == &h.state_name) {
+                    _ if state_below => {
+                        errors.push(fmt_err(names, h.loc, lower_layer_member_error("state", &h.state_name)))
+                    }
                     Some(sidx) => h.state_idx = Some(sidx),
                     None => errors.push(fmt_err(
                         names,
@@ -385,7 +395,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !h.body.is_empty() {
-                let mut sc = Scope::for_flow();
+                let mut sc = Scope::for_flow(ev.layer_idx);
                 for p in &ev.params {
                     sc.push(&p._name, p.ty.clone(), p.loc);
                 }
@@ -719,6 +729,8 @@ struct LookupCtx {
     systems: Vec<String>,
     resources: Vec<LookupRes>,
     relations: Vec<LookupRel>,
+    /// Which layers declare each field and state (writer-layer rule, see `MemberLayers`).
+    members: MemberLayers,
 }
 
 impl LookupCtx {
@@ -748,6 +760,7 @@ impl LookupCtx {
                     right: r.right_type.clone(),
                 })
                 .collect(),
+            members: spec.member_layers.clone(),
         }
     }
 }
@@ -773,6 +786,8 @@ struct Scope {
     /// variables through one flat per-flow list, so a `t` reused in a sibling block would be
     /// taken for the first `t` (hiding deadlocks and races on the second one).
     flow_bindings: Option<Vec<(String, SrcLoc)>>,
+    /// The layer that wrote the flow body being checked (its statements name fields too).
+    writer: usize,
 }
 
 impl Scope {
@@ -782,13 +797,15 @@ impl Scope {
             items: Vec::new(),
             quantifier_depth: 0,
             flow_bindings: None,
+            writer: 0,
         }
     }
 
     /// A scope for one action branch or event handler body.
-    fn for_flow() -> Self {
+    fn for_flow(writer: usize) -> Self {
         Self {
             flow_bindings: Some(Vec::new()),
+            writer,
             ..Self::new()
         }
     }
@@ -882,6 +899,7 @@ fn check_expr(
     errors: &mut Vec<String>,
 ) -> ValueType {
     let loc = expr.loc;
+    let writer = expr.origin_layer;
     let ty = match &mut expr.kind {
         ExprKind::IntLit(_) => ValueType::Int,
         ExprKind::BoolLit(_) => ValueType::Bool,
@@ -901,8 +919,13 @@ fn check_expr(
             *state_res_idx = None;
             *state_val_idx = None;
             *system_idx = None;
+            // A state only a lower layer adds to the resource is no state in the writer's view.
+            let state_below = |ridx: usize| ctx.members.state_only_below(&ctx.resources[ridx].name, name, writer);
             if let Some(t) = sc.lookup(name) {
                 t.clone()
+            } else if expected_state_res.is_some_and(state_below) {
+                errors.push(fmt_err(names, loc, lower_layer_member_error("state", name)));
+                ValueType::Unknown
             } else if let Some((ridx, sidx)) = hinted_state {
                 *state_res_idx = Some(ridx);
                 *state_val_idx = Some(sidx);
@@ -917,10 +940,15 @@ fn check_expr(
                 let mut found = Vec::new();
                 for (ridx, r) in ctx.resources.iter().enumerate() {
                     if let Some(sidx) = r.states.iter().position(|s| s == name) {
-                        found.push((ridx, sidx));
+                        if !state_below(ridx) {
+                            found.push((ridx, sidx));
+                        }
                     }
                 }
-                if found.len() == 1 {
+                if found.is_empty() && (0..ctx.resources.len()).any(state_below) {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("state", name)));
+                    ValueType::Unknown
+                } else if found.len() == 1 {
                     let (ridx, sidx) = found[0];
                     *state_res_idx = Some(ridx);
                     *state_val_idx = Some(sidx);
@@ -960,6 +988,9 @@ fn check_expr(
                             *field_idx = None;
                             ValueType::State { res_idx: ridx }
                         }
+                    } else if ctx.members.field_only_below(&r.name, field, writer) {
+                        errors.push(fmt_err(names, loc, lower_layer_member_error("field", field)));
+                        ValueType::Unknown
                     } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field) {
                         *field_idx = Some(fidx);
                         r.fields[fidx].1.clone()
@@ -1268,6 +1299,10 @@ fn check_query_filters(
 ) {
     let r = &ctx.resources[ridx];
     for (i, col) in filter_cols.iter().enumerate() {
+        if ctx.members.field_only_below(&r.name, col, sc.writer) {
+            errors.push(fmt_err(names, loc, lower_layer_member_error("field", col)));
+            continue;
+        }
         let col_ty = if col == "state" {
             Some(ValueType::State { res_idx: ridx })
         } else {
@@ -1414,6 +1449,8 @@ fn check_stmt_list(
                             format!("invalid state assigned to '{}.state'", target_name),
                         ));
                     }
+                } else if ctx.members.field_only_below(&r.name, field_name, sc.writer) {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("field", field_name)));
                 } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field_name) {
                     let vt = check_expr(names, ctx, sc, value, None, errors);
                     if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
@@ -1460,6 +1497,8 @@ fn check_stmt_list(
                                     format!("invalid state in create '{}' initializer", res_name),
                                 ));
                             }
+                        } else if ctx.members.field_only_below(&r.name, fname, sc.writer) {
+                            errors.push(fmt_err(names, val.loc, lower_layer_member_error("field", fname)));
                         } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == fname) {
                             let vt = check_expr(names, ctx, sc, val, None, errors);
                             if vt != ValueType::Unknown && vt != r.fields[fidx].1 {

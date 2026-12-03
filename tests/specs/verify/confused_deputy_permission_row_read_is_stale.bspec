@@ -1,0 +1,32 @@
+// The permission reads src.bonus when the action starts; by the time "Credit" runs another
+// flow may have made it negative (an earlier tx committed in between), so it cannot prove
+// that dst is only credited. It used to: permission conjuncts reading rows held everywhere.
+// expect: finding CONFUSED_DEPUTY
+// expect: output 'dst'
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst) { actor in Customer and owner(actor, src) and src.bonus >= 0 }
+action Move(src: Account, dst: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "First" locks(src) {
+            src.balance = src.balance + 1
+        }
+        tx "Credit" locks(src, dst) {
+            dst.balance = dst.balance + src.bonus
+        }
+    }
+}
