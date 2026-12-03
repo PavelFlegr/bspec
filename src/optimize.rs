@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::verify::VerifyFinding;
 
+#[cfg(test)]
+mod effect_trace;
+
 #[derive(Debug, Clone)]
 pub struct OptChange {
     pub pass: String,
@@ -1285,6 +1288,123 @@ system Payments
             "tx \"T\" locks(acc) {\n call Ledger.Post(acc, t.state)\n acc.balance = 0\n }",
         );
         assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
+    }
+
+    fn spec_names(spec: &Spec) -> SpecNames {
+        SpecNames {
+            action_sys: HashMap::new(),
+            resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
+            returned_resource: spec
+                .actions
+                .iter()
+                .filter_map(|a| match &a.return_type {
+                    Some(ValueType::Resource { name, .. }) => Some((a.name.clone(), name.clone())),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Every flow of `spec` as `(name, params, body)`.
+    fn flows(spec: &Spec) -> Vec<(String, &[ParamDecl], &[Stmt])> {
+        let actions = spec.actions.iter().flat_map(|a| {
+            a.branches.iter().map(move |b| (format!("{} :: on {}", a.name, b.category.as_str()), &a.params[..], &b.body[..]))
+        });
+        let events = spec.events.iter().flat_map(|e| {
+            e.handlers.iter().map(move |h| (format!("{} :: on {}", e.name, h.state_name), &e.params[..], &h.body[..]))
+        });
+        actions.chain(events).collect()
+    }
+
+    /// Optimizes a resolved, sema-clean spec and checks that the result still passes sema and
+    /// that every flow keeps its effect trace (see `effect_trace`). Returns the problems.
+    fn check_optimization_preserves_flows(label: &str, spec: &Spec) -> Vec<String> {
+        let mut optimized = spec.clone();
+        optimize_spec(&mut optimized);
+        let mut problems = Vec::new();
+        if let Err(errors) = crate::sema::sema_check(label, &mut optimized.clone()) {
+            problems.push(format!("{label}: optimized spec fails sema: {errors:?}"));
+        }
+        let (names_before, names_after) = (spec_names(spec), spec_names(&optimized));
+        for ((flow, params, before), (_, _, after)) in flows(spec).into_iter().zip(flows(&optimized)) {
+            let original = effect_trace::flow_trace(&names_before, params, before);
+            let rewritten = effect_trace::flow_trace(&names_after, params, after);
+            if let Some(problem) = effect_trace::trace_mismatch(&original, &rewritten) {
+                problems.push(format!("{label} / {flow}: {problem}"));
+            }
+        }
+        problems
+    }
+
+    /// Parses, resolves and sema-checks a spec source; `None` if it is not a valid spec.
+    fn resolved_spec(label: &str, src: &str) -> Option<Spec> {
+        let mut spec = Spec::default();
+        parser::parse_into_spec(label, src, &mut spec).ok()?;
+        crate::layers::resolve_layers(label, &mut spec, None).ok()?;
+        crate::sema::sema_check(label, &mut spec).ok()?;
+        Some(spec)
+    }
+
+    fn spec_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                spec_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "bspec") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_flows_keep_their_effects() {
+        // Some specs probe the parser's nesting cap.
+        crate::deep_stack::run_with_deep_stack(check_all_repository_specs);
+    }
+
+    fn check_all_repository_specs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        spec_files(&root.join("tests/specs"), &mut files);
+        spec_files(&root.join("examples"), &mut files);
+        files.sort();
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        for path in &files {
+            let mut spec = Spec::default();
+            if crate::load_file_recursive(path, &mut HashSet::new(), &mut spec).is_err() {
+                continue;
+            }
+            let label = path.display().to_string();
+            if crate::layers::resolve_layers(&label, &mut spec, None).is_err() || crate::sema::sema_check(&label, &mut spec).is_err() {
+                continue;
+            }
+            checked += 1;
+            problems.extend(check_optimization_preserves_flows(&label, &spec));
+        }
+        assert!(checked > 50, "only {checked} specs checked");
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// The flows the reviewer found to be miscompiled, as full specs.
+    #[test]
+    fn optimized_reviewer_flows_keep_their_effects() {
+        let flows = [
+            "assume acc.state == Active\n call Ledger.Post(acc, amount)\n tx \"A\" locks(acc) {\n acc.state = Frozen\n }\n call Ledger.Post(acc, amount)\n tx \"B\" locks(acc) {\n acc.balance = 0\n }",
+            "assume acc.state == Active and t.state == Pending\n call Ledger.Post(acc, amount)\n tx \"A\" locks(t) {\n t.state = Done\n }\n call Ledger.Post(acc, amount)\n tx \"B\" locks(acc) {\n acc.balance = 0\n }",
+            "if true {\n let b = query Account by(balance == amount)\n assume b.balance > 0\n }\n tx locks(acc) {\n acc.balance = 0\n }",
+            "tx \"A\" locks(acc) {\n acc.balance = 1\n let t2 = create Transfer {}\n }\n tx \"B\" locks(t2) {\n t2.state = Done\n }",
+            "let b = query Account by(balance == amount)\n tx \"T\" locks(acc) {\n call Ledger.Post(b, b.balance)\n acc.balance = acc.balance - amount\n }",
+            "tx \"T\" locks(acc) {\n call Ledger.Post(acc, amount)\n acc.balance = 1\n let r = call Ledger.Post(acc, amount)\n }\n spawn Done(acc)",
+        ];
+        for flow in flows {
+            let src = format!(
+                "{PRELUDE}\nevent Done(acc: Account) {{\n    on Active\n}}\naction X(acc: Account, t: Transfer, amount: int) {{\n    on Ok {{\n{flow}\n    }}\n}}\n"
+            );
+            let spec = resolved_spec("test.bspec", &src).unwrap_or_else(|| panic!("spec is valid:\n{src}"));
+            let problems = check_optimization_preserves_flows("test.bspec", &spec);
+            assert!(problems.is_empty(), "{flow}\n{}", problems.join("\n"));
+        }
     }
 
     #[test]
