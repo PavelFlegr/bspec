@@ -40,9 +40,9 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
                 continue;
             }
             let target = format!("{} :: on {}", act_name, br.category.as_str());
-            optimize_stmt_block(&target, owner_sys, &spec_names, &mut br.body, &mut changes);
-            let mut local_types = resource_typed_params(&act.params);
-            canonicalize_lock_order(&target, &spec_names, &mut br.body, &mut local_types, &mut changes);
+            let param_types = resource_typed_params(&act.params);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &mut br.body, &mut changes);
+            canonicalize_lock_order(&target, &spec_names, &mut br.body, &mut param_types.clone(), &mut changes);
         }
     }
 
@@ -55,9 +55,9 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
                 continue;
             }
             let target = format!("{} :: on {}", ev_name, h.state_name);
-            optimize_stmt_block(&target, owner_sys, &spec_names, &mut h.body, &mut changes);
-            let mut local_types = resource_typed_params(&ev.params);
-            canonicalize_lock_order(&target, &spec_names, &mut h.body, &mut local_types, &mut changes);
+            let param_types = resource_typed_params(&ev.params);
+            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &mut h.body, &mut changes);
+            canonicalize_lock_order(&target, &spec_names, &mut h.body, &mut param_types.clone(), &mut changes);
         }
     }
 
@@ -87,216 +87,323 @@ struct SpecNames {
     returned_resource: HashMap<String, String>,
 }
 
+/// In-scope row variables and their resource type. A name missing from the map is either
+/// not a row or of unknown type; passes must treat it conservatively.
+type RowTypes = HashMap<String, String>;
+
+/// Rewrites one statement block. `entry_types` are the row variables in scope at its start.
+///
+/// Every pass keeps the meaning of the flow (which rows are read, written and locked, in which
+/// order, and which values every name refers to) except for the deliberate change it names:
+/// more atomicity, a call outside a lock, or an extra re-check. Each pass states the
+/// preconditions that make this hold; `tests::optimized_flows_keep_their_effects` checks them
+/// on every spec in the repository.
 fn optimize_stmt_block(
     target: &str,
     owner_sys: Option<usize>,
     names: &SpecNames,
+    entry_types: &RowTypes,
     stmts: &mut Vec<Stmt>,
     changes: &mut Vec<OptChange>,
 ) {
-    // Pass 1: Constant `if` folding + recursive optimization inside `if` / `for`
+    fold_constant_ifs(target, owner_sys, names, entry_types, stmts, changes);
+    hoist_cross_system_calls(target, owner_sys, names, entry_types, stmts, changes);
+    absorb_spawns_into_tx(target, stmts, changes);
+    coalesce_adjacent_txs(target, stmts, changes);
+    recheck_assumes_under_lock(target, names, entry_types, stmts, changes);
+    remove_unused_queries(target, stmts, changes);
+}
+
+fn change(pass: &str, target: &str, description: String) -> OptChange {
+    OptChange { pass: pass.to_string(), target: target.to_string(), description }
+}
+
+/// Pass 1: replaces `if true/false { ... }` by the taken branch, and optimizes nested blocks.
+///
+/// Precondition: the taken branch binds no name. Spliced into the enclosing block, its `let`s
+/// would become visible to later statements and change which row a later name refers to (or
+/// clash with a later binding of the same name), so such an `if` is kept as is.
+fn fold_constant_ifs(
+    target: &str,
+    owner_sys: Option<usize>,
+    names: &SpecNames,
+    entry_types: &RowTypes,
+    stmts: &mut Vec<Stmt>,
+    changes: &mut Vec<OptChange>,
+) {
+    let mut types = entry_types.clone();
     let mut folded = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
-        match st.kind {
-            StmtKind::If {
-                cond,
-                mut then_body,
-                mut else_body,
-            } => {
-                if let ExprKind::BoolLit(b) = cond.kind {
-                    changes.push(OptChange {
-                        pass: "DEAD_CODE_ELIMINATION".to_string(),
-                        target: target.to_string(),
-                        description: format!("Folded constant `if {}` branch", b),
-                    });
-                    let mut chosen = if b { then_body } else { else_body };
-                    optimize_stmt_block(target, owner_sys, names, &mut chosen, changes);
-                    folded.extend(chosen);
-                } else {
-                    optimize_stmt_block(target, owner_sys, names, &mut then_body, changes);
-                    optimize_stmt_block(target, owner_sys, names, &mut else_body, changes);
-                    folded.push(Stmt {
-                        loc: st.loc,
-                        kind: StmtKind::If {
-                            cond,
-                            then_body,
-                            else_body,
-                        },
-                    });
+        let mut produced = match st.kind {
+            StmtKind::If { cond, mut then_body, mut else_body } => {
+                let constant = match cond.kind {
+                    ExprKind::BoolLit(b) => Some(b),
+                    _ => None,
+                };
+                match constant {
+                    Some(b) if block_bindings(if b { &then_body } else { &else_body }).is_empty() => {
+                        changes.push(change(
+                            "DEAD_CODE_ELIMINATION",
+                            target,
+                            format!("Folded constant `if {}` branch", b),
+                        ));
+                        let mut chosen = if b { then_body } else { else_body };
+                        optimize_stmt_block(target, owner_sys, names, &types, &mut chosen, changes);
+                        chosen
+                    }
+                    _ => {
+                        optimize_stmt_block(target, owner_sys, names, &types, &mut then_body, changes);
+                        optimize_stmt_block(target, owner_sys, names, &types, &mut else_body, changes);
+                        vec![Stmt { loc: st.loc, kind: StmtKind::If { cond, then_body, else_body } }]
+                    }
                 }
             }
-            StmtKind::ForQuery {
-                var_name,
-                res_name,
-                filter_cols,
-                filter_values,
-                mut body,
-            } => {
-                optimize_stmt_block(target, owner_sys, names, &mut body, changes);
-                folded.push(Stmt {
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, mut body } => {
+                let mut body_types = types.clone();
+                body_types.insert(var_name.clone(), res_name.clone());
+                optimize_stmt_block(target, owner_sys, names, &body_types, &mut body, changes);
+                vec![Stmt {
                     loc: st.loc,
-                    kind: StmtKind::ForQuery {
-                        var_name,
-                        res_name,
-                        filter_cols,
-                        filter_values,
-                        body,
-                    },
-                });
+                    kind: StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body },
+                }]
             }
-            other => folded.push(Stmt { loc: st.loc, kind: other }),
+            other => vec![Stmt { loc: st.loc, kind: other }],
+        };
+        for st in &produced {
+            bind_row_types(st, names, &mut types);
         }
+        folded.append(&mut produced);
     }
     *stmts = folded;
+}
 
-    // Pass 2: Hoist cross-system calls out of `tx` blocks (eliminates CROSS_SYSTEM_TX).
-    // Only calls at the very start or very end of the tx move, so no other statement is
-    // reordered relative to them and every call result is still defined before its uses.
-    // A call whose arguments read fields of a locked row stays: moved out, it would read
-    // the row without holding the lock.
+/// Pass 2: hoists cross-system calls out of `tx` blocks (eliminates CROSS_SYSTEM_TX).
+///
+/// Preconditions, per moved call:
+/// - it is at the very start or very end of the tx, so no other statement is reordered
+///   relative to it and every call result is still defined before its uses;
+/// - its result binding is not a lock variable (`tx locks(acc) { let acc = call ... }`):
+///   moved before the tx, it would change which row the tx locks;
+/// - its arguments read no field of a row that may be locked by the tx. Moved out, the read
+///   would happen without the lock. Any row whose type matches a locked row's type may alias
+///   it, so only reads of rows of other (known) types are safe.
+fn hoist_cross_system_calls(
+    target: &str,
+    owner_sys: Option<usize>,
+    names: &SpecNames,
+    entry_types: &RowTypes,
+    stmts: &mut Vec<Stmt>,
+    changes: &mut Vec<OptChange>,
+) {
+    let mut types = entry_types.clone();
     let mut hoisted = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
-        if let StmtKind::Tx { label, locks, mut body } = st.kind {
-            let is_cross = |s: &Stmt| {
-                is_cross_system_call(s, owner_sys, &names.action_sys) && !call_reads_locked_fields(s, &locks, &names.resources)
-            };
-            let leading = body.iter().take_while(|s| is_cross(s)).count();
-            let trailing = body[leading..].iter().rev().take_while(|s| is_cross(s)).count();
-            let after: Vec<Stmt> = body.split_off(body.len() - trailing);
-            let before: Vec<Stmt> = body.drain(..leading).collect();
-            for (moved, place) in before.iter().map(|s| (s, "before")).chain(after.iter().map(|s| (s, "after"))) {
-                changes.push(OptChange {
-                    pass: "HOIST_CROSS_SYSTEM_CALL".to_string(),
-                    target: target.to_string(),
-                    description: format!("Hoisted cross-system call '{}' {} `tx`", callee_of(moved), place),
-                });
-            }
-            hoisted.extend(before);
-            if !body.is_empty() {
-                hoisted.push(Stmt {
-                    loc: st.loc,
-                    kind: StmtKind::Tx { label, locks, body },
-                });
-            } else {
-                changes.push(OptChange {
-                    pass: "DEAD_CODE_ELIMINATION".to_string(),
-                    target: target.to_string(),
-                    description: "Removed empty `tx` block after hoisting".to_string(),
-                });
-            }
-            hoisted.extend(after);
-        } else {
+        let StmtKind::Tx { label, locks, mut body } = st.kind else {
+            bind_row_types(&st, names, &mut types);
             hoisted.push(st);
+            continue;
+        };
+        let locked = LockedTypes::of(&locks, &types, &names.resources);
+        let mut types_in_body = types.clone();
+        let movable: Vec<bool> = body
+            .iter()
+            .map(|s| {
+                let ok = is_cross_system_call(s, owner_sys, &names.action_sys)
+                    && !binds_lock_variable(s, &locks)
+                    && !call_reads_possibly_locked_fields(s, &locked, &types_in_body);
+                bind_row_types(s, names, &mut types_in_body);
+                ok
+            })
+            .collect();
+        let leading = movable.iter().take_while(|&&m| m).count();
+        let trailing = movable[leading..].iter().rev().take_while(|&&m| m).count();
+        let after: Vec<Stmt> = body.split_off(body.len() - trailing);
+        let before: Vec<Stmt> = body.drain(..leading).collect();
+        for (moved, place) in before.iter().map(|s| (s, "before")).chain(after.iter().map(|s| (s, "after"))) {
+            changes.push(change(
+                "HOIST_CROSS_SYSTEM_CALL",
+                target,
+                format!("Hoisted cross-system call '{}' {} `tx`", callee_of(moved), place),
+            ));
         }
+        hoisted.extend(before);
+        if !body.is_empty() {
+            hoisted.push(Stmt { loc: st.loc, kind: StmtKind::Tx { label, locks, body } });
+        } else {
+            changes.push(change("DEAD_CODE_ELIMINATION", target, "Removed empty `tx` block after hoisting".to_string()));
+        }
+        hoisted.extend(after);
+        types = types_in_body;
     }
     *stmts = hoisted;
+}
 
-    // Pass 3: Absorb `spawn` immediately following a mutating `tx` into the `tx` (transactional outbox)
+/// Pass 3: moves a `spawn` that directly follows a mutating `tx` into it (transactional
+/// outbox). The spawn stays in the same position relative to every other statement.
+fn absorb_spawns_into_tx(target: &str, stmts: &mut Vec<Stmt>, changes: &mut Vec<OptChange>) {
     let mut outboxed: Vec<Stmt> = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
-        let is_spawn = matches!(&st.kind, StmtKind::Spawn { .. });
-        if is_spawn {
-            if let Some(prev) = outboxed.last_mut() {
-                if let StmtKind::Tx { ref mut body, ref label, .. } = prev.kind {
-                    if block_has_mutation(body) {
-                        let ev_name = match &st.kind {
-                            StmtKind::Spawn { event_name, .. } => event_name.clone(),
-                            _ => String::new(),
-                        };
-                        changes.push(OptChange {
-                            pass: "OUTBOX_ABSORB_SPAWN".to_string(),
-                            target: target.to_string(),
-                            description: format!(
-                                "Moved `spawn {}` inside preceding `tx` '{}' (transactional outbox)",
-                                ev_name,
-                                label.as_deref().unwrap_or("tx")
-                            ),
-                        });
-                        body.push(st);
-                        continue;
-                    }
+        if let (StmtKind::Spawn { event_name, .. }, Some(prev)) = (&st.kind, outboxed.last_mut()) {
+            if let StmtKind::Tx { body, label, .. } = &mut prev.kind {
+                if block_has_mutation(body) {
+                    changes.push(change(
+                        "OUTBOX_ABSORB_SPAWN",
+                        target,
+                        format!(
+                            "Moved `spawn {}` inside preceding `tx` '{}' (transactional outbox)",
+                            event_name,
+                            label.as_deref().unwrap_or("tx")
+                        ),
+                    ));
+                    body.push(st);
+                    continue;
                 }
             }
         }
         outboxed.push(st);
     }
     *stmts = outboxed;
+}
 
-    // Pass 4: Coalesce adjacent `tx` blocks into a single atomic `tx` (reduces round-trips & split-tx hazards)
+/// Pass 4: merges adjacent `tx` blocks into one atomic `tx` (fewer round-trips, no split-tx
+/// hazard).
+///
+/// Precondition: no lock of the second tx names a variable bound inside the first. Its locks
+/// would move above that binding and lock a different row (the earlier binding of that name)
+/// or an undefined one. With that excluded, equal lock names in both txs denote the same row,
+/// so deduplicating them by name is exact.
+fn coalesce_adjacent_txs(target: &str, stmts: &mut Vec<Stmt>, changes: &mut Vec<OptChange>) {
     let mut coalesced: Vec<Stmt> = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
-        if let StmtKind::Tx {
-            label: lbl2,
-            locks: locks2,
-            body: body2,
-        } = st.kind
-        {
-            if let Some(prev) = coalesced.last_mut() {
-                if let StmtKind::Tx {
-                    label: ref mut lbl1,
-                    locks: ref mut locks1,
-                    body: ref mut body1,
-                } = prev.kind
-                {
-                    let n1 = lbl1.clone().unwrap_or_else(|| "tx".to_string());
-                    let n2 = lbl2.clone().unwrap_or_else(|| "tx".to_string());
-                    changes.push(OptChange {
-                        pass: "COALESCE_ADJACENT_TX".to_string(),
-                        target: target.to_string(),
-                        description: format!("Coalesced adjacent transactions '{}' and '{}' into one atomic `tx`", n1, n2),
-                    });
-                    *lbl1 = combine_tx_labels(lbl1.take(), lbl2);
-                    for l in locks2 {
-                        if !locks1.contains(&l) {
-                            locks1.push(l);
-                        }
-                    }
-                    body1.extend(body2);
+        if let (StmtKind::Tx { locks: second_locks, .. }, Some(prev)) = (&st.kind, coalesced.last()) {
+            if let StmtKind::Tx { body: first_body, .. } = &prev.kind {
+                let bound_in_first = block_bindings(first_body);
+                if second_locks.iter().any(|l| bound_in_first.contains(l)) {
+                    coalesced.push(st);
                     continue;
                 }
+                let StmtKind::Tx { label: label2, locks: locks2, body: body2 } = st.kind else { unreachable!() };
+                let Some(Stmt { kind: StmtKind::Tx { label: label1, locks: locks1, body: body1 }, .. }) = coalesced.last_mut()
+                else {
+                    unreachable!()
+                };
+                changes.push(change(
+                    "COALESCE_ADJACENT_TX",
+                    target,
+                    format!(
+                        "Coalesced adjacent transactions '{}' and '{}' into one atomic `tx`",
+                        label1.as_deref().unwrap_or("tx"),
+                        label2.as_deref().unwrap_or("tx")
+                    ),
+                ));
+                *label1 = combine_tx_labels(label1.take(), label2);
+                for lock in locks2 {
+                    if !locks1.contains(&lock) {
+                        locks1.push(lock);
+                    }
+                }
+                body1.extend(body2);
+                continue;
             }
-            coalesced.push(Stmt {
-                loc: st.loc,
-                kind: StmtKind::Tx {
-                    label: lbl2,
-                    locks: locks2,
-                    body: body2,
-                },
-            });
-        } else {
-            coalesced.push(st);
         }
+        coalesced.push(st);
     }
     *stmts = coalesced;
+}
 
-    // Pass 5: Re-check pre-yield `assume x.state == ...` inside post-yield `tx` (eliminates TOCTOU_INTERLEAVING_BUG)
-    recheck_assumes_under_lock(target, stmts, changes);
-
-    // Pass 6: Dead pure query elimination (remove `let x = query ...` when `x` is never read)
+/// Pass 6: removes `let x = query ...` when `x` is never read.
+fn remove_unused_queries(target: &str, stmts: &mut Vec<Stmt>, changes: &mut Vec<OptChange>) {
     let mut used_vars: HashSet<String> = HashSet::new();
     for st in stmts.iter() {
         collect_used_vars(st, &mut used_vars);
     }
-    let mut cleaned = Vec::with_capacity(stmts.len());
-    for st in stmts.drain(..) {
-        if let StmtKind::Query {
-            var_name: Some(ref v),
-            ref res_name,
-            ..
-        } = st.kind
-        {
-            if !used_vars.contains(v) {
-                changes.push(OptChange {
-                    pass: "DEAD_CODE_ELIMINATION".to_string(),
-                    target: target.to_string(),
-                    description: format!("Removed unused read `let {} = query {}`", v, res_name),
-                });
-                continue;
-            }
+    stmts.retain(|st| match &st.kind {
+        StmtKind::Query { var_name: Some(v), res_name, .. } if !used_vars.contains(v) => {
+            changes.push(change(
+                "DEAD_CODE_ELIMINATION",
+                target,
+                format!("Removed unused read `let {} = query {}`", v, res_name),
+            ));
+            false
         }
-        cleaned.push(st);
+        _ => true,
+    });
+}
+
+/// Names a statement binds in the enclosing scope: its own `let`, plus those of a `tx` body
+/// (a `tx` is not a lexical scope; `if` and `for` bodies are).
+fn stmt_bindings(st: &Stmt, out: &mut Vec<String>) {
+    match &st.kind {
+        StmtKind::LetCall { var_name, .. } => out.push(var_name.clone()),
+        StmtKind::Create { var_name: Some(v), .. }
+        | StmtKind::Upsert { var_name: Some(v), .. }
+        | StmtKind::Query { var_name: Some(v), .. } => out.push(v.clone()),
+        StmtKind::Tx { body, .. } => body.iter().for_each(|s| stmt_bindings(s, out)),
+        _ => {}
     }
-    *stmts = cleaned;
+}
+
+/// Names a block binds that stay visible after it (if spliced into the enclosing block).
+fn block_bindings(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    stmts.iter().for_each(|s| stmt_bindings(s, &mut out));
+    out
+}
+
+/// Updates `types` with the row bindings `st` makes visible after it.
+fn bind_row_types(st: &Stmt, names: &SpecNames, types: &mut RowTypes) {
+    match &st.kind {
+        StmtKind::Create { var_name: Some(v), res_name, .. }
+        | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+        | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+            types.insert(v.clone(), res_name.clone());
+        }
+        StmtKind::LetCall { var_name, callee, .. } => match names.returned_resource.get(callee) {
+            Some(res_name) => {
+                types.insert(var_name.clone(), res_name.clone());
+            }
+            // Rebinding to a non-resource value shadows any earlier row variable.
+            None => {
+                types.remove(var_name);
+            }
+        },
+        StmtKind::Tx { body, .. } => body.iter().for_each(|s| bind_row_types(s, names, types)),
+        _ => {}
+    }
+}
+
+/// Resource types a `tx locks(...)` list may cover.
+enum LockedTypes {
+    Known(HashSet<String>),
+    /// Some lock is of unknown type: every row may be locked.
+    Unknown,
+}
+
+impl LockedTypes {
+    /// A lock is a row variable (its type) or a resource name (the whole table).
+    fn of(locks: &[String], types: &RowTypes, resource_names: &HashSet<String>) -> Self {
+        let mut known = HashSet::new();
+        for lock in locks {
+            match types.get(lock) {
+                Some(ty) => known.insert(ty.clone()),
+                None if resource_names.contains(lock) => known.insert(lock.clone()),
+                None => return LockedTypes::Unknown,
+            };
+        }
+        LockedTypes::Known(known)
+    }
+
+    fn may_cover(&self, row_type: Option<&String>) -> bool {
+        match (self, row_type) {
+            (LockedTypes::Known(set), Some(ty)) => set.contains(ty),
+            _ => true,
+        }
+    }
+}
+
+/// True for `let <lock variable> = call ...`.
+fn binds_lock_variable(st: &Stmt, locks: &[String]) -> bool {
+    matches!(&st.kind, StmtKind::LetCall { var_name, .. } if locks.contains(var_name))
 }
 
 fn is_cross_system_call(st: &Stmt, owner_sys: Option<usize>, action_sys: &HashMap<String, Option<usize>>) -> bool {
@@ -308,24 +415,28 @@ fn is_cross_system_call(st: &Stmt, owner_sys: Option<usize>, action_sys: &HashMa
     owner_sys.is_some() && callee_sys.is_some() && owner_sys != callee_sys
 }
 
-/// True if a call argument reads a field (`acc.balance`, `acc.state`) of a row named in `locks`.
-/// Passing the row itself (its identity) or other values does not read locked data. A lock on
-/// a whole resource type covers rows of any variable, so then every field read counts.
-fn call_reads_locked_fields(st: &Stmt, locks: &[String], resource_names: &HashSet<String>) -> bool {
+/// True if a call argument reads a field (`b.balance`, `b.state`) of a row that may be one of
+/// the locked rows: a row of a locked type (it may alias a locked row) or of unknown type.
+/// Passing a row itself (its identity) or other values does not read locked data.
+fn call_reads_possibly_locked_fields(st: &Stmt, locked: &LockedTypes, types: &RowTypes) -> bool {
     let args = match &st.kind {
         StmtKind::Call { args, .. } | StmtKind::LetCall { args, .. } => args,
         _ => return false,
     };
-    let locks_whole_table = locks.iter().any(|l| resource_names.contains(l));
-    args.iter().any(|arg| expr_reads_field_of(arg, &|row| locks_whole_table || locks.iter().any(|l| l == row)))
+    args.iter().any(|arg| expr_reads_field_of(arg, &|row| locked.may_cover(row.and_then(|r| types.get(r)))))
 }
 
-/// True if `e` reads a field of a row variable for which `is_locked` holds.
-fn expr_reads_field_of(e: &Expr, is_locked: &dyn Fn(&str) -> bool) -> bool {
+/// True if `e` reads a field of a row for which `is_locked` holds. The row is given by its
+/// variable name, or `None` for a computed row (`a.link.balance`).
+fn expr_reads_field_of(e: &Expr, is_locked: &dyn Fn(Option<&str>) -> bool) -> bool {
     let reads = |e: &Expr| expr_reads_field_of(e, is_locked);
     match &e.kind {
         ExprKind::Field { target, .. } => {
-            matches!(&target.kind, ExprKind::Ident { name, .. } if is_locked(name)) || reads(target)
+            let row = match &target.kind {
+                ExprKind::Ident { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            is_locked(row) || reads(target)
         }
         ExprKind::RelCall { arg0, arg1, .. } => reads(arg0) || reads(arg1),
         ExprKind::InGroup { actor, .. } => reads(actor),
@@ -428,55 +539,103 @@ fn canonicalize_lock_order(
     }
 }
 
-/// Copies a pre-yield `assume x.state ...` into a later `tx` that mutates `x`, so the
-/// condition is re-checked under the lock. An assume stops being copied once `x.state`
-/// (or the binding `x`) is written, because it no longer describes `x` at that point.
-fn recheck_assumes_under_lock(target: &str, stmts: &mut [Stmt], changes: &mut Vec<OptChange>) {
-    let mut pre_yield_assumes: Vec<(String, Expr, SrcLoc)> = Vec::new();
+/// One top-level conjunct of a pre-yield `assume` that reads some row's `.state`, and the
+/// names it depends on.
+struct PendingRecheck {
+    conjunct: Expr,
+    loc: SrcLoc,
+    /// Row variables whose fields it reads (`acc` in `acc.state`).
+    rows: Vec<String>,
+    /// Every identifier it mentions (rows, parameters, state names).
+    idents: HashSet<String>,
+    /// `(row type, field)` it reads; the type is `None` if unknown.
+    reads: Vec<(Option<String>, String)>,
+}
+
+impl PendingRecheck {
+    /// `None` when the conjunct is not about a row's state, or reads a computed row
+    /// (`a.link.state`) whose identity this pass cannot track.
+    fn new(conjunct: &Expr, loc: SrcLoc, types: &RowTypes) -> Option<Self> {
+        let mut state_rows = Vec::new();
+        collect_state_vars(conjunct, &mut state_rows);
+        let mut reads = Vec::new();
+        if state_rows.is_empty() || !collect_field_reads(conjunct, &mut reads) {
+            return None;
+        }
+        let mut idents = HashSet::new();
+        collect_expr_vars(conjunct, &mut idents);
+        let mut rows: Vec<String> = reads.iter().map(|(row, _)| row.clone()).collect();
+        rows.dedup();
+        let reads = reads.into_iter().map(|(row, field)| (types.get(&row).cloned(), field)).collect();
+        Some(Self { conjunct: conjunct.clone(), loc, rows, idents, reads })
+    }
+
+    /// Still true after `effects` unless they rebind a name it uses or may write a field it
+    /// reads. A write to any row of the same (or unknown) type counts: the rows may alias.
+    fn survives(&self, effects: &StmtEffects) -> bool {
+        let may_alias = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+        !effects.deletes
+            && self.idents.iter().all(|n| !effects.bound.contains(n))
+            && self.reads.iter().all(|(read_type, read_field)| {
+                !effects.written.iter().any(|(ty, field)| field == read_field && may_alias(ty, read_type))
+            })
+    }
+}
+
+/// Pass 5: copies a pre-yield `assume` about row states into a later `tx` that mutates those
+/// rows, so the condition is re-checked under the lock (eliminates TOCTOU_INTERLEAVING_BUG).
+///
+/// Preconditions, per copied conjunct (`assume a and b` is split into `a`, `b`):
+/// - every row it reads is locked by the target tx, which also writes or deletes one of them;
+/// - no statement since the assume rebound a name it uses or may have written a field it
+///   reads (e.g. an earlier `tx` that set `t.state = Done`). Otherwise the copy re-checks a
+///   condition this flow itself made false, and the tx could never succeed.
+fn recheck_assumes_under_lock(
+    target: &str,
+    names: &SpecNames,
+    entry_types: &RowTypes,
+    stmts: &mut [Stmt],
+    changes: &mut Vec<OptChange>,
+) {
+    let mut types = entry_types.clone();
+    let mut pending: Vec<PendingRecheck> = Vec::new();
     let mut seen_yield = false;
     for st in stmts.iter_mut() {
         match &mut st.kind {
             StmtKind::Assume { cond } if !seen_yield => {
-                let mut vars = Vec::new();
-                collect_state_vars(cond, &mut vars);
-                for v in vars {
-                    pre_yield_assumes.push((v, cond.clone(), st.loc));
-                }
+                let mut conjuncts = Vec::new();
+                split_conjuncts(cond, &mut conjuncts);
+                pending.extend(conjuncts.into_iter().filter_map(|c| PendingRecheck::new(c, st.loc, &types)));
             }
-            StmtKind::Tx { body, label, .. } if seen_yield && !pre_yield_assumes.is_empty() => {
-                let mut already_checked: Vec<String> = Vec::new();
+            StmtKind::Tx { body, label, locks } if seen_yield => {
+                let mutated = top_level_mutated_rows(body);
+                let mut present: Vec<String> = Vec::new();
                 for inner in body.iter() {
                     if let StmtKind::Assume { cond } = &inner.kind {
-                        collect_state_vars(cond, &mut already_checked);
+                        let mut conjuncts = Vec::new();
+                        split_conjuncts(cond, &mut conjuncts);
+                        present.extend(conjuncts.into_iter().map(render_expr));
                     }
                 }
                 let mut to_insert: Vec<Stmt> = Vec::new();
-                for inner in body.iter() {
-                    let mutated_var = match &inner.kind {
-                        StmtKind::Assign { target_name, .. } => target_name.as_str(),
-                        StmtKind::Delete { target_name, by_key: None } => target_name.as_str(),
-                        _ => continue,
-                    };
-                    if already_checked.iter().any(|v| v == mutated_var) {
+                for check in &pending {
+                    let applies = check.rows.iter().all(|r| locks.contains(r))
+                        && check.rows.iter().any(|r| mutated.contains(r));
+                    let text = render_expr(&check.conjunct);
+                    if !applies || present.contains(&text) {
                         continue;
                     }
-                    let Some((_, cond_expr, cloc)) = pre_yield_assumes.iter().find(|(v, _, _)| v == mutated_var) else {
-                        continue;
-                    };
-                    already_checked.push(mutated_var.to_string());
-                    to_insert.push(Stmt {
-                        loc: *cloc,
-                        kind: StmtKind::Assume { cond: cond_expr.clone() },
-                    });
-                    changes.push(OptChange {
-                        pass: "RECHECK_UNDER_LOCK".to_string(),
-                        target: target.to_string(),
-                        description: format!(
-                            "Inserted post-yield `assume` re-check on '{}' inside `tx` '{}' to prevent TOCTOU race",
-                            mutated_var,
+                    changes.push(change(
+                        "RECHECK_UNDER_LOCK",
+                        target,
+                        format!(
+                            "Inserted post-yield `assume {}` re-check inside `tx` '{}' to prevent TOCTOU race",
+                            text,
                             label.as_deref().unwrap_or("tx")
                         ),
-                    });
+                    ));
+                    present.push(text);
+                    to_insert.push(Stmt { loc: check.loc, kind: StmtKind::Assume { cond: check.conjunct.clone() } });
                 }
                 if !to_insert.is_empty() {
                     to_insert.append(body);
@@ -485,43 +644,147 @@ fn recheck_assumes_under_lock(target: &str, stmts: &mut [Stmt], changes: &mut Ve
             }
             _ => {}
         }
-        let mut rewritten = HashSet::new();
-        collect_state_rewrites(st, &mut rewritten);
-        pre_yield_assumes.retain(|(v, _, _)| !rewritten.contains(v));
+        let mut effects = StmtEffects::default();
+        collect_effects(st, names, &mut types.clone(), &mut effects);
+        pending.retain(|check| check.survives(&effects));
+        bind_row_types(st, names, &mut types);
         if stmt_contains_call(st) {
             seen_yield = true;
         }
     }
 }
 
-/// Variables whose `.state` is assigned, that are deleted, or that are rebound, anywhere in `st`.
-fn collect_state_rewrites(st: &Stmt, out: &mut HashSet<String>) {
+fn split_conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &e.kind {
+        ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
+            split_conjuncts(lhs, out);
+            split_conjuncts(rhs, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// Rows assigned or deleted (by variable) directly in a tx body.
+fn top_level_mutated_rows(body: &[Stmt]) -> Vec<String> {
+    body.iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
+                Some(target_name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collects `(row variable, field)` for every field read. Returns false if some read is of a
+/// computed row (`a.link.state`).
+fn collect_field_reads(e: &Expr, out: &mut Vec<(String, String)>) -> bool {
+    match &e.kind {
+        ExprKind::Field { target, field, .. } => match &target.kind {
+            ExprKind::Ident { name, .. } => {
+                out.push((name.clone(), field.clone()));
+                true
+            }
+            _ => false,
+        },
+        ExprKind::RelCall { arg0, arg1, .. } => collect_field_reads(arg0, out) && collect_field_reads(arg1, out),
+        ExprKind::InGroup { actor, .. } => collect_field_reads(actor, out),
+        ExprKind::Unary { operand, .. } => collect_field_reads(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => collect_field_reads(lhs, out) && collect_field_reads(rhs, out),
+        ExprKind::Quant { .. } => false,
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => true,
+    }
+}
+
+/// What a statement may change, at any nesting depth.
+#[derive(Default)]
+struct StmtEffects {
+    /// Names (re)bound, including `for` variables.
+    bound: HashSet<String>,
+    /// `(row type, field)` assigned or upserted (`state` included); type `None` if unknown.
+    written: Vec<(Option<String>, String)>,
+    /// Some row may have been deleted.
+    deletes: bool,
+}
+
+/// `types` are the row types in scope before `st`; nested bindings are tracked so writes
+/// through them get their type.
+fn collect_effects(st: &Stmt, names: &SpecNames, types: &mut RowTypes, out: &mut StmtEffects) {
+    let block = |body: &[Stmt], types: &mut RowTypes, out: &mut StmtEffects| {
+        for s in body {
+            collect_effects(s, names, types, out);
+            bind_row_types(s, names, types);
+        }
+    };
     match &st.kind {
-        StmtKind::Assign { target_name, field_name, .. } if field_name == "state" => {
-            out.insert(target_name.clone());
+        StmtKind::Assign { target_name, field_name, .. } => {
+            out.written.push((types.get(target_name).cloned(), field_name.clone()));
         }
-        StmtKind::Delete { target_name, by_key: None } => {
-            out.insert(target_name.clone());
-        }
+        StmtKind::Delete { .. } => out.deletes = true,
         StmtKind::LetCall { var_name, .. } => {
-            out.insert(var_name.clone());
+            out.bound.insert(var_name.clone());
         }
-        StmtKind::Create { var_name: Some(v), .. }
-        | StmtKind::Upsert { var_name: Some(v), .. }
-        | StmtKind::Query { var_name: Some(v), .. } => {
-            out.insert(v.clone());
+        StmtKind::Create { var_name, .. } | StmtKind::Query { var_name, .. } => {
+            out.bound.extend(var_name.clone());
+        }
+        // An upsert may update an existing row of its type.
+        StmtKind::Upsert { var_name, res_name, fields } => {
+            out.bound.extend(var_name.clone());
+            for field in fields.iter().map(|(f, _)| f.as_str()).chain(["state"]) {
+                out.written.push((Some(res_name.clone()), field.to_string()));
+            }
         }
         StmtKind::If { then_body, else_body, .. } => {
-            for s in then_body.iter().chain(else_body) {
-                collect_state_rewrites(s, out);
-            }
+            block(then_body, &mut types.clone(), out);
+            block(else_body, &mut types.clone(), out);
         }
-        StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-            for s in body {
-                collect_state_rewrites(s, out);
-            }
+        StmtKind::ForQuery { var_name, res_name, body, .. } => {
+            out.bound.insert(var_name.clone());
+            let mut body_types = types.clone();
+            body_types.insert(var_name.clone(), res_name.clone());
+            block(body, &mut body_types, out);
         }
-        _ => {}
+        StmtKind::Tx { body, .. } => block(body, &mut types.clone(), out),
+        StmtKind::Call { .. } | StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } => {}
+    }
+}
+
+fn binary_op_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Eq => "==",
+        BinaryOp::Neq => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
+        BinaryOp::Implies => "->",
+    }
+}
+
+/// Source-like rendering of an expression, for comparing conditions and in messages.
+fn render_expr(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::IntLit(n) => n.to_string(),
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::Ident { name, .. } => name.clone(),
+        ExprKind::Field { target, field, .. } => format!("{}.{}", render_expr(target), field),
+        ExprKind::RelCall { name, arg0, arg1, .. } => format!("{}({}, {})", name, render_expr(arg0), render_expr(arg1)),
+        ExprKind::InGroup { actor, group_name, .. } => format!("{} in {}", render_expr(actor), group_name),
+        ExprKind::Unary { op: UnaryOp::Not, operand } => format!("not {}", render_expr(operand)),
+        ExprKind::Unary { op: UnaryOp::Neg, operand } => format!("-{}", render_expr(operand)),
+        ExprKind::Binary { op, lhs, rhs } => format!("({} {} {})", render_expr(lhs), binary_op_symbol(*op), render_expr(rhs)),
+        ExprKind::Quant { is_forall, var_name, res_name, body, .. } => format!(
+            "({} {}: {} => {})",
+            if *is_forall { "forall" } else { "exists" },
+            var_name,
+            res_name,
+            render_expr(body)
+        ),
     }
 }
 
@@ -938,6 +1201,90 @@ system Payments
                 other => panic!("expected tx, got {:?}", other),
             }
         }
+    }
+
+    fn assumes_in(stmts: &[Stmt]) -> Vec<String> {
+        stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Assume { cond } => Some(render_expr(cond)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recheck_copies_only_still_true_conjuncts_about_locked_rows() {
+        // After tx A sets `t.state = Done`, `t.state == Pending` is false: copying it (or the
+        // whole conjunction) into tx B would make B always fail.
+        let (body, changes) = optimize_flow(
+            "assume acc.state == Active and t.state == Pending\n call Ledger.Post(acc, amount)\n \
+             tx \"A\" locks(t) {\n t.state = Done\n }\n call Ledger.Post(acc, amount)\n \
+             tx \"B\" locks(acc) {\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 2, "{changes:?}");
+        assert_eq!(assumes_in(tx_body(&body[2])), ["(t.state == Pending)"]);
+        assert_eq!(assumes_in(tx_body(&body[4])), ["(acc.state == Active)"]);
+    }
+
+    #[test]
+    fn recheck_skips_conjuncts_written_through_a_possible_alias() {
+        // `b` may be the same row as `acc`, so after `b.state = Frozen` the assume may be false.
+        let (_, changes) = optimize_flow(
+            "assume acc.state == Active\n let b = query Account by(balance == amount)\n call Ledger.Post(acc, amount)\n \
+             tx locks(b) {\n b.state = Frozen\n }\n call Ledger.Post(acc, amount)\n tx locks(acc) {\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 0, "{changes:?}");
+    }
+
+    #[test]
+    fn constant_if_whose_branch_binds_names_is_not_folded() {
+        // Folding would make the later `locks(acc)` lock the queried row, not the parameter.
+        let (body, changes) = optimize_flow(
+            "if true {\n let b = query Account by(balance == amount)\n assume b.balance > 0\n }\n tx locks(acc) {\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
+        assert!(matches!(body[0].kind, StmtKind::If { .. }));
+        // A `tx` inside the branch is not a scope: its bindings would leak too.
+        let (_, changes) = optimize_flow("if false {\n } else {\n tx {\n let b = create Transfer {}\n }\n }");
+        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
+        // Without bindings the branch is folded.
+        let (body, changes) = optimize_flow("if false {\n assume amount > 0\n } else {\n assume amount < 0\n }");
+        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 1, "{changes:?}");
+        assert_eq!(assumes_in(&body), ["(amount < 0)"]);
+    }
+
+    #[test]
+    fn coalesce_keeps_tx_whose_locks_use_a_binding_of_the_first() {
+        // Merged, `locks(t2)` would be acquired before `t2` is bound.
+        let (body, changes) = optimize_flow(
+            "tx \"A\" locks(acc) {\n acc.balance = 1\n let t2 = create Transfer {}\n }\n tx \"B\" locks(t2) {\n t2.state = Done\n }",
+        );
+        assert_eq!(count_pass(&changes, "COALESCE_ADJACENT_TX"), 0, "{changes:?}");
+        assert_eq!(body.len(), 2);
+    }
+
+    #[test]
+    fn hoist_keeps_call_rebinding_a_lock_variable() {
+        // Hoisted, `let b = call` would run before the tx and `locks(b)` would lock its result.
+        let (_, changes) = optimize_flow(
+            "let b = query Account by(balance == amount)\n tx \"T\" locks(b) {\n let b = call Ledger.FindAccount(amount)\n b.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{changes:?}");
+    }
+
+    #[test]
+    fn hoist_keeps_call_reading_fields_of_a_possibly_aliased_row() {
+        // `b` is an Account like the locked `acc` and may be the same row.
+        let (_, changes) = optimize_flow(
+            "let b = query Account by(balance == amount)\n tx \"T\" locks(acc) {\n call Ledger.Post(b, b.balance)\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{changes:?}");
+        // A Transfer cannot alias the locked Account.
+        let (_, changes) = optimize_flow(
+            "tx \"T\" locks(acc) {\n call Ledger.Post(acc, t.state)\n acc.balance = 0\n }",
+        );
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
     }
 
     #[test]
