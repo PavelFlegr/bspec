@@ -234,6 +234,11 @@ impl<'old> RowWorld<'old> {
                 _ => BoolExpr::implies(l, r),
             }));
         }
+        if matches!(op, Eq | Neq) {
+            if let Some(matches_state) = self.encode_projected_state_eq(spec, env, lhs, rhs)? {
+                return Ok(Sym::Bool(if op == Eq { matches_state } else { BoolExpr::not(matches_state) }));
+            }
+        }
         if matches!(op, Eq | Neq) && lhs.ty == ValueType::Bool {
             let (l, r) = (self.encode_bool(spec, env, lhs)?, self.encode_bool(spec, env, rhs)?);
             let same = BoolExpr::and(vec![BoolExpr::implies(l.clone(), r.clone()), BoolExpr::implies(r, l)]);
@@ -256,15 +261,52 @@ impl<'old> RowWorld<'old> {
         })
     }
 
+    /// `x.state == S` (or `S == x.state`) under refinement maps, as the verifier reads it: it
+    /// also matches every state of a strictly lower layer than the one the comparison was
+    /// written in that maps (transitively) to `S`. `None` when the comparison is not against a
+    /// state constant; the plain encoding applies then. Every state is its own constant, so a
+    /// child state is distinct from its parent everywhere else (`x.state == Child`).
+    fn encode_projected_state_eq(
+        &mut self,
+        spec: &Spec,
+        env: &mut Vec<(String, Sym)>,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<Option<BoolExpr>, Unsupported> {
+        let state_constant = |e: &Expr| match &e.kind {
+            ExprKind::Ident { state_res_idx: Some(r), state_val_idx: Some(s), .. } => Some((*r, *s)),
+            _ => None,
+        };
+        let ((ridx, target), row_state, written_in) = match (state_constant(lhs), state_constant(rhs)) {
+            (None, Some(constant)) => (constant, lhs, rhs.origin_layer),
+            (Some(constant), None) => (constant, rhs, lhs.origin_layer),
+            _ => return Ok(None),
+        };
+        let res = &spec.resources[ridx];
+        let matching: Vec<&String> = (0..res.states.len())
+            .filter(|&s| {
+                s == target
+                    || (state_maps_to(res, s, target)
+                        && is_strict_descendant_layer(spec, res.state_layer.get(s).copied(), written_in))
+            })
+            .map(|s| &res.states[s])
+            .collect();
+        if matching.len() == 1 {
+            return Ok(None);
+        }
+        let state = self.encode_int(spec, env, row_state)?;
+        let res_name = res.name.clone();
+        Ok(Some(BoolExpr::or(
+            matching.into_iter().map(|s| BoolExpr::eq_lin(&state, &self.state_constant(&res_name, s))).collect(),
+        )))
+    }
+
     /// The state of `row`, constrained to the states the resource had in the old spec (rows of
     /// existing data cannot be in a state that did not exist yet). A resource that had no
     /// states in the old spec (stateless, or new behind a new `ref` field) gives no such
     /// constraint: an empty disjunction would be `false` and make every implication vacuous.
+    /// Refinement maps only change what comparisons mean (`encode_projected_state_eq`).
     fn state_of(&mut self, res: &ResourceDecl, row: &str) -> Result<LinExpr, Unsupported> {
-        // `S == Parent` also matches mapped child states in the verifier; not modelled here.
-        if res.state_parent_map.iter().any(Option::is_some) {
-            return Err(Unsupported);
-        }
         let key = format!("{row}.state");
         let is_new = !self.int_vars.contains_key(&key);
         let state = self.int_var(key);
@@ -311,4 +353,32 @@ impl<'old> RowWorld<'old> {
         member_as_system.push(as_user);
         BoolExpr::or(member_as_system)
     }
+}
+
+/// Does state `st` map (through one or more `map Child -> Parent` steps) to `target`?
+fn state_maps_to(res: &ResourceDecl, mut st: usize, target: usize) -> bool {
+    // Bounded: a malformed map must not loop forever.
+    for _ in 0..res.states.len() {
+        match res.state_parent_map.get(st).copied().flatten() {
+            Some(parent) if parent == target => return true,
+            Some(parent) => st = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Is `layer` a strict descendant of `ancestor` in `spec`'s layer tree?
+fn is_strict_descendant_layer(spec: &Spec, layer: Option<usize>, ancestor: usize) -> bool {
+    let mut current = layer;
+    for _ in 0..spec.layers.len() {
+        match current.and_then(|l| spec.layers.get(l)).and_then(|l| l.parent_idx) {
+            Some(parent) if parent == ancestor => return true,
+            parent => current = parent,
+        }
+        if current.is_none() {
+            return false;
+        }
+    }
+    false
 }

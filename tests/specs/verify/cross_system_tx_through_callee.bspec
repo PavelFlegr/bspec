@@ -1,0 +1,35 @@
+// Core.Forward (same system) calls Rail.Send while Core.Pay's tx is open.
+// expect: finding CROSS_SYSTEM_TX
+subsystem S
+layer test
+system Core
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Rail.Send(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Forward(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Rail.Send(n)
+    }
+}
+action Core.Pay(a: Account, n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = a.balance - n
+            call Core.Forward(n)
+        }
+    }
+}

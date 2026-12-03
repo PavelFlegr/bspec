@@ -1,0 +1,8 @@
+// Delegating a state the delegating layer itself adds could never pass, and the error said
+// only that it "is not declared in 'product'".
+// expect: error 'Retrying' is added by layer 'eng' (mapped to Pending); state delegation is unnecessary, remove it
+layer product
+resource Order { states { Pending, Done } }
+layer eng refines product
+refine resource Order { states { Retrying } map Retrying -> Pending }
+delegate to product { state Order.Retrying }

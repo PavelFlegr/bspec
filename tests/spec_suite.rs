@@ -42,22 +42,38 @@ fn run_check(args: &[String], spec: &Path) -> Result<RunResult, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
+    // Drain both pipes while the child runs: a child whose output exceeds the pipe buffer
+    // would otherwise block on write and be misreported as a timeout.
+    let stdout_reader = drain_in_background(child.stdout.take());
+    let stderr_reader = drain_in_background(child.stderr.take());
     let started = Instant::now();
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
         }
         if started.elapsed() > TIMEOUT {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("timed out after {TIMEOUT:?}"));
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    };
     Ok(RunResult {
-        exit_code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: status.code(),
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
+    })
+}
+
+fn drain_in_background<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     })
 }
 

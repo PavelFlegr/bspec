@@ -1,0 +1,24 @@
+// A header `on Ok spawns Bump` publishes the non-idempotent event on every run, like a body spawn.
+// expect: finding NON_IDEMPOTENT_DEPENDENCY
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Bump(o: Order) {
+    on Pending {
+        tx "B" locks(o) {
+            o.count = o.count + 1
+        }
+    }
+    on Done
+}
+action Finish(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Bump
+}

@@ -1,0 +1,31 @@
+// on Timeout deletes the Hold the success path created: a valid compensation.
+// expect: no-finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+system Core
+system Rail
+resource Hold {
+    states { Active }
+    initial Active
+    ref_no : int index(ref_no)
+}
+action Rail.Send(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Reserve(n: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "Undo" locks(Hold) {
+            delete Hold by(n)
+        }
+    }
+    on Ok {
+        tx "H" {
+            create Hold { ref_no: n }
+        }
+        call Rail.Send(n)
+    }
+}

@@ -92,6 +92,9 @@ pub fn resolve_layers(
         }
         d.target_layer_idx = Some(tidx);
     }
+    for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
+        check_delegated_faults_declared(&names, spec, d, &mut errors);
+    }
 
     // 4. Validate delegation completeness (for every delegation whose target is in the active chain).
     //    Also track which EnvFault categories are delegated into `target_idx`.
@@ -147,17 +150,8 @@ pub fn resolve_layers(
                     state_name,
                     loc,
                 } => {
-                    let declared = layer_or_ancestor_has_state(spec, tidx, res_name, state_name);
-                    if !declared {
-                        errors.push(format!(
-                            "{}: UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}'",
-                            names.at(*loc),
-                            res_name,
-                            state_name,
-                            spec.layers[d.from_layer].name,
-                            spec.layers[tidx].name,
-                            spec.layers[tidx].name
-                        ));
+                    if let Some(problem) = state_delegation_problem(spec, d.from_layer, tidx, res_name, state_name) {
+                        errors.push(format!("{}: {}", names.at(*loc), problem));
                     }
                 }
             }
@@ -279,6 +273,38 @@ pub fn resolve_layers(
         Ok(target_idx)
     } else {
         Err(errors)
+    }
+}
+
+/// A delegated fault must be one the delegating layer can raise: declared with `faults { ... }`
+/// on the action (or a `refine action`) by that layer or an ancestor. Otherwise an ancestor's
+/// handler for a fault nobody raises would be accepted, and a typo would go unnoticed.
+fn check_delegated_faults_declared(names: &SourceNames, spec: &Spec, d: &DelegateDecl, errors: &mut Vec<String>) {
+    let in_delegating_chain = |lidx: usize| is_ancestor_or_same(&spec.layers, d.from_layer, lidx);
+    for item in &d.items {
+        let DelegateItem::ActionCategories { action_name, categories, loc } = item else {
+            continue;
+        };
+        for fault in categories.iter().filter_map(|c| c.fault_name()) {
+            let declared_by_action = spec.actions.iter().any(|a| {
+                &a.name == action_name && in_delegating_chain(a.layer_idx) && a.declared_faults.iter().any(|f| f == fault)
+            });
+            let declared_by_refinement = spec.refine_actions.iter().any(|ra| {
+                &ra.name == action_name && in_delegating_chain(ra.layer_idx) && ra.declared_faults.iter().any(|f| f == fault)
+            });
+            if !declared_by_action && !declared_by_refinement {
+                errors.push(format!(
+                    "{}: delegation error: layer '{}' delegates fault '{}' of action '{}', but neither '{}' nor its ancestors declare it (add `faults {{ {} }}` to the action or a `refine action {}`)",
+                    names.at(*loc),
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name,
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name
+                ));
+            }
+        }
     }
 }
 
@@ -701,6 +727,53 @@ fn layer_or_ancestor_handles_event(spec: &Spec, layer_idx: usize, event_name: &s
     spec.events.iter().any(|e| {
         e.name == event_name && is_ancestor_or_same(&spec.layers, layer_idx, e.layer_idx)
     })
+}
+
+/// Why delegating state `res_name.state_name` from layer `from` to its ancestor `target`
+/// fails, if it does. A state a lower layer adds through `refine resource` is never declared
+/// in the target, and does not need delegating: its `map Child -> Parent` already tells the
+/// ancestor which of its own states the row is in.
+fn state_delegation_problem(
+    spec: &Spec,
+    from: usize,
+    target: usize,
+    res_name: &str,
+    state_name: &str,
+) -> Option<String> {
+    if layer_or_ancestor_has_state(spec, target, res_name, state_name) {
+        return None;
+    }
+    let (from_name, target_name) = (&spec.layers[from].name, &spec.layers[target].name);
+    let resource_visible = spec
+        .resources
+        .iter()
+        .any(|r| r.name == res_name && is_ancestor_or_same(&spec.layers, from, r.layer_idx));
+    if !resource_visible {
+        return Some(format!(
+            "delegation error: unknown resource '{}' in `state {}.{}` (not declared in '{}' or its ancestors)",
+            res_name, res_name, state_name, from_name
+        ));
+    }
+    let adding_refinement = spec.refine_resources.iter().find(|rr| {
+        rr.name == res_name
+            && is_ancestor_or_same(&spec.layers, from, rr.layer_idx)
+            && rr.added_states.iter().any(|s| s == state_name)
+    });
+    if let Some(rr) = adding_refinement {
+        let mapping = rr
+            .state_maps
+            .iter()
+            .find(|m| m.child_state == state_name)
+            .map_or(String::new(), |m| format!(" (mapped to {})", m.parent_state));
+        return Some(format!(
+            "delegation error: '{}' is added by layer '{}'{}; state delegation is unnecessary, remove it (the `map` tells '{}' which of its states the row is in)",
+            state_name, spec.layers[rr.layer_idx].name, mapping, target_name
+        ));
+    }
+    Some(format!(
+        "UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}' or its ancestors",
+        res_name, state_name, from_name, target_name, target_name
+    ))
 }
 
 fn layer_or_ancestor_has_state(

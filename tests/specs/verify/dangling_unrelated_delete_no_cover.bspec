@@ -1,0 +1,26 @@
+// Deleting some card c does not delete the other cards that point at a.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account
+}
+action Close(a: Account, c: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, c) {
+            delete c
+            delete a
+        }
+    }
+}

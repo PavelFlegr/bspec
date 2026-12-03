@@ -1,0 +1,8 @@
+// An action parameter named `actor` replaced the acting party in the flow.
+// expect: error parameter of action 'F' cannot be named 'actor'
+// expect: error parameter of permission 'P' cannot be named 'actor'
+group G
+system Pay in G
+resource A { states { X } v: int }
+permission P on F(who, actor) { who == Pay }
+action F(actor: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok { tx locks(actor) { actor.v = 1 } } }

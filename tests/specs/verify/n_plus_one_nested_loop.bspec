@@ -1,0 +1,26 @@
+// The inner loop queries Card once per Account row.
+// expect: finding N_PLUS_ONE_LOOP
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    k : int index(k)
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+    n : int
+}
+action Sum(key: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        for a in query Account by(k == key) {
+            for c in query Card by(acct == a) {
+                assume c.n >= 0
+            }
+        }
+    }
+}

@@ -28,8 +28,16 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
 
+`diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
+unlayered side is compared as a whole); without it, each layer of the old spec against the same
+layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
+of the new one. A change found in several views is listed once.
+
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
+Findings count as the same only when kind, location and message match and the rules they depend
+on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
+reported in its own view).
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -49,19 +57,38 @@ findings already listed for an earlier view. When the check could not run, the r
 checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
 they would leave the spec unparsable or its layers unresolvable.
 
-Verification runs off the request path, one layer view at a time with a 10 s budget per view.
+A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
+first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store
+exactly: the stored copy, rendered back, must parse to the same declarations as the import.
+
+Verification runs off the request path, one layer view at a time with a 10 s budget per view. The
+budget is enforced inside the SMT solver too, so a single slow check cannot overrun it; a view
+whose checks were cut short is `budget_exceeded` (its `INCONCLUSIVE` findings are dropped, since
+those queries were interrupted rather than undecided). A write cancels verification of the
+previous version at once.
 `GET /api/state?layer=<name>` returns full errors and findings (at most 50 listed;
 `finding_count` is the total) only for the requested layer; every layer carries a `verify`
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
 — poll again).
 
+Every state response carries `server_id` and `state_seq`; `state_seq` grows with every write, so a
+client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
+
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `504` means it was accepted but its result is unknown — reload the state before repeating
-it, or you may apply it twice.
+it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
+`DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
+first). A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+without the body.
+
+`POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
+its own thread, so other requests are served meanwhile. The rewrite is refused (`400`) if it changes
+what a flow does (`optimize::rewrite_problems`), breaks a layer, or adds a finding; `503` if another
+optimization is running; `409` if the spec was edited while it was being optimized.
 
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable; reported at the first rule that cannot hold together with the rules declared before it.
-- `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
+- `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules: reported when no actor can pass any permission of an action, and for each permission that can never hold on its own even though another permission admits callers.
 - `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
@@ -77,10 +104,42 @@ it, or you may apply it twice.
   - Relations, group membership and quantifiers in conditions are unknown but fixed while the rows (and cells) they read are unchanged.
 - `NON_IDEMPOTENT_MUTATION` (natural idempotency): the flow runs twice back to back on the same inputs; a field, state or row existence (`delete`) that can differ after the second run is reported. The second run selects its `query` rows again (it may find a different matching row), and it may stop at an `assume` that fails on its state: the transactions it committed before that stay. A redelivered event runs the handler for the state the first delivery left its primary row in.
 
+## Naming Rules
+Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
+variable name:
+- Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
+
+## Spec Diff
+`bspec-rs diff old.bspec new.bspec` reports changes that break existing data, callers or
+guarantees, per layer view (exit `1` if any; see `diff --layer` above):
+- **Rules and permissions are constraints.** A change is breaking when it rejects something the
+  old spec accepted: a new or tightened rule that existing data may violate
+  (`BREAKING_ADDED_RULE` / `BREAKING_TIGHTENED_RULE`), or permissions of an action that reject a
+  caller the old ones admitted (`BREAKING_TIGHTENED_PERMISSION`; an action's permissions are
+  compared as a whole). Removing a rule or permission is the same as loosening it to `true`, so
+  neither loosening nor removal is breaking — but removing one of several alternative permissions
+  can be a tightening. Names are not part of the contract: a renamed rule or permission with the
+  same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
+  matches the child states a lower layer maps to it).
+- **Signatures**: removed resources, states, fields, actions, events, relations, groups and
+  systems; changed parameter or field types; parameters that kept their names but moved
+  (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
+  dropped or newly unique indexes.
+- **Behavioural guarantees** callers rely on: lost idempotency (or idempotency key) on actions and
+  events, lost or renamed `serialized` locks, tighter timeouts, removed outcomes and new error
+  outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
+  `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
+  fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
 JSON `errors` list), not as findings:
 - `UNHANDLED_DELEGATION`: every fault, event, or state delegated upward must be handled by the target layer.
+  A delegated state must be declared by the target layer or its ancestors. A state a lower layer
+  adds with `refine resource` needs no delegation (its `map Child -> Parent` already names the
+  ancestor's state) and delegating it is an error.
+- A delegated fault must be declared (`faults { ... }` on the action or a `refine action`) by the delegating layer or one of its ancestors.
 - `UNMAPPED_REFINEMENT_STATE`: every new state a lower layer adds to an ancestor's resource must map to a parent state (`map Child -> Parent`).
 
 ## Locking Semantics
@@ -91,9 +150,13 @@ JSON `errors` list), not as findings:
 
 ## Reliability Checks
 - `TOCTOU_INTERLEAVING_BUG`: a row's state is checked (`assume` / `if` over `row.state`, a `state` filter of the query or loop that bound it, or event dispatch), then a remote `call` is made outside a `tx`, then the row is written (assigned, deleted, or passed to a call that writes it) without a re-check that dominates the write, while another flow can change that resource's state. Every remote call makes earlier checks stale; calls inside a `tx` do not.
-- `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path commits a `tx` write and then calls an action of another system (directly or through its own callees). Some `on Timeout` / fault branch must compensate: write a row the success path wrote, pass one of those rows to a call or `spawn`, or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
-- `DUAL_WRITE_HAZARD`: a flow that commits `tx` writes publishes an event outside a `tx`. A branch header `on Ok spawns X` is published when the branch completes, after its transactions commit, so it counts as a spawn outside the `tx`; write `spawn X(...)` inside the `tx` body instead (transactional outbox).
+- `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path (every `on Ok` branch, with or without a subcode) commits a write — a `tx` write, or a call to an action that writes — and then calls an action of another system (directly or through its own callees). Some `on Timeout` / fault branch must compensate: write a row the success path wrote (directly or by passing it to a call that writes it), pass one of those rows to a call or `spawn`, delete or write rows of a type the success path created (e.g. `delete Hold by(n)`, also inside a callee), or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
+- `DANGLING_REFERENCE`: a commit unit (one top-level `tx`, or a `delete` outside any `tx`) deletes a row that `ref` fields of other rows may point at, without a cascade in the same unit that runs whenever the delete runs: a loop that deletes each row it visits, `for c in query Card by(acct == a) { delete c }` (the rows pointing at `a`) or unfiltered (every row), or a call to an action whose `on Ok` branches make such a cascade for the row passed to it. Deleting some other row of the referencing type does not count; a row deleted by key can only be covered by an unfiltered cascade.
+- `DUAL_WRITE_HAZARD`: a flow that commits writes (in a `tx`, or through a call to an action that writes) publishes an event outside a transaction that writes: a `spawn` outside any `tx` or in a `tx` with no writes of its own, a header spawn, or a call made there to an action that publishes events that way. A branch header `on Ok spawns X` is published when the branch completes, after its transactions commit, so it counts as a spawn outside the `tx`; write `spawn X(...)` inside the `tx` body that writes instead (transactional outbox). A call inside a writing `tx` joins it, so its spawns are paired with that commit.
+- `PII_EGRESS`: a `pii` field value is passed to an action or event of a system outside the `InternalSystem` group (every system, if the spec has no such group), directly or through internal actions and events that pass the argument on (`call Core.Fwd(c.ssn)` where `Core.Fwd` calls `Vendor.Send(v)`).
+- `TIMEOUT_BUDGET_EXCEEDED`: an action's `timeout` is not longer than the downstream time its slowest path can wait: per call, the callee's timeout times its attempts (`retries` + 1); a callee without a timeout costs its own critical path (it waits for its callees). `if` arms take the longer arm.
+- `N_PLUS_ONE_LOOP`: a call, `query`, nested `for ... in query`, or `tx` inside a `for ... in query` loop runs once per row.
 - `CONFUSED_DEPUTY`: a non-staff, non-`InternalSystem` actor that passes an action's permission must have authority over the rows the action debits (or, when it only credits, over some row it writes). Authority means: some `Actor -> R` relation holds between the actor and the row (**every** such relation in the spec counts as ownership, e.g. `watcher(Actor, Account)` too), a `ref Actor` field of the row is the actor, or an `Actor -> Actor` relation links the actor to that field's actor.
   - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`.
-  - A row passed to a call is debited when the callee (transitively) debits that parameter.
-  - Rows the caller selects by value (`query`, `for ... in query`, `let x = call`, `delete R by(key)`) cannot be related to the actor by a permission, so debiting such rows of an owned resource is reported whenever a non-staff actor passes the permission. Take the row as a parameter instead. Created and upserted rows do not count.
+  - A row passed to a `call` or `spawn` is debited when the callee or event (transitively, through its own calls and spawns) debits that parameter. Passing `c.acct` (a `ref` field of a row parameter) makes the row it points at an argument too: the actor needs authority over that row (e.g. `owner(actor, c.acct)` in the permission).
+  - Rows the caller selects by value (`query`, `for ... in query`, `let x = call`, `delete R by(key)`, a `ref` field of such a row) cannot be related to the actor by a permission, so debiting such rows of an owned resource is reported whenever a non-staff actor passes the permission. This includes rows a called action or spawned event selects and debits itself. Take the row as a parameter instead. Created and upserted rows do not count.

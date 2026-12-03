@@ -1,0 +1,19 @@
+// Distinct names in sibling blocks and separate flows are fine; rules may reuse quantifier names.
+// expect: ok
+resource A { states { X } k: int index (k) }
+rule R1 { forall r: A => r.k == r.k }
+rule R2 { forall r: A => r.k == r.k }
+action F(n: int) {
+    on NotFound on ResourceUnavailable on Timeout
+    on Ok {
+        if n > 0 {
+            let t = query A by(k == 1)
+        } else {
+            let u = query A by(k == 2)
+        }
+        for v in query A by(k == 3) { }
+    }
+    on ConcurrencyConflict {
+        let t = query A by(k == 4)
+    }
+}

@@ -2,11 +2,13 @@
 //!
 //! A multi-leaf spec is verified once per leaf view, and every view contains the shared
 //! ancestor layers, so a finding an ancestor causes is found by every view. Each distinct
-//! finding (same kind, source location, subject and message) is printed and counted once,
+//! finding (same kind, source location, subject and message, about the same rule
+//! declarations) is printed and counted once,
 //! in the first view that finds it.
 
 use crate::ast::{SrcLoc, Spec};
 use crate::verify::{json_escape_str, VerifyFinding};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -34,28 +36,88 @@ fn source_path<'s>(spec: &'s Spec, loc: SrcLoc) -> &'s str {
     spec.source_files.get(loc.file).map_or("", String::as_str)
 }
 
+/// Where a declaration is: (file path, line, column).
+type DeclId<'s> = (&'s str, usize, usize);
+
+/// What makes two views' findings the same finding: the same text at the same place, about
+/// the same declarations. Rules are resolved per view, so `rule 'R'` in two leaf views may
+/// name two different rules, and the same contradiction message may blame a shared rule for
+/// two different rule sets; `context` tells those apart.
+#[derive(PartialEq, Eq, Hash)]
+struct FindingKey<'s> {
+    kind: &'s str,
+    file: &'s str,
+    line: usize,
+    col: usize,
+    subject: &'s str,
+    branch: Option<&'s str>,
+    message: &'s str,
+    context: Vec<DeclId<'s>>,
+}
+
+fn decl_id<'s>(spec: &'s Spec, loc: SrcLoc) -> DeclId<'s> {
+    (source_path(spec, loc), loc.line, loc.col)
+}
+
+/// Names quoted as `rule '<name>'` in a finding message.
+fn rule_names_in_message(message: &str) -> impl Iterator<Item = &str> {
+    message.split("rule '").skip(1).filter_map(|rest| rest.split('\'').next())
+}
+
+/// The view's declarations a finding depends on, beyond its own location.
+fn finding_context<'s>(spec: &'s Spec, finding: &VerifyFinding) -> Vec<DeclId<'s>> {
+    let mut context: Vec<DeclId> = Vec::new();
+    match finding.kind.as_str() {
+        // A contradiction is a property of the rule set up to the blamed rule (or all of it).
+        "RULE_CONTRADICTION" => {
+            let blamed = rule_names_in_message(&finding.message).next();
+            for rule in &spec.rules {
+                context.push(decl_id(spec, rule.loc));
+                if Some(rule.name.as_str()) == blamed {
+                    break;
+                }
+            }
+        }
+        // Whether a permission is satisfiable depends on the rules and the action's permissions.
+        "DEAD_PERMISSION" => {
+            context.extend(spec.rules.iter().map(|r| decl_id(spec, r.loc)));
+            context.extend(
+                spec.permissions
+                    .iter()
+                    .filter(|p| p.action_name == finding.subject)
+                    .map(|p| decl_id(spec, p.loc)),
+            );
+        }
+        _ => {}
+    }
+    for name in finding.rule.as_deref().into_iter().chain(rule_names_in_message(&finding.message)) {
+        context.extend(spec.rules.iter().filter(|r| r.name == name).map(|r| decl_id(spec, r.loc)));
+    }
+    context
+}
+
 fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>]) -> Vec<DedupedView<'v, 'a>> {
-    let mut seen: Vec<(&str, &str, usize, usize, &str, Option<&str>, &str)> = Vec::new();
+    let mut seen: HashSet<FindingKey<'v>> = HashSet::new();
     views
         .iter()
         .map(|view| {
             let mut new_findings = Vec::new();
             let mut already_reported = 0;
             for f in &view.findings {
-                let key = (
-                    f.kind.as_str(),
-                    source_path(view.spec, f.loc),
-                    f.loc.line,
-                    f.loc.col,
-                    f.subject.as_str(),
-                    f.branch.as_deref(),
-                    f.message.as_str(),
-                );
-                if seen.contains(&key) {
-                    already_reported += 1;
-                } else {
-                    seen.push(key);
+                let key = FindingKey {
+                    kind: &f.kind,
+                    file: source_path(view.spec, f.loc),
+                    line: f.loc.line,
+                    col: f.loc.col,
+                    subject: &f.subject,
+                    branch: f.branch.as_deref(),
+                    message: &f.message,
+                    context: finding_context(view.spec, f),
+                };
+                if seen.insert(key) {
                     new_findings.push(f);
+                } else {
+                    already_reported += 1;
                 }
             }
             DedupedView { view, new_findings, already_reported }

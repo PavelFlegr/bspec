@@ -109,6 +109,46 @@ fn ancestor_findings_are_reported_once_across_leaf_views() {
     assert!(stdout.contains("\"finding_count\":0,\"already_reported\":1}"), "{stdout}");
 }
 
+/// Two leaves each declare their own rule `R`; the l2 violation has the same text and location
+/// as l1's, and used to be merged into it.
+#[test]
+fn same_message_about_different_rules_is_reported_per_view() {
+    let specs = TempSpecs::new("dedupe-rule-identity", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } v: int }\n\
+         action F(a: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok { tx locks(a) { a.v = 5 } } }\n\
+         layer l1 refines base\n\
+         rule R { forall a: A => a.v <= 3 }\n\
+         layer l2 refines base\n\
+         rule R { forall a: A => a.v <= 4 }\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[INVARIANT_VIOLATION]").count(), 2, "{stdout}");
+}
+
+/// Both views blame the shared rule B, but for different rule sets (L1+B, L2+B); the l2
+/// contradiction used to be hidden as "already reported".
+#[test]
+fn contradictions_of_different_rule_sets_are_reported_per_view() {
+    let specs = TempSpecs::new("dedupe-rule-set", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } v: int }\n\
+         layer l1 refines base\n\
+         rule L1 { forall a: A => a.v < 0 }\n\
+         layer l2 refines base\n\
+         rule L2 { forall a: A => a.v < -5 }\n\
+         layer base\n\
+         rule B { forall a: A => a.v >= 0 }\n",
+    )]);
+    let (code, stdout, _) = check(&["--json"], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("\"kind\":\"RULE_CONTRADICTION\"").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("\"already_reported\":0}").count(), 2, "{stdout}");
+}
+
 /// The error report used the bare path while the success report used the view name.
 #[test]
 fn json_error_report_has_the_same_file_and_layer_fields() {

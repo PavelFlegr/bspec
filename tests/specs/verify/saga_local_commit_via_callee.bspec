@@ -1,0 +1,37 @@
+// Core.Debit commits the debit before Rail.Send; nothing compensates it on Timeout.
+// expect: finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+system Core
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Rail.Send(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Debit(a: Account, n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = a.balance - n
+        }
+    }
+}
+action Core.Pay(a: Account, n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Core.Debit(a, n)
+        call Rail.Send(n)
+    }
+}

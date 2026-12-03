@@ -20,13 +20,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+/// `eprintln!` that ignores write errors. `eprintln!` panics (exit 101, and no JSON report
+/// on stdout) when stderr is closed or full, e.g. `2>/dev/full` or a closed pipe; a
+/// diagnostic that cannot be shown must not change the command's result.
+macro_rules! eprintln_lossy {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 fn print_usage() {
-    eprintln!("Usage:");
-    eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
-    eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
+    eprintln_lossy!("Usage:");
+    eprintln_lossy!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs diff     [--layer <name>] <old.bspec> <new.bspec>");
+    eprintln_lossy!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
 
 /// Exit status when a command could not run: usage, I/O, parse or semantic errors.
@@ -38,7 +48,7 @@ const EXIT_ERROR: i32 = 2;
 /// error is also printed as the usual JSON report on stdout (README contract), so a tool
 /// reading stdout never gets empty output.
 fn usage_error(msg: &str) -> ! {
-    eprintln!("error: {}", msg);
+    eprintln_lossy!("error: {}", msg);
     print_usage();
     if check_json_requested() {
         // The arguments did not parse, so no file, layer or scope was chosen: report the
@@ -62,7 +72,7 @@ fn check_json_requested() -> bool {
 /// are no findings instead of empty output.
 fn exit_with_check_errors(file: &str, layer: Option<&str>, opts: verify::VerifyOptions, errors: &[String]) -> ! {
     for e in errors {
-        eprintln!("{}", e);
+        eprintln_lossy!("{}", e);
     }
     if opts.json_mode {
         report::write_stdout_or_exit(&report::json_error_report(file, layer, opts.scope, errors), EXIT_ERROR);
@@ -111,7 +121,7 @@ fn load_or_exit(path: &str) -> ast::Spec {
     let mut spec = ast::Spec::default();
     let mut visited = HashSet::new();
     if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
-        eprintln!("{}", e);
+        eprintln_lossy!("{}", e);
         process::exit(EXIT_ERROR);
     }
     spec
@@ -126,45 +136,81 @@ fn load_resolved_or_exit(path: &str, layer: Option<&str>) -> ast::Spec {
     }
     if !errors.is_empty() {
         for e in errors {
-            eprintln!("{}", e);
+            eprintln_lossy!("{}", e);
         }
         process::exit(EXIT_ERROR);
     }
     spec
 }
 
-/// Diffs every layer view of the old spec against the same layer of the new spec, so a
-/// removal in any leaf layer is caught (not just in the deepest one).
-fn diff_all_layers(old_path: &str, new_path: &str) -> Vec<diff::BreakingChange> {
-    let explicit_layers = |spec: &ast::Spec| -> Vec<String> {
-        spec.layers.iter().filter(|l| !l.is_implicit).map(|l| l.name.clone()).collect()
-    };
-    let old_layers = explicit_layers(&load_or_exit(old_path));
-    let new_layers = explicit_layers(&load_or_exit(new_path));
-    if old_layers.is_empty() {
-        let old_spec = load_resolved_or_exit(old_path, None);
-        let new_spec = load_resolved_or_exit(new_path, None);
-        return diff::diff_specs(&old_spec, &new_spec);
-    }
+/// Names of the layers a spec declares (none for an unlayered spec).
+fn explicit_layer_names(spec: &ast::Spec) -> Vec<String> {
+    spec.layers.iter().filter(|l| !l.is_implicit).map(|l| l.name.clone()).collect()
+}
+
+/// Diffs the old spec against the new one, view by view:
+/// - with `--layer`, only that layer's view (an unlayered side is compared as a whole);
+/// - with an unlayered old spec, against every leaf view of the new spec (one view if it
+///   has a single leaf), since an unlayered spec has no layer to pair views by;
+/// - otherwise every layer of the old spec against the same layer of the new spec, so a
+///   removal in any leaf layer is caught (not just in the deepest one).
+///
+/// A change found in several views (an ancestor's change shows up in every descendant view)
+/// is reported once.
+fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<diff::BreakingChange> {
+    let old_layers = explicit_layer_names(&load_or_exit(old_path));
+    let new_spec = load_or_exit(new_path);
+    let new_layers = explicit_layer_names(&new_spec);
+    // The view of `layer` in a spec, or the whole spec when it has no layers.
+    let view_of = |layers: &[String], layer: &str| (!layers.is_empty()).then(|| layer.to_string());
 
     let mut changes: Vec<diff::BreakingChange> = Vec::new();
-    for layer in &old_layers {
-        if !new_layers.contains(layer) {
-            changes.push(diff::BreakingChange {
-                kind: "BREAKING_REMOVED_LAYER",
-                subject: layer.clone(),
-                message: format!("Layer '{}' was removed.", layer),
-            });
-            continue;
-        }
-        let old_spec = load_resolved_or_exit(old_path, Some(layer));
-        let new_spec = load_resolved_or_exit(new_path, Some(layer));
-        // Ancestor-layer changes show up in every descendant view; report each once.
+    let add_view_diff = |changes: &mut Vec<diff::BreakingChange>, old_view: Option<String>, new_view: Option<String>| {
+        let old_spec = load_resolved_or_exit(old_path, old_view.as_deref());
+        let new_spec = load_resolved_or_exit(new_path, new_view.as_deref());
         for c in diff::diff_specs(&old_spec, &new_spec) {
             if !changes.contains(&c) {
                 changes.push(c);
             }
         }
+    };
+
+    if let Some(layer) = layer {
+        for (path, layers) in [(old_path, &old_layers), (new_path, &new_layers)] {
+            if !layers.is_empty() && !layers.iter().any(|l| l == layer) {
+                eprintln_lossy!("{}: layer error: unknown layer '{}'", path, layer);
+                process::exit(EXIT_ERROR);
+            }
+        }
+        add_view_diff(&mut changes, view_of(&old_layers, layer), view_of(&new_layers, layer));
+        return changes;
+    }
+
+    if old_layers.is_empty() {
+        let new_leaves = layers::leaf_layer_names(&new_spec);
+        if new_leaves.len() > 1 {
+            for leaf in new_leaves {
+                add_view_diff(&mut changes, None, Some(leaf));
+            }
+        } else {
+            add_view_diff(&mut changes, None, None);
+        }
+        return changes;
+    }
+
+    for layer in &old_layers {
+        if !new_layers.contains(layer) {
+            let removal = diff::BreakingChange {
+                kind: "BREAKING_REMOVED_LAYER",
+                subject: layer.clone(),
+                message: format!("Layer '{}' was removed.", layer),
+            };
+            if !changes.contains(&removal) {
+                changes.push(removal);
+            }
+            continue;
+        }
+        add_view_diff(&mut changes, Some(layer.clone()), Some(layer.clone()));
     }
     changes
 }
@@ -183,13 +229,23 @@ fn run_command() {
     }
 
     if args[1] == "diff" {
-        if args.len() != 4 {
-            print_usage();
-            process::exit(2);
+        let mut target_layer: Option<String> = None;
+        let mut paths: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                flag if flag.starts_with('-') => usage_error(&format!("unknown diff argument '{}'", flag)),
+                p => paths.push(p.to_string()),
+            }
+            i += 1;
         }
-        let changes = diff_all_layers(&args[2], &args[3]);
+        let [old_path, new_path] = paths.as_slice() else {
+            usage_error("diff takes exactly two files: <old.bspec> <new.bspec>");
+        };
+        let changes = diff_views(old_path, new_path, target_layer.as_deref());
         if changes.is_empty() {
-            report::write_stdout_or_exit(&format!("OK: no breaking changes between '{}' and '{}'\n", args[2], args[3]), 0);
+            report::write_stdout_or_exit(&format!("OK: no breaking changes between '{}' and '{}'\n", old_path, new_path), 0);
             return;
         }
         let mut out = String::new();
@@ -221,20 +277,20 @@ fn run_command() {
         let mut visited = HashSet::new();
         for p in &paths {
             if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
-                eprintln!("{}", e);
+                eprintln_lossy!("{}", e);
                 process::exit(EXIT_ERROR);
             }
         }
         let label = paths[0].clone();
         if let Err(errs) = layers::resolve_layers(&label, &mut spec, target_layer.as_deref()) {
             for e in errs {
-                eprintln!("{}", e);
+                eprintln_lossy!("{}", e);
             }
             process::exit(EXIT_ERROR);
         }
         if let Err(errs) = sema::sema_check(&label, &mut spec) {
             for e in errs {
-                eprintln!("{}", e);
+                eprintln_lossy!("{}", e);
             }
             process::exit(EXIT_ERROR);
         }
@@ -243,13 +299,24 @@ fn run_command() {
             &spec,
             verify::VerifyOptions { scope: 3, json_mode: false },
         );
+        let original = spec.clone();
         let changes = optimize::optimize_spec(&mut spec);
         // The rewrites are heuristics: re-check sema and verify, and refuse the result if it
         // broke the spec or introduced any finding the original did not have.
         if let Err(errs) = sema::sema_check(&label, &mut spec) {
-            eprintln!("error: optimization rejected: the rewritten spec fails semantic checks:");
+            eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
             for e in errs {
-                eprintln!("  {}", e);
+                eprintln_lossy!("  {}", e);
+            }
+            process::exit(1);
+        }
+        // The verifier only sees what it reports; also refuse rewrites that change what a flow
+        // does (an effect dropped, reordered or moved to another row, a lost lock).
+        let problems = optimize::rewrite_problems(&original, &spec);
+        if !problems.is_empty() {
+            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
+            for p in problems {
+                eprintln_lossy!("  {}", p);
             }
             process::exit(1);
         }
@@ -260,9 +327,9 @@ fn run_command() {
         );
         let introduced = optimize::findings_introduced(&before, &after);
         if !introduced.is_empty() {
-            eprintln!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());
+            eprintln_lossy!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());
             for f in introduced {
-                eprintln!("  [{}] {}: {}", f.kind, f.subject, f.message);
+                eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
             }
             process::exit(1);
         }
@@ -307,14 +374,14 @@ fn run_command() {
         let mut visited = HashSet::new();
         for p in &paths {
             if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
-                eprintln!("{}", e);
+                eprintln_lossy!("{}", e);
                 process::exit(EXIT_ERROR);
             }
         }
         let database = match db::Db::open(&db_path) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("error: {}", e);
+                eprintln_lossy!("error: {}", e);
                 process::exit(EXIT_ERROR);
             }
         };
@@ -328,14 +395,14 @@ fn run_command() {
             Ok(fresh)
         };
         if let Err(e) = database.import_checked(&paths[0], &spec, parse_fresh) {
-            eprintln!("error: failed to load spec into '{}': {}", db_path, e);
+            eprintln_lossy!("error: failed to load spec into '{}': {}", db_path, e);
             process::exit(EXIT_ERROR);
         }
         // Count what was actually stored (an unlayered spec is stored as one 'default' layer).
         let layer_count = match database.load_layers() {
             Ok(layers) => layers.len(),
             Err(e) => {
-                eprintln!("error: {}", e);
+                eprintln_lossy!("error: {}", e);
                 process::exit(EXIT_ERROR);
             }
         };
@@ -370,7 +437,7 @@ fn run_command() {
             i += 1;
         }
         if let Err(e) = web::run_server(&db_path, port) {
-            eprintln!("error: {}", e);
+            eprintln_lossy!("error: {}", e);
             process::exit(EXIT_ERROR);
         }
         return;

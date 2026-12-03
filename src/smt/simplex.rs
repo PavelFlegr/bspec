@@ -168,7 +168,8 @@ impl Tableau {
     /// Every iteration (one pivot, or the final feasibility scan) consumes one unit of `work`.
     fn check_lra(&mut self, work: &mut usize) -> LraResult {
         for _ in 0..MAX_PIVOTS {
-            if *work == 0 {
+            if *work == 0 || super::cancellation::should_stop_at(*work) {
+                *work = 0;
                 return LraResult::Unknown;
             }
             *work -= 1;

@@ -1,0 +1,42 @@
+// The permission requires owning the account the card points at, so debiting it is authorized.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account
+}
+relation owner(Actor, Account)
+permission P on Pay(actor, c, dst) { actor in Customer and owner(actor, dst) and owner(actor, c.acct) }
+action Debit(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+    }
+}
+action Pay(c: Card, dst: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Debit(c.acct)
+        tx "P" locks(dst) {
+            dst.balance = dst.balance + 1
+        }
+    }
+}

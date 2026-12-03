@@ -655,7 +655,7 @@ impl<'a, 's> Parser<'a, 's> {
                     loc: iloc,
                 });
             } else if self.eat(&TokenKind::Event) {
-                let event_name = self.expect_ident()?;
+                let event_name = self.parse_qualified_name()?;
                 items.push(DelegateItem::Event {
                     event_name,
                     loc: iloc,

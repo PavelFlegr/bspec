@@ -1,0 +1,20 @@
+// p may be o: p.state = Pending after o.state = Done can leave o in Pending, so
+// redelivery re-runs the increment.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Process(o: Order, p: Order) idempotent {
+    on Pending {
+        tx "P" locks(o, p) {
+            o.count = o.count + 1
+            o.state = Done
+            p.state = Pending
+        }
+    }
+    on Done
+}

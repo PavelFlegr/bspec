@@ -102,7 +102,7 @@ pub fn delegation_item(kind: &str, name: &str, categories: &str) -> Result<(), S
             }
             identifier_list("categories", categories)
         }
-        "event" => identifier("item_name", name),
+        "event" => qualified_name("item_name", name),
         "state" => match name.split_once('.') {
             Some((res, state)) if is_identifier(res) && is_identifier(state) => Ok(()),
             _ => Err(format!("state delegation must be `Resource.State`, got {:?}", name)),
@@ -215,5 +215,8 @@ mod tests {
         assert!(subcode("x\") }").is_err());
         assert!(delegation_item("state", "Account.Frozen", "").is_ok());
         assert!(delegation_item("action", "Pay", "").is_err());
+        // Events of a system are delegated by their qualified name.
+        assert!(delegation_item("event", "Pay.Settled", "").is_ok());
+        assert!(delegation_item("event", "Pay.", "").is_err());
     }
 }
