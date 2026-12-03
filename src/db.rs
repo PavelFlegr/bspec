@@ -1603,6 +1603,30 @@ impl Db {
         Ok(())
     }
 
+    /// The row ids of a layer's actions, `refine action`s, events and permissions, each list
+    /// in the order `render_layer_bspec` writes them: the n-th action parsed from the layer's
+    /// rendering is the n-th id (unowned ones first, see `render_layer_bspec`).
+    pub fn rendered_declaration_ids(&self, layer_id: i64) -> Result<RenderedDeclarationIds, String> {
+        let in_render_order = "ORDER BY TRIM(system_name) <> '', id";
+        let actions = self.query(
+            &format!("SELECT id, is_refinement FROM actions WHERE layer_id = ? {}", in_render_order),
+            &[BindVal::Int(layer_id)],
+            |r| (r.int(0), r.int(1) != 0),
+        )?;
+        let events = self.query(
+            &format!("SELECT id FROM events WHERE layer_id = ? {}", in_render_order),
+            &[BindVal::Int(layer_id)],
+            |r| r.int(0),
+        )?;
+        let permissions = self.query("SELECT id FROM permissions WHERE layer_id = ? ORDER BY id", &[BindVal::Int(layer_id)], |r| r.int(0))?;
+        Ok(RenderedDeclarationIds {
+            actions: actions.iter().filter(|(_, is_refinement)| !is_refinement).map(|(id, _)| *id).collect(),
+            refinements: actions.iter().filter(|(_, is_refinement)| *is_refinement).map(|(id, _)| *id).collect(),
+            events,
+            permissions,
+        })
+    }
+
     pub fn render_all_bspec(&self) -> Result<String, String> {
         let layers = self.load_layers()?;
         let mut all = String::new();
@@ -1915,6 +1939,15 @@ pub struct LayerRow {
     pub parent_name: Option<String>,
     pub subsystem: String,
     pub _sort_order: i64,
+}
+
+/// See `Db::rendered_declaration_ids`.
+#[derive(Debug, Default)]
+pub struct RenderedDeclarationIds {
+    pub actions: Vec<i64>,
+    pub refinements: Vec<i64>,
+    pub events: Vec<i64>,
+    pub permissions: Vec<i64>,
 }
 
 /// Renders a stored `distributed_lock` (NULL: none). The parser stores a bare `serialized`

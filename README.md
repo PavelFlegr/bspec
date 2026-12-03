@@ -120,14 +120,25 @@ response overtaken by a later one (same `server_id`, lower `state_seq`). The stu
 other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
 the next request sees the new spec and a new `state_seq`.
 
+Each action, `refine action` and event in the state carries `"resolved":{"canonical_name","calls"}`,
+and each branch and state handler `"resolved":{"calls","spawns"}` (header lists and body
+statements); permissions carry `"resolved_action"`. These are the canonical names
+(`Pay.F`) the references resolve to in the layer that wrote them (see Naming Rules), so a view
+that adds declarations does not change them; references that do not resolve are left out, and
+`resolved` is `null` for a layer whose rendering does not parse. For a `refine action`,
+`canonical_name` is the refined action's.
+
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `422` means an import was refused because checking it exceeded its time budget (nothing
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
-first). `DELETE /api/actions/<id>` and `DELETE /api/events/<id>` delete an action (or `refine action`)
-or event with all its outcomes or handlers; like every write, the delete is rolled back (`400`) if it
-leaves a layer unresolvable, e.g. while a child layer still refines the action. An action or event
+first); `DELETE /api/actions/<id>` or `DELETE /api/events/<id>` of an action or event that is still
+referenced: a call, spawn, header `calls`/`spawns` list, permission, `refine action` or delegation
+that resolves to it (in the layer that wrote it) and that no other declaration would answer. The
+error lists them; change or delete those first. Otherwise these delete the action (or `refine action`)
+or event with all its outcomes or handlers; like every write, a delete is rolled back (`400`) if it
+leaves a layer unresolvable. An action or event
 with a qualified name (`S.H`) is owned by the system its qualifier names, whatever `system` line
 precedes it. A path id that is not a number is `404`, like an unknown one. `spawns_csv` (branches,
 state handlers) and `calls_csv` accept qualified names (`Pay.E`).

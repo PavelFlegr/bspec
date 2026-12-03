@@ -711,9 +711,8 @@ fn import_json(source: &str) -> String {
 }
 
 /// Actions and events can be deleted (with their outcomes), so a system owning them can be
-/// emptied and deleted too. A delete that breaks resolution (a child still refines the
-/// action) is rolled back. `action S.H` after a `system T` line is S's, not T's: T owns
-/// nothing and can be deleted right away.
+/// emptied and deleted too. An action a child still refines is not deleted (409). `action
+/// S.H` after a `system T` line is S's, not T's: T owns nothing and can be deleted right away.
 #[test]
 fn actions_and_events_can_be_deleted_and_then_their_system() {
     let server = Server::start();
@@ -732,7 +731,8 @@ fn actions_and_events_can_be_deleted_and_then_their_system() {
 
     let [base_action, refinement] = ids_named(&state, "actions", "S.H")[..] else { panic!("{}", state) };
     let (status, body) = delete(format!("/api/actions/{}", base_action));
-    assert_eq!(status, 400, "the child still refines it: {}", body);
+    assert_eq!(status, 409, "the child still refines it: {}", body);
+    assert!(body.contains("refine action S.H (layer child)"), "{}", body);
     assert_eq!(delete(format!("/api/actions/{}", refinement)).0, 200);
     let (status, body) = delete(format!("/api/actions/{}", base_action));
     assert_eq!(status, 200, "{}", body);
@@ -802,6 +802,40 @@ fn state_seq(state: &str) -> u64 {
     state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
 }
 
+/// The JSON object (as text, up to its first nested array) of the `section` entry named `name`.
+fn object_named<'s>(state: &'s str, section: &str, name: &str) -> &'s str {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let start = tail.find(&format!("\"name\":\"{}\"", name)).unwrap_or_else(|| panic!("no {} named {}: {}", section, name, state));
+    let object = &tail[start..];
+    &object[..object.find("\"branches\":[").or_else(|| object.find('}')).unwrap()]
+}
+
+/// A reference means what it means in the layer that wrote it: the base layer's `calls F`
+/// is `Vendor.F` (the only `F` the base sees) in every view, even below a leaf that adds an
+/// unowned `F`. The state carries those resolved targets, so the studio's graphs need not
+/// (and must not) guess them from the names of the displayed view.
+#[test]
+fn state_carries_references_resolved_in_the_layer_that_wrote_them() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok spawns E { call F(r) } }\n\
+                  layer leaf refines base\ngroup G\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\nrefine action Caller { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let caller = object_named(&state, "actions", "Caller");
+    assert!(caller.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\",\"calls\":[\"Vendor.F\"]}"), "{}", caller);
+    assert!(state.contains("\"resolved\":{\"calls\":[\"Vendor.F\"],\"spawns\":[\"Vendor.E\"]}"), "{}", state);
+    assert!(state.contains("\"action_name\":\"Vendor.F\",\"resolved_action\":\"Vendor.F\""), "{}", state);
+    let leaf_f = &state[state.rfind("\"name\":\"F\"").unwrap()..];
+    assert!(leaf_f.starts_with("\"name\":\"F\",\"is_refinement\":false"), "{}", leaf_f);
+    assert!(leaf_f.contains("\"resolved\":{\"canonical_name\":\"F\""), "{}", leaf_f);
+    let refinement = &state[state.rfind("\"name\":\"Caller\"").unwrap()..];
+    assert!(refinement.contains("\"is_refinement\":true"), "{}", refinement);
+    assert!(refinement.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\""), "{}", refinement);
+}
+
 /// `bspec-rs load` into the DB of a running studio (another SQLite connection) is noticed:
 /// the studio shows the loaded spec, `state_seq` moves on, and an import based on the state
 /// shown before the load is refused instead of overwriting the loaded spec.
@@ -830,6 +864,38 @@ fn specs_loaded_by_another_process_are_picked_up() {
     let (status, body) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer));
     assert_eq!(status, 200, "{}", body);
     assert!(body.contains("\"name\":\"Loaded\"") && body.contains("\"name\":\"Mine\""), "{}", body);
+}
+
+/// An action or event still referenced elsewhere (call, spawn, header list, permission,
+/// refinement, delegation) is not deleted: 409 lists the referrers. References are resolved
+/// in the layer that wrote them, so a leaf's own `F` that no reference means can go.
+#[test]
+fn referenced_actions_and_events_are_not_deleted() {
+    let server = Server::start();
+    let source = "layer base\ngroup G\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok }\n\
+                  layer leaf refines base\nsystem Cli\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\n\
+                  action User(r: R) { on Ok { spawn Vendor.E(r) } }\n\
+                  delegate to base { event Vendor.E }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let [vendor_f, leaf_f] = ids_named(&state, "actions", "F")[..] else { panic!("{}", state) };
+    let delete = |path: String| server.send_json("DELETE", &path, "{}");
+
+    let (status, body) = delete(format!("/api/actions/{}", vendor_f));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Vendor.F' is still referenced"), "{}", body);
+    assert!(body.contains("header calls in action Pay.Caller (layer base)") && body.contains("permission P (layer leaf)"), "{}", body);
+    let (status, body) = delete(format!("/api/events/{}", id_named(&state, "events", "E")));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("spawn in action Cli.User (layer leaf)") && body.contains("delegation to base (layer leaf)"), "{}", body);
+
+    let (status, body) = delete(format!("/api/actions/{}", leaf_f));
+    assert_eq!(status, 200, "the base's `calls F` means Vendor.F: {}", body);
+    let (_, state) = server.get_state();
+    assert_eq!(ids_named(&state, "actions", "F"), [vendor_f], "the refused deletes changed nothing");
 }
 
 /// `state_seq` moves only when the state changes: a delete of a missing row or a request to

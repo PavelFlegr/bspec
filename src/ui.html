@@ -241,7 +241,9 @@ function withShownLayer(path) {
 
 // Sends a request and adopts the state it returns. Returns the response data, or null after
 // reporting an error. A 504 means the server accepted the request but its result is unknown,
-// so the state is reloaded instead of inviting a retry that could apply it twice.
+// so the state is reloaded instead of inviting a retry that could apply it twice. A 409 means
+// the request conflicts with the spec (e.g. deleting an action others still call; the error
+// lists them), which may have changed since it was shown, so it is reloaded too.
 async function apiData(method, path, body) {
   const opts = { method, headers: {} };
   // The server only accepts state-changing requests as JSON (blocks cross-site form posts).
@@ -253,7 +255,7 @@ async function apiData(method, path, body) {
   const data = await r.json();
   if (!r.ok) {
     alert(data.error || 'Request failed');
-    if (r.status === 504) refreshState();
+    if (r.status === 504 || r.status === 409) refreshState();
     return null;
   }
   if (isOutdated(data)) return data; // a later response already showed newer state
@@ -515,8 +517,6 @@ function render() {
 
   // 4. Actions & Error Branches
   const actList = STATE.actions.filter(a => has(a.layer_id));
-  // The flow diagram knows actions and events by canonical name (see `canonicalMemberName`).
-  const declaredActionNames = new Set(actList.filter(a => !a.is_refinement).map(a => canonicalMemberName(a.name, a.system_name)));
   html += `<div class="card"><div class="card-hdr"><span>Actions &amp; Error Category Handlers</span>
     <span class="muted">${actList.length} declaration(s)</span></div><div class="card-body">`;
   for (const a of actList) {
@@ -532,7 +532,7 @@ function render() {
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(actionKeyIn(declaredActionNames, a))}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(memberKey(a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
@@ -577,7 +577,7 @@ function render() {
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(canonicalMemberName(e.name, e.system_name))}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(memberKey(e))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
           <button class="btn small danger" onclick="deleteDeclaration('/api/events/${e.id}', 'event ${esc(e.name)}')">Delete</button>
         </div>
@@ -605,24 +605,33 @@ function render() {
 
 // Canonical action/event names, as layer resolution gives them: `F` declared after a
 // `system S` line is `S.F`, the same item as `S.F` written out, so both spellings must map to
-// one node. References (calls, spawns, refinements, permissions) resolve like
-// `resolve_member_reference` in layers.rs: exact name, then the referrer's own system's,
-// then the only declaration with that local name.
+// one node.
+//
+// References (calls, spawns, refinements, permissions) are never resolved here. They mean
+// what they mean in the layer that wrote them, not in the displayed view (a leaf's unowned `F`
+// must not capture a base layer's `calls F` that means `Vendor.F`), so the server resolves
+// them as layers.rs does and sends the canonical targets as `resolved` (`resolved_action` on
+// permissions). `resolved` is null when the layer's source does not parse; names are then
+// used as written.
 function canonicalMemberName(name, owner) {
   return !owner || name.includes('.') ? name : `${owner}.${name}`;
 }
-function resolveMemberRef(name, referrerSystem, declared) {
-  if (declared.has(name) || name.includes('.')) return name;
-  if (referrerSystem && declared.has(`${referrerSystem}.${name}`)) return `${referrerSystem}.${name}`;
-  const sameLocal = [...declared.keys()].filter(d => d.includes('.') && d.slice(d.lastIndexOf('.') + 1) === name);
-  return sameLocal.length === 1 ? sameLocal[0] : name;
-}
+// The node name of an action, `refine action` (the refined action's) or event row.
+const memberKey = m => m.resolved?.canonical_name ?? canonicalMemberName(m.name, m.system_name);
 // The owner of a canonical name (`S` of `S.F`), or ''.
 const ownerOfMember = name => (name.includes('.') ? name.split('.')[0] : '');
-// Declarations before refinements, so refinements resolve against the declared names.
+// Declarations before refinements, so a refinement's branches replace the declared ones.
 const declarationsFirst = actions => [...actions.filter(a => !a.is_refinement), ...actions.filter(a => a.is_refinement)];
-const actionKeyIn = (declared, a) =>
-  a.is_refinement ? resolveMemberRef(a.name, null, declared) : canonicalMemberName(a.name, a.system_name);
+const splitCsv = csv => (csv || '').split(',').map(x => x.trim()).filter(Boolean);
+const bodyCalls = txt => [...(txt || '').matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+const bodySpawns = txt => [...(txt || '').matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+// The header `calls` targets of an action, `refine action` or event row.
+const headerCallTargets = m => (m.resolved ? m.resolved.calls : splitCsv(m.calls_csv));
+// `{calls, spawns}` of a branch or state handler: its header lists and body statements.
+const outcomeTargets = o => o.resolved || {
+  calls: [...splitCsv(o.calls_csv), ...bodyCalls(o.body_txt)],
+  spawns: [...splitCsv(o.spawns_csv), ...bodySpawns(o.body_txt)],
+};
 
 function renderSystemGraph(cur, container) {
   const chainIds = getChainIds(cur.name);
@@ -635,23 +644,10 @@ function renderSystemGraph(cur, container) {
     if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
   }
 
-  const extractBodyCalls = txt => {
-    const out = [];
-    if (!txt) return out;
-    for (const m of txt.matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
-    return out;
-  };
-  const extractBodySpawns = txt => {
-    const out = [];
-    if (!txt) return out;
-    for (const m of txt.matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
-    return out;
-  };
-
-  // Keyed by canonical name; calls are kept as written and resolved when edges are drawn.
+  // Keyed by canonical name; calls and spawns are the targets the server resolved.
   const actionMap = new Map();
   for (const a of declarationsFirst((STATE.actions || []).filter(x => inChain(x.layer_id)))) {
-    const key = actionKeyIn(actionMap, a);
+    const key = memberKey(a);
     if (!actionMap.has(key)) {
       actionMap.set(key, {
         name: key,
@@ -663,31 +659,21 @@ function renderSystemGraph(cur, container) {
     const entry = actionMap.get(key);
     if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
     if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
-    if (a.calls_csv) a.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => {
-      if (!entry.calls.includes(c)) entry.calls.push(c);
-    });
-    if (a.faults_csv) a.faults_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(f => {
+    const addCall = c => { if (!entry.calls.includes(c)) entry.calls.push(c); };
+    headerCallTargets(a).forEach(addCall);
+    splitCsv(a.faults_csv).forEach(f => {
       if (!entry.faults.includes(f)) entry.faults.push(f);
     });
     for (const b of a.branches || []) {
-      if (b.spawns_csv) b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(sp => {
-        entry.spawns.push({ via: b.category, event: sp });
-      });
-      for (const c of extractBodyCalls(b.body_txt)) {
-        if (!entry.calls.includes(c)) entry.calls.push(c);
-      }
-      for (const sp of extractBodySpawns(b.body_txt)) {
-        entry.spawns.push({ via: b.category, event: sp });
-      }
+      const targets = outcomeTargets(b);
+      targets.calls.forEach(addCall);
+      targets.spawns.forEach(sp => entry.spawns.push({ via: b.category, event: sp }));
     }
   }
   const actions = Array.from(actionMap.values());
   const events = (STATE.events || [])
     .filter(x => inChain(x.layer_id))
-    .map(e => ({ ...e, name: canonicalMemberName(e.name, e.system_name) }));
-  const eventNames = new Set(events.map(e => e.name));
-  const resolveEvent = (name, referrerSystem) => resolveMemberRef(name, referrerSystem, eventNames);
-  const resolveAction = (name, referrerSystem) => resolveMemberRef(name, referrerSystem, actionMap);
+    .map(e => ({ ...e, name: memberKey(e) }));
   const perms = (STATE.permissions || []).filter(x => inChain(x.layer_id));
 
   const findings = cur.verify?.findings || [];
@@ -780,7 +766,7 @@ function renderSystemGraph(cur, container) {
 
   // 1. Group -> Action permissions
   for (const p of perms) {
-    const act = actionMap.get(resolveAction(p.action_name, null));
+    const act = actionMap.get(p.resolved_action ?? p.action_name);
     if (!act) continue;
     const toId = `act:${act.name}`;
     for (const g of humanGroups) {
@@ -793,14 +779,14 @@ function renderSystemGraph(cur, container) {
   // 2. Action -> Action calls & Action -> Event spawns
   for (const a of actions) {
     const fromId = `act:${a.name}`;
-    for (const calleeName of a.calls.map(c => resolveAction(c, a.system_name))) {
+    for (const calleeName of a.calls) {
       if (!actionMap.has(calleeName)) continue;
       const isUnauth = badCalls.has(`${a.system_name}->${calleeName}`);
       const isCyc = Array.from(badCycles).some(c => c.includes(a.name) && c.includes(calleeName));
       addEdge(fromId, `act:${calleeName}`, 'call', 'calls', isUnauth || isCyc);
     }
     for (const sp of a.spawns) {
-      addEdge(fromId, `ev:${resolveEvent(sp.event, a.system_name)}`, 'spawn', `on ${sp.via}`, false);
+      addEdge(fromId, `ev:${sp.event}`, 'spawn', `on ${sp.via}`, false);
     }
   }
 
@@ -808,26 +794,17 @@ function renderSystemGraph(cur, container) {
   for (const e of events) {
     const fromId = `ev:${e.name}`;
     const owner = eventOwner(e);
-    if (e.calls_csv) {
-      for (const calleeName of e.calls_csv.split(',').map(x => resolveAction(x.trim(), owner)).filter(Boolean)) {
-        const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
-        addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
-      }
+    for (const calleeName of headerCallTargets(e)) {
+      const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
+      addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
     }
     for (const h of e.handlers) {
-      const hCalls = [
-        ...(h.calls_csv ? h.calls_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
-        ...extractBodyCalls(h.body_txt),
-      ];
-      for (const calleeName of hCalls.map(c => resolveAction(c, owner))) {
+      const targets = outcomeTargets(h);
+      for (const calleeName of targets.calls) {
         const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
         addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
       }
-      const hSpawns = [
-        ...(h.spawns_csv ? h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
-        ...extractBodySpawns(h.body_txt),
-      ];
-      for (const targetEv of hSpawns.map(sp => resolveEvent(sp, owner))) {
+      for (const targetEv of targets.spawns) {
         const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
         addEdge(fromId, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
@@ -1797,7 +1774,7 @@ function renderFlowDiagram(cur, container) {
     const lname = getLayerById(lid)?.name || '';
     // Keyed by canonical name, so `refine action F` lands on `Pay.F` (declared as `F` after `system Pay`).
     for (const a of declarationsFirst((STATE.actions || []).filter(x => x.layer_id === lid))) {
-      const name = actionKeyIn(actMap, a);
+      const name = memberKey(a);
       if (!actMap.has(name)) {
         actMap.set(name, {
           key: `act:${name}`, kind: 'action', name,
@@ -1817,7 +1794,7 @@ function renderFlowDiagram(cur, container) {
           id: b.id, layer: lname,
           label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
           category: b.category, subcode: b.subcode ?? '',
-          body_txt: b.body_txt || (b.spawns_csv ? b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).map(x => `spawn ${x}`).join('\n') : ''),
+          body_txt: b.body_txt || splitCsv(b.spawns_csv).map(x => `spawn ${x}`).join('\n'),
         };
         const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode ?? ''));
         if (pos >= 0) entry.branches[pos] = bObj;
@@ -1833,7 +1810,7 @@ function renderFlowDiagram(cur, container) {
   for (const lid of chainIds) {
     const lname = getLayerById(lid)?.name || '';
     for (const e of (STATE.events || []).filter(x => x.layer_id === lid)) {
-      const name = canonicalMemberName(e.name, e.system_name);
+      const name = memberKey(e);
       evList.push({
         key: `ev:${name}`, kind: 'event', name,
         system_name: ownerOfMember(name) || e.system_name || '', params_decl: e.params_decl || '', return_type: '',
@@ -2117,9 +2094,10 @@ async function runOptimize() {
   }
 }
 function delItem(path) { api('DELETE', path); }
-// Deleting a whole action or event (with all its outcomes / handlers) is asked first.
+// Deleting a whole action or event (with all its outcomes / handlers) is asked first. The
+// server refuses it while other declarations still reference it, and says which.
 function deleteDeclaration(path, what) {
-  if (confirm(`Delete ${what} with all its outcomes?`)) delItem(path);
+  if (confirm(`Delete ${what} with all its outcomes?\n\nIt is refused while calls, spawns, permissions, refinements or delegations still name it.`)) delItem(path);
 }
 
 // The spec version the import dialog was opened on. The import is refused (409) if the spec

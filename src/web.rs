@@ -15,10 +15,12 @@ use crate::verify::{json_escape_str, VerifyFinding};
 
 mod import;
 mod optimization;
+mod references;
 mod structure;
 mod verifier;
 use import::PreparedImport;
 use optimization::{NotApplied, NotPrepared, PreparedOptimization};
+use references::{MemberKind, SpecReferences};
 use structure::RenderedLayers;
 use verifier::{LayerReport, SourceVersion, VerifyService};
 
@@ -393,7 +395,7 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let routed = if request.method == "GET" || request.method == "HEAD" {
             // HEAD is answered like GET; the connection thread leaves the body out.
-            route("GET", &request.path, &request.body, db)?
+            route("GET", &request.path, &request.body, db, None)?
         } else {
             apply_write(request, db, state_cache)?
         };
@@ -424,7 +426,7 @@ fn apply_write(request: &Request, db: &Db, state_cache: &mut StateCache) -> Resu
     // Forgotten while the write runs: a panic in it leaves the DB in an unknown state.
     state_cache.forget_snapshot();
     let outcome = db.in_transaction(|| {
-        let routed = route(&request.method, &request.path, &request.body, db)?;
+        let routed = route(&request.method, &request.path, &request.body, db, Some(&before.references))?;
         let mut after = RenderedLayers::read(db)?;
         structure::check_write(&before.rendered, &mut after)?;
         Ok((routed, after))
@@ -729,7 +731,32 @@ fn delete_system(db: &Db, id: i64) -> Result<Routed, String> {
     Ok(changed_or_not_found(db))
 }
 
-fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String> {
+/// Deletes an action (or `refine action`) or event row, unless references elsewhere still
+/// point at it: calls, spawns, header lists, permissions, refinements or delegations, each
+/// resolved in the layer that wrote it. Deleting it would leave every view that sees them
+/// with semantic errors, so the client is told what to change first (409).
+fn delete_member(db: &Db, kind: MemberKind, id: i64, references: Option<&SpecReferences>) -> Result<Routed, String> {
+    let (table, what) = match kind {
+        MemberKind::Action => ("actions", "action"),
+        MemberKind::Event => ("events", "event"),
+    };
+    if let Some(references) = references {
+        let referrers = references.referrers_of(kind, id);
+        if !referrers.is_empty() {
+            return Ok(Routed::Conflict(format!(
+                "{} '{}' is still referenced; change or delete these first: {}",
+                what,
+                references.declared_name(kind, id).unwrap_or_default(),
+                referrers.join("; ")
+            )));
+        }
+    }
+    db.execute(&format!("DELETE FROM {} WHERE id = ?", table), &[BindVal::Int(id)])?;
+    Ok(changed_or_not_found(db))
+}
+
+/// `references`: where the spec's references point before the request (for writes).
+fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&SpecReferences>) -> Result<Routed, String> {
     if method == "GET" && (path == "/" || path == "/index.html") {
         return Ok(Routed::Html(UI_HTML.to_string()));
     }
@@ -914,11 +941,9 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     // ---- Actions: delete; faults, calls & branches ----
     if let Some(rest) = path.strip_prefix("/api/actions/") {
         if method == "DELETE" {
-            // Its branches go with it (ON DELETE CASCADE). The write's structure check rolls
-            // the delete back if a child layer still refines the action.
+            // Its branches go with it (ON DELETE CASCADE).
             let Some(id) = path_id(rest) else { return Ok(no_such("action")) };
-            db.execute("DELETE FROM actions WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(changed_or_not_found(db));
+            return delete_member(db, MemberKind::Action, id, references);
         }
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
@@ -1036,8 +1061,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         if method == "DELETE" {
             // Its state handlers go with it (ON DELETE CASCADE).
             let Some(id) = path_id(rest) else { return Ok(no_such("event")) };
-            db.execute("DELETE FROM events WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(changed_or_not_found(db));
+            return delete_member(db, MemberKind::Event, id, references);
         }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
@@ -1238,6 +1262,8 @@ struct SpecSnapshot {
     /// overtaken by a later one, e.g. a poll started before a write but answered after it.
     seq: u64,
     rendered: Arc<RenderedLayers>,
+    /// Where the spec's action and event references point (for deletes and the state JSON).
+    references: Arc<SpecReferences>,
     /// Each layer's JSON object without its closing brace; `"verify"` is appended last.
     open_layer_objects: Arc<Vec<String>>,
     /// The members after `"layers"` (`,"systems":[...],...`), without the closing brace.
@@ -1323,12 +1349,14 @@ impl StateCache {
             })
             .collect();
         let layer_names = rendered.layers.iter().map(|l| l.name.clone()).collect();
+        let references = SpecReferences::read(db, &rendered)?;
         let open_layer_objects = Arc::new(open_layer_objects);
-        let other_members = Arc::new(state_members_after_layers(db)?);
+        let other_members = Arc::new(state_members_after_layers(db, &references)?);
         Ok(SpecSnapshot {
             seq: self.seq_for(&open_layer_objects, &other_members),
             version: self.version_of(rendered.source(), layer_names),
             rendered: Arc::new(rendered),
+            references: Arc::new(references),
             open_layer_objects,
             other_members,
         })
@@ -1457,7 +1485,7 @@ fn finding_json(f: &VerifyFinding) -> String {
 }
 
 /// `,"systems":[...],...,"delegations":[...]`: every table of the state except layers.
-fn state_members_after_layers(db: &Db) -> Result<String, String> {
+fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<String, String> {
     let mut out = String::new();
     // Systems
     out.push_str(",\"systems\":[");
@@ -1592,8 +1620,8 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
     for (i, (id, lid, name, act, params, body)) in perms.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"action_name\":{},\"params_csv\":{},\"body\":{}}}",
-            id, lid, json_escape_str(name), json_escape_str(act), json_escape_str(params), json_escape_str(body)
+            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"action_name\":{},{},\"params_csv\":{},\"body\":{}}}",
+            id, lid, json_escape_str(name), json_escape_str(act), references.permission_json(*id), json_escape_str(params), json_escape_str(body)
         ));
     }
 
@@ -1612,15 +1640,17 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
     for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},{},\"branches\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv),
+            references.declaration_json(MemberKind::Action, *id)
         ));
         let branches = branches_of.get(id).map_or(&[][..], Vec::as_slice);
         for (bi, (bid, cat, sub, sp, body_txt)) in branches.iter().enumerate() {
             if bi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
-                bid, json_escape_str(cat), sub.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()), json_escape_str(sp), json_escape_str(body_txt)
+                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{},{}}}",
+                bid, json_escape_str(cat), sub.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()), json_escape_str(sp), json_escape_str(body_txt),
+                references.outcome_json(MemberKind::Action, *id, bi)
             ));
         }
         out.push_str("]}");
@@ -1641,15 +1671,17 @@ fn state_members_after_layers(db: &Db) -> Result<String, String> {
     for (i, (id, lid, sys_name, name, is_idem, idem_key, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},{},\"handlers\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv),
+            references.declaration_json(MemberKind::Event, *id)
         ));
         let handlers = handlers_of.get(id).map_or(&[][..], Vec::as_slice);
         for (hi, (hid, st, cl, sp, body_txt)) in handlers.iter().enumerate() {
             if hi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
-                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp), json_escape_str(body_txt)
+                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{},\"body_txt\":{},{}}}",
+                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp), json_escape_str(body_txt),
+                references.outcome_json(MemberKind::Event, *id, hi)
             ));
         }
         out.push_str("]}");
