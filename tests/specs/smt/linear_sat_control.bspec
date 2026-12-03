@@ -1,0 +1,6 @@
+// Control: a plainly satisfiable rule set must not be a contradiction.
+// expect: ok
+subsystem T
+layer t
+resource X { a: int  b: int }
+rule R { forall x: X => x.a >= 0 and x.b == x.a + 1 }
