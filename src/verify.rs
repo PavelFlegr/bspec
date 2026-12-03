@@ -89,6 +89,9 @@ struct Verifier<'a> {
     /// Some liveness transition query came back Unknown (edge kept, result not proven).
     liveness_undecided: std::cell::Cell<bool>,
     collected: Vec<VerifyFinding>,
+    /// Checks stop being started once this passes (see `verify_spec_collect_until`).
+    deadline: Option<std::time::Instant>,
+    stopped_at_deadline: bool,
 }
 
 /// Verifies a resolved, sema-checked spec and returns its findings. Printing them (text or
@@ -99,6 +102,17 @@ pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions
     let mut v = Verifier::new(spec, opts);
     v.run();
     v.collected
+}
+
+/// `verify_spec_collect` with a time budget, for callers that must stay responsive (the web
+/// studio). No new check starts after `deadline`; a check already running is not
+/// interrupted. Returns the findings so far and whether every check ran.
+pub fn verify_spec_collect_until(spec: &Spec, mut opts: VerifyOptions, deadline: std::time::Instant) -> (Vec<VerifyFinding>, bool) {
+    opts.scope = opts.scope.clamp(2, 8);
+    let mut v = Verifier::new(spec, opts);
+    v.deadline = Some(deadline);
+    v.run();
+    (v.collected, !v.stopped_at_deadline)
 }
 
 impl<'a> Verifier<'a> {
@@ -172,7 +186,16 @@ impl<'a> Verifier<'a> {
             nonlinear_seen: std::cell::Cell::new(false),
             liveness_undecided: std::cell::Cell::new(false),
             collected: Vec::new(),
+            deadline: None,
+            stopped_at_deadline: false,
         }
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            self.stopped_at_deadline = true;
+        }
+        self.stopped_at_deadline
     }
 
     fn alloc_res_vars(
@@ -236,35 +259,68 @@ impl<'a> Verifier<'a> {
 
         // Check 2: Actions (required faults, Ok outcome, permission satisfiability, cross-system calls).
         for a in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
             self.verify_action(a);
+        }
+        if self.out_of_time() {
+            return;
         }
         self.verify_action_call_cycles();
 
         // Check 3: Events (state exhaustiveness + event spawn cycle detection).
         for e in 0..self.spec.events.len() {
+            if self.out_of_time() {
+                return;
+            }
             self.verify_event(e);
+        }
+        if self.out_of_time() {
+            return;
         }
         self.verify_event_spawn_cycles();
 
         // Check 4: Idempotency & Race Conditions (tx boundaries, locks, SMT double-execution).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_idempotency_and_races();
 
         // Check 5: Unbounded Inductive Invariant Preservation (∀N Skolemized QF_LIA proof).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_inductive_invariants();
 
         // Check 6: Multi-Step Concurrent Interleavings (TOCTOU) & TLA+-style Liveness (~>).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_interleavings_and_liveness();
 
         // Check 7: Column Indexing & Slow-Read Detection (B-tree leftmost-prefix matching).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_indexes_and_reads();
 
         // Check 8: Production Reliability (lock-order deadlocks, dual-write outbox, dangling refs, callee faults).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_reliability_checks();
 
         // Check 9: Operational Reliability (timeout budgets, retry amplification, N+1 loops).
+        if self.out_of_time() {
+            return;
+        }
         self.verify_operational_checks();
 
         // Check 10: Security, Saga Compensation, Dead Branches & PII Egress.
+        if self.out_of_time() {
+            return;
+        }
         self.verify_advanced_checks();
 
         if self.liveness_undecided.get() {
