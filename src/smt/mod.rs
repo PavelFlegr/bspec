@@ -62,13 +62,15 @@ pub mod cancellation {
         })
     }
 
-    /// How many work units pass between two `should_stop` polls: a unit is a DPLL node or a
-    /// simplex pivot (microseconds each), so cancellation takes effect within milliseconds.
+    /// How many work steps pass between two `should_stop` polls: a step is a CDCL decision or
+    /// conflict or a simplex pivot (microseconds each), so cancellation takes effect within
+    /// milliseconds.
     pub const POLL_INTERVAL: usize = 64;
 
-    /// `should_stop`, polled once every `POLL_INTERVAL` units of the remaining `work`.
-    pub fn should_stop_at(work: usize) -> bool {
-        work % POLL_INTERVAL == 0 && should_stop()
+    /// `should_stop`, polled once every `POLL_INTERVAL` steps of a counter `step` that changes
+    /// by one per step (the remaining work of a simplex check, a search's iteration count).
+    pub fn should_stop_at(step: usize) -> bool {
+        step % POLL_INTERVAL == 0 && should_stop()
     }
 }
 
@@ -603,7 +605,7 @@ mod tests {
 
     #[test]
     fn theory_unknown_is_not_retried_for_every_boolean_assignment() {
-        // Twelve unrelated `a | b` clauses: the old DPLL re-ran the failing integer search for
+        // Twelve unrelated `a | b` clauses: a plain DPLL re-ran the failing integer search for
         // each of their 3^12 satisfying assignments (~4x slower per clause).
         let mut s = Solver::new();
         let (_, core) = undecidable_core(&mut s);

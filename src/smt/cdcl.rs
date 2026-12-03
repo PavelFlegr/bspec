@@ -88,6 +88,10 @@ struct Watcher {
     blocker: i32,
 }
 
+/// Watched-clause visits in unit propagation that cost one unit of work. A conflict can take
+/// far more propagation than a DPLL node did, so without this the work budget would stop
+/// bounding the time of hard boolean problems.
+const VISITS_PER_WORK_UNIT: usize = 1024;
 /// Restart interval unit: the i-th restart happens after `luby(i) * RESTART_UNIT` conflicts.
 const RESTART_UNIT: usize = 64;
 /// VSIDS decay: activities of variables not involved in recent conflicts fade by this factor.
@@ -177,6 +181,10 @@ struct Search {
     conflicts_until_restart: usize,
     restarts: usize,
     work_left: usize,
+    /// Watcher visits not yet charged to `work_left`.
+    uncharged_visits: usize,
+    /// Main-loop iterations, for polling cancellation at a steady rate.
+    iterations: usize,
     /// An `UnknownBlock` clause was added: an exhausted search no longer proves `Unsat`.
     theory_gave_up: bool,
 }
@@ -228,6 +236,8 @@ impl Search {
             conflicts_until_restart: luby(1) * RESTART_UNIT,
             restarts: 0,
             work_left: work_budget,
+            uncharged_visits: 0,
+            iterations: 0,
             theory_gave_up: false,
         }
     }
@@ -297,7 +307,8 @@ impl Search {
     /// Consumes one unit of search work; false once the budget is exhausted or the job was
     /// cancelled (see `cancellation`).
     fn spend_work(&mut self) -> bool {
-        if self.work_left == 0 || cancellation::should_stop_at(self.work_left) {
+        self.iterations += 1;
+        if self.work_left == 0 || cancellation::should_stop_at(self.iterations) {
             self.work_left = 0;
             return false;
         }
@@ -370,19 +381,19 @@ impl Search {
         if self.active_theory.len() == self.lra_checked {
             return None;
         }
-        // Building a tableau costs far more than polling, and pivots are polled only every
-        // `POLL_INTERVAL` units, so poll before every theory check as well.
+        // A theory check can cost far more than polling, and pivots are polled only every
+        // `POLL_INTERVAL` steps, so poll before every theory check as well.
         if cancellation::should_stop() {
             self.work_left = 0;
             return None; // the main loop answers Unknown
         }
-        let outcome = match self.lra.as_ref().is_some_and(|lra| !lra.broken()) {
-            true => self.check_lra_incrementally(),
-            false => {
-                self.lra = None;
-                let constraints = self.active_constraints(&self.active_theory);
-                simplex::explain_lra_within(self.num_int_vars, &constraints, &mut self.work_left)
-            }
+        let outcome = if self.lra.as_ref().is_some_and(|lra| !lra.broken()) {
+            self.check_lra_incrementally()
+        } else {
+            // The incremental tableau overflowed: rebuild from scratch for every check.
+            self.lra = None;
+            let constraints = self.active_constraints(&self.active_theory);
+            simplex::explain_lra_within(self.num_int_vars, &constraints, &mut self.work_left)
         };
         match outcome {
             LraExplained::Infeasible(explanation) => {
@@ -473,6 +484,7 @@ impl Search {
                     self.assign(other_watch, Some(id));
                 }
             }
+            self.charge_visits(i);
             watchers.truncate(kept);
             let slot = &mut self.watches[lit_index(false_lit)];
             debug_assert!(slot.is_empty());
@@ -482,6 +494,13 @@ impl Search {
             }
         }
         None
+    }
+
+    fn charge_visits(&mut self, visits: usize) {
+        self.uncharged_visits += visits;
+        let units = self.uncharged_visits / VISITS_PER_WORK_UNIT;
+        self.uncharged_visits %= VISITS_PER_WORK_UNIT;
+        self.work_left = self.work_left.saturating_sub(units);
     }
 
     /* ---- clauses ---- */
