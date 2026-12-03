@@ -730,20 +730,14 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn exec_stmt_under(&mut self, st: &Stmt, guard: &BoolExpr) {
         match &st.kind {
             StmtKind::Assume { cond } if self.duplicate_run.is_some() => {
-                // A failed `assume` stops the duplicate run; its earlier commits stay.
                 let holds = self.eval(cond).into_bool();
-                let stopped_before = self.duplicate_run.as_ref().map_or(BoolExpr::False, |run| run.stopped.clone());
-                let fails_here = BoolExpr::and(vec![guard.clone(), BoolExpr::not(holds)]);
-                let stopped = self.store.named(BoolExpr::or(vec![stopped_before, fails_here]));
-                if let Some(run) = &mut self.duplicate_run {
-                    run.stopped = stopped;
-                }
+                self.continue_only_where(guard, holds);
             }
             StmtKind::Assume { cond } => {
                 self.handles_read = Some(Vec::new());
                 let holds = self.eval(cond).into_bool();
                 let handles = self.handles_read.take().unwrap_or_default();
-                self.assumptions.push(BoolExpr::implies(guard.clone(), holds));
+                self.continue_only_where(guard, holds);
                 if self.check_rules {
                     self.focus_assumption(cond, guard, &handles);
                 }
@@ -872,6 +866,22 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
                 self.exec_loop(st.loc, var_name, ridx, (filter_cols, filter_values), body, guard);
             }
+        }
+    }
+
+    /// The flow goes on past this statement (reached under `guard`) only where `holds`: a
+    /// failed `assume`, or a query that finds no row, ends it there (its earlier commits stay).
+    /// An assumption, so checks of earlier points (`assumptions_len`) do not see it; in a
+    /// duplicate run, it stops the run instead.
+    fn continue_only_where(&mut self, guard: &BoolExpr, holds: BoolExpr) {
+        let Some(run) = &self.duplicate_run else {
+            self.assumptions.push(BoolExpr::implies(guard.clone(), holds));
+            return;
+        };
+        let fails_here = BoolExpr::and(vec![guard.clone(), BoolExpr::not(holds)]);
+        let stopped = self.store.named(BoolExpr::or(vec![run.stopped.clone(), fails_here]));
+        if let Some(run) = &mut self.duplicate_run {
+            run.stopped = stopped;
         }
     }
 
@@ -1562,8 +1572,21 @@ impl<'v, 'a> SymExec<'v, 'a> {
         for (value, constant) in self.constant_field_filters(own, filters) {
             self.slots[own].known_constants.push((guard.clone(), value, constant));
         }
+        // Where the selection runs, it finds a row. A query may find none, and the flow then
+        // ends there: "it found one" is a flow assumption from this statement on, not a stored
+        // constraint, or checks of earlier points (a dead branch, a commit before the query)
+        // would lose the paths where it finds none.
+        let may_find_nothing = !filters.is_empty() || (require_alive && !matches!(self.slots[own].cur.alive, BoolExpr::True));
+        let ran = if may_find_nothing {
+            let found = self.store.fresh_bool();
+            self.continue_only_where(guard, found.clone());
+            BoolExpr::and(vec![guard.clone(), found])
+        } else {
+            guard.clone()
+        };
+        let ran = self.store.named(ran);
         if earlier.is_empty() {
-            self.store.constrain(BoolExpr::implies(guard.clone(), own_matches));
+            self.store.constrain(BoolExpr::implies(ran, own_matches));
             return self.certain_handle(own);
         }
         let mut options = Vec::new();
@@ -1581,9 +1604,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.slots[own].introduced_by = Some(own_chosen.clone());
         options.push((own, own_chosen.clone()));
         let chosen: Vec<BoolExpr> = options.iter().map(|(_, c)| c.clone()).collect();
-        // Where the statement does not run, no choice holds: the handle denotes no row, so it
-        // neither forces filters on earlier rows nor makes its own row a row of the flow.
-        let ran = self.store.named(guard.clone());
+        // Where the statement does not run (or finds no row), no choice holds: the handle
+        // denotes no row, so it neither forces filters on earlier rows nor makes its own row a
+        // row of the flow.
         self.constrain_exactly_one_where(&chosen, &ran);
         self.distinct_rows.push(BoolExpr::implies(ran, own_chosen));
         if require_alive {

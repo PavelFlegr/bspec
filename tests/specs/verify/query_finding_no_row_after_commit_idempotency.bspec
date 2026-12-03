@@ -1,0 +1,34 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// T0 commits the increment; T1's query may find no row, ending the flow there. A duplicate
+// delivery increments again: the query's "a row matched" must not hide that path.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule OwnerPos { forall o: Owner => o.limit >= 0 }
+rule NonNeg { forall x: Account => x.balance >= 0 }
+action Bump(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a) {
+            a.balance = a.balance + 1
+        }
+        tx "T1" locks(Owner, Account) {
+            let p = query Owner by(limit == a.note)
+            a.note = 0 - 1 - a.balance
+        }
+    }
+}
