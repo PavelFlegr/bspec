@@ -1871,22 +1871,41 @@ impl<'a> Verifier<'a> {
 
     fn verify_interleavings_and_liveness(&mut self) {
         // 6a. Collect all state-mutating / deleting flows per resource type
+        /// One action branch or event handler body.
+        struct Flow {
+            label: String,
+            params: Vec<ParamDecl>,
+            body: Vec<Stmt>,
+            /// The event's primary parameter: handler dispatch (`on Active { ... }`) is itself
+            /// a state check made before the body runs.
+            dispatch_var: Option<String>,
+        }
         let mut res_mutators: Vec<(usize, String, String)> = Vec::new(); // (ridx, flow_name, effect_desc)
-        let mut flows: Vec<(String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new(); // (flow label, params, body)
+        let mut flows: Vec<Flow> = Vec::new();
         for act in &self.spec.actions {
             for br in act.branches.iter().filter(|b| !b.body.is_empty()) {
-                let label = format!("{} :: on {}", act.name, br.category.as_str());
-                flows.push((label, act.params.clone(), br.body.clone()));
+                flows.push(Flow {
+                    label: format!("{} :: on {}", act.name, br.category.as_str()),
+                    params: act.params.clone(),
+                    body: br.body.clone(),
+                    dispatch_var: None,
+                });
             }
         }
         for ev in &self.spec.events {
+            let dispatch_var = Self::event_primary_param(ev).map(|(name, _)| name);
             for h in ev.handlers.iter().filter(|h| !h.body.is_empty()) {
-                flows.push((format!("{} :: on {}", ev.name, h.state_name), ev.params.clone(), h.body.clone()));
+                flows.push(Flow {
+                    label: format!("{} :: on {}", ev.name, h.state_name),
+                    params: ev.params.clone(),
+                    body: h.body.clone(),
+                    dispatch_var: dispatch_var.clone(),
+                });
             }
         }
-        for (label, params, body) in &flows {
+        for Flow { label, params, body, .. } in &flows {
             let mut effects = Vec::new();
-            Self::collect_state_effects(params, body, &mut effects);
+            self.collect_state_effects(params, body, &mut effects);
             for (ridx, new_state) in effects {
                 let effect = match new_state {
                     Some(st) => format!("sets state = {}", self.spec.resources[ridx].states[st]),
@@ -1901,17 +1920,18 @@ impl<'a> Verifier<'a> {
         // If Flow A checks/assumes `p.state` BEFORE a remote `call` yield point, and then mutates `p`
         // AFTER the yield point without re-checking `p.state` inside the post-yield `tx`,
         // AND some Flow B can mutate/delete resource `R` during the yield -> TOCTOU_INTERLEAVING_BUG!
-        for (label, params, body) in &flows {
+        for Flow { label, params, body, dispatch_var } in &flows {
             let (subject, branch) = label.split_once(" :: ").unwrap_or((label.as_str(), ""));
+            let row_vars = self.row_var_bindings(params, body);
             let mut stale = Vec::new();
-            Self::scan_stale_state_checks(body, &mut YieldScan::default(), &mut stale);
+            let mut scan = YieldScan { checked: dispatch_var.iter().cloned().collect(), yield_call: None };
+            Self::scan_stale_state_checks(body, &mut scan, &mut stale);
             for (mv, ycallee, loc) in stale {
-                let Some(ValueType::Resource { name: rname, res_idx: Some(ridx) }) =
-                    params.iter().find(|p| p._name == mv).map(|p| &p.ty)
-                else {
+                let Some(&(_, ridx)) = row_vars.iter().find(|(v, _)| *v == mv) else {
                     continue;
                 };
-                let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| rr == ridx) else {
+                let rname = &self.spec.resources[ridx].name;
+                let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| *rr == ridx) else {
                     continue;
                 };
                 self.report(
@@ -2037,30 +2057,68 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// `(ridx, Some(new_state))` for every `param.state = State` and `(ridx, None)` for every
-    /// `delete param`, anywhere in the body.
-    fn collect_state_effects(params: &[ParamDecl], stmts: &[Stmt], out: &mut Vec<(usize, Option<usize>)>) {
-        let param_res = |name: &str| {
-            params.iter().find(|p| p._name == name).and_then(|p| match p.ty {
-                ValueType::Resource { res_idx: Some(ridx), .. } => Some(ridx),
-                _ => None,
-            })
-        };
+    /// `(ridx, Some(new_state))` for every `row.state = State` and `(ridx, None)` for every
+    /// `delete`, anywhere in the body. Rows bound by loops, queries, creates, upserts and call
+    /// results count as much as parameters: any of them can be the row another flow checked.
+    fn collect_state_effects(&self, params: &[ParamDecl], stmts: &[Stmt], out: &mut Vec<(usize, Option<usize>)>) {
+        let row_vars = self.row_var_bindings(params, stmts);
+        let row_res = |name: &str| row_vars.iter().rev().find(|(v, _)| v == name).map(|&(_, ridx)| ridx);
         walk_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Assign { target_name, field_name, value } if field_name == "state" => {
                 if let (Some(ridx), ExprKind::Ident { state_val_idx: Some(to_st), .. }) =
-                    (param_res(target_name), &value.kind)
+                    (row_res(target_name), &value.kind)
                 {
                     out.push((ridx, Some(*to_st)));
                 }
             }
             StmtKind::Delete { target_name, by_key: None } => {
-                if let Some(ridx) = param_res(target_name) {
+                if let Some(ridx) = row_res(target_name) {
+                    out.push((ridx, None));
+                }
+            }
+            // `delete Res by(key)` names the resource type itself.
+            StmtKind::Delete { target_name, by_key: Some(_) } => {
+                if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *target_name) {
                     out.push((ridx, None));
                 }
             }
             _ => {}
         });
+    }
+
+    /// `(variable, resource)` for every row variable of a flow: resource parameters plus rows
+    /// bound anywhere in the body (`for x in query`, `let x = query/create/upsert`, and
+    /// `let x = call F(...)` when F returns a resource). Flat rather than scoped: a shadowed
+    /// name resolves to its latest binding, which is good enough for these syntactic checks.
+    fn row_var_bindings(&self, params: &[ParamDecl], stmts: &[Stmt]) -> Vec<(String, usize)> {
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let mut bindings: Vec<(String, usize)> = params
+            .iter()
+            .filter_map(|p| match p.ty {
+                ValueType::Resource { res_idx: Some(ridx), .. } => Some((p._name.clone(), ridx)),
+                _ => None,
+            })
+            .collect();
+        walk_stmts(stmts, &mut |st| {
+            let bound = match &st.kind {
+                StmtKind::ForQuery { var_name, res_name, .. }
+                | StmtKind::Query { var_name: Some(var_name), res_name, .. }
+                | StmtKind::Create { var_name: Some(var_name), res_name, .. }
+                | StmtKind::Upsert { var_name: Some(var_name), res_name, .. } => {
+                    resource_named(res_name).map(|ridx| (var_name.clone(), ridx))
+                }
+                StmtKind::LetCall { var_name, callee, .. } => {
+                    let callee_returns = self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref());
+                    match callee_returns {
+                        Some(ValueType::Resource { res_idx: Some(ridx), .. }) => Some((var_name.clone(), *ridx)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            bindings.extend(bound);
+        });
+        bindings
     }
 
     /// Finds `(var, yield_callee, loc)` where `var.state` was checked (`assume` / `if`) before a
