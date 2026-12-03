@@ -4174,11 +4174,32 @@ impl<'a> Verifier<'a> {
                     },
                     _ => return,
                 };
-                let args = args.iter().map(|arg| self.deputy_arg(params, &selected, arg)).collect();
+                let mut args: Vec<DeputyArg> = args.iter().map(|arg| self.deputy_arg(params, &selected, arg)).collect();
+                self.fill_missing_deputy_args(target, &mut args);
                 sites.push(DeputyCallSite { target, args, loc: st.loc });
             });
         }
         sites
+    }
+
+    /// Completes the arguments of a call or spawn that passes fewer than the target takes:
+    /// a header `calls X` / `spawns X` (README "Header Calls and Spawns") runs on any rows, so
+    /// each missing row argument is a row of the parameter's type the caller did not name,
+    /// i.e. selected by value (like `summary::BodyScanner::map_row` does). Dropping them
+    /// would hide what the target debits.
+    fn fill_missing_deputy_args(&self, target: FlowOwner, args: &mut Vec<DeputyArg>) {
+        let (target_name, target_params) = match target {
+            FlowOwner::Action(a) => (&self.spec.actions[a].name, &self.spec.actions[a].params),
+            FlowOwner::Event(e) => (&self.spec.events[e].name, &self.spec.events[e].params),
+        };
+        for param in target_params.iter().skip(args.len()) {
+            args.push(match param.ty {
+                ValueType::Resource { res_idx: Some(t), .. } => {
+                    DeputyArg::Selected(t, format!("any row as {}.{} (no argument passed)", target_name, param._name))
+                }
+                _ => DeputyArg::Other,
+            });
+        }
     }
 
     /// What an argument expression passes, for the confused-deputy summaries.
