@@ -1,0 +1,26 @@
+// expect: finding INVARIANT_VIOLATION
+// T2 locks only b but uses a.balance checked in T1: locking less must not pass.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a != b
+        tx "T1" locks(a) {
+            assume a.balance >= 5
+        }
+        tx "T2" locks(b) {
+            b.balance = a.balance - 5
+        }
+    }
+}

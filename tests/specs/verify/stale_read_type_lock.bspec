@@ -1,0 +1,23 @@
+// expect: finding INVARIANT_VIOLATION
+// The balance is checked before the transaction; locks(Account) does not make that read fresh.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, b: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.balance >= amt and amt > 0
+        tx "W" locks(Account) {
+            a.balance = a.balance - amt
+        }
+    }
+}

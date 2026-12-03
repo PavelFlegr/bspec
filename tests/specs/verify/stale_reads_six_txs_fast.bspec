@@ -1,0 +1,49 @@
+// expect: ok
+// Six transactions, each re-checking its row after the earlier reads went stale: fast.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(p1: Account, p2: Account, p3: Account, p4: Account, p5: Account, p6: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume p1.note >= 0
+        assume p2.note >= 0
+        assume p3.note >= 0
+        assume p4.note >= 0
+        assume p5.note >= 0
+        assume p6.note >= 0
+        tx "T1" locks(p1) {
+            assume p1.balance >= 1
+            p1.balance = p1.balance - 1
+        }
+        tx "T2" locks(p2) {
+            assume p2.balance >= 1
+            p2.balance = p2.balance - 1
+        }
+        tx "T3" locks(p3) {
+            assume p3.balance >= 1
+            p3.balance = p3.balance - 1
+        }
+        tx "T4" locks(p4) {
+            assume p4.balance >= 1
+            p4.balance = p4.balance - 1
+        }
+        tx "T5" locks(p5) {
+            assume p5.balance >= 1
+            p5.balance = p5.balance - 1
+        }
+        tx "T6" locks(p6) {
+            assume p6.balance >= 1
+            p6.balance = p6.balance - 1
+        }
+    }
+}

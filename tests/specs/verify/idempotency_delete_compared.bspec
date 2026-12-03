@@ -1,0 +1,23 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// The second run deletes b (a is Frozen by then): row existence is part of the compared state.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Freeze(a: Account, b: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a, b) {
+            if a.state == Frozen {
+                delete b
+            }
+            a.state = Frozen
+        }
+    }
+}

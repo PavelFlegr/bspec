@@ -1,0 +1,24 @@
+// expect: finding INVARIANT_VIOLATION
+// The upsert recreates the deleted row with a negative balance.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Reset(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            delete a
+            let u = upsert Account { balance: 0 - 5 }
+            assume u == a
+        }
+    }
+}

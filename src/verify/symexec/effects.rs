@@ -1,0 +1,253 @@
+//! Static (syntactic) analysis of the cells a body may change, used where symbolic execution
+//! does not run the body itself: a `call`ed action (its summary) and the earlier iterations of a
+//! `for` loop. Over-approximating is sound: a cell listed here is only havocked.
+
+use crate::ast::*;
+
+/// One cell of a row.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(in crate::verify) enum Cell {
+    State,
+    Field(usize),
+    /// Whether the row exists.
+    Alive,
+}
+
+impl Cell {
+    pub fn of_field(field: Option<usize>) -> Self {
+        field.map_or(Cell::State, Cell::Field)
+    }
+}
+
+/// Which rows a name in the analysed body denotes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Origin {
+    /// The row passed as the body's `i`-th parameter.
+    Param(usize),
+    /// Some row of the type the body found itself (query, loop, upsert, call result): it may be
+    /// any row of the type, including rows the caller holds.
+    AnyOf(usize),
+}
+
+/// The cells a body may write and the types it may add rows to.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(super) struct BodyEffects {
+    /// Cells written through the body's resource parameters.
+    pub param_cells: Vec<(usize, Cell)>,
+    /// Cells written on rows the body found itself, as `(type, cell)`.
+    pub type_cells: Vec<(usize, Cell)>,
+    /// Types the body creates rows of (new rows are valid, but rules over the type may change).
+    pub created_types: Vec<usize>,
+}
+
+impl BodyEffects {
+    fn add(&mut self, origin: Origin, cell: Cell) {
+        let (list, key) = match origin {
+            Origin::Param(p) => (&mut self.param_cells, p),
+            Origin::AnyOf(t) => (&mut self.type_cells, t),
+        };
+        if !list.contains(&(key, cell)) {
+            list.push((key, cell));
+        }
+    }
+
+    fn add_created(&mut self, ridx: usize) {
+        if !self.created_types.contains(&ridx) {
+            self.created_types.push(ridx);
+        }
+    }
+}
+
+/// Summaries of every action (indexed like `spec.actions`): what a `call` may change, with the
+/// cells written through each parameter kept apart so a call only havocs the caller's argument
+/// rows in those cells. Computed as a fixpoint, so (mutually) recursive calls are covered.
+pub(super) fn action_summaries(spec: &Spec) -> Vec<BodyEffects> {
+    let mut summaries = vec![BodyEffects::default(); spec.actions.len()];
+    loop {
+        let mut changed = false;
+        for (idx, action) in spec.actions.iter().enumerate() {
+            let mut scope: Vec<(String, Origin)> = Vec::new();
+            for (i, p) in action.params.iter().enumerate() {
+                if resource_type(&p.ty).is_some() {
+                    scope.push((p._name.clone(), Origin::Param(i)));
+                }
+            }
+            let mut effects = BodyEffects::default();
+            let param_types = action.params.iter().map(|p| resource_type(&p.ty)).collect();
+            let mut scanner = EffectScanner { spec, param_types, summaries: &summaries, scope, out: &mut effects };
+            for br in &action.branches {
+                scanner.scan(&br.body);
+            }
+            if effects != summaries[idx] {
+                summaries[idx] = effects;
+                changed = true;
+            }
+        }
+        if !changed {
+            return summaries;
+        }
+    }
+}
+
+/// The effects of a loop body, with the rows bound outside it given by `outer`: every row is
+/// reported by type, since earlier iterations may have written any row of that type.
+pub(super) fn loop_body_effects(
+    spec: &Spec,
+    summaries: &[BodyEffects],
+    outer: Vec<(String, usize)>,
+    body: &[Stmt],
+) -> BodyEffects {
+    let scope = outer.into_iter().map(|(name, t)| (name, Origin::AnyOf(t))).collect();
+    let mut effects = BodyEffects::default();
+    EffectScanner { spec, param_types: Vec::new(), summaries, scope, out: &mut effects }.scan(body);
+    effects
+}
+
+struct EffectScanner<'s> {
+    spec: &'s Spec,
+    /// Resource type of each parameter of the scanned action (`None` for scalars).
+    param_types: Vec<Option<usize>>,
+    summaries: &'s [BodyEffects],
+    scope: Vec<(String, Origin)>,
+    out: &'s mut BodyEffects,
+}
+
+impl EffectScanner<'_> {
+    fn origin(&self, name: &str) -> Option<Origin> {
+        self.scope.iter().rev().find(|(n, _)| n == name).map(|(_, o)| *o)
+    }
+
+    fn resource_idx(&self, name: &str) -> Option<usize> {
+        self.spec.resources.iter().position(|r| r.name == name)
+    }
+
+    fn field_cell(&self, origin: Origin, field_name: &str) -> Option<Cell> {
+        let ridx = match origin {
+            Origin::AnyOf(t) => t,
+            Origin::Param(p) => (*self.param_types.get(p)?)?,
+        };
+        field_cell_of(self.spec, ridx, field_name)
+    }
+
+    fn bind(&mut self, name: &str, origin: Origin) {
+        self.scope.push((name.to_string(), origin));
+    }
+
+    fn scan(&mut self, stmts: &[Stmt]) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Assign { target_name, field_name, .. } => {
+                    if let Some(origin) = self.origin(target_name) {
+                        if let Some(cell) = self.field_cell(origin, field_name) {
+                            self.out.add(origin, cell);
+                        }
+                    }
+                }
+                StmtKind::Delete { target_name, by_key: None } => {
+                    if let Some(origin) = self.origin(target_name) {
+                        self.out.add(origin, Cell::Alive);
+                    }
+                }
+                StmtKind::Delete { target_name, by_key: Some(_) } => {
+                    if let Some(t) = self.resource_idx(target_name) {
+                        self.out.add(Origin::AnyOf(t), Cell::Alive);
+                    }
+                }
+                StmtKind::Create { var_name, res_name, .. } => {
+                    if let Some(t) = self.resource_idx(res_name) {
+                        self.out.add_created(t);
+                        if let Some(v) = var_name {
+                            self.bind(v, Origin::AnyOf(t));
+                        }
+                    }
+                }
+                StmtKind::Upsert { var_name, res_name, fields } => {
+                    if let Some(t) = self.resource_idx(res_name) {
+                        let origin = Origin::AnyOf(t);
+                        self.out.add_created(t);
+                        self.out.add(origin, Cell::State);
+                        self.out.add(origin, Cell::Alive);
+                        for (fname, _) in fields {
+                            if let Some(cell) = field_cell_of(self.spec, t, fname) {
+                                self.out.add(origin, cell);
+                            }
+                        }
+                        if let Some(v) = var_name {
+                            self.bind(v, origin);
+                        }
+                    }
+                }
+                StmtKind::Query { var_name: Some(v), res_name, .. } => {
+                    if let Some(t) = self.resource_idx(res_name) {
+                        self.bind(v, Origin::AnyOf(t));
+                    }
+                }
+                StmtKind::Call { callee, args, .. } => self.scan_call(callee, args),
+                StmtKind::LetCall { var_name, callee, args, .. } => {
+                    self.scan_call(callee, args);
+                    let action = self.spec.actions.iter().find(|a| a.name == *callee);
+                    if let Some(ValueType::Resource { res_idx: Some(t), .. }) = action.and_then(|a| a.return_type.as_ref()) {
+                        self.bind(var_name, Origin::AnyOf(*t));
+                    }
+                }
+                StmtKind::ForQuery { var_name, res_name, body, .. } => {
+                    if let Some(t) = self.resource_idx(res_name) {
+                        self.bind(var_name, Origin::AnyOf(t));
+                    }
+                    self.scan(body);
+                }
+                StmtKind::If { then_body, else_body, .. } => {
+                    self.scan(then_body);
+                    self.scan(else_body);
+                }
+                StmtKind::Tx { body, .. } => self.scan(body),
+                StmtKind::Query { var_name: None, .. }
+                | StmtKind::Spawn { .. }
+                | StmtKind::Return { .. }
+                | StmtKind::Assume { .. } => {}
+            }
+        }
+    }
+
+    /// Maps the callee's summary onto this body: cells written through a callee parameter land
+    /// on the argument's row, or on any row of the parameter's type when the argument is not a
+    /// plain row name (or missing, for the bare `call X`).
+    fn scan_call(&mut self, callee: &str, args: &[Expr]) {
+        let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return };
+        let summary = self.summaries[cidx].clone();
+        let callee_params = &self.spec.actions[cidx].params;
+        for (p, cell) in summary.param_cells {
+            let arg_origin = args.get(p).and_then(|arg| match &arg.kind {
+                ExprKind::Ident { name, .. } => self.origin(name),
+                _ => None,
+            });
+            let origin = match (arg_origin, resource_type(&callee_params[p].ty)) {
+                (Some(origin), _) => origin,
+                (None, Some(t)) => Origin::AnyOf(t),
+                (None, None) => continue,
+            };
+            self.out.add(origin, cell);
+        }
+        for (t, cell) in summary.type_cells {
+            self.out.add(Origin::AnyOf(t), cell);
+        }
+        for t in summary.created_types {
+            self.out.add_created(t);
+        }
+    }
+}
+
+/// The cell `field_name` names on a row of type `ridx` (`state` is the state cell).
+pub(super) fn field_cell_of(spec: &Spec, ridx: usize, field_name: &str) -> Option<Cell> {
+    if field_name == "state" {
+        return Some(Cell::State);
+    }
+    spec.resources[ridx].fields.iter().position(|f| f.name == field_name).map(Cell::Field)
+}
+
+pub(super) fn resource_type(ty: &ValueType) -> Option<usize> {
+    match ty {
+        ValueType::Resource { res_idx: Some(t), .. } => Some(*t),
+        _ => None,
+    }
+}

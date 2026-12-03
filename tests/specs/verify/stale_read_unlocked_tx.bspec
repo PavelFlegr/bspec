@@ -1,0 +1,23 @@
+// expect: finding INVARIANT_VIOLATION
+// A value checked outside the transaction may have changed before the (lock-free) transaction.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, b: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.note >= 1
+        tx "W" {
+            a.balance = a.note - 1
+        }
+    }
+}

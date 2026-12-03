@@ -1,0 +1,31 @@
+// expect: ok
+// Ten same-typed parameters that may alias each other: must stay fast (was exponential).
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(p1: Account, p2: Account, p3: Account, p4: Account, p5: Account, p6: Account, p7: Account, p8: Account, p9: Account, p10: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10) {
+            p1.balance = p1.balance + 1
+            p2.balance = p2.balance + 1
+            p3.balance = p3.balance + 1
+            p4.balance = p4.balance + 1
+            p5.balance = p5.balance + 1
+            p6.balance = p6.balance + 1
+            p7.balance = p7.balance + 1
+            p8.balance = p8.balance + 1
+            p9.balance = p9.balance + 1
+            p10.balance = p10.balance + 1
+        }
+    }
+}

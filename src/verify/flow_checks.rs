@@ -2,17 +2,12 @@
 //! dead `if` branches, natural idempotency and the liveness transition graph.
 
 use super::symexec::{
-    collect_read_types, fmt_row_snapshot, fmt_value, state_name, val_equal, Checkpoint, Flow, InvariantRule,
-    RuleCheck, SymExec, SymRow,
+    collect_read_types, fmt_row_snapshot, fmt_value, state_name, val_equal, Cell, Checkpoint, EventDispatch, Flow,
+    InvariantRule, RuleCheck, SymExec,
 };
 use super::{json_escape_str, Val, Verifier};
 use crate::ast::*;
-use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
-
-/// The single place these checks ask the solver for a model.
-fn solve(solver: &Solver) -> SatResult {
-    solver.check_sat()
-}
+use crate::smt::{BoolExpr, LinExpr, Model, SatResult};
 
 /// A query the solver could not decide: reported instead of being read as SAT or UNSAT.
 fn inconclusive(flow: &Flow, loc: SrcLoc, check: &str) -> PendingFinding {
@@ -121,16 +116,25 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Reports each finding once: a check repeated on every row a handle may denote fails at
+    /// the same place with the same message.
     fn report_pending(&mut self, findings: Vec<PendingFinding>) {
+        let mut reported: Vec<(&'static str, String, String, SrcLoc, String)> = Vec::new();
         for f in findings {
+            let key = (f.kind, f.subject.clone(), f.branch.clone(), f.loc, f.message.clone());
+            if reported.contains(&key) {
+                continue;
+            }
+            reported.push(key);
             self.report(f.kind, &f.subject, Some(&f.branch), f.loc, &f.message, Some(f.counterexample));
         }
     }
 
     /* ---- Check 5: Unbounded inductive invariant preservation ---- */
 
-    /// From any pre-state satisfying the rules, can a flow complete (all `assume`s hold on the
-    /// taken path) and leave some row violating a rule? Loops are checked per iteration.
+    /// From any pre-state satisfying the rules, can a flow reach a commit point (with the
+    /// `assume`s made so far holding on the taken path) where some row violates a rule? Loops
+    /// are checked per iteration.
     pub(super) fn verify_inductive_invariants(&mut self) {
         let rules = self.invariant_rules();
         let unencodable = self.unencodable_rules();
@@ -148,10 +152,9 @@ impl<'a> Verifier<'a> {
                 self.nonlinear_seen.set(true);
                 continue;
             }
-            ex.check_rules_at_flow_end();
             for check in &ex.rule_checks {
                 match &check.result {
-                    SatResult::Sat(m) => findings.push(self.invariant_finding(&flow, &rules[check.rule], &ex, check, m)),
+                    SatResult::Sat(m) => findings.push(self.invariant_finding(&flow, &rules[check.rule], check, m)),
                     SatResult::Unknown => findings.push(inconclusive(&flow, check.loc, "invariant preservation")),
                     SatResult::Unsat => {}
                 }
@@ -176,36 +179,26 @@ impl<'a> Verifier<'a> {
         &self,
         flow: &Flow,
         rule: &InvariantRule,
-        ex: &SymExec,
         check: &RuleCheck,
         m: &Model,
     ) -> PendingFinding {
-        let res = &self.spec.resources[check.row_at_check.ridx];
-        // `hit` is the flow row that was checked; `None` stands for a row the flow never bound.
-        let row_name = check.hit.map_or(check.row_at_check.name.as_str(), |h| ex.rows[h].name.as_str());
-        let created = check.hit.is_some_and(|h| ex.rows[h].created);
-        let loc = match check.checkpoint {
-            Checkpoint::FlowEnd => check
-                .hit
-                .and_then(|h| ex.writes.iter().rev().find(|w| w.row == h))
-                .map_or(check.loc, |w| w.loc),
-            Checkpoint::LoopIteration => check.loc,
-        };
+        let res = &self.spec.resources[check.ridx];
+        let (row_name, created, loc) = (check.row_name.as_str(), check.created, check.loc);
         let message = match (check.checkpoint, created) {
             (Checkpoint::LoopIteration, _) => format!(
                 "Unbounded inductive check failed: one iteration of the loop in '{}' can take '{}' from a state satisfying the rules into one violating rule '{}'. The body runs once per queried row, so it must preserve the rule on its own: add a guard (`assume` / `if`) inside the loop or fix the mutation.",
                 flow.subject, res.name, rule.name
             ),
-            (Checkpoint::FlowEnd, true) => format!(
+            (Checkpoint::Commit, true) => format!(
                 "Unbounded inductive check failed: '{}' can create a '{}' violating rule '{}'. Fix the initial values or add a guard (`assume` / `if`).",
                 flow.subject, res.name, rule.name
             ),
-            (Checkpoint::FlowEnd, false) => format!(
-                "Unbounded inductive check failed: '{}' can transition '{}' from a valid pre-state into a post-state violating rule '{}'. Add a guard (`assume` / `if`) or fix the mutation.",
+            (Checkpoint::Commit, false) => format!(
+                "Unbounded inductive check failed: '{}' can transition '{}' from a valid pre-state into a state violating rule '{}' when a transaction commits. Add a guard (`assume` / `if`) inside the transaction or fix the mutation.",
                 flow.subject, res.name, rule.name
             ),
         };
-        let pre = if created { "null".to_string() } else { fmt_row_snapshot(m, res, &check.row_before) };
+        let pre = if created { "null".to_string() } else { fmt_row_snapshot(m, res, &check.before) };
         PendingFinding {
             kind: "INVARIANT_VIOLATION",
             subject: flow.subject.clone(),
@@ -218,7 +211,7 @@ impl<'a> Verifier<'a> {
                 json_escape_str(&res.name),
                 json_escape_str(row_name),
                 pre,
-                fmt_row_snapshot(m, res, &check.row_at_check)
+                fmt_row_snapshot(m, res, &check.after)
             ),
         }
     }
@@ -239,23 +232,15 @@ impl<'a> Verifier<'a> {
             for point in std::mem::take(&mut ex.if_points) {
                 let mut undecided = false;
                 let mut arm_reachable = |cond: BoolExpr| {
-                    ex.solver.push();
-                    for a in ex.assumptions[..point.assumptions_len].to_vec() {
-                        ex.solver.assert(a);
-                    }
-                    ex.solver.assert(point.guard.clone());
-                    ex.solver.assert(cond);
                     // Unknown counts as reachable: a branch is only called dead with a proof.
-                    let reachable = match solve(&ex.solver) {
+                    match ex.query(point.assumptions_len, &[point.guard.clone(), cond]) {
                         SatResult::Sat(_) => true,
                         SatResult::Unsat => false,
                         SatResult::Unknown => {
                             undecided = true;
                             true
                         }
-                    };
-                    ex.solver.pop();
-                    reachable
+                    }
                 };
                 let then_live = arm_reachable(point.cond.clone());
                 let else_live = arm_reachable(BoolExpr::not(point.cond.clone()));
@@ -290,42 +275,41 @@ impl<'a> Verifier<'a> {
 
     /* ---- Check 4: Natural idempotency (no key) ---- */
 
-    /// Runs the body twice on the same rows and inputs; any written field or state that can
-    /// differ between the first and the second run makes the flow non-idempotent.
+    /// Runs the flow twice back to back on the same rows and inputs (an event redelivery runs
+    /// the handler for the state the first run left); any written cell (field, state, or the
+    /// row's existence) that can differ between the first and the second run makes the flow
+    /// non-idempotent.
     pub(super) fn check_flow_idempotency(&mut self, flow: &Flow) {
         let rules = self.invariant_rules();
+        let dispatch = self.event_dispatch(flow);
         let mut ex = SymExec::new(self, &rules);
+        ex.model_concurrency = false;
         ex.run(flow);
-        let after_first: Vec<SymRow> = ex.rows.clone();
-        let mut written: Vec<(usize, Option<usize>, SrcLoc)> = Vec::new();
-        for w in &ex.writes {
-            match written.iter_mut().find(|(r, f, _)| *r == w.row && *f == w.field) {
+        let after_first: Vec<_> = (0..ex.slot_count()).map(|s| ex.slot_values(s).clone()).collect();
+        let mut written: Vec<(usize, Cell, SrcLoc)> = Vec::new();
+        for w in &ex.cell_writes {
+            match written.iter_mut().find(|(s, c, _)| *s == w.slot && *c == w.cell) {
                 Some(entry) => entry.2 = w.loc,
-                None => written.push((w.row, w.field, w.loc)),
+                None => written.push((w.slot, w.cell, w.loc)),
             }
         }
-        ex.run_again(flow);
+        ex.run_again(flow, dispatch.as_ref());
         if ex.saw_nonlinear {
             self.nonlinear_seen.set(true);
             return;
         }
-        ex.assert_all_assumptions();
 
         let mut findings = Vec::new();
-        for (row, field, loc) in written {
+        for (slot, cell, loc) in written {
             // A duplicate `create` is reported separately (NON_IDEMPOTENT_MUTATION on the create).
-            if after_first[row].created {
+            if ex.slot_created(slot) {
                 continue;
             }
-            let (Some(once), Some(twice)) = (row_value(&after_first[row], field), row_value(&ex.rows[row], field))
-            else {
+            let (Some(once), Some(twice)) = (after_first[slot].get(cell), ex.slot_values(slot).get(cell)) else {
                 continue;
             };
-            ex.solver.push();
-            ex.solver.assert(BoolExpr::not(val_equal(&once, &twice)));
-            let result = solve(&ex.solver);
-            ex.solver.pop();
-            let m = match result {
+            let differs = BoolExpr::not(val_equal(&once, &twice));
+            let m = match ex.query(ex.assumptions.len(), &[differs]) {
                 SatResult::Sat(m) => m,
                 SatResult::Unsat => continue,
                 SatResult::Unknown => {
@@ -334,14 +318,18 @@ impl<'a> Verifier<'a> {
                 }
             };
 
-            let res = &self.spec.resources[after_first[row].ridx];
-            let field_name = field.map_or("state", |f| res.fields[f].name.as_str());
-            let show = |val: &Val| match (field, val) {
-                (None, Val::Int(st)) => json_escape_str(&state_name(&m, res, st)),
+            let res = &self.spec.resources[ex.slot_type(slot)];
+            let cell_name = match cell {
+                Cell::State => "state",
+                Cell::Field(f) => res.fields[f].name.as_str(),
+                Cell::Alive => "exists",
+            };
+            let show = |val: &Val| match (cell, val) {
+                (Cell::State, Val::Int(st)) => json_escape_str(&state_name(&m, res, st)),
                 _ => fmt_value(&m, val),
             };
-            let initial = row_value(&ex.pre_rows[row], field).map(|v| show(&v)).unwrap_or_default();
-            let target = format!("{}.{}", after_first[row].name, field_name);
+            let initial = ex.slot_pre_values(slot).get(cell).map(|v| show(&v)).unwrap_or_default();
+            let target = format!("{}.{}", ex.slot_name(slot), cell_name);
             findings.push(PendingFinding {
                 kind: "NON_IDEMPOTENT_MUTATION",
                 subject: flow.subject.clone(),
@@ -363,10 +351,49 @@ impl<'a> Verifier<'a> {
         self.report_pending(findings);
     }
 
+    /// For an event handler flow, what a redelivery dispatches on: every handler of the event,
+    /// keyed by each state it receives.
+    fn event_dispatch(&self, flow: &Flow) -> Option<EventDispatch> {
+        let (primary, _) = flow.entry_state.as_ref()?;
+        let ev = self.spec.events.iter().find(|e| e.name == flow.subject)?;
+        let (_, ridx) = Self::event_primary_param(ev)?;
+        let mut handlers = Vec::new();
+        for state in 0..self.spec.resources[ridx].states.len() {
+            if let Some(h) = ev.handlers.iter().find(|h| self.handler_receives(ev, ridx, h, state)) {
+                handlers.push((state, h.body.clone()));
+            }
+        }
+        Some(EventDispatch { primary: primary.clone(), handlers })
+    }
+
+    /// The states of its primary row in which an event handler runs: its own state, plus the
+    /// child states a lower layer maps to it (`map Retrying -> Pending`) that have no handler of
+    /// their own.
+    pub(super) fn handler_entry_states(&self, event_name: &str, handled: usize) -> Vec<usize> {
+        let Some(ev) = self.spec.events.iter().find(|e| e.name == event_name) else { return vec![handled] };
+        let Some((_, ridx)) = Self::event_primary_param(ev) else { return vec![handled] };
+        let Some(h) = ev.handlers.iter().find(|h| h.state_idx == Some(handled)) else { return vec![handled] };
+        (0..self.spec.resources[ridx].states.len()).filter(|&s| self.handler_receives(ev, ridx, h, s)).collect()
+    }
+
+    fn handler_receives(&self, ev: &EventDecl, ridx: usize, h: &EventHandler, state: usize) -> bool {
+        let Some(handled) = h.state_idx else { return false };
+        if handled == state {
+            return true;
+        }
+        let res = &self.spec.resources[ridx];
+        let has_own_handler = ev.handlers.iter().any(|o| o.state_idx == Some(state));
+        !has_own_handler
+            && self.state_maps_to(res, state, handled)
+            && self.is_strict_descendant_layer(res.state_layer[state], ev.layer_idx)
+    }
+
     /* ---- Check 6c: Liveness transition graph ---- */
 
     /// `edges[ridx]` holds every `(from, to)` state transition some flow can perform, honouring
     /// `assume`/`if` guards and event handler states (only for resources with liveness rules).
+    /// A transition counts once its transaction commits, under the `assume`s made until then:
+    /// a later `assume` cannot undo a committed state.
     pub(super) fn liveness_transition_edges(&self) -> Vec<Vec<(usize, usize)>> {
         let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.spec.resources.len()];
         let watched: Vec<usize> = self.spec.liveness.iter().filter_map(|l| l.res_idx).collect();
@@ -381,12 +408,12 @@ impl<'a> Verifier<'a> {
             if ex.saw_nonlinear {
                 self.nonlinear_seen.set(true);
             }
-            ex.assert_all_assumptions();
             for w in std::mem::take(&mut ex.state_writes) {
-                let ridx = ex.rows[w.row].ridx;
+                let ridx = w.ridx;
                 if !watched.contains(&ridx) {
                     continue;
                 }
+                let committed = w.assumptions_len.unwrap_or(ex.assumptions.len());
                 let n_states = self.spec.resources[ridx].states.len();
                 for from in 0..n_states {
                     for to in 0..n_states {
@@ -394,11 +421,12 @@ impl<'a> Verifier<'a> {
                         if from == to || fixed_target || edges[ridx].contains(&(from, to)) {
                             continue;
                         }
-                        ex.solver.push();
-                        ex.solver.assert(w.guard.clone());
-                        ex.solver.assert(BoolExpr::eq_lin(&w.before, &LinExpr::constant(from as i64)));
-                        ex.solver.assert(BoolExpr::eq_lin(&w.after, &LinExpr::constant(to as i64)));
-                        match solve(&ex.solver) {
+                        let goals = [
+                            w.guard.clone(),
+                            BoolExpr::eq_lin(&w.before, &LinExpr::constant(from as i64)),
+                            BoolExpr::eq_lin(&w.after, &LinExpr::constant(to as i64)),
+                        ];
+                        match ex.query(committed, &goals) {
                             SatResult::Sat(_) => edges[ridx].push((from, to)),
                             SatResult::Unsat => {}
                             // An undecided edge may or may not exist: keep it (no spurious trap)
@@ -408,19 +436,11 @@ impl<'a> Verifier<'a> {
                                 self.liveness_undecided.set(true);
                             }
                         }
-                        ex.solver.pop();
                     }
                 }
             }
         }
         edges
-    }
-}
-
-fn row_value(row: &SymRow, field: Option<usize>) -> Option<Val> {
-    match field {
-        None => row.state.clone().map(Val::Int),
-        Some(f) => row.fields.get(f).cloned(),
     }
 }
 

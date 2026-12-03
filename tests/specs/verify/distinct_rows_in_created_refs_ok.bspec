@@ -1,0 +1,29 @@
+// expect: ok
+// `src != dst` excludes the aliasing, so the created Transfer references two distinct rows.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Transfer {
+    states { Pending }
+    initial Pending
+    src : ref Account
+    dst : ref Account
+    amount : int
+}
+rule TP { forall t: Transfer => t.amount > 0 and t.src != t.dst }
+action Init(src: Account, dst: Account, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(src) {
+            assume amount > 0 and src != dst
+            let t = create Transfer { src: src, dst: dst, amount: amount }
+        }
+    }
+}

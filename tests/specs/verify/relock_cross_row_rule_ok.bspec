@@ -1,0 +1,29 @@
+// expect: ok
+// Deposit only raises a balance; the Transfer rule over src.balance stays valid after the row is (re)locked.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+}
+resource Transfer {
+    states { Pending }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+rule Covered { forall t: Transfer => t.src.balance >= t.amount }
+action Deposit(a: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume amt > 0 and a.note == 0
+        tx "D" locks(a) {
+            a.balance = a.balance + amt
+        }
+    }
+}

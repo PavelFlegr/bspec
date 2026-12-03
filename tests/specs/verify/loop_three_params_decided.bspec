@@ -1,0 +1,27 @@
+// expect: no-finding INCONCLUSIVE
+// A loop writing its row and three possibly-aliased parameters: decided, not INCONCLUSIVE.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(p1: Account, p2: Account, p3: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(p1, p2, p3) {
+            for x in query Account by(balance) {
+                x.balance = x.balance + 1
+                p1.balance = p1.balance + 1
+                p2.balance = p2.balance + 1
+                p3.balance = p3.balance + 1
+            }
+        }
+    }
+}

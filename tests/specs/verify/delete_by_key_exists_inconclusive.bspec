@@ -1,0 +1,22 @@
+// expect: finding INCONCLUSIVE
+// `delete R by(...)` changes the rows an exists-rule ranges over.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    owner : int
+    index (owner)
+}
+rule SomeFunded { exists a: Account => a.balance > 0 }
+action Purge(o: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" {
+            delete Account by(o)
+        }
+    }
+}

@@ -1,0 +1,25 @@
+// expect: finding INVARIANT_VIOLATION
+// An assume in a later transaction cannot undo what T1 already committed.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(a) {
+            a.balance = a.balance - 10
+        }
+        tx "T2" locks(a) {
+            assume a.balance >= 0
+        }
+    }
+}
