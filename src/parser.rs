@@ -503,6 +503,14 @@ impl<'a, 's> Parser<'a, 's> {
             if parent_name.is_some() {
                 self.spec.layers[idx].parent_name = parent_name;
             }
+            // An explicit `layer default` after declarations outside any layer names the layer
+            // those declarations went to; it is a declared layer from now on, so it must not be
+            // rejected as "declaration outside any `layer`" (it is part of every view below it).
+            let layer = &mut self.spec.layers[idx];
+            if layer.is_implicit {
+                layer.is_implicit = false;
+                layer.loc = loc;
+            }
         } else {
             self.current_layer = self.spec.layers.len();
             self.spec.layers.push(LayerDecl {
