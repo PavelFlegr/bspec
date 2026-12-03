@@ -55,11 +55,16 @@ they would leave the spec unparsable or its layers unresolvable.
 - `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
-- `INVARIANT_VIOLATION`: unbounded check that every action branch and event handler, started from any state satisfying the rules, leaves every row satisfying them. Every `forall v: R => ...` conjunct of a rule is checked, including bodies that read other rows through `ref` fields; rules with `exists` or nested quantifiers are reported as `INCONCLUSIVE` when a flow changes their rows. The flow model:
+- `INVARIANT_VIOLATION`: unbounded check that every action branch and event handler, started from any state satisfying the rules, keeps every row satisfying them **at every commit point**: whenever a top-level `tx` commits, and at the end of the flow (for writes outside any `tx`). Every `forall v: R => ...` conjunct of a rule is checked, including bodies that read other rows through `ref` fields; rules with `exists` or nested quantifiers are reported as `INCONCLUSIVE` when a flow changes their rows (including `delete R by(...)`). The flow model:
+  - Commits are final: a commit point is checked with only the `assume`s made before it, so a later `assume` or a later `tx` that repairs the row cannot hide a violation other flows could observe in between. The same holds for the state transitions liveness rules are checked against.
+  - Between transactions other flows run. At the start of each top-level `tx` (once the flow has read or written rows) every row holds some values satisfying the rules, whatever the flow read before and whether or not the `tx` locks the row (by name or by type): values read outside the current transaction are stale. Check conditions inside the `tx` that writes, not before it. Within one `tx`, reads are consistent.
   - Parameters and other rows of the same type may be the same row (`f(a, a)`); exclude it with `assume a != b` where that matters.
+  - `call X(...)` changes what the callee may write (transitively): those cells of the argument rows, and of any row of a type the callee finds itself (query, loop, upsert), become unknown; rows valid before the call stay valid (the callee is checked on its own).
+  - `return` ends the path: later statements and `assume`s do not apply to it.
   - `for x in query R { ... }` runs any number of times: one iteration from any valid state must preserve the rules on its own.
-  - Values read before a row is locked are stale inside `tx locks(row)`: another flow may have changed the row in between (it still satisfies the rules). Check conditions inside the `tx` that writes, not before it.
-  - Relations, group membership and quantifiers in conditions are unknown but fixed within one state, so a duplicate run (idempotency) takes the same branch.
+  - `upsert` may insert a new row in the initial state (also when the matching row was deleted earlier in the flow).
+  - Relations, group membership and quantifiers in conditions are unknown but fixed while the rows (and cells) they read are unchanged.
+- `NON_IDEMPOTENT_MUTATION` (natural idempotency): the flow runs twice back to back on the same inputs; a field, state or row existence (`delete`) that can differ after the second run is reported. A redelivered event runs the handler for the state the first delivery left its primary row in.
 
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
