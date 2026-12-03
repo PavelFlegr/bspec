@@ -299,6 +299,7 @@ fn run_command() {
             &spec,
             verify::VerifyOptions { scope: 3, json_mode: false },
         );
+        let original = spec.clone();
         let changes = optimize::optimize_spec(&mut spec);
         // The rewrites are heuristics: re-check sema and verify, and refuse the result if it
         // broke the spec or introduced any finding the original did not have.
@@ -306,6 +307,16 @@ fn run_command() {
             eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
             for e in errs {
                 eprintln_lossy!("  {}", e);
+            }
+            process::exit(1);
+        }
+        // The verifier only sees what it reports; also refuse rewrites that change what a flow
+        // does (an effect dropped, reordered or moved to another row, a lost lock).
+        let problems = optimize::rewrite_problems(&original, &spec);
+        if !problems.is_empty() {
+            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
+            for p in problems {
+                eprintln_lossy!("  {}", p);
             }
             process::exit(1);
         }
