@@ -2607,15 +2607,18 @@ impl<'a> Verifier<'a> {
                 .filter_map(|b| b.category.fault_name().map(|s| s.to_string()))
                 .collect();
 
-            // Collect all non-best-effort call targets from this action's branches (and header `calls`)
+            // Callees whose faults propagate: every non-best-effort body call, plus header
+            // `calls X` that the body never makes (header-only callees have no call site that
+            // could mark them best-effort). `act.calls` also lists body callees, hence the filter.
             let mut strict_calls: Vec<String> = Vec::new();
-            let branches_clone = self.spec.actions[aidx].branches.clone();
-            let mut has_any_body_call = false;
-            for br in &branches_clone {
-                Self::collect_strict_calls(&br.body, &mut strict_calls, &mut has_any_body_call);
+            let mut body_callees: Vec<String> = Vec::new();
+            for br in &self.spec.actions[aidx].branches {
+                Self::collect_body_callees(&br.body, &mut strict_calls, &mut body_callees);
             }
-            if !has_any_body_call {
-                strict_calls = act_calls.clone();
+            for callee in act_calls {
+                if !body_callees.contains(&callee) && !strict_calls.contains(&callee) {
+                    strict_calls.push(callee);
+                }
             }
 
             for callee_name in &strict_calls {
@@ -2650,12 +2653,15 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_strict_calls(stmts: &[Stmt], out: &mut Vec<String>, saw_any: &mut bool) {
+    /// Adds every callee of the body to `all` and the non-best-effort ones to `strict`.
+    fn collect_body_callees(stmts: &[Stmt], strict: &mut Vec<String>, all: &mut Vec<String>) {
         walk_stmts(stmts, &mut |st| {
             if let StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } = &st.kind {
-                *saw_any = true;
-                if !*best_effort && !out.contains(callee) {
-                    out.push(callee.clone());
+                if !all.contains(callee) {
+                    all.push(callee.clone());
+                }
+                if !*best_effort && !strict.contains(callee) {
+                    strict.push(callee.clone());
                 }
             }
         });
