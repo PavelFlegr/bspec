@@ -51,6 +51,69 @@ fn load_file_recursive(
     Ok(())
 }
 
+/// Parses `path` (with imports); exits with the error on failure.
+fn load_or_exit(path: &str) -> ast::Spec {
+    let mut spec = ast::Spec::default();
+    let mut visited = HashSet::new();
+    if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
+        eprintln!("{}", e);
+        process::exit(1);
+    }
+    spec
+}
+
+/// Parses `path` and resolves it to the view of `layer` (deepest leaf if `None`).
+fn load_resolved_or_exit(path: &str, layer: Option<&str>) -> ast::Spec {
+    let mut spec = load_or_exit(path);
+    let mut errors = layers::resolve_layers(path, &mut spec, layer).err().unwrap_or_default();
+    if errors.is_empty() {
+        errors = sema::sema_check(path, &mut spec).err().unwrap_or_default();
+    }
+    if !errors.is_empty() {
+        for e in errors {
+            eprintln!("{}", e);
+        }
+        process::exit(1);
+    }
+    spec
+}
+
+/// Diffs every layer view of the old spec against the same layer of the new spec, so a
+/// removal in any leaf layer is caught (not just in the deepest one).
+fn diff_all_layers(old_path: &str, new_path: &str) -> Vec<diff::BreakingChange> {
+    let explicit_layers = |spec: &ast::Spec| -> Vec<String> {
+        spec.layers.iter().filter(|l| !l.is_implicit).map(|l| l.name.clone()).collect()
+    };
+    let old_layers = explicit_layers(&load_or_exit(old_path));
+    let new_layers = explicit_layers(&load_or_exit(new_path));
+    if old_layers.is_empty() {
+        let old_spec = load_resolved_or_exit(old_path, None);
+        let new_spec = load_resolved_or_exit(new_path, None);
+        return diff::diff_specs(&old_spec, &new_spec);
+    }
+
+    let mut changes: Vec<diff::BreakingChange> = Vec::new();
+    for layer in &old_layers {
+        if !new_layers.contains(layer) {
+            changes.push(diff::BreakingChange {
+                kind: "BREAKING_REMOVED_LAYER",
+                subject: layer.clone(),
+                message: format!("Layer '{}' was removed.", layer),
+            });
+            continue;
+        }
+        let old_spec = load_resolved_or_exit(old_path, Some(layer));
+        let new_spec = load_resolved_or_exit(new_path, Some(layer));
+        // Ancestor-layer changes show up in every descendant view; report each once.
+        for c in diff::diff_specs(&old_spec, &new_spec) {
+            if !changes.contains(&c) {
+                changes.push(c);
+            }
+        }
+    }
+    changes
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -63,26 +126,7 @@ fn main() {
             print_usage();
             process::exit(2);
         }
-        let load_resolved = |path: &str| -> ast::Spec {
-            let mut spec = ast::Spec::default();
-            let mut visited = HashSet::new();
-            if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
-                eprintln!("{}", e);
-                process::exit(1);
-            }
-            if let Err(errs) = layers::resolve_layers(path, &mut spec, None) {
-                for e in errs { eprintln!("{}", e); }
-                process::exit(1);
-            }
-            if let Err(errs) = sema::sema_check(path, &mut spec) {
-                for e in errs { eprintln!("{}", e); }
-                process::exit(1);
-            }
-            spec
-        };
-        let old_spec = load_resolved(&args[2]);
-        let new_spec = load_resolved(&args[3]);
-        let changes = diff::diff_specs(&old_spec, &new_spec);
+        let changes = diff_all_layers(&args[2], &args[3]);
         if changes.is_empty() {
             println!("OK: no breaking changes between '{}' and '{}'", args[2], args[3]);
             return;
