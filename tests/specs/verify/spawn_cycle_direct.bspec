@@ -1,0 +1,18 @@
+// Ping and Pong spawn each other.
+// expect: finding EVENT_SPAWN_CYCLE
+subsystem S
+layer test
+resource Order {
+    states { Pending }
+    initial Pending
+}
+event Ping(o: Order) {
+    on Pending {
+        spawn Pong(o)
+    }
+}
+event Pong(o: Order) {
+    on Pending {
+        spawn Ping(o)
+    }
+}
