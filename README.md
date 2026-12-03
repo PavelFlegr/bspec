@@ -49,6 +49,16 @@ findings already listed for an earlier view. When the check could not run, the r
 checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
 they would leave the spec unparsable or its layers unresolvable.
 
+Verification runs off the request path, one layer view at a time with a 10 s budget per view.
+`GET /api/state?layer=<name>` returns full errors and findings (at most 50 listed;
+`finding_count` is the total) only for the requested layer; every layer carries a `verify`
+summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
+— poll again).
+
+Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
+retry; `504` means it was accepted but its result is unknown — reload the state before repeating
+it, or you may apply it twice.
+
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable; reported at the first rule that cannot hold together with the rules declared before it.
 - `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
