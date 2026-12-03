@@ -3151,16 +3151,11 @@ impl<'a> Verifier<'a> {
     fn check_dangling_deletes(&mut self, subject: &str, branch: &str, rows: &[(String, usize)], stmts: &[Stmt]) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Tx { body, .. } => {
-                    let mut sites = Vec::new();
-                    self.collect_delete_sites(rows, body, &mut Vec::new(), &mut sites);
-                    self.report_dangling_refs(subject, branch, &sites);
-                }
-                StmtKind::Delete { .. } => {
+                StmtKind::Tx { .. } | StmtKind::Delete { .. } => {
                     // A delete outside any `tx` commits on its own.
-                    let mut sites = Vec::new();
-                    self.collect_delete_sites(rows, std::slice::from_ref(st), &mut Vec::new(), &mut sites);
-                    self.report_dangling_refs(subject, branch, &sites);
+                    let mut unit = CommitUnitDeletes::default();
+                    self.collect_delete_sites(rows, std::slice::from_ref(st), &mut Vec::new(), &mut unit);
+                    self.report_dangling_refs(subject, branch, &unit);
                 }
                 _ => {
                     for block in nested_blocks(st) {
@@ -3171,23 +3166,30 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Reports `ref` fields left dangling by the deletes of one commit unit. A delete of the
-    /// referencing rows covers a delete only if it runs whenever that delete runs (its `if`
-    /// guards are a prefix of the delete's) and, for a self-reference, is another statement:
-    /// deleting a row never removes the other rows of its type that point at it.
-    fn report_dangling_refs(&mut self, subject: &str, branch: &str, sites: &[DeleteSite]) {
-        for (i, site) in sites.iter().enumerate() {
+    /// Reports `ref` fields left dangling by the deletes of one commit unit. A `ref` field of
+    /// type `R` pointing at a deleted row is covered only by a cascade in the same unit that
+    /// deletes exactly the `R` rows pointing at that row (`for c in query R by(field == row)
+    /// { delete c }`, an unfiltered loop deleting every `R` row, or a call to an action that
+    /// cascades for the row passed to it) and runs whenever the delete runs (its `if` guards
+    /// are a prefix of the delete's). Deleting some other `R` row covers nothing.
+    fn report_dangling_refs(&mut self, subject: &str, branch: &str, unit: &CommitUnitDeletes) {
+        for site in &unit.deletes {
             let del_name = self.spec.resources[site.res].name.clone();
             let mut dangling: Vec<(String, String)> = Vec::new();
             for (other_idx, other_r) in self.spec.resources.iter().enumerate() {
-                let covered = sites.iter().enumerate().any(|(j, other)| {
-                    j != i && other.res == other_idx && site.guards.starts_with(&other.guards)
-                });
-                if covered {
-                    continue;
-                }
-                for f in &other_r.fields {
-                    if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == site.res) {
+                for (fidx, f) in other_r.fields.iter().enumerate() {
+                    if !matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == site.res) {
+                        continue;
+                    }
+                    let covered = unit.cascades.iter().any(|c| {
+                        site.guards.starts_with(&c.guards)
+                            && c.referencing == other_idx
+                            && match &c.target {
+                                None => true,
+                                Some(target) => c.field == fidx && site.row.as_ref() == Some(target),
+                            }
+                    });
+                    if !covered {
                         dangling.push((other_r.name.clone(), f.name.clone()));
                     }
                 }
@@ -3196,7 +3198,7 @@ impl<'a> Verifier<'a> {
                 let fix = if other_name == del_name {
                     format!("Delete or detach the other '{}' rows that point at it in the same `tx`.", other_name)
                 } else {
-                    format!("Also delete or detach '{}' in the same `tx`.", other_name)
+                    format!("Also delete or detach the '{}' rows that point at it in the same `tx`.", other_name)
                 };
                 self.report(
                     "DANGLING_REFERENCE",
@@ -3218,37 +3220,55 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Every `delete` in `stmts` with the `if` arms it is nested in. Loops do not count as
-    /// guards: `for c in query Card by(acct == a) { delete c }` is how a cascade is written.
+    /// Every `delete` and cascade in `stmts` with the `if` arms it is nested in. Loops do not
+    /// count as guards: `for c in query Card by(acct == a) { delete c }` is how a cascade is
+    /// written.
     fn collect_delete_sites(
         &self,
         rows: &[(String, usize)],
         stmts: &[Stmt],
         guards: &mut Vec<(SrcLoc, bool)>,
-        out: &mut Vec<DeleteSite>,
+        unit: &mut CommitUnitDeletes,
     ) {
         for st in stmts {
             match &st.kind {
                 StmtKind::Delete { target_name, by_key } => {
-                    let res = if by_key.is_some() {
-                        self.spec.resources.iter().position(|r| r.name == *target_name)
+                    let (res, row) = if by_key.is_some() {
+                        (self.spec.resources.iter().position(|r| r.name == *target_name), None)
                     } else {
-                        Self::row_var_res(rows, target_name)
+                        (Self::row_var_res(rows, target_name), Some(target_name.clone()))
                     };
                     if let Some(res) = res {
-                        out.push(DeleteSite { res, loc: st.loc, guards: guards.clone() });
+                        unit.deletes.push(DeleteSite { res, row, loc: st.loc, guards: guards.clone() });
                     }
                 }
                 StmtKind::If { then_body, else_body, .. } => {
                     for (arm, taken) in [(then_body, true), (else_body, false)] {
                         guards.push((st.loc, taken));
-                        self.collect_delete_sites(rows, arm, guards, out);
+                        self.collect_delete_sites(rows, arm, guards, unit);
                         guards.pop();
                     }
                 }
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                    let Some(callee_summary) = self.summary.action_named(self.spec, callee) else { continue };
+                    for c in &callee_summary.cascades {
+                        let target = match c.param {
+                            None => None,
+                            Some(i) => match args.get(i).map(|a| &a.kind) {
+                                Some(ExprKind::Ident { name, .. }) => Some(name.clone()),
+                                _ => continue,
+                            },
+                        };
+                        unit.cascades.push(UnitCascade { target, referencing: c.referencing, field: c.field, guards: guards.clone() });
+                    }
+                }
                 _ => {
+                    if let Some(c) = summary::loop_cascade(self.spec, st) {
+                        let target = c.target.map(str::to_string);
+                        unit.cascades.push(UnitCascade { target, referencing: c.referencing, field: c.field, guards: guards.clone() });
+                    }
                     for block in nested_blocks(st) {
-                        self.collect_delete_sites(rows, block, guards, out);
+                        self.collect_delete_sites(rows, block, guards, unit);
                     }
                 }
             }
@@ -5063,8 +5083,27 @@ impl TxSequence {
 /// A `delete` inside one commit unit and the `(if, arm)` guards it runs under.
 struct DeleteSite {
     res: usize,
+    /// The deleted row's name; `None` for `delete R by(key)`.
+    row: Option<String>,
     loc: SrcLoc,
     guards: Vec<(SrcLoc, bool)>,
+}
+
+/// A cascade (see `summary::loop_cascade`, `summary::Cascade`) inside one commit unit: it
+/// deletes the `referencing` rows whose `field` points at row `target` (every
+/// `referencing` row when `target` is `None`).
+struct UnitCascade {
+    target: Option<String>,
+    referencing: usize,
+    field: usize,
+    guards: Vec<(SrcLoc, bool)>,
+}
+
+/// The deletes and cascades of one commit unit.
+#[derive(Default)]
+struct CommitUnitDeletes {
+    deletes: Vec<DeleteSite>,
+    cascades: Vec<UnitCascade>,
 }
 
 /// One lock held by an enclosing `tx`: a row variable, or the whole table when `row` is `None`.

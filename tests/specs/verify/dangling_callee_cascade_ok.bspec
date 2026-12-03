@@ -1,0 +1,39 @@
+// DropCards, called in the same tx, deletes every Card of a before a is deleted.
+// expect: no-finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+}
+action DropCards(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+        }
+    }
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, Card) {
+            call DropCards(a)
+            delete a
+        }
+    }
+}
