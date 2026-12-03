@@ -664,3 +664,29 @@ fn dead_permission_core_is_not_reused_across_different_system_lines() {
     assert_eq!(stdout.matches("[DEAD_PERMISSION]").count(), 2, "{stdout}");
     assert!(!stdout.contains("already reported"), "{stdout}");
 }
+
+const GROUP_TEST_BASE: &str = "layer base\n\
+    group Staff\n\
+    group Customer\n\
+    resource A { states { X } initial X n : int }\n\
+    permission P on F(actor, a) { actor in Customer and !(actor in Customer) }\n\
+    action F(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }\n";
+
+/// `actor in Customer` cannot hold for a system outside `Customer`, so each leaf adding its own
+/// unrelated system must not split the base's dead permission into one finding per leaf.
+#[test]
+fn group_test_does_not_depend_on_systems_outside_the_group() {
+    let leaf = |n: u8| format!("layer l{n} refines base\nsystem Core{n}\naction Core{n}.G(a: A) {{ on NotFound on ResourceUnavailable on Timeout on Ok }}\n");
+    let src = format!("{GROUP_TEST_BASE}{}{}", leaf(1), leaf(2));
+    assert_dedupe("dedupe-group-unrelated-systems", &src, "DEAD_PERMISSION", false);
+}
+
+/// A leaf putting its own system into the tested group (directly or through a subgroup) does
+/// change what `actor in Customer` means there, so that finding stays per view.
+#[test]
+fn group_test_depends_on_each_leafs_members_of_the_group() {
+    let src = format!(
+        "{GROUP_TEST_BASE}layer l1 refines base\ngroup Vip in Customer\nsystem Bot1 in Vip\nlayer l2 refines base\nsystem Bot2 in Customer\n"
+    );
+    assert_dedupe("dedupe-group-member-systems", &src, "DEAD_PERMISSION", true);
+}

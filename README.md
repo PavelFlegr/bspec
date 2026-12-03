@@ -79,8 +79,9 @@ same source declarations, i.e. one edit would fix both:
 - the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`), with
   the relations and groups they read;
 - for every rule and permission in the context, what decides its meaning per view: the `system`
-  lines of the systems it names (`actor == Pay`), every system's lines if it tests group
-  membership (`x in G`), and the declaration and refinements (`map`s) of the resources whose
+  lines of the systems it names (`actor == Pay`), for a group test (`x in G`) the lines of the
+  systems inside `G` in that view (directly or through subgroups) with the groups linking them to
+  `G` (a leaf's unrelated `system Core2` does not count), and the declaration and refinements (`map`s) of the resources whose
   state literals it uses. So a base contradiction or dead permission that each leaf causes with
   its own `system Pay in InternalSystem` line is reported once per leaf;
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts

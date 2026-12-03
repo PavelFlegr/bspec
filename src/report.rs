@@ -332,13 +332,33 @@ fn relations_and_groups_in<'e>(expr: &'e Expr, out: &mut Vec<&'e str>) {
 
 /// Declarations besides relations and groups that decide what a rule or permission body means
 /// in a view: the `system` lines (with lower layers' lines adding the system to groups) of
-/// the systems it names, every system's lines if it tests group membership (`x in G` holds
-/// for an actor that is a system of `G`), and the declaration and refinements (`map`s) of
-/// the resources whose state literals it uses.
+/// the systems it names, for a group test `x in G` the lines of the systems inside `G` in
+/// this view (`x in G` holds for such a system) with the groups that put them there, and
+/// the declaration and refinements (`map`s) of the resources whose state literals it uses.
 fn body_meaning_decls(spec: &Spec, expr: &Expr, out: &mut Vec<SrcLoc>) {
     fn system_lines(sys: &crate::ast::SystemDecl, out: &mut Vec<SrcLoc>) {
         out.push(sys.loc);
         out.extend(&sys.redeclared_at);
+    }
+    /// Lines of the systems inside group `tested` (directly or through parent groups) and
+    /// the groups linking them to it. Other systems cannot satisfy `x in tested`, so a leaf
+    /// adding an unrelated system must not make a base finding look leaf-specific.
+    fn members_of_group(spec: &Spec, tested: usize, out: &mut Vec<SrcLoc>) {
+        let inside = |g: usize, parent: usize| spec.group_closure.get(g).and_then(|row| row.get(parent)).copied().unwrap_or(false);
+        for sys in &spec.systems {
+            let mut reaches_tested = false;
+            for &direct in &sys.group_idxs {
+                for (between, decl) in spec.groups.iter().enumerate() {
+                    if inside(direct, between) && inside(between, tested) {
+                        reaches_tested = true;
+                        out.push(decl.loc);
+                    }
+                }
+            }
+            if reaches_tested {
+                system_lines(sys, out);
+            }
+        }
     }
     match &expr.kind {
         ExprKind::Ident { system_idx, state_res_idx, .. } => {
@@ -350,8 +370,12 @@ fn body_meaning_decls(spec: &Spec, expr: &Expr, out: &mut Vec<SrcLoc>) {
                 out.extend(&r.refined_at);
             }
         }
-        ExprKind::InGroup { actor, .. } => {
-            spec.systems.iter().for_each(|sys| system_lines(sys, out));
+        ExprKind::InGroup { actor, group_idx, .. } => {
+            match group_idx {
+                Some(g) => members_of_group(spec, *g, out),
+                // Unresolved group: stay conservative and depend on every system.
+                None => spec.systems.iter().for_each(|sys| system_lines(sys, out)),
+            }
             body_meaning_decls(spec, actor, out);
         }
         ExprKind::RelCall { arg0, arg1, .. } => {
