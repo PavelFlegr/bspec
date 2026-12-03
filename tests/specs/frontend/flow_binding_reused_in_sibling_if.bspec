@@ -1,0 +1,9 @@
+// The verifier resolves a flow's variables through one flat list, so the second `t` (a B row)
+// was taken for the first (an A row) and the lock-order deadlock on `t`/`x` was hidden.
+// expect: error 't' is already bound earlier in this flow
+resource A { states { X } v: int k: int index(k) }
+resource B { states { X } v: int k: int index(k) }
+action F(x: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok {
+  if x.v > 0 { let t = query A by(k == 1)  tx locks(t) { tx locks(x) { t.v = 2 x.v = 2 } } }
+  else { let t = query B by(k == 2) }
+} }

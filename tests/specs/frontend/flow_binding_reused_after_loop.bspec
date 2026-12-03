@@ -1,0 +1,8 @@
+// A `let` after a loop reusing the loop variable's name hid the loop's deadlock.
+// expect: error 't' is already bound earlier in this flow
+resource A { states { X } v: int k: int index(k) }
+resource B { states { X } v: int k: int index(k) }
+action F(x: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok {
+  for t in query A by(k == 1) { tx locks(t) { tx locks(x) { t.v = 2 x.v = 2 } } }
+  let t = query B by(k == 2)
+} }

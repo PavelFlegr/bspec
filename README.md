@@ -76,6 +76,12 @@ it, or you may apply it twice.
   - Relations, group membership and quantifiers in conditions are unknown but fixed while the rows (and cells) they read are unchanged.
 - `NON_IDEMPOTENT_MUTATION` (natural idempotency): the flow runs twice back to back on the same inputs; a field, state or row existence (`delete`) that can differ after the second run is reported. A redelivered event runs the handler for the state the first delivery left its primary row in.
 
+## Naming Rules
+Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
+variable name:
+- Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
+
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
 JSON `errors` list), not as findings:
