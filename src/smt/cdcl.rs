@@ -143,6 +143,11 @@ struct Search {
     open_slots: Vec<usize>,
     /// Set by backtracking: `open_slots` may miss clauses, rescan them all.
     open_slots_stale: bool,
+    /// Scratch for `pick_decision`: per literal index, its occurrences in open problem clauses
+    /// (all zero between calls).
+    open_occurrences: Vec<u32>,
+    /// Literals with a nonzero count, each with the slot of the first open clause containing it.
+    decision_candidates: Vec<(i32, usize)>,
     /// `watches[lit_index(l)]`: clauses watching literal `l` (visited when `l` becomes false).
     watches: Vec<Vec<Watcher>>,
     learned_count: usize,
@@ -216,6 +221,8 @@ impl Search {
             satisfied_hint: Vec::new(),
             open_slots: Vec::new(),
             open_slots_stale: true,
+            open_occurrences: vec![0; 2 * n],
+            decision_candidates: Vec::new(),
             watches: vec![Vec::new(); 2 * n],
             learned_count: 0,
             learned_limit: INITIAL_LEARNED_LIMIT,
@@ -719,64 +726,64 @@ impl Search {
     /* ---- decisions ---- */
 
     /// Picks a literal satisfying some unsatisfied problem clause: among all their unassigned
-    /// literals, the most active variable, preferring smaller clauses on ties (at the start of
-    /// the search all activities are zero, so this picks from the smallest open clause).
-    /// Within a clause, ties go to the highest variable: Tseitin numbers a gate after its
-    /// inputs, so this decides the gate literal of a definition clause, whose propagation then
-    /// settles the whole subformula, instead of guessing its inputs one by one (a chain of
-    /// 1000 implications took 3000 decisions instead of 5).
+    /// literals, the most active variable; on ties (at the start of a search all activities are
+    /// zero) the literal satisfying the most open clauses, then one of the first open clause,
+    /// the highest variable there.
+    ///
+    /// Both tie-breaks make one decision settle as much as possible. A guard `!exists_r` shared
+    /// by the clauses `!exists_r | atom_i` of 300 rules satisfies them all at once instead of
+    /// deciding the atoms one by one. Tseitin numbers a gate after its inputs, so the highest
+    /// variable of a definition clause is its gate, whose propagation settles the subformula:
+    /// a chain of 1000 implications takes 5 decisions instead of 3000.
     /// `None` once every problem clause is satisfied.
     fn pick_decision(&mut self) -> Option<i32> {
-        let mut best: Option<(i32, f64, usize)> = None;
         let slots = if self.open_slots_stale {
             (0..self.problem_clauses.len()).collect()
         } else {
             std::mem::take(&mut self.open_slots)
         };
         let mut still_open = Vec::with_capacity(slots.len());
+        let mut candidates = std::mem::take(&mut self.decision_candidates);
         for slot in slots {
             let hint = self.satisfied_hint[slot];
             if hint != 0 && self.value(hint) == Some(true) {
                 continue;
             }
             let lits = &self.clauses[self.problem_clauses[slot]].lits;
-            let mut open = 0;
-            let mut candidate: Option<(i32, f64)> = None;
-            let mut satisfied_by = 0;
-            for &lit in lits {
-                match self.value(lit) {
-                    Some(true) => {
-                        satisfied_by = lit;
-                        break;
-                    }
-                    Some(false) => {}
-                    None => {
-                        open += 1;
-                        let act = self.activity[var_of(lit)];
-                        let better = |(best, best_act): (i32, f64)| act > best_act || (act == best_act && var_of(lit) > var_of(best));
-                        if candidate.is_none_or(better) {
-                            candidate = Some((lit, act));
-                        }
-                    }
-                }
-            }
-            if satisfied_by != 0 {
+            if let Some(&satisfied_by) = lits.iter().find(|&&lit| self.value(lit) == Some(true)) {
                 self.satisfied_hint[slot] = satisfied_by;
                 continue;
             }
             still_open.push(slot);
-            let Some((lit, act)) = candidate else { continue };
-            let better = match best {
-                None => true,
-                Some((_, best_act, best_open)) => act > best_act || (act == best_act && open < best_open),
-            };
-            if better {
-                best = Some((lit, act, open));
+            for &lit in lits {
+                if self.value(lit).is_none() {
+                    let count = &mut self.open_occurrences[lit_index(lit)];
+                    if *count == 0 {
+                        candidates.push((lit, slot));
+                    }
+                    *count += 1;
+                }
             }
         }
         self.open_slots = still_open;
         self.open_slots_stale = false;
-        best.map(|(lit, _, _)| lit)
+
+        // Candidates are in order of first occurrence, so the earliest wins ties across clauses.
+        let mut best: Option<(i32, usize, f64, u32)> = None;
+        for &(lit, slot) in &candidates {
+            let (act, count) = (self.activity[var_of(lit)], self.open_occurrences[lit_index(lit)]);
+            let better = best.is_none_or(|(best_lit, best_slot, best_act, best_count)| {
+                (act, count) > (best_act, best_count)
+                    || ((act, count) == (best_act, best_count) && slot == best_slot && var_of(lit) > var_of(best_lit))
+            });
+            if better {
+                best = Some((lit, slot, act, count));
+            }
+            self.open_occurrences[lit_index(lit)] = 0;
+        }
+        candidates.clear();
+        self.decision_candidates = candidates;
+        best.map(|(lit, _, _, _)| lit)
     }
 
     /* ---- theory ---- */
