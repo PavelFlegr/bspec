@@ -918,7 +918,8 @@ impl<'a, 's> Parser<'a, 's> {
         let mut out = Vec::new();
         if self.eat(&TokenKind::Spawns) {
             loop {
-                out.push(self.expect_ident()?);
+                // `spawns Pay.E` names the event of one system, like `spawn Pay.E(...)`.
+                out.push(self.parse_qualified_name()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
