@@ -193,14 +193,32 @@ fn utf8_text_round_trips_unchanged() {
 }
 
 #[test]
-fn control_characters_are_escaped_in_json_output() {
+fn control_characters_in_fragments_are_rejected_and_errors_stay_valid_json() {
     let server = Server::start();
     let layer_id = server.first_layer_id();
     let json = format!("{{\"layer_id\":{},\"name\":\"Ctl\",\"body\":\"true // a\\u0001b\\u001fc\"}}", layer_id);
     let (status, body) = server.send_json("POST", "/api/rules", &json);
-    assert_eq!(status, 200, "{}", body);
-    assert!(body.contains("a\\u0001b\\u001fc"), "control chars not escaped: {}", body);
-    assert!(!body.bytes().any(|b| b < 0x20), "raw control character in JSON output");
+    assert_eq!(status, 400, "{}", body);
+    assert!(!body.bytes().any(|b| b < 0x20), "raw control character in JSON output: {:?}", body);
+}
+
+/// A NUL inside a comment used to truncate the stored text on read-back, so a second rule
+/// could close the dangling comment and inject a live `rule INJECTED`.
+#[test]
+fn nul_byte_cannot_smuggle_spec_source() {
+    let server = Server::start();
+    let layer_id = server.first_layer_id();
+    let with_nul = format!("{{\"layer_id\":{},\"name\":\"A\",\"body\":\"true /* \\u0000 */\"}}", layer_id);
+    assert_eq!(server.send_json("POST", "/api/rules", &with_nul).0, 400);
+    let closer = format!(
+        "{{\"layer_id\":{},\"name\":\"B\",\"body\":\"true // */ }} rule INJECTED {{ false\"}}",
+        layer_id
+    );
+    server.send_json("POST", "/api/rules", &closer);
+    // `rule INJECTED { false }` would contradict every other rule if it were live.
+    let (_, state) = server.get_state();
+    assert!(!state.contains("RULE_CONTRADICTION"), "injected rule went live: {}", state);
+    assert!(!state.contains("\"ok\":false"), "spec no longer verifies: {}", state);
 }
 
 #[test]

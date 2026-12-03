@@ -47,6 +47,7 @@ extern "C" {
     fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+    fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
 }
 
@@ -1269,17 +1270,18 @@ impl Row {
         unsafe { sqlite3_column_int64(self.stmt, col) }
     }
 
+    /// Reads the full stored text. The length comes from `sqlite3_column_bytes` rather than
+    /// a NUL terminator, so text containing NUL reads back exactly as it was written.
     pub fn opt_text(&self, col: c_int) -> Option<String> {
+        // Per the SQLite docs, call column_text before column_bytes so the length refers
+        // to the UTF-8 representation.
         let ptr = unsafe { sqlite3_column_text(self.stmt, col) };
         if ptr.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(ptr as *const c_char) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            return None;
         }
+        let len = unsafe { sqlite3_column_bytes(self.stmt, col) }.max(0) as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
     pub fn text(&self, col: c_int) -> String {
@@ -1517,5 +1519,20 @@ fn format_expr(e: &Expr) -> String {
             let kw = if *is_forall { "forall" } else { "exists" };
             format!("{} {}: {} => {}", kw, var_name, res_name, format_expr(body))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_with_nul_reads_back_in_full() {
+        let db = Db::open(":memory:").unwrap();
+        let stored = "true /* \u{0} */ tail";
+        let read = db
+            .query("SELECT ?", &[BindVal::Text(stored)], |r| r.text(0))
+            .unwrap();
+        assert_eq!(read, vec![stored.to_string()]);
     }
 }
