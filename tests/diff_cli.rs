@@ -110,3 +110,45 @@ fn removed_layer_is_breaking() {
     let run = run_diff("layer", old, new);
     assert_breaking(&run, &["[BREAKING_REMOVED_LAYER] (eng)"]);
 }
+
+/// Exit status contract: 0 = no breaking changes, 1 = breaking changes, 2 = could not diff.
+#[test]
+fn diff_errors_exit_2_not_1() {
+    let unparsable = run_diff("parse-error", "resource R { states { A } initial A }\n", "resource R {\n");
+    assert_eq!(unparsable.exit_code, Some(2), "{}{}", unparsable.stdout, unparsable.stderr);
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["diff", "/nonexistent/old.bspec", "/nonexistent/new.bspec"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+}
+
+/// Runs `bspec-rs check <args> <spec>` on a temp file; returns (exit code, stdout).
+fn run_check(case: &str, args: &[&str], src: &str) -> (Option<i32>, String) {
+    let dir = std::env::temp_dir().join(format!("bspec-check-{}-{}", std::process::id(), case));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("spec.bspec");
+    std::fs::write(&path, src).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs")).arg("check").args(args).arg(&path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Exit status contract: 0 = verified, 1 = findings, 2 = could not check.
+#[test]
+fn check_exit_codes_and_json_errors() {
+    let (code, _) = run_check("ok", &[], "resource R { states { A } initial A }\n");
+    assert_eq!(code, Some(0));
+    let (code, _) = run_check("findings", &[], "resource R { states { A } initial A }\nrule Never { false }\n");
+    assert_eq!(code, Some(1));
+
+    let (code, stdout) = run_check("parse-json", &["--json"], "resource R {\n");
+    assert_eq!(code, Some(2), "{}", stdout);
+    assert!(stdout.trim_start().starts_with("{\"file\":"), "{}", stdout);
+    assert!(stdout.contains("\"errors\":[\""), "{}", stdout);
+
+    let (code, stdout) = run_check("sema-json", &["--json"], "resource R { states { A } initial Missing }\n");
+    assert_eq!(code, Some(2), "{}", stdout);
+    assert!(stdout.contains("\"errors\":[\""), "{}", stdout);
+}

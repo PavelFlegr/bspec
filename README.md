@@ -24,11 +24,20 @@ cargo build --release
 ./target/release/bspec-rs check --json examples/layered/engineering.bspec
 ```
 
+Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
+(findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
+I/O, parse or semantic errors). With `check --json`, such errors are also printed on stdout as
+`{"file":...,"scope":...,"errors":[...],"findings":[],"finding_count":0}`.
+
 ### Web Studio (SQLite + Live Verification)
 ```bash
 ./target/release/bspec-rs serve --port 8090 --db bspec.db
 # Open http://127.0.0.1:8090
 ```
+
+`load` and `/api/import` only store specs whose every layer passes layer resolution and semantic
+checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
+they would leave the spec unparsable or its layers unresolvable.
 
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable.

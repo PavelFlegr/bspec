@@ -27,11 +27,35 @@ fn print_usage() {
     eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
 
-/// Reports a command-line usage error and exits with status 2.
+/// Exit status when a command could not run: usage, I/O, parse or semantic errors.
+/// Status 1 is reserved for a result that needs attention (findings, breaking changes),
+/// so scripts can tell "the spec has problems" from "the check did not happen".
+const EXIT_ERROR: i32 = 2;
+
+/// Reports a command-line usage error and exits with `EXIT_ERROR`.
 fn usage_error(msg: &str) -> ! {
     eprintln!("error: {}", msg);
     print_usage();
-    process::exit(2);
+    process::exit(EXIT_ERROR);
+}
+
+/// Reports errors that stopped `check` and exits with `EXIT_ERROR`. In `--json` mode they
+/// are also printed as a JSON report on stdout, so a tool reading stdout sees why there
+/// are no findings instead of empty output.
+fn exit_with_check_errors(file: &str, opts: verify::VerifyOptions, errors: &[String]) -> ! {
+    for e in errors {
+        eprintln!("{}", e);
+    }
+    if opts.json_mode {
+        let errors_json: Vec<String> = errors.iter().map(|e| verify::json_escape_str(e)).collect();
+        println!(
+            "{{\"file\":{},\"scope\":{},\"errors\":[{}],\"findings\":[],\"finding_count\":0}}",
+            verify::json_escape_str(file),
+            opts.scope,
+            errors_json.join(",")
+        );
+    }
+    process::exit(EXIT_ERROR);
 }
 
 /// Returns the value after the flag at `args[*i]` and advances `i` onto it.
@@ -76,7 +100,7 @@ fn load_or_exit(path: &str) -> ast::Spec {
     let mut visited = HashSet::new();
     if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
         eprintln!("{}", e);
-        process::exit(1);
+        process::exit(EXIT_ERROR);
     }
     spec
 }
@@ -92,7 +116,7 @@ fn load_resolved_or_exit(path: &str, layer: Option<&str>) -> ast::Spec {
         for e in errors {
             eprintln!("{}", e);
         }
-        process::exit(1);
+        process::exit(EXIT_ERROR);
     }
     spec
 }
@@ -184,7 +208,7 @@ fn run_command() {
         for p in &paths {
             if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
                 eprintln!("{}", e);
-                process::exit(1);
+                process::exit(EXIT_ERROR);
             }
         }
         let label = paths[0].clone();
@@ -192,13 +216,13 @@ fn run_command() {
             for e in errs {
                 eprintln!("{}", e);
             }
-            process::exit(1);
+            process::exit(EXIT_ERROR);
         }
         if let Err(errs) = sema::sema_check(&label, &mut spec) {
             for e in errs {
                 eprintln!("{}", e);
             }
-            process::exit(1);
+            process::exit(EXIT_ERROR);
         }
         let before = verify::verify_spec_collect(
             &label,
@@ -269,14 +293,14 @@ fn run_command() {
         for p in &paths {
             if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
                 eprintln!("{}", e);
-                process::exit(1);
+                process::exit(EXIT_ERROR);
             }
         }
         let database = match db::Db::open(&db_path) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("error: {}", e);
-                process::exit(1);
+                process::exit(EXIT_ERROR);
             }
         };
         // Re-reads the files for each layer view the import check resolves.
@@ -290,14 +314,14 @@ fn run_command() {
         };
         if let Err(e) = database.import_checked(&paths[0], &spec, parse_fresh) {
             eprintln!("error: failed to load spec into '{}': {}", db_path, e);
-            process::exit(1);
+            process::exit(EXIT_ERROR);
         }
         // Count what was actually stored (an unlayered spec is stored as one 'default' layer).
         let layer_count = match database.load_layers() {
             Ok(layers) => layers.len(),
             Err(e) => {
                 eprintln!("error: {}", e);
-                process::exit(1);
+                process::exit(EXIT_ERROR);
             }
         };
         println!(
@@ -331,7 +355,7 @@ fn run_command() {
         }
         if let Err(e) = web::run_server(&db_path, port) {
             eprintln!("error: {}", e);
-            process::exit(1);
+            process::exit(EXIT_ERROR);
         }
         return;
     }
@@ -375,13 +399,12 @@ fn run_command() {
     let mut visited = HashSet::new();
     for p in &paths {
         if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
-            eprintln!("{}", e);
-            process::exit(1);
+            exit_with_check_errors(&paths[0], opts, &[e]);
         }
     }
 
     let views = check_views(&spec, target_layer.as_deref());
-    let resolved = resolve_views_or_exit(&paths[0], &spec, &views);
+    let resolved = resolve_views_or_exit(&paths[0], &spec, &views, opts);
 
     // Several views (one per leaf layer) in JSON mode form one array of per-view reports.
     let as_json_array = opts.json_mode && resolved.len() > 1;
@@ -419,7 +442,12 @@ fn check_views(spec: &ast::Spec, target_layer: Option<&str>) -> Vec<Option<Strin
 
 /// Resolves and sema-checks each view of `spec`; on any error prints all of them (once each,
 /// since ancestor-layer errors repeat in every descendant view) and exits.
-fn resolve_views_or_exit(path: &str, spec: &ast::Spec, views: &[Option<String>]) -> Vec<(String, ast::Spec)> {
+fn resolve_views_or_exit(
+    path: &str,
+    spec: &ast::Spec,
+    views: &[Option<String>],
+    opts: verify::VerifyOptions,
+) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for view in views {
@@ -443,10 +471,7 @@ fn resolve_views_or_exit(path: &str, spec: &ast::Spec, views: &[Option<String>])
         }
     }
     if !errors.is_empty() {
-        for e in errors {
-            eprintln!("{}", e);
-        }
-        process::exit(1);
+        exit_with_check_errors(path, opts, &errors);
     }
     resolved
 }
