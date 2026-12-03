@@ -3552,30 +3552,31 @@ impl<'a> Verifier<'a> {
             }
             let act = &self.spec.actions[aidx];
             let owner_sys = act.system_idx;
-            let Some(ok_br) = act.branches.iter().find(|b| b.category == ErrorCategory::Ok) else {
-                continue;
-            };
-            if let Some(remote_callee) = self.find_cross_call_after_tx_write(&ok_br.body, owner_sys) {
-                let written_rows = Self::rows_written(&ok_br.body);
+            // Every `on Ok` branch (`on Ok("quick")`, `on Ok("full")`, ...) is a success path.
+            for ok_br in act.branches.iter().filter(|b| b.category == ErrorCategory::Ok) {
+                let Some(remote_callee) = self.find_cross_call_after_tx_write(&ok_br.body, owner_sys) else { continue };
+                let written = self.success_path_writes(&ok_br.body);
                 let has_compensation = act.branches.iter().any(|b| {
                     matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
-                        && Self::compensates(b, &written_rows)
+                        && self.compensates(&act.params, b, &written)
                 });
                 if !has_compensation {
                     let act_name = act.name.clone();
                     let act_loc = act.loc;
+                    let success = Self::branch_label(ok_br);
                     self.report(
                         "UNCOMPENSATED_PARTIAL_FAILURE",
                         &act_name,
                         Some("on Timeout"),
                         act_loc,
                         &format!(
-                            "Saga hazard: '{}' commits a local `tx` mutation before calling external '{}', but neither `on Timeout` nor any fault branch compensates it (writes a row the success path wrote, passes one to a call or spawn, or spawns a recovery event).",
-                            act_name, remote_callee
+                            "Saga hazard: '{}' ({}) commits a local mutation before calling external '{}', but neither `on Timeout` nor any fault branch compensates it (writes a row the success path wrote, passes one to a call or spawn, removes rows of a type it created, or spawns a recovery event).",
+                            act_name, success, remote_callee
                         ),
                         Some(format!(
-                            "{{\"action\":{},\"downstream_call\":{},\"missing\":\"compensation or recovery spawn on Timeout / fault branch\"}}",
+                            "{{\"action\":{},\"success_branch\":{},\"downstream_call\":{},\"missing\":\"compensation or recovery spawn on Timeout / fault branch\"}}",
                             json_escape_str(&act_name),
+                            json_escape_str(&success),
                             json_escape_str(&remote_callee)
                         )),
                     );
@@ -3636,9 +3637,14 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } => {
                     if *seen_tx_write && !*best_effort {
-                        if let Some(path) = self.reaches_cross_system_call(callee, owner_sys, &mut Vec::new()) {
+                        if let Some(path) = self.reaches_cross_system_call(callee, owner_sys, true, &mut Vec::new()) {
                             return Some(path);
                         }
+                    }
+                    // A callee that writes commits its writes (in its own `tx` or the caller's)
+                    // by the time it returns: a local commit like a `tx` of the flow.
+                    if self.summary.action_named(self.spec, callee).is_some_and(|c| c.commits_writes()) {
+                        *seen_tx_write = true;
                     }
                 }
                 StmtKind::If { then_body, else_body, .. } => {
@@ -3663,11 +3669,13 @@ impl<'a> Verifier<'a> {
         None
     }
 
-    /// Whether calling `callee` from a flow of `owner_sys` reaches a strict (not best-effort)
-    /// action of another system, directly or through the callee's own calls.
-    fn reaches_cross_system_call(&self, callee: &str, owner_sys: Option<usize>, visited: &mut Vec<String>) -> Option<String> {
+    /// Whether calling `callee` from a flow of `owner_sys` reaches an action of another
+    /// system, directly or through the callee's own calls, as a call path. With
+    /// `strict_only`, best-effort actions and calls (whose failure the caller ignores) do not
+    /// count.
+    fn reaches_cross_system_call(&self, callee: &str, owner_sys: Option<usize>, strict_only: bool, visited: &mut Vec<String>) -> Option<String> {
         let target = self.spec.actions.iter().find(|a| a.name == callee)?;
-        if target.best_effort || visited.iter().any(|v| v == callee) {
+        if (strict_only && target.best_effort) || visited.iter().any(|v| v == callee) {
             return None;
         }
         if owner_sys.is_some() && target.system_idx.is_some() && owner_sys != target.system_idx {
@@ -3680,40 +3688,76 @@ impl<'a> Verifier<'a> {
                 if found.is_some() {
                     return;
                 }
-                if let StmtKind::Call { callee: inner, best_effort: false, .. } | StmtKind::LetCall { callee: inner, best_effort: false, .. } = &st.kind {
-                    found = self.reaches_cross_system_call(inner, owner_sys, visited).map(|path| format!("{} -> {}", callee, path));
+                if let StmtKind::Call { callee: inner, best_effort, .. } | StmtKind::LetCall { callee: inner, best_effort, .. } = &st.kind {
+                    if !(strict_only && *best_effort) {
+                        found = self.reaches_cross_system_call(inner, owner_sys, strict_only, visited).map(|path| format!("{} -> {}", callee, path));
+                    }
                 }
             });
         }
         found
     }
 
-    /// Row variables assigned or deleted anywhere in `stmts`.
-    fn rows_written(stmts: &[Stmt]) -> Vec<String> {
-        let mut rows: Vec<String> = Vec::new();
-        walk_stmts(stmts, &mut |st| {
-            if let StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } = &st.kind {
-                if !rows.contains(target_name) {
-                    rows.push(target_name.clone());
+    /// What a success path commits that a failure branch could compensate: the row variables
+    /// it assigns, deletes or passes to a call that writes them, and the types it creates
+    /// (or upserts) rows of.
+    fn success_path_writes(&self, stmts: &[Stmt]) -> SuccessWrites {
+        let mut written = SuccessWrites::default();
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        walk_stmts(stmts, &mut |st| match &st.kind {
+            StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
+                push_unique(&mut written.rows, target_name.clone());
+            }
+            StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                for (i, arg) in args.iter().enumerate() {
+                    let ExprKind::Ident { name, .. } = &arg.kind else { continue };
+                    let writes_param = self
+                        .summary
+                        .action_named(self.spec, callee)
+                        .is_some_and(|c| c.writes.iter().any(|(row, _)| *row == summary::RowRef::Param(i)));
+                    if writes_param {
+                        push_unique(&mut written.rows, name.clone());
+                    }
                 }
             }
+            StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
+                if let Some(t) = resource_named(res_name) {
+                    push_unique(&mut written.created_types, t);
+                }
+            }
+            _ => {}
         });
-        rows
+        written
     }
 
     /// A failure branch compensates a partial commit when it writes one of the rows the success
-    /// path wrote, passes one of them to a call or spawn, or spawns an event (header or body;
-    /// a spawned event is trusted to reconcile). Unrelated writes or calls do not count.
-    fn compensates(branch: &Branch, written_rows: &[String]) -> bool {
+    /// path wrote, passes one of them to a call or spawn, deletes or writes rows of a type the
+    /// success path created (`delete Hold by(n)`, directly or in a callee), or spawns an event
+    /// (header or body; a spawned event is trusted to reconcile). Unrelated writes or calls do
+    /// not count.
+    fn compensates(&self, params: &[ParamDecl], branch: &Branch, written: &SuccessWrites) -> bool {
         if !branch.spawns.is_empty() {
             return true;
         }
-        let names_written_row = |args: &[Expr]| args.iter().any(|a| written_rows.iter().any(|r| Self::expr_mentions_ident(a, r)));
+        let rows = self.row_var_bindings(params, &branch.body);
+        let of_created_type = |ridx: Option<usize>| ridx.is_some_and(|t| written.created_types.contains(&t));
+        let names_written_row = |args: &[Expr]| args.iter().any(|a| written.rows.iter().any(|r| Self::expr_mentions_ident(a, r)));
         let mut found = false;
         walk_stmts(&branch.body, &mut |st| {
             found |= match &st.kind {
-                StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => written_rows.contains(target_name),
-                StmtKind::Call { args, .. } | StmtKind::LetCall { args, .. } => names_written_row(args),
+                StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
+                    written.rows.contains(target_name) || of_created_type(Self::row_var_res(&rows, target_name))
+                }
+                StmtKind::Delete { target_name, by_key: Some(_) } => {
+                    of_created_type(self.spec.resources.iter().position(|r| r.name == *target_name))
+                }
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                    names_written_row(args)
+                        || self.summary.action_named(self.spec, callee).is_some_and(|c| {
+                            let callee_params = self.spec.actions.iter().find(|a| a.name == *callee).map_or(&[][..], |a| &a.params[..]);
+                            c.writes.iter().any(|&(row, _)| of_created_type(summary::row_type(self.spec, callee_params, row)))
+                        })
+                }
                 StmtKind::Spawn { .. } => true,
                 _ => false,
             }
@@ -5077,6 +5121,19 @@ impl TxSequence {
             text.push_str(" -> ...");
         }
         text
+    }
+}
+
+/// What a saga's success path commits (see `Verifier::success_path_writes`).
+#[derive(Default)]
+struct SuccessWrites {
+    rows: Vec<String>,
+    created_types: Vec<usize>,
+}
+
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
     }
 }
 
