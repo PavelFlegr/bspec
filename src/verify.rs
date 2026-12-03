@@ -817,11 +817,38 @@ impl<'a> Verifier<'a> {
                 );
             }
 
-            // Check that SOME actor (generic or system) can satisfy the permissions.
+            // Check that SOME actor (generic or system) can satisfy the permissions, and then
+            // each permission on its own: one that can never hold is dead code even when
+            // another permission admits callers.
+            let perms: Vec<usize> = (0..self.spec.permissions.len()).filter(|&i| self.spec.permissions[i].action_idx == Some(action_idx)).collect();
             self.solver.push();
             let actor_v = self.solver.fresh_int();
             Self::assert_domain(&mut self.solver, actor_v, self.actor_count);
-            match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v)) {
+            match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), None) {
+                SatResult::Sat(_) if perms.len() > 1 => {
+                    for &pi in &perms {
+                        match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), Some(pi)) {
+                            SatResult::Sat(_) => {}
+                            SatResult::Unsat => {
+                                let perm_name = &self.spec.permissions[pi].name;
+                                self.report(
+                                    "DEAD_PERMISSION",
+                                    &act.name,
+                                    None,
+                                    act.loc,
+                                    &format!(
+                                        "Permission '{}' of '{}' can never be satisfied under current rules (another permission still admits callers); it is dead.",
+                                        perm_name, act.name
+                                    ),
+                                    Some(format!("{{\"permission\":{}}}", json_escape_str(perm_name))),
+                                )
+                            }
+                            SatResult::Unknown => {
+                                self.report_inconclusive(&act.name, None, act.loc, "permission satisfiability")
+                            }
+                        }
+                    }
+                }
                 SatResult::Sat(_) => {}
                 SatResult::Unsat => self.report(
                     "DEAD_PERMISSION",
@@ -859,7 +886,7 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 self.solver.push();
-                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
                 self.solver.pop();
                 if matches!(permitted, SatResult::Unknown) {
                     self.report_inconclusive(&act_name, None, act_loc, "system call authorization");
@@ -884,9 +911,10 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Can `actor_expr` pass some permission of the action for some arguments? Resource
-    /// arguments of one type may be distinct rows or the same row, so every aliasing is tried.
-    fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> SatResult {
+    /// Can `actor_expr` pass some permission of the action (only permission `only`, if given)
+    /// for some arguments? Resource arguments of one type may be distinct rows or the same
+    /// row, so every aliasing is tried.
+    fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr, only: Option<usize>) -> SatResult {
         let params = self.spec.actions[action_idx].params.clone();
         let relevant = self.params_mentioned_by_permissions(action_idx, params.len());
         let Some(assignments) = self.param_row_assignments(&params, &relevant) else {
@@ -897,7 +925,7 @@ impl<'a> Verifier<'a> {
             if self.out_of_time() {
                 return SatResult::Unknown;
             }
-            match self.check_action_permitted_with_rows(action_idx, &actor_expr, &params, &rows) {
+            match self.check_action_permitted_with_rows(action_idx, only, &actor_expr, &params, &rows) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
                 SatResult::Unsat => {}
@@ -961,6 +989,7 @@ impl<'a> Verifier<'a> {
     fn check_action_permitted_with_rows(
         &mut self,
         action_idx: usize,
+        only: Option<usize>,
         actor_expr: &LinExpr,
         params: &[ParamDecl],
         rows: &[usize],
@@ -985,8 +1014,8 @@ impl<'a> Verifier<'a> {
             }
         }
         let mut perm_clauses = Vec::new();
-        for perm in &self.spec.permissions {
-            if perm.action_idx != Some(action_idx) {
+        for (pi, perm) in self.spec.permissions.iter().enumerate() {
+            if perm.action_idx != Some(action_idx) || only.is_some_and(|o| o != pi) {
                 continue;
             }
             let mut env = Env::new();
@@ -1118,7 +1147,7 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 self.solver.push();
-                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
                 self.solver.pop();
                 if matches!(permitted, SatResult::Unknown) {
                     self.report_inconclusive(&ev_name, None, ev_loc, "system call authorization");

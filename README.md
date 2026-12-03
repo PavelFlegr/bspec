@@ -61,7 +61,7 @@ it, or you may apply it twice.
 
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable; reported at the first rule that cannot hold together with the rules declared before it.
-- `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
+- `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules: reported when no actor can pass any permission of an action, and for each permission that can never hold on its own even though another permission admits callers.
 - `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
