@@ -4023,8 +4023,7 @@ impl<'a> Verifier<'a> {
     ///
     /// Types with no notion of ownership (no such relation or field) are skipped.
     fn verify_confused_deputy(&mut self) {
-        let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
-        let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        let (staff_gidx, internal_gidx) = self.deputy_trusted_groups();
         // Computed on first use: specs without guarded effectful actions pay nothing.
         let mut flow_effects: Option<DeputyFlows> = None;
         for aidx in 0..self.spec.actions.len() {
@@ -4514,6 +4513,22 @@ impl<'a> Verifier<'a> {
         writes
     }
 
+    /// The groups whose members the confused-deputy check trusts: staff (`Staff`, else
+    /// `Admin`) and `InternalSystem`.
+    fn deputy_trusted_groups(&self) -> (Option<usize>, Option<usize>) {
+        let staff = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
+        let internal = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
+        (staff, internal)
+    }
+
+    /// `actor` (a symbolic actor slot) is not a member of group `gidx`.
+    fn actor_outside_group(&self, actor: &LinExpr, gidx: usize) -> BoolExpr {
+        let per_slot = (0..self.actor_count).map(|slot| {
+            BoolExpr::implies(BoolExpr::eq_lin(actor, &LinExpr::constant(slot as i64)), BoolExpr::not(BoolExpr::Var(self.actor_in_group[gidx][slot])))
+        });
+        BoolExpr::and(per_slot.collect())
+    }
+
     /// One classification run with row parameter `k` at row `run.param_rows[k]` (symbolic if
     /// `None`), assuming some of `permissions` holds.
     fn classify_row_writes_at(&mut self, owner: FlowOwner, permissions: &[usize], run: &mut ClassifyRun) -> Vec<RowWrite> {
@@ -4541,6 +4556,14 @@ impl<'a> Verifier<'a> {
         // `eval_lasting_part`).
         run.fresh_permission = None;
         if !permissions.is_empty() {
+            // The writes are classified for the deputy check, which is about untrusted callers:
+            // a `... or actor in Staff` disjunct must not let staff's unbounded calls turn the
+            // other disjuncts' credits into debits.
+            let (staff, internal) = self.deputy_trusted_groups();
+            for gidx in [staff, internal].into_iter().flatten() {
+                let outside = self.actor_outside_group(&actor, gidx);
+                self.solver.assert(outside);
+            }
             let mut any_lasting = Vec::new();
             let mut any_permission = Vec::new();
             let mut reads_rows = false;

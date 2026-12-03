@@ -1,0 +1,27 @@
+// Staff may call Move with any amount, but the deputy check is about non-staff callers, who
+// must own src and pass amount > 0: crediting dst by amount is a credit for them. The staff
+// disjunct used to make the amount unbounded when classifying the writes.
+// expect: ok
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst, amount) {
+    (actor in Customer and owner(actor, src) and amount > 0) or actor in Staff
+}
+action Move(src: Account, dst: Account, amount: int) {
+    on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+    on Ok {
+        tx "M" locks(src, dst) {
+            assume src.state == Active and src.balance >= amount
+            src.balance = src.balance - amount
+            dst.balance = dst.balance + amount
+        }
+    }
+}
