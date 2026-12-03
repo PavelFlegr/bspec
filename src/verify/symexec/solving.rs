@@ -7,6 +7,11 @@
 //! number of decisions it combines, so solving each connected part on its own is much cheaper
 //! than solving their conjunction, and gives the same answer: the conjunction is satisfiable
 //! exactly when every part is, and the parts' models combine into one.
+//!
+//! Integers the formulas pin to a constant (`x <= 5` and `x >= 5` as top-level facts, like the
+//! distinct ids of a narrowed rule check) are substituted the same way: a comparison of two
+//! pinned ids then is `true` or `false` before the search starts, instead of a disjunction the
+//! search has to refute.
 
 use std::collections::HashMap;
 
@@ -22,11 +27,16 @@ enum Var {
 /// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false;
 /// with fewer, it covers only those).
 pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatResult {
-    let mut known: HashMap<usize, bool> = HashMap::new();
+    let mut known = Facts::default();
     let Some(formulas) = substitute_facts(formulas, &mut known) else { return SatResult::Unsat };
     let mut model = Model { bools: vec![false; bools], ints: vec![0; ints] };
-    for (&v, &value) in &known {
+    for (&v, &value) in &known.bools {
         if let Some(slot) = model.bools.get_mut(v) {
+            *slot = value;
+        }
+    }
+    for (&v, &value) in &known.ints {
+        if let Some(slot) = model.ints.get_mut(v) {
             *slot = value;
         }
     }
@@ -44,50 +54,95 @@ pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatRe
     SatResult::Sat(model)
 }
 
-/// Splits top-level conjunctions, records the boolean literals the formulas assert and
-/// substitutes them into the formulas mentioning them, until no new literal appears. `None`
-/// when a formula becomes `false`.
-fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut HashMap<usize, bool>) -> Option<Vec<BoolExpr>> {
+/// Values the formulas fix outright: boolean literals and pinned integers.
+#[derive(Default)]
+struct Facts {
+    bools: HashMap<usize, bool>,
+    ints: HashMap<usize, i64>,
+    /// Per integer variable, the bounds `(lowest, highest)` top-level facts state on it alone.
+    bounds: HashMap<usize, (Option<i64>, Option<i64>)>,
+}
+
+impl Facts {
+    /// Records a top-level fact if it fixes a value. `Err(())`: it contradicts an earlier
+    /// fact; `Ok(Some(v))`: variable `v` just became known.
+    fn learn(&mut self, f: &BoolExpr) -> Result<Option<Var>, ()> {
+        if let Some((v, value)) = literal(f) {
+            return match self.bools.insert(v, value) {
+                Some(old) if old != value => Err(()),
+                Some(_) => Ok(None),
+                None => Ok(Some(Var::Bool(v))),
+            };
+        }
+        let Some((v, lower, upper)) = single_variable_bound(f) else { return Ok(None) };
+        let bounds = self.bounds.entry(v).or_insert((None, None));
+        if let Some(lo) = lower {
+            bounds.0 = Some(bounds.0.map_or(lo, |old| old.max(lo)));
+        }
+        if let Some(hi) = upper {
+            bounds.1 = Some(bounds.1.map_or(hi, |old| old.min(hi)));
+        }
+        match *bounds {
+            (Some(lo), Some(hi)) if lo > hi => Err(()),
+            (Some(lo), Some(hi)) if lo == hi && !self.ints.contains_key(&v) => {
+                self.ints.insert(v, lo);
+                Ok(Some(Var::Int(v)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// `x <= c` or `x >= c` (`LeZero(x - c)` / `LeZero(-x + c)`) as `(x, lower, upper)`.
+fn single_variable_bound(f: &BoolExpr) -> Option<(usize, Option<i64>, Option<i64>)> {
+    let BoolExpr::LeZero(l) = f else { return None };
+    match l.terms[..] {
+        [(v, 1)] if !l.overflowed => Some((v, None, Some(l.constant.checked_neg()?))),
+        [(v, -1)] if !l.overflowed => Some((v, Some(l.constant), None)),
+        _ => None,
+    }
+}
+
+/// Splits top-level conjunctions, records the facts the formulas assert (boolean literals,
+/// integers pinned by a lower and an upper bound) and substitutes them into the formulas
+/// mentioning them, until no new fact appears. `None` when a formula becomes `false`.
+fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut Facts) -> Option<Vec<BoolExpr>> {
     let mut flat = Vec::with_capacity(formulas.len());
     for f in formulas {
         flatten_and(f, &mut flat);
     }
     let mut slots: Vec<Option<BoolExpr>> = Vec::with_capacity(flat.len());
-    let mut mentions: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut learned: Vec<usize> = Vec::new();
-    // Files a formula with the facts known so far substituted: literals become facts, the
-    // rest waits for its variables (a fact learned later is substituted when it is learned).
+    let mut mentions: HashMap<Var, Vec<usize>> = HashMap::new();
+    let mut learned: Vec<Var> = Vec::new();
+    // Files a formula with the facts known so far substituted: facts are recorded, the rest
+    // waits for its variables (a fact learned later is substituted when it is learned). A
+    // bound is also kept as a formula: it alone does not fix the variable.
     fn file(
         f: BoolExpr,
         slots: &mut Vec<Option<BoolExpr>>,
-        mentions: &mut HashMap<usize, Vec<usize>>,
-        known: &mut HashMap<usize, bool>,
-        learned: &mut Vec<usize>,
+        mentions: &mut HashMap<Var, Vec<usize>>,
+        known: &mut Facts,
+        learned: &mut Vec<Var>,
     ) -> Option<()> {
         let mut parts = Vec::new();
         flatten_and(substitute(&f, known), &mut parts);
         for part in parts {
-            match part {
-                BoolExpr::False => return None,
-                part => match literal(&part) {
-                    Some((v, value)) => match known.insert(v, value) {
-                        Some(old) if old != value => return None,
-                        Some(_) => {}
-                        None => learned.push(v),
-                    },
-                    None => {
-                        let idx = slots.len();
-                        let mut vars = Vec::new();
-                        vars_of(&part, &mut vars);
-                        for v in vars {
-                            if let Var::Bool(b) = v {
-                                mentions.entry(b).or_default().push(idx);
-                            }
-                        }
-                        slots.push(Some(part));
-                    }
-                },
+            if matches!(part, BoolExpr::False) {
+                return None;
             }
+            if let Some(v) = known.learn(&part).ok()? {
+                learned.push(v);
+            }
+            if literal(&part).is_some() {
+                continue;
+            }
+            let idx = slots.len();
+            let mut vars = Vec::new();
+            vars_of(&part, &mut vars);
+            for v in vars {
+                mentions.entry(v).or_default().push(idx);
+            }
+            slots.push(Some(part));
         }
         Some(())
     }
@@ -185,9 +240,9 @@ fn literal(f: &BoolExpr) -> Option<(usize, bool)> {
     }
 }
 
-fn substitute(f: &BoolExpr, known: &HashMap<usize, bool>) -> BoolExpr {
+fn substitute(f: &BoolExpr, known: &Facts) -> BoolExpr {
     match f {
-        BoolExpr::Var(v) => match known.get(v) {
+        BoolExpr::Var(v) => match known.bools.get(v) {
             Some(true) => BoolExpr::True,
             Some(false) => BoolExpr::False,
             None => f.clone(),
@@ -195,8 +250,30 @@ fn substitute(f: &BoolExpr, known: &HashMap<usize, bool>) -> BoolExpr {
         BoolExpr::Not(inner) => BoolExpr::not(substitute(inner, known)),
         BoolExpr::And(items) => BoolExpr::and(items.iter().map(|i| substitute(i, known)).collect()),
         BoolExpr::Or(items) => BoolExpr::or(items.iter().map(|i| substitute(i, known)).collect()),
-        BoolExpr::True | BoolExpr::False | BoolExpr::LeZero(_) => f.clone(),
+        BoolExpr::LeZero(l) => substitute_ints(l, &known.ints),
+        BoolExpr::True | BoolExpr::False => f.clone(),
     }
+}
+
+/// `l <= 0` with the known integers replaced by their values (decided when none is left).
+fn substitute_ints(l: &LinExpr, ints: &HashMap<usize, i64>) -> BoolExpr {
+    if !l.terms.iter().any(|(v, _)| ints.contains_key(v)) {
+        return BoolExpr::LeZero(l.clone());
+    }
+    let mut constant = Some(l.constant);
+    let mut terms = Vec::with_capacity(l.terms.len());
+    for &(v, k) in &l.terms {
+        match ints.get(&v) {
+            Some(&value) => constant = constant.and_then(|c| c.checked_add(k.checked_mul(value)?)),
+            None => terms.push((v, k)),
+        }
+    }
+    // On overflow the atom stays as it was (the solver handles it, or reports it).
+    let Some(constant) = constant else { return BoolExpr::LeZero(l.clone()) };
+    if terms.is_empty() {
+        return if constant <= 0 { BoolExpr::True } else { BoolExpr::False };
+    }
+    BoolExpr::LeZero(LinExpr { terms, constant, overflowed: l.overflowed })
 }
 
 /// Groups the formulas into sets that share no variable.
