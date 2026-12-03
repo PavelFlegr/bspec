@@ -48,10 +48,18 @@ Findings count as the same only when kind, location and message match and they a
 same source declarations, i.e. one edit would fix both:
 - the action, event, resource or liveness property the finding is about, with every `refine` and
   `delegate` that changed it in that view, the `system` lines of its owner (a leaf's own
-  `system Vendor in ...` line counts), the resources of its parameters (with their refinements),
+  `system Vendor in ...` line counts), the resources it touches (parameters, queries, loops,
+  creates, upserts, deletes, and the resources their `ref` fields reach, with their refinements),
   every permission on the action (with the relations and groups it reads), and the actions and
-  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, or a
-  `permission P on F`, in each of two leaves gives one finding per leaf;
+  events it calls or spawns (transitively). So a `refine action F faults { Boom }`, a
+  `permission P on F`, or a `refine resource U { email: pii key }` of a resource `F` queries, in
+  each of two leaves gives one finding per leaf;
+- the other flows a finding names (the interleaving flow of a `TOCTOU_INTERLEAVING_BUG`, the
+  racing flows of a `CONCURRENT_WRITE_RACE`, the flows of a `LOCK_ORDER_DEADLOCK` cycle), and the
+  resources its counterexample names: every flow that may change the checked row's state (TOCTOU)
+  or write the raced cell, and for a `DANGLING_REFERENCE` the resource whose `ref` field is left
+  dangling. So a leaf's own `Mover` interleaving with a base flow, or a leaf's own
+  `refine resource Card { acct : Account }`, gives that leaf its own finding;
 - for a liveness property, every flow that may change its resource's state in that view (a
   leaf's own action stranding rows breaks the property in that leaf only);
 - for `CONFUSED_DEPUTY`, every relation (each one counts as ownership);
@@ -60,8 +68,11 @@ same source declarations, i.e. one edit would fix both:
 - for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
   (a leaf rule merely declared between two conflicting base rules does not count), so the same
   base-layer contradiction is reported once, and contradictions of different rule sets per view.
-  The set is computed once per distinct rule list, within a 3 s budget for the whole check;
-  past it, each view's contradiction is reported in that view.
+- for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
+  if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
+
+  Both rule sets are computed once per distinct set of declarations, within a 3 s budget for
+  the whole check; past it, each view's finding is reported in that view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
