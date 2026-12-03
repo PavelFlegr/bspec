@@ -1053,50 +1053,74 @@ impl<'a> Verifier<'a> {
         })
     }
 
+    /// Reports a cycle in the spawn/call graph over events and actions that contains at least
+    /// one `spawn`: an event that (directly, or through the actions it calls) spawns itself
+    /// again loops forever. Cycles made only of calls are action call cycles, which
+    /// `verify_action_call_cycles` reports as ACTION_CALL_CYCLE (events cannot be called).
     fn verify_event_spawn_cycles(&mut self) {
-        let n = self.spec.events.len();
-        if n == 0 {
+        let graph = self.spawn_call_graph();
+        let Some(cycle) = graph.spawn_edges.iter().find_map(|&(from, to)| {
+            // A spawn edge closes a cycle when its source is reachable again from its target.
+            graph_path(&graph.adj, to, from).map(|mut path| {
+                path.push(to);
+                path
+            })
+        }) else {
             return;
-        }
-        // Build adjacency list from event index -> spawned event indices.
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, ev) in self.spec.events.iter().enumerate() {
-            for h in &ev.handlers {
-                for sp in &h.spawns {
-                    if let Some(j) = self.spec.events.iter().position(|e| &e.name == sp) {
-                        if !adj[i].contains(&j) {
-                            adj[i].push(j);
-                        }
-                    }
+        };
+        let names: Vec<&str> = cycle.iter().map(|&node| graph.node_names[node].as_str()).collect();
+        let path = names.join(" -> ");
+        // The cycle starts at a spawned event (`to` of the closing spawn edge).
+        let ev = &self.spec.events[cycle[0]];
+        self.report(
+            "EVENT_SPAWN_CYCLE",
+            &ev.name,
+            None,
+            ev.loc,
+            &format!("Cyclic event spawning detected: {}", path),
+            Some(format!("{{\"cycle\":{}}}", json_escape_str(&path))),
+        );
+    }
+
+    /// Nodes `0..events.len()` are events, the rest actions (offset by the event count).
+    /// Edges are `spawn E` (to an event) and `call A` (to an action) from every handler/branch.
+    fn spawn_call_graph(&self) -> SpawnCallGraph {
+        let n_events = self.spec.events.len();
+        let event_node = |name: &str| self.spec.events.iter().position(|e| e.name == name);
+        let action_node = |name: &str| self.spec.actions.iter().position(|a| a.name == name).map(|i| n_events + i);
+        let mut graph = SpawnCallGraph {
+            adj: vec![Vec::new(); n_events + self.spec.actions.len()],
+            spawn_edges: Vec::new(),
+            node_names: self.spec.events.iter().map(|e| e.name.clone()).chain(self.spec.actions.iter().map(|a| a.name.clone())).collect(),
+        };
+        let mut add_edges = |from: usize, spawns: &[String], calls: &[String]| {
+            for to in spawns.iter().filter_map(|name| event_node(name)) {
+                if !graph.adj[from].contains(&to) {
+                    graph.adj[from].push(to);
+                }
+                if !graph.spawn_edges.contains(&(from, to)) {
+                    graph.spawn_edges.push((from, to));
                 }
             }
-        }
-
-        // Standard 3-color DFS (0=unvisited, 1=visiting, 2=done) to detect spawn cycles.
-        let mut color = vec![0u8; n];
-        let mut stack: Vec<usize> = Vec::new();
-        for start in 0..n {
-            if color[start] != 0 {
-                continue;
+            for to in calls.iter().filter_map(|name| action_node(name)) {
+                if !graph.adj[from].contains(&to) {
+                    graph.adj[from].push(to);
+                }
             }
-            if let Some(cycle) = dfs_cycle(start, &adj, &mut color, &mut stack) {
-                let names: Vec<&str> = cycle
-                    .iter()
-                    .map(|&idx| self.spec.events[idx].name.as_str())
-                    .collect();
-                let path = names.join(" -> ");
-                let ev = &self.spec.events[cycle[0]];
-                self.report(
-                    "EVENT_SPAWN_CYCLE",
-                    &ev.name,
-                    None,
-                    ev.loc,
-                    &format!("Cyclic event spawning detected: {}", path),
-                    Some(format!("{{\"cycle\":{}}}", json_escape_str(&path))),
-                );
-                break;
+        };
+        for (i, ev) in self.spec.events.iter().enumerate() {
+            add_edges(i, &[], &ev.calls);
+            for h in &ev.handlers {
+                add_edges(i, &h.spawns, &h.calls);
             }
         }
+        for (i, act) in self.spec.actions.iter().enumerate() {
+            add_edges(n_events + i, &[], &act.calls);
+            for br in &act.branches {
+                add_edges(n_events + i, &br.spawns, &[]);
+            }
+        }
+        graph
     }
 
     /* ---- Check 4: Idempotency & Race Condition Verification ---- */
@@ -3674,6 +3698,42 @@ fn worst_retry_chains(
     on_stack.pop();
     memo.insert(node.to_string(), best.clone());
     best
+}
+
+/// Who spawns or calls whom, over events and actions (see `spawn_call_graph`).
+struct SpawnCallGraph {
+    adj: Vec<Vec<usize>>,
+    /// `(from, to)` for every `spawn` edge; the rest of `adj` are call edges.
+    spawn_edges: Vec<(usize, usize)>,
+    node_names: Vec<String>,
+}
+
+/// A shortest path `from -> ... -> to` (both included), by breadth-first search.
+fn graph_path(adj: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> {
+    let mut parent: Vec<Option<usize>> = vec![None; adj.len()];
+    let mut visited = vec![false; adj.len()];
+    let mut queue = std::collections::VecDeque::from([from]);
+    visited[from] = true;
+    while let Some(node) = queue.pop_front() {
+        if node == to {
+            let mut path = vec![to];
+            let mut cur = to;
+            while let Some(prev) = parent[cur] {
+                path.push(prev);
+                cur = prev;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &next in &adj[node] {
+            if !visited[next] {
+                visited[next] = true;
+                parent[next] = Some(node);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
 }
 
 /// Lock acquisition order across all flows.

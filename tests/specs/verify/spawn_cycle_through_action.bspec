@@ -1,0 +1,25 @@
+// Tick calls Kick, whose on Ok spawns Tick again.
+// expect: finding EVENT_SPAWN_CYCLE
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Kick(o: Order) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        spawn Tick(o)
+    }
+}
+event Tick(o: Order) {
+    on Pending {
+        call Kick(o)
+    }
+    on Done {
+        call Kick(o)
+    }
+}
