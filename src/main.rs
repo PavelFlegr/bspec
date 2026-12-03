@@ -32,9 +32,9 @@ macro_rules! eprintln_lossy {
 
 fn print_usage() {
     eprintln_lossy!("Usage:");
-    eprintln_lossy!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
-    eprintln_lossy!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
-    eprintln_lossy!("  bspec-rs diff     [--layer <name>] <old.bspec> <new.bspec>");
+    eprintln_lossy!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs optimize [--layer <name>] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs diff     [--layer <name>] [--solver builtin|z3] <old.bspec> <new.bspec>");
     eprintln_lossy!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln_lossy!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
@@ -91,6 +91,14 @@ fn flag_value<'a>(args: &'a [String], i: &mut usize) -> &'a str {
         Some(v) if !v.starts_with('-') => v,
         Some(v) => usage_error(&format!("missing value for {} (got the flag '{}')", flag, v)),
         None => usage_error(&format!("missing value for {}", flag)),
+    }
+}
+
+/// `--solver builtin|z3` (or `BSPEC_SOLVER` for `serve`): which SMT solver answers every
+/// query. Exits with `EXIT_ERROR` if z3 is asked for but cannot be found.
+fn select_solver_or_exit(name: &str) {
+    if let Err(e) = smt::z3::select_backend(name) {
+        usage_error(&e);
     }
 }
 
@@ -464,6 +472,7 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
                     break;
@@ -503,6 +512,7 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
                     break;
@@ -671,6 +681,9 @@ fn run_command() {
             }
             i += 1;
         }
+        if let Ok(solver) = env::var("BSPEC_SOLVER") {
+            select_solver_or_exit(&solver);
+        }
         if let Err(e) = web::run_server(&db_path, port) {
             eprintln_lossy!("error: {}", e);
             process::exit(EXIT_ERROR);
@@ -695,6 +708,7 @@ fn run_command() {
         match args[i].as_str() {
             "--json" => opts.json_mode = true,
             "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+            "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
             "--scope" => {
                 let value = flag_value(&args, &mut i);
                 opts.scope = match value.parse() {
