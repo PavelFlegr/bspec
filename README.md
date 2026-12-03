@@ -103,7 +103,11 @@ retry; `422` means an import was refused because checking it exceeded its time b
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
-first). A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+first). `DELETE /api/actions/<id>` and `DELETE /api/events/<id>` delete an action (or `refine action`)
+or event with all its outcomes or handlers; like every write, the delete is rolled back (`400`) if it
+leaves a layer unresolvable, e.g. while a child layer still refines the action. An action or event
+with a qualified name (`S.H`) is owned by the system its qualifier names, whatever `system` line
+precedes it. A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on

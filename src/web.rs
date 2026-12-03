@@ -847,8 +847,15 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
     }
 
-    // ---- Action Faults, Calls & Branches ----
+    // ---- Actions: delete; faults, calls & branches ----
     if let Some(rest) = path.strip_prefix("/api/actions/") {
+        if method == "DELETE" {
+            // Its branches go with it (ON DELETE CASCADE). The write's structure check rolls
+            // the delete back if a child layer still refines the action.
+            let Some(id) = path_id(rest) else { return Ok(no_such("action")) };
+            db.execute("DELETE FROM actions WHERE id = ?", &[BindVal::Int(id)])?;
+            return Ok(changed_or_not_found(db));
+        }
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
                 let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
@@ -957,6 +964,12 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
 
     // ---- Events ----
     if let Some(rest) = path.strip_prefix("/api/events/") {
+        if method == "DELETE" {
+            // Its state handlers go with it (ON DELETE CASCADE).
+            let Some(id) = path_id(rest) else { return Ok(no_such("event")) };
+            db.execute("DELETE FROM events WHERE id = ?", &[BindVal::Int(id)])?;
+            return Ok(changed_or_not_found(db));
+        }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
                 let Some(id) = path_id(id_s) else { return Ok(no_such("event")) };

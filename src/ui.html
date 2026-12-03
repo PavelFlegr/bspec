@@ -537,6 +537,7 @@ function render() {
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
+          <button class="btn small danger" onclick="deleteDeclaration('/api/actions/${a.id}', '${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}')">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -578,6 +579,7 @@ function render() {
         <div>
           <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(canonicalMemberName(e.name, e.system_name))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
+          <button class="btn small danger" onclick="deleteDeclaration('/api/events/${e.id}', 'event ${esc(e.name)}')">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -2115,6 +2117,10 @@ async function runOptimize() {
   }
 }
 function delItem(path) { api('DELETE', path); }
+// Deleting a whole action or event (with all its outcomes / handlers) is asked first.
+function deleteDeclaration(path, what) {
+  if (confirm(`Delete ${what} with all its outcomes?`)) delItem(path);
+}
 
 function openImportModal() {
   const fullSrc = STATE ? STATE.layers.map(l => l.bspec).join('\n') : '';
