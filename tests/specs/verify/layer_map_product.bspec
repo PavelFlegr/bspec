@@ -1,0 +1,12 @@
+// expect: ok
+// Product layer imported by layer_map_projection_invariant.bspec.
+subsystem S
+layer product
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+rule R_POS {
+    forall a: Account => a.state == Active -> a.balance >= 0
+}

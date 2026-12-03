@@ -1,0 +1,20 @@
+// expect: no-finding UNAUTHORIZED_SYSTEM_CALL
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+permission P on Op(actor, by) { actor == by }
+action Op(by: Actor) {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+system Core
+action Core.Run(me: Actor) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Op(me)
+    }
+}

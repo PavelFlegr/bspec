@@ -1,0 +1,367 @@
+// expect: ok
+subsystem S
+layer test
+action A0() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A1
+  call B1
+ }
+}
+action B0() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A1
+  call B1
+ }
+}
+action A1() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A2
+  call B2
+ }
+}
+action B1() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A2
+  call B2
+ }
+}
+action A2() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A3
+  call B3
+ }
+}
+action B2() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A3
+  call B3
+ }
+}
+action A3() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A4
+  call B4
+ }
+}
+action B3() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A4
+  call B4
+ }
+}
+action A4() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A5
+  call B5
+ }
+}
+action B4() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A5
+  call B5
+ }
+}
+action A5() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A6
+  call B6
+ }
+}
+action B5() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A6
+  call B6
+ }
+}
+action A6() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A7
+  call B7
+ }
+}
+action B6() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A7
+  call B7
+ }
+}
+action A7() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A8
+  call B8
+ }
+}
+action B7() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A8
+  call B8
+ }
+}
+action A8() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A9
+  call B9
+ }
+}
+action B8() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A9
+  call B9
+ }
+}
+action A9() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A10
+  call B10
+ }
+}
+action B9() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A10
+  call B10
+ }
+}
+action A10() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A11
+  call B11
+ }
+}
+action B10() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A11
+  call B11
+ }
+}
+action A11() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A12
+  call B12
+ }
+}
+action B11() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A12
+  call B12
+ }
+}
+action A12() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A13
+  call B13
+ }
+}
+action B12() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A13
+  call B13
+ }
+}
+action A13() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A14
+  call B14
+ }
+}
+action B13() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A14
+  call B14
+ }
+}
+action A14() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A15
+  call B15
+ }
+}
+action B14() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A15
+  call B15
+ }
+}
+action A15() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A16
+  call B16
+ }
+}
+action B15() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A16
+  call B16
+ }
+}
+action A16() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A17
+  call B17
+ }
+}
+action B16() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A17
+  call B17
+ }
+}
+action A17() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A18
+  call B18
+ }
+}
+action B17() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A18
+  call B18
+ }
+}
+action A18() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A19
+  call B19
+ }
+}
+action B18() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A19
+  call B19
+ }
+}
+action A19() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A20
+  call B20
+ }
+}
+action B19() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A20
+  call B20
+ }
+}
+action A20() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A21
+  call B21
+ }
+}
+action B20() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A21
+  call B21
+ }
+}
+action A21() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A22
+  call B22
+ }
+}
+action B21() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+  call A22
+  call B22
+ }
+}
+action A22() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+ }
+}
+action B22() {
+ on ResourceUnavailable
+ on Timeout
+ on Ok {
+ }
+}

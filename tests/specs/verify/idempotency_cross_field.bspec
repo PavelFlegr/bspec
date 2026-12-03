@@ -1,0 +1,20 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    flag : bool
+}
+action Bump(a: Account, b: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            b.balance = b.balance + a.balance
+        }
+    }
+}

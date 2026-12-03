@@ -1,0 +1,22 @@
+// expect: finding DANGLING_REFERENCE
+// expect: finding UNPROTECTED_MUTATION
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { On, Off }
+    initial On
+    owner : ref Account
+}
+action Close(a: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        delete a
+    }
+}

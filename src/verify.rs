@@ -1,6 +1,9 @@
 use crate::ast::*;
 use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
 
+mod flow_checks;
+mod symexec;
+
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyOptions {
     pub scope: usize,
@@ -84,6 +87,10 @@ struct Verifier<'a> {
 
     finding_count: usize,
     json_first: bool,
+    /// Set when a non-linear product had to be approximated by an unknown value.
+    nonlinear_seen: std::cell::Cell<bool>,
+    /// Some liveness transition query came back Unknown (edge kept, result not proven).
+    liveness_undecided: std::cell::Cell<bool>,
     collect_only: bool,
     collected: Vec<VerifyFinding>,
 }
@@ -173,6 +180,8 @@ impl<'a> Verifier<'a> {
             rel_holds,
             finding_count: 0,
             json_first: true,
+            nonlinear_seen: std::cell::Cell::new(false),
+            liveness_undecided: std::cell::Cell::new(false),
             collect_only: false,
             collected: Vec::new(),
         }
@@ -295,6 +304,20 @@ impl<'a> Verifier<'a> {
 
         // Check 10: Security, Saga Compensation, Dead Branches & PII Egress.
         self.verify_advanced_checks();
+
+        if self.liveness_undecided.get() {
+            self.report_inconclusive("Liveness", None, SrcLoc { line: 1, col: 1, file: 0 }, "liveness transition");
+        }
+        if self.nonlinear_seen.get() {
+            self.report(
+                "INCONCLUSIVE",
+                "Rules",
+                None,
+                SrcLoc { line: 1, col: 1, file: 0 },
+                "Non-linear multiplication (variable * variable) is outside QF_LIA; its value was treated as unknown, so results involving it are approximate.",
+                None,
+            );
+        }
 
         if !self.collect_only {
             if self.opts.json_mode {
@@ -481,13 +504,14 @@ impl<'a> Verifier<'a> {
                         self.rel_holds[ridx][a0.constant as usize][a1.constant as usize],
                     ));
                 }
+                // Actor arguments range over all actor slots (generic + systems), rows over `scope`.
                 let mut disj = Vec::new();
-                for i in 0..scope {
-                    for j in 0..scope {
+                for (i, row) in self.rel_holds[ridx].iter().enumerate() {
+                    for (j, &holds) in row.iter().enumerate() {
                         disj.push(BoolExpr::and(vec![
                             BoolExpr::eq_lin(&a0, &LinExpr::constant(i as i64)),
                             BoolExpr::eq_lin(&a1, &LinExpr::constant(j as i64)),
-                            BoolExpr::Var(self.rel_holds[ridx][i][j]),
+                            BoolExpr::Var(holds),
                         ]));
                     }
                 }
@@ -533,7 +557,10 @@ impl<'a> Verifier<'a> {
                         } else if ri.terms.is_empty() {
                             Val::Int(li.scale_by_constant(&ri))
                         } else {
-                            panic!("non-linear multiplication not supported");
+                            // Sema rejects variable * variable; stay defensive and treat the
+                            // product as an unknown value, reported once as INCONCLUSIVE.
+                            self.nonlinear_seen.set(true);
+                            Val::Int(LinExpr::var(self.solver.fresh_int()))
                         }
                     }
                     BinaryOp::Eq => match (l, r) {
@@ -806,7 +833,12 @@ impl<'a> Verifier<'a> {
         for p in &act.params {
             match p.ty {
                 ValueType::Bool => param_vals.push(Val::Bool(BoolExpr::Var(self.solver.fresh_bool()))),
-                ValueType::Actor => param_vals.push(Val::Int(LinExpr::constant(0))),
+                ValueType::Actor => {
+                    // Any actor (generic or system) may be passed, not just slot 0.
+                    let v = self.solver.fresh_int();
+                    Self::assert_domain(&mut self.solver, v, self.actor_count);
+                    param_vals.push(Val::Int(LinExpr::var(v)));
+                }
                 ValueType::Resource { res_idx: Some(ridx), .. } => {
                     let slot = res_seen[ridx].min(self.opts.scope - 1);
                     res_seen[ridx] += 1;
@@ -876,10 +908,7 @@ impl<'a> Verifier<'a> {
 
     fn verify_event(&mut self, event_idx: usize) {
         let ev = &self.spec.events[event_idx];
-        let Some(ridx) = ev.params.iter().find_map(|p| match p.ty {
-            ValueType::Resource { res_idx: Some(r), .. } => Some(r),
-            _ => None,
-        }) else {
+        let Some((_, ridx)) = Self::event_primary_param(ev) else {
             return;
         };
 
@@ -966,6 +995,15 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+    }
+
+    /// The resource parameter an event dispatches on: its `on <State>` handlers name states of
+    /// this parameter. Every check must use this one definition.
+    fn event_primary_param(ev: &EventDecl) -> Option<(String, usize)> {
+        ev.params.iter().find_map(|p| match p.ty {
+            ValueType::Resource { res_idx: Some(r), .. } => Some((p._name.clone(), r)),
+            _ => None,
+        })
     }
 
     fn verify_event_spawn_cycles(&mut self) {
@@ -1114,12 +1152,14 @@ impl<'a> Verifier<'a> {
                         }
                     } else {
                         // Natural idempotency (no key): prove f(f(x)) == f(x) via SMT
-                        self.check_block_idempotency_smt(
-                            &act_name,
-                            &br_label,
-                            &params,
-                            &br.body,
-                        );
+                        let flow = symexec::Flow {
+                            subject: act_name.clone(),
+                            branch: br_label.clone(),
+                            params: params.clone(),
+                            entry_state: None,
+                            body: br.body.clone(),
+                        };
+                        self.check_flow_idempotency(&flow);
                     }
                 }
             }
@@ -1139,7 +1179,7 @@ impl<'a> Verifier<'a> {
             let dist_lock = ev.distributed_lock.clone();
             let params = ev.params.clone();
             let handlers = ev.handlers.clone();
-            let primary_var = params.first().map(|p| p._name.clone()).unwrap_or_default();
+            let primary_var = Self::event_primary_param(ev).map(|(name, _)| name).unwrap_or_default();
 
             for h in &handlers {
                 if h.body.is_empty() {
@@ -1215,12 +1255,8 @@ impl<'a> Verifier<'a> {
                                     })
                             });
                         if !transitions_to_noop {
-                            self.check_block_idempotency_smt(
-                                &ev_name,
-                                &h_label,
-                                &params,
-                                &h.body,
-                            );
+                            let flow = Self::event_handler_flow(&self.spec.events[eidx], h);
+                            self.check_flow_idempotency(&flow);
                         }
                     }
                 }
@@ -1675,26 +1711,13 @@ impl<'a> Verifier<'a> {
     }
 
     fn stmts_use_tx_locks(stmts: &[Stmt]) -> bool {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Tx { locks, body, .. } => {
-                    if !locks.is_empty() || Self::stmts_use_tx_locks(body) {
-                        return true;
-                    }
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    if Self::stmts_use_tx_locks(then_body) || Self::stmts_use_tx_locks(else_body) {
-                        return true;
-                    }
-                }
-                _ => {}
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            if matches!(&st.kind, StmtKind::Tx { locks, .. } if !locks.is_empty()) {
+                found = true;
             }
-        }
-        false
+        });
+        found
     }
 
     fn expr_mentions_ident(e: &Expr, target: &str) -> bool {
@@ -1712,6 +1735,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The longest sequence of transactions one execution can commit.
     fn max_sequential_txs(stmts: &[Stmt]) -> Vec<String> {
         let mut seq = Vec::new();
         for st in stmts {
@@ -1731,6 +1755,12 @@ impl<'a> Verifier<'a> {
                     } else {
                         seq.extend(e);
                     }
+                }
+                StmtKind::ForQuery { body, .. } => {
+                    // A loop body runs once per row, so its transactions repeat.
+                    let once = Self::max_sequential_txs(body);
+                    seq.extend(once.iter().map(|t| format!("{} (row 1)", t)));
+                    seq.extend(once.iter().map(|t| format!("{} (row 2)", t)));
                 }
                 _ => {}
             }
@@ -1764,424 +1794,17 @@ impl<'a> Verifier<'a> {
     }
 
     fn find_state_transition(stmts: &[Stmt], primary_var: &str) -> Option<String> {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Assign {
-                    target_name,
-                    field_name,
-                    value,
-                } if target_name == primary_var && field_name == "state" => {
+        let mut found = None;
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Assign { target_name, field_name, value } = &st.kind {
+                if found.is_none() && target_name == primary_var && field_name == "state" {
                     if let ExprKind::Ident { name, .. } = &value.kind {
-                        return Some(name.clone());
-                    }
-                }
-                StmtKind::Tx { body, .. } => {
-                    if let Some(s) = Self::find_state_transition(body, primary_var) {
-                        return Some(s);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Uses the QF_LIA SMT solver to check whether applying a branch's integer field assignments
-    /// twice produces a different state than applying them once (`f(f(x)) != f(x)`).
-    fn check_block_idempotency_smt(
-        &mut self,
-        subject: &str,
-        branch: &str,
-        params: &[ParamDecl],
-        stmts: &[Stmt],
-    ) {
-        let mut assigns: Vec<(&str, &str, &Expr, SrcLoc)> = Vec::new();
-        Self::collect_int_assigns(stmts, &mut assigns);
-        for (target_name, field_name, rhs, loc) in assigns {
-            let mut s = Solver::new();
-            let x0_v = s.fresh_int();
-            let x0 = LinExpr::var(x0_v);
-            let mut pvars: Vec<(String, usize)> = Vec::new();
-            for p in params {
-                if p.ty == ValueType::Int {
-                    let pv = s.fresh_int();
-                    pvars.push((p._name.clone(), pv));
-                }
-            }
-            let Some(x1) = Self::eval_lin_for_idem(rhs, target_name, field_name, &x0, &pvars) else {
-                continue;
-            };
-            let Some(x2) = Self::eval_lin_for_idem(rhs, target_name, field_name, &x1, &pvars) else {
-                continue;
-            };
-            // Check if there exists an input where running twice differs from running once (x2 != x1)
-            s.assert(BoolExpr::not(BoolExpr::eq_lin(&x2, &x1)));
-            let duplicate_run = s.check_sat();
-            if matches!(duplicate_run, SatResult::Unknown) {
-                self.report_inconclusive(subject, Some(branch), loc, "idempotency");
-            }
-            if let SatResult::Sat(m) = duplicate_run {
-                let v0 = Self::eval_model_lin(&m, &x0);
-                let v1 = Self::eval_model_lin(&m, &x1);
-                let v2 = Self::eval_model_lin(&m, &x2);
-                self.report(
-                    "NON_IDEMPOTENT_MUTATION",
-                    subject,
-                    Some(branch),
-                    loc,
-                    &format!(
-                        "Declared `idempotent`, but mutating '{}.{}' changes state on duplicate execution (f(f(x)) != f(x)).",
-                        target_name, field_name
-                    ),
-                    Some(format!(
-                        "{{\"target\":\"{}.{}\",\"initial\":{},\"after_1st_run\":{},\"after_2nd_run\":{}}}",
-                        target_name, field_name, v0, v1, v2
-                    )),
-                );
-            }
-        }
-    }
-
-    fn collect_int_assigns<'b>(stmts: &'b [Stmt], out: &mut Vec<(&'b str, &'b str, &'b Expr, SrcLoc)>) {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Assign {
-                    target_name,
-                    field_name,
-                    value,
-                } if value.ty == ValueType::Int => {
-                    out.push((target_name.as_str(), field_name.as_str(), value, st.loc));
-                }
-                StmtKind::Tx { body, .. } => Self::collect_int_assigns(body, out),
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_int_assigns(then_body, out);
-                    Self::collect_int_assigns(else_body, out);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn eval_lin_for_idem(
-        e: &Expr,
-        target: &str,
-        field: &str,
-        cur_val: &LinExpr,
-        pvars: &[(String, usize)],
-    ) -> Option<LinExpr> {
-        match &e.kind {
-            ExprKind::IntLit(n) => Some(LinExpr::constant(*n)),
-            ExprKind::Ident { name, .. } => {
-                pvars.iter().find(|(n, _)| n == name).map(|(_, v)| LinExpr::var(*v))
-            }
-            ExprKind::Field {
-                target: t,
-                field: f,
-                ..
-            } => {
-                if f == field {
-                    if let ExprKind::Ident { name, .. } = &t.kind {
-                        if name == target {
-                            return Some(cur_val.clone());
-                        }
-                    }
-                }
-                None
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                operand,
-            } => Self::eval_lin_for_idem(operand, target, field, cur_val, pvars).map(|l| l.scale(-1)),
-            ExprKind::Binary { op, lhs, rhs } => {
-                let l = Self::eval_lin_for_idem(lhs, target, field, cur_val, pvars)?;
-                let r = Self::eval_lin_for_idem(rhs, target, field, cur_val, pvars)?;
-                match op {
-                    BinaryOp::Add => Some(l.add(&r)),
-                    BinaryOp::Sub => Some(l.sub(&r)),
-                    BinaryOp::Mul => {
-                        if l.terms.is_empty() {
-                            Some(r.scale_by_constant(&l))
-                        } else if r.terms.is_empty() {
-                            Some(l.scale_by_constant(&r))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /* ---- Check 5: Unbounded Inductive Invariant Prover (∀N objects, Skolemized QF_LIA) ---- */
-
-    fn verify_inductive_invariants(&mut self) {
-        // Extract single-resource universally quantified rules: `forall v: R => body(v)`
-        let mut single_res_rules: Vec<(usize, String, String, usize, Expr)> = Vec::new();
-        for (ri, rule) in self.spec.rules.iter().enumerate() {
-            if let ExprKind::Quant {
-                is_forall: true,
-                var_name,
-                res_idx: Some(ridx),
-                body,
-                ..
-            } = &rule.body.kind
-            {
-                if Self::is_pure_single_res_expr(body, var_name) {
-                    single_res_rules.push((
-                        ri,
-                        rule.name.clone(),
-                        var_name.clone(),
-                        *ridx,
-                        (**body).clone(),
-                    ));
-                }
-            }
-        }
-        if single_res_rules.is_empty() {
-            return;
-        }
-
-        // Collect all (subject, branch_label, params, init_state_eq, body) to check
-        let mut flows: Vec<(String, String, Vec<ParamDecl>, Option<(String, usize)>, Vec<Stmt>)> =
-            Vec::new();
-        for act in &self.spec.actions {
-            for br in &act.branches {
-                if br.body.is_empty() {
-                    continue;
-                }
-                let bl = match &br.subcode {
-                    Some(sc) => format!("on {}(\"{}\")", br.category.as_str(), sc),
-                    None => format!("on {}", br.category.as_str()),
-                };
-                flows.push((act.name.clone(), bl, act.params.clone(), None, br.body.clone()));
-            }
-        }
-        for ev in &self.spec.events {
-            let primary_var = ev.params.first().map(|p| p._name.clone()).unwrap_or_default();
-            for h in &ev.handlers {
-                if h.body.is_empty() {
-                    continue;
-                }
-                let init_st = h.state_idx.map(|sidx| (primary_var.clone(), sidx));
-                flows.push((
-                    ev.name.clone(),
-                    format!("on {}", h.state_name),
-                    ev.params.clone(),
-                    init_st,
-                    h.body.clone(),
-                ));
-            }
-        }
-
-        for (subject, branch_label, params, init_st, stmts) in flows {
-            // Enumerate all symbolic execution paths through `if`/`else`,
-            // tracking both parameter resources and locally bound (`query`/`create`/`upsert`/`for`) resources!
-            let mut init_res_vars: Vec<(String, usize)> = Vec::new();
-            for p in &params {
-                if let ValueType::Resource {
-                    res_idx: Some(ridx),
-                    ..
-                } = p.ty
-                {
-                    init_res_vars.push((p._name.clone(), ridx));
-                }
-            }
-            let mut paths: Vec<(
-                Vec<(Expr, bool)>,
-                Vec<(String, String, Expr, SrcLoc)>,
-                Vec<(String, usize)>,
-            )> = Vec::new();
-            self.collect_exec_paths(&stmts, Vec::new(), Vec::new(), init_res_vars, &mut paths);
-
-            for (path_conds, assigns, res_vars) in paths {
-                if assigns.is_empty() {
-                    continue;
-                }
-                // Group assignments by mutated resource variable (params OR locally queried/created/upserted rows!)
-                let mut mutated_params: Vec<(String, usize)> = Vec::new();
-                for (tname, _, _, _) in &assigns {
-                    if let Some((_, ridx)) = res_vars.iter().rev().find(|(n, _)| n == tname) {
-                        if !mutated_params.iter().any(|(n, _)| n == tname) {
-                            mutated_params.push((tname.clone(), *ridx));
-                        }
-                    }
-                }
-
-                for (pname, ridx) in mutated_params {
-                    let res = &self.spec.resources[ridx];
-                    let rules_for_r: Vec<_> = single_res_rules
-                        .iter()
-                        .filter(|(_, _, _, rr, _)| *rr == ridx)
-                        .collect();
-                    if rules_for_r.is_empty() {
-                        continue;
-                    }
-
-                    for (_, rule_name, rule_var, _, rule_body) in &rules_for_r {
-                        let mut s = Solver::new();
-                        // Allocate Skolem pre-state for `pname`
-                        let pre_state = if !res.states.is_empty() {
-                            let v = s.fresh_int();
-                            Self::assert_domain(&mut s, v, res.states.len());
-                            Some(LinExpr::var(v))
-                        } else {
-                            None
-                        };
-                        let mut pre_fields: Vec<(String, Val)> = Vec::new();
-                        for f in &res.fields {
-                            let val = match f.ty {
-                                ValueType::Bool => Val::Bool(BoolExpr::Var(s.fresh_bool())),
-                                _ => Val::Int(LinExpr::var(s.fresh_int())),
-                            };
-                            pre_fields.push((f.name.clone(), val));
-                        }
-                        // Allocate scalar params (int / bool / key)
-                        let mut scalar_params: Vec<(String, Val)> = Vec::new();
-                        for p in &params {
-                            match p.ty {
-                                ValueType::Int | ValueType::Key => {
-                                    scalar_params.push((p._name.clone(), Val::Int(LinExpr::var(s.fresh_int()))));
-                                }
-                                ValueType::Bool => {
-                                    scalar_params.push((p._name.clone(), Val::Bool(BoolExpr::Var(s.fresh_bool()))));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // Assert pre-state invariants for all single-resource rules on R
-                        for (_, _, rv, _, rb) in &rules_for_r {
-                            if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
-                                rb,
-                                rv,
-                                ridx,
-                                &pre_state,
-                                &pre_fields,
-                                &scalar_params,
-                            ) {
-                                s.assert(b);
-                            }
-                        }
-
-                        // Assert event handler state guard if applicable
-                        if let Some((ref ev_p, sidx)) = init_st {
-                            if ev_p == &pname {
-                                if let Some(ref st_lin) = pre_state {
-                                    s.assert(BoolExpr::eq_lin(st_lin, &LinExpr::constant(sidx as i64)));
-                                }
-                            }
-                        }
-
-                        // Assert path conditions (`assume` and `if` branch guards)
-                        for (cond, expected) in &path_conds {
-                            if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
-                                cond,
-                                &pname,
-                                ridx,
-                                &pre_state,
-                                &pre_fields,
-                                &scalar_params,
-                            ) {
-                                s.assert(if *expected { b } else { BoolExpr::not(b) });
-                            }
-                        }
-
-                        // Symbolically apply assignments along the path to compute post-state
-                        let mut post_state = pre_state.clone();
-                        let mut post_fields = pre_fields.clone();
-                        let mut last_loc = SrcLoc { line: 1, col: 1, file: 0 };
-                        let mut applied_any = false;
-                        for (tname, fname, val_expr, loc) in &assigns {
-                            if tname != &pname {
-                                continue;
-                            }
-                            last_loc = *loc;
-                            if fname == "state" {
-                                if let Some(Val::Int(nv)) = Self::eval_skolem_expr(
-                                    val_expr,
-                                    &pname,
-                                    ridx,
-                                    &post_state,
-                                    &post_fields,
-                                    &scalar_params,
-                                ) {
-                                    post_state = Some(nv);
-                                    applied_any = true;
-                                }
-                            } else if let Some(fpos) =
-                                post_fields.iter().position(|(n, _)| n == fname)
-                            {
-                                if let Some(nv) = Self::eval_skolem_expr(
-                                    val_expr,
-                                    &pname,
-                                    ridx,
-                                    &post_state,
-                                    &post_fields,
-                                    &scalar_params,
-                                ) {
-                                    post_fields[fpos].1 = nv;
-                                    applied_any = true;
-                                }
-                            }
-                        }
-                        if !applied_any {
-                            continue;
-                        }
-
-                        // Check if ¬rule_body(post_state) is satisfiable (unbounded inductive check!)
-                        let Some(Val::Bool(post_inv)) = Self::eval_skolem_expr(
-                            rule_body,
-                            rule_var,
-                            ridx,
-                            &post_state,
-                            &post_fields,
-                            &scalar_params,
-                        ) else {
-                            continue;
-                        };
-                        s.assert(BoolExpr::not(post_inv));
-                        let violation = s.check_sat();
-                        if matches!(violation, SatResult::Unknown) {
-                            self.report_inconclusive(
-                                &subject,
-                                Some(&branch_label),
-                                last_loc,
-                                &format!("inductive invariant (rule '{}')", rule_name),
-                            );
-                        }
-                        if let SatResult::Sat(m) = violation {
-                            let pre_snap =
-                                Self::fmt_skolem_snap(&m, res, &pre_state, &pre_fields);
-                            let post_snap =
-                                Self::fmt_skolem_snap(&m, res, &post_state, &post_fields);
-                            self.report(
-                                "INVARIANT_VIOLATION",
-                                &subject,
-                                Some(&branch_label),
-                                last_loc,
-                                &format!(
-                                    "Unbounded inductive check failed: '{}' can transition '{}' from a valid pre-state into a post-state violating rule '{}'. Add a guard (`assume` / `if`) or fix the mutation.",
-                                    subject, res.name, rule_name
-                                ),
-                                Some(format!(
-                                    "{{\"rule\":{},\"resource\":{},\"pre\":{},\"post\":{}}}",
-                                    json_escape_str(rule_name),
-                                    json_escape_str(&res.name),
-                                    pre_snap,
-                                    post_snap
-                                )),
-                            );
-                        }
+                        found = Some(name.clone());
                     }
                 }
             }
-        }
+        });
+        found
     }
 
     fn is_pure_single_res_expr(e: &Expr, var: &str) -> bool {
@@ -2197,357 +1820,71 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_exec_paths(
-        &self,
-        stmts: &[Stmt],
-        mut conds: Vec<(Expr, bool)>,
-        mut assigns: Vec<(String, String, Expr, SrcLoc)>,
-        mut res_vars: Vec<(String, usize)>,
-        out: &mut Vec<(
-            Vec<(Expr, bool)>,
-            Vec<(String, String, Expr, SrcLoc)>,
-            Vec<(String, usize)>,
-        )>,
-    ) {
-        if out.len() >= 32 {
-            return;
-        }
-        for (idx, st) in stmts.iter().enumerate() {
-            match &st.kind {
-                StmtKind::Assume { cond } => conds.push((cond.clone(), true)),
-                StmtKind::Assign {
-                    target_name,
-                    field_name,
-                    value,
-                } => assigns.push((target_name.clone(), field_name.clone(), value.clone(), st.loc)),
-                StmtKind::Query {
-                    var_name: Some(v),
-                    res_name,
-                    ..
-                }
-                | StmtKind::Create {
-                    var_name: Some(v),
-                    res_name,
-                    ..
-                }
-                | StmtKind::Upsert {
-                    var_name: Some(v),
-                    res_name,
-                    ..
-                } => {
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        res_vars.push((v.clone(), ridx));
-                    }
-                }
-                StmtKind::ForQuery {
-                    var_name,
-                    res_name,
-                    body,
-                    ..
-                } => {
-                    let mut rv = res_vars.clone();
-                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        rv.push((var_name.clone(), ridx));
-                    }
-                    let mut rest = body.clone();
-                    rest.extend_from_slice(&stmts[idx + 1..]);
-                    self.collect_exec_paths(&rest, conds, assigns, rv, out);
-                    return;
-                }
-                StmtKind::Tx { body, .. } => {
-                    // Flatten tx into the current path (tx is atomic, not a branch)
-                    let mut rest = body.clone();
-                    rest.extend_from_slice(&stmts[idx + 1..]);
-                    self.collect_exec_paths(&rest, conds, assigns, res_vars, out);
-                    return;
-                }
-                StmtKind::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let tail = &stmts[idx + 1..];
-                    let mut c1 = conds.clone();
-                    c1.push((cond.clone(), true));
-                    let mut s1 = then_body.clone();
-                    s1.extend_from_slice(tail);
-                    self.collect_exec_paths(&s1, c1, assigns.clone(), res_vars.clone(), out);
-
-                    let mut c2 = conds;
-                    c2.push((cond.clone(), false));
-                    let mut s2 = else_body.clone();
-                    s2.extend_from_slice(tail);
-                    self.collect_exec_paths(&s2, c2, assigns, res_vars, out);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        out.push((conds, assigns, res_vars));
-    }
-
-    fn eval_skolem_expr(
-        e: &Expr,
-        target_var: &str,
-        target_ridx: usize,
-        st_lin: &Option<LinExpr>,
-        fields: &[(String, Val)],
-        scalars: &[(String, Val)],
-    ) -> Option<Val> {
-        match &e.kind {
-            ExprKind::IntLit(n) => Some(Val::Int(LinExpr::constant(*n))),
-            ExprKind::BoolLit(b) => Some(Val::Bool(if *b { BoolExpr::True } else { BoolExpr::False })),
-            ExprKind::Ident {
-                name,
-                state_res_idx,
-                state_val_idx,
-                ..
-            } => {
-                if let (Some(r), Some(sv)) = (state_res_idx, state_val_idx) {
-                    if *r == target_ridx {
-                        return Some(Val::Int(LinExpr::constant(*sv as i64)));
-                    }
-                }
-                scalars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
-            }
-            ExprKind::Field { target, field, .. } => {
-                if let ExprKind::Ident { name, .. } = &target.kind {
-                    if name == target_var {
-                        if field == "state" {
-                            return st_lin.clone().map(Val::Int);
-                        }
-                        return fields.iter().find(|(n, _)| n == field).map(|(_, v)| v.clone());
-                    }
-                }
-                None
-            }
-            ExprKind::Unary { op, operand } => {
-                let v = Self::eval_skolem_expr(operand, target_var, target_ridx, st_lin, fields, scalars)?;
-                match op {
-                    UnaryOp::Not => Some(Val::Bool(BoolExpr::not(v.into_bool()))),
-                    UnaryOp::Neg => Some(Val::Int(v.into_int().scale(-1))),
-                }
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let l = Self::eval_skolem_expr(lhs, target_var, target_ridx, st_lin, fields, scalars)?;
-                let r = Self::eval_skolem_expr(rhs, target_var, target_ridx, st_lin, fields, scalars)?;
-                match op {
-                    BinaryOp::Add => Some(Val::Int(l.into_int().add(&r.into_int()))),
-                    BinaryOp::Sub => Some(Val::Int(l.into_int().sub(&r.into_int()))),
-                    BinaryOp::Mul => {
-                        let li = l.into_int();
-                        let ri = r.into_int();
-                        if li.terms.is_empty() {
-                            Some(Val::Int(ri.scale_by_constant(&li)))
-                        } else if ri.terms.is_empty() {
-                            Some(Val::Int(li.scale_by_constant(&ri)))
-                        } else {
-                            None
-                        }
-                    }
-                    BinaryOp::Eq => match (l, r) {
-                        (Val::Int(a), Val::Int(b)) => Some(Val::Bool(BoolExpr::eq_lin(&a, &b))),
-                        (Val::Bool(a), Val::Bool(b)) => Some(Val::Bool(BoolExpr::and(vec![
-                            BoolExpr::implies(a.clone(), b.clone()),
-                            BoolExpr::implies(b, a),
-                        ]))),
-                        _ => None,
-                    },
-                    BinaryOp::Neq => match (l, r) {
-                        (Val::Int(a), Val::Int(b)) => Some(Val::Bool(BoolExpr::neq_lin(&a, &b))),
-                        (Val::Bool(a), Val::Bool(b)) => Some(Val::Bool(BoolExpr::not(BoolExpr::and(vec![
-                            BoolExpr::implies(a.clone(), b.clone()),
-                            BoolExpr::implies(b, a),
-                        ])))),
-                        _ => None,
-                    },
-                    BinaryOp::Lt => Some(Val::Bool(BoolExpr::lt(&l.into_int(), &r.into_int()))),
-                    BinaryOp::Le => Some(Val::Bool(BoolExpr::le(&l.into_int(), &r.into_int()))),
-                    BinaryOp::Gt => Some(Val::Bool(BoolExpr::gt(&l.into_int(), &r.into_int()))),
-                    BinaryOp::Ge => Some(Val::Bool(BoolExpr::ge(&l.into_int(), &r.into_int()))),
-                    BinaryOp::And => Some(Val::Bool(BoolExpr::and(vec![l.into_bool(), r.into_bool()]))),
-                    BinaryOp::Or => Some(Val::Bool(BoolExpr::or(vec![l.into_bool(), r.into_bool()]))),
-                    BinaryOp::Implies => Some(Val::Bool(BoolExpr::implies(l.into_bool(), r.into_bool()))),
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn fmt_skolem_snap(
-        m: &Model,
-        res: &ResourceDecl,
-        st_lin: &Option<LinExpr>,
-        fields: &[(String, Val)],
-    ) -> String {
-        let mut parts = Vec::new();
-        if let Some(ref sl) = st_lin {
-            let sv = Self::eval_model_lin(m, sl) as usize;
-            let sname = res.states.get(sv).map(|s| s.as_str()).unwrap_or("?");
-            parts.push(format!("\"state\":{}", json_escape_str(sname)));
-        }
-        for (fname, val) in fields {
-            let vstr = match val {
-                Val::Int(l) => Self::eval_model_lin(m, l).to_string(),
-                Val::Bool(b) => Self::eval_model_bool(m, b).to_string(),
-            };
-            parts.push(format!("{}:{}", json_escape_str(fname), vstr));
-        }
-        format!("{{{}}}", parts.join(","))
-    }
-
     /* ---- Check 6: Multi-Step Concurrent Interleavings (TOCTOU) & Liveness (~>) ---- */
 
     fn verify_interleavings_and_liveness(&mut self) {
         // 6a. Collect all state-mutating / deleting flows per resource type
         let mut res_mutators: Vec<(usize, String, String)> = Vec::new(); // (ridx, flow_name, effect_desc)
-        let mut transition_edges: Vec<Vec<(usize, usize)>> =
-            vec![Vec::new(); self.spec.resources.len()];
-
+        let mut flows: Vec<(String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new(); // (flow label, params, body)
         for act in &self.spec.actions {
-            for br in &act.branches {
-                if br.body.is_empty() {
-                    continue;
-                }
-                let fl = format!("{} :: on {}", act.name, br.category.as_str());
-                let mut state_writes = Vec::new();
-                Self::collect_state_effects(&act.params, &br.body, &mut state_writes);
-                for (ridx, opt_from, opt_to, is_del) in state_writes {
-                    if is_del {
-                        res_mutators.push((ridx, fl.clone(), "deletes resource".to_string()));
-                    } else if let Some(to_st) = opt_to {
-                        let st_name = self.spec.resources[ridx].states[to_st].clone();
-                        res_mutators.push((ridx, fl.clone(), format!("sets state = {}", st_name)));
-                        if let Some(f_st) = opt_from {
-                            transition_edges[ridx].push((f_st, to_st));
-                        } else {
-                            for s in 0..self.spec.resources[ridx].states.len() {
-                                if s != to_st {
-                                    transition_edges[ridx].push((s, to_st));
-                                }
-                            }
-                        }
-                    }
-                }
+            for br in act.branches.iter().filter(|b| !b.body.is_empty()) {
+                let label = format!("{} :: on {}", act.name, br.category.as_str());
+                flows.push((label, act.params.clone(), br.body.clone()));
             }
         }
         for ev in &self.spec.events {
-            let p0_ridx = ev.params.first().and_then(|p| match p.ty {
-                ValueType::Resource { res_idx, .. } => res_idx,
-                _ => None,
-            });
-            for h in &ev.handlers {
-                if h.body.is_empty() {
-                    continue;
-                }
-                let fl = format!("{} :: on {}", ev.name, h.state_name);
-                let mut state_writes = Vec::new();
-                Self::collect_state_effects(&ev.params, &h.body, &mut state_writes);
-                for (ridx, _, opt_to, is_del) in state_writes {
-                    if is_del {
-                        res_mutators.push((ridx, fl.clone(), "deletes resource".to_string()));
-                    } else if let Some(to_st) = opt_to {
-                        let st_name = self.spec.resources[ridx].states[to_st].clone();
-                        res_mutators.push((ridx, fl.clone(), format!("sets state = {}", st_name)));
-                        if Some(ridx) == p0_ridx {
-                            if let Some(f_st) = h.state_idx {
-                                transition_edges[ridx].push((f_st, to_st));
-                            }
-                        } else {
-                            for s in 0..self.spec.resources[ridx].states.len() {
-                                if s != to_st {
-                                    transition_edges[ridx].push((s, to_st));
-                                }
-                            }
-                        }
-                    }
-                }
+            for h in ev.handlers.iter().filter(|h| !h.body.is_empty()) {
+                flows.push((format!("{} :: on {}", ev.name, h.state_name), ev.params.clone(), h.body.clone()));
             }
         }
+        for (label, params, body) in &flows {
+            let mut effects = Vec::new();
+            Self::collect_state_effects(params, body, &mut effects);
+            for (ridx, new_state) in effects {
+                let effect = match new_state {
+                    Some(st) => format!("sets state = {}", self.spec.resources[ridx].states[st]),
+                    None => "deletes resource".to_string(),
+                };
+                res_mutators.push((ridx, label.clone(), effect));
+            }
+        }
+        let transition_edges = self.liveness_transition_edges();
 
         // 6b. Multi-step TOCTOU Interleaving check:
         // If Flow A checks/assumes `p.state` BEFORE a remote `call` yield point, and then mutates `p`
         // AFTER the yield point without re-checking `p.state` inside the post-yield `tx`,
         // AND some Flow B can mutate/delete resource `R` during the yield -> TOCTOU_INTERLEAVING_BUG!
-        for aidx in 0..self.spec.actions.len() {
-            let act_name = self.spec.actions[aidx].name.clone();
-            let params = self.spec.actions[aidx].params.clone();
-            let branches = self.spec.actions[aidx].branches.clone();
-            for br in &branches {
-                if br.body.is_empty() {
+        for (label, params, body) in &flows {
+            let (subject, branch) = label.split_once(" :: ").unwrap_or((label.as_str(), ""));
+            let mut stale = Vec::new();
+            Self::scan_stale_state_checks(body, &mut YieldScan::default(), &mut stale);
+            for (mv, ycallee, loc) in stale {
+                let Some(ValueType::Resource { name: rname, res_idx: Some(ridx) }) =
+                    params.iter().find(|p| p._name == mv).map(|p| &p.ty)
+                else {
                     continue;
-                }
-                let br_label = format!("on {}", br.category.as_str());
-                let mut checked_before_yield: Vec<String> = Vec::new();
-                let mut yield_call: Option<String> = None;
-                for st in &br.body {
-                    match &st.kind {
-                        StmtKind::Assume { cond } => {
-                            if yield_call.is_none() {
-                                Self::collect_checked_state_vars(cond, &mut checked_before_yield);
-                            }
-                        }
-                        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                            if yield_call.is_none() {
-                                yield_call = Some(callee.clone());
-                            }
-                        }
-                        StmtKind::Tx { body, .. } => {
-                            if let Some(ref ycallee) = yield_call {
-                                let mut rechecked = Vec::new();
-                                for inner in body {
-                                    if let StmtKind::Assume { cond } = &inner.kind {
-                                        Self::collect_checked_state_vars(cond, &mut rechecked);
-                                    }
-                                    if let StmtKind::If { cond, .. } = &inner.kind {
-                                        Self::collect_checked_state_vars(cond, &mut rechecked);
-                                    }
-                                }
-                                for inner in body {
-                                    let mutated_var = match &inner.kind {
-                                        StmtKind::Assign { target_name, .. } => Some(target_name.as_str()),
-                                        StmtKind::Delete { target_name, by_key: None } => Some(target_name.as_str()),
-                                        _ => None,
-                                    };
-                                    if let Some(mv) = mutated_var {
-                                        if checked_before_yield.iter().any(|v| v == mv)
-                                            && !rechecked.iter().any(|v| v == mv)
-                                        {
-                                            if let Some(ValueType::Resource { name: rname, res_idx: Some(ridx) }) =
-                                                params.iter().find(|p| p._name == mv).map(|p| &p.ty)
-                                            {
-                                                if let Some((_, other_flow, eff)) = res_mutators
-                                                    .iter()
-                                                    .find(|(rr, _, _)| rr == ridx)
-                                                {
-                                                    self.report(
-                                                        "TOCTOU_INTERLEAVING_BUG",
-                                                        &act_name,
-                                                        Some(&br_label),
-                                                        inner.loc,
-                                                        &format!(
-                                                            "Stale state check on '{}' ({}) across remote call '{}': '{}' can interleave ({}) before this `tx` runs. Re-check '{}.state' inside the `tx`.",
-                                                            mv, rname, ycallee, other_flow, eff, mv
-                                                        ),
-                                                        Some(format!(
-                                                            "{{\"resource\":{},\"trace\":[\"1. {} checks {}.state\",\"2. {} yields at call {}\",\"3. {} interleaves ({})\",\"4. {} mutates {} under stale state\"]}}",
-                                                            json_escape_str(rname),
-                                                            act_name, mv,
-                                                            act_name, ycallee,
-                                                            other_flow, eff,
-                                                            act_name, mv
-                                                        )),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                };
+                let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| rr == ridx) else {
+                    continue;
+                };
+                self.report(
+                    "TOCTOU_INTERLEAVING_BUG",
+                    subject,
+                    Some(branch),
+                    loc,
+                    &format!(
+                        "Stale state check on '{}' ({}) across remote call '{}': '{}' can interleave ({}) before this `tx` runs. Re-check '{}.state' inside the `tx`.",
+                        mv, rname, ycallee, other_flow, eff, mv
+                    ),
+                    Some(format!(
+                        "{{\"resource\":{},\"trace\":[\"1. {} checks {}.state\",\"2. {} yields at call {}\",\"3. {} interleaves ({})\",\"4. {} mutates {} under stale state\"]}}",
+                        json_escape_str(rname),
+                        subject, mv,
+                        subject, ycallee,
+                        other_flow, eff,
+                        subject, mv
+                    )),
+                );
             }
         }
 
@@ -2653,52 +1990,85 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_state_effects(
-        params: &[ParamDecl],
-        stmts: &[Stmt],
-        out: &mut Vec<(usize, Option<usize>, Option<usize>, bool)>,
-    ) {
+    /// `(ridx, Some(new_state))` for every `param.state = State` and `(ridx, None)` for every
+    /// `delete param`, anywhere in the body.
+    fn collect_state_effects(params: &[ParamDecl], stmts: &[Stmt], out: &mut Vec<(usize, Option<usize>)>) {
+        let param_res = |name: &str| {
+            params.iter().find(|p| p._name == name).and_then(|p| match p.ty {
+                ValueType::Resource { res_idx: Some(ridx), .. } => Some(ridx),
+                _ => None,
+            })
+        };
+        walk_stmts(stmts, &mut |st| match &st.kind {
+            StmtKind::Assign { target_name, field_name, value } if field_name == "state" => {
+                if let (Some(ridx), ExprKind::Ident { state_val_idx: Some(to_st), .. }) =
+                    (param_res(target_name), &value.kind)
+                {
+                    out.push((ridx, Some(*to_st)));
+                }
+            }
+            StmtKind::Delete { target_name, by_key: None } => {
+                if let Some(ridx) = param_res(target_name) {
+                    out.push((ridx, None));
+                }
+            }
+            _ => {}
+        });
+    }
+
+    /// Finds `(var, yield_callee, loc)` where `var.state` was checked (`assume` / `if`) before a
+    /// remote call and `var` is then mutated in a later `tx` that does not re-check it.
+    fn scan_stale_state_checks(stmts: &[Stmt], scan: &mut YieldScan, out: &mut Vec<(String, String, SrcLoc)>) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Assign {
-                    target_name,
-                    field_name,
-                    value,
-                } if field_name == "state" => {
-                    if let Some(ValueType::Resource {
-                        res_idx: Some(ridx),
-                        ..
-                    }) = params.iter().find(|p| &p._name == target_name).map(|p| &p.ty)
-                    {
-                        if let ExprKind::Ident {
-                            state_val_idx: Some(to_st),
-                            ..
-                        } = value.kind
-                        {
-                            out.push((*ridx, None, Some(to_st), false));
-                        }
+                StmtKind::Assume { cond } => {
+                    if scan.yield_call.is_none() {
+                        Self::collect_checked_state_vars(cond, &mut scan.checked);
                     }
                 }
-                StmtKind::Delete { target_name, by_key } => {
-                    if by_key.is_none() {
-                        if let Some(ValueType::Resource {
-                            res_idx: Some(ridx),
-                            ..
-                        }) = params.iter().find(|p| &p._name == target_name).map(|p| &p.ty)
-                        {
-                            out.push((*ridx, None, None, true));
-                        }
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                    if scan.yield_call.is_none() {
+                        scan.yield_call = Some(callee.clone());
                     }
                 }
-                StmtKind::Tx { body, .. } => Self::collect_state_effects(params, body, out),
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_state_effects(params, then_body, out);
-                    Self::collect_state_effects(params, else_body, out);
+                StmtKind::If { cond, then_body, else_body } => {
+                    if scan.yield_call.is_none() {
+                        Self::collect_checked_state_vars(cond, &mut scan.checked);
+                    }
+                    let mut then_scan = scan.clone();
+                    Self::scan_stale_state_checks(then_body, &mut then_scan, out);
+                    let mut else_scan = scan.clone();
+                    Self::scan_stale_state_checks(else_body, &mut else_scan, out);
+                    // After the `if`, either arm may have run.
+                    for v in then_scan.checked.into_iter().chain(else_scan.checked) {
+                        if !scan.checked.contains(&v) {
+                            scan.checked.push(v);
+                        }
+                    }
+                    scan.yield_call = scan.yield_call.take().or(then_scan.yield_call).or(else_scan.yield_call);
                 }
+                StmtKind::Tx { body, .. } => match scan.yield_call.clone() {
+                    Some(callee) => {
+                        let mut rechecked = Vec::new();
+                        let mut mutated: Vec<(String, SrcLoc)> = Vec::new();
+                        walk_stmts(body, &mut |inner| match &inner.kind {
+                            StmtKind::Assume { cond } | StmtKind::If { cond, .. } => {
+                                Self::collect_checked_state_vars(cond, &mut rechecked)
+                            }
+                            StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
+                                mutated.push((target_name.clone(), inner.loc))
+                            }
+                            _ => {}
+                        });
+                        for (var, loc) in mutated {
+                            if scan.checked.contains(&var) && !rechecked.contains(&var) {
+                                out.push((var, callee.clone(), loc));
+                            }
+                        }
+                    }
+                    None => Self::scan_stale_state_checks(body, scan, out),
+                },
+                StmtKind::ForQuery { body, .. } => Self::scan_stale_state_checks(body, scan, out),
                 _ => {}
             }
         }
@@ -2910,8 +2280,11 @@ impl<'a> Verifier<'a> {
 
     fn verify_reliability_checks(&mut self) {
         let n_res = self.spec.resources.len();
-        let mut lock_adj: Vec<Vec<usize>> = vec![Vec::new(); n_res];
-        let mut lock_edge_flows: Vec<(usize, usize, String, SrcLoc)> = Vec::new();
+        let mut locks = LockGraph {
+            adj: vec![Vec::new(); n_res],
+            edge_flows: Vec::new(),
+            same_type_nested: Vec::new(),
+        };
 
         // Collect all flows (actions + events)
         let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
@@ -2943,15 +2316,7 @@ impl<'a> Verifier<'a> {
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
             let mut local_res: Vec<(String, usize)> = Vec::new();
-            self.collect_lock_edges(
-                &flow_label,
-                params,
-                &mut local_res,
-                body,
-                &[],
-                &mut lock_adj,
-                &mut lock_edge_flows,
-            );
+            self.collect_lock_edges(&flow_label, params, &mut local_res, body, &[], &mut locks);
 
             // 8b. Dual-write / missing transactional outbox check
             let has_tx_write = Self::stmts_have_tx_write(body);
@@ -2989,7 +2354,7 @@ impl<'a> Verifier<'a> {
             if color[start] != 0 {
                 continue;
             }
-            if let Some(cyc) = dfs_cycle(start, &lock_adj, &mut color, &mut stack) {
+            if let Some(cyc) = dfs_cycle(start, &locks.adj, &mut color, &mut stack) {
                 let names: Vec<&str> = cyc
                     .iter()
                     .map(|&i| self.spec.resources[i].name.as_str())
@@ -2999,7 +2364,7 @@ impl<'a> Verifier<'a> {
                 let mut rep_loc = self.spec.resources[cyc[0]].loc;
                 for w in cyc.windows(2) {
                     if let Some((_, _, fl, loc)) =
-                        lock_edge_flows.iter().find(|(u, v, _, _)| *u == w[0] && *v == w[1])
+                        locks.edge_flows.iter().find(|(u, v, _, _)| *u == w[0] && *v == w[1])
                     {
                         rep_loc = *loc;
                         if !flows_involved.contains(fl) {
@@ -3025,6 +2390,39 @@ impl<'a> Verifier<'a> {
                 );
                 break;
             }
+        }
+
+        // Two rows of one resource type locked one after the other in caller-chosen order:
+        // concurrent calls with swapped arguments (`f(x, y)` / `f(y, x)`) lock them ABBA.
+        let mut reported_types: Vec<usize> = Vec::new();
+        for (ridx, _, loc) in &locks.same_type_nested {
+            if reported_types.contains(ridx) {
+                continue;
+            }
+            reported_types.push(*ridx);
+            let res_name = self.spec.resources[*ridx].name.clone();
+            let mut flows: Vec<String> = Vec::new();
+            for (r, fl, _) in &locks.same_type_nested {
+                if r == ridx && !flows.contains(fl) {
+                    flows.push(fl.clone());
+                }
+            }
+            self.report(
+                "LOCK_ORDER_DEADLOCK",
+                "Transactions",
+                None,
+                *loc,
+                &format!(
+                    "Potential deadlock: flows [{}] lock one '{}' row while holding another, in argument order. Concurrent calls with swapped rows acquire them in opposite order; lock both rows in one `locks(a, b)` (acquired in key order) instead.",
+                    flows.join(", "),
+                    res_name
+                ),
+                Some(format!(
+                    "{{\"cycle\":{},\"flows\":[{}]}}",
+                    json_escape_str(&format!("{} -> {}", res_name, res_name)),
+                    flows.iter().map(|s| json_escape_str(s)).collect::<Vec<_>>().join(",")
+                )),
+            );
         }
 
         // 8d. Unhandled callee custom fault propagation
@@ -3081,34 +2479,15 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn collect_strict_calls(
-        stmts: &[Stmt],
-        out: &mut Vec<String>,
-        saw_any: &mut bool,
-    ) {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Call { callee, best_effort, .. }
-                | StmtKind::LetCall { callee, best_effort, .. } => {
-                    *saw_any = true;
-                    if !*best_effort && !out.contains(callee) {
-                        out.push(callee.clone());
-                    }
+    fn collect_strict_calls(stmts: &[Stmt], out: &mut Vec<String>, saw_any: &mut bool) {
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } = &st.kind {
+                *saw_any = true;
+                if !*best_effort && !out.contains(callee) {
+                    out.push(callee.clone());
                 }
-                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                    Self::collect_strict_calls(body, out, saw_any);
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_strict_calls(then_body, out, saw_any);
-                    Self::collect_strict_calls(else_body, out, saw_any);
-                }
-                _ => {}
             }
-        }
+        });
     }
 
     fn resolve_lock_res_idx(
@@ -3132,16 +2511,15 @@ impl<'a> Verifier<'a> {
         self.spec.resources.iter().position(|r| r.name == lock_name)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// `outer_locks` holds `(resource, lock variable)` for every row locked by enclosing `tx`s.
     fn collect_lock_edges(
         &self,
         flow_label: &str,
         params: &[ParamDecl],
         local_res: &mut Vec<(String, usize)>,
         stmts: &[Stmt],
-        outer_locks: &[usize],
-        adj: &mut [Vec<usize>],
-        edge_flows: &mut Vec<(usize, usize, String, SrcLoc)>,
+        outer_locks: &[(usize, String)],
+        graph: &mut LockGraph,
     ) {
         for st in stmts {
             match &st.kind {
@@ -3155,39 +2533,36 @@ impl<'a> Verifier<'a> {
                 StmtKind::Tx { locks, body, .. } => {
                     let mut cur_held = outer_locks.to_vec();
                     for l in locks {
-                        if let Some(ridx) = self.resolve_lock_res_idx(l, params, local_res) {
-                            for &prev in &cur_held {
-                                if prev != ridx && !adj[prev].contains(&ridx) {
-                                    adj[prev].push(ridx);
-                                    edge_flows.push((prev, ridx, flow_label.to_string(), st.loc));
-                                }
-                            }
-                            if !cur_held.contains(&ridx) {
-                                cur_held.push(ridx);
+                        let Some(ridx) = self.resolve_lock_res_idx(l, params, local_res) else { continue };
+                        for (prev, prev_var) in outer_locks {
+                            // Rows of one type listed in a single `locks(...)` are acquired in key
+                            // order; only a row taken while an enclosing tx holds another is unordered.
+                            if *prev == ridx && prev_var != l {
+                                graph.same_type_nested.push((ridx, flow_label.to_string(), st.loc));
                             }
                         }
+                        for (prev, _) in &cur_held {
+                            if *prev != ridx && !graph.adj[*prev].contains(&ridx) {
+                                graph.adj[*prev].push(ridx);
+                                graph.edge_flows.push((*prev, ridx, flow_label.to_string(), st.loc));
+                            }
+                        }
+                        if !cur_held.iter().any(|(_, v)| v == l) {
+                            cur_held.push((ridx, l.clone()));
+                        }
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, adj, edge_flows);
+                    self.collect_lock_edges(flow_label, params, local_res, body, &cur_held, graph);
                 }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, adj, edge_flows);
-                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, adj, edge_flows);
+                StmtKind::If { then_body, else_body, .. } => {
+                    self.collect_lock_edges(flow_label, params, local_res, then_body, outer_locks, graph);
+                    self.collect_lock_edges(flow_label, params, local_res, else_body, outer_locks, graph);
                 }
-                StmtKind::ForQuery {
-                    var_name,
-                    res_name,
-                    body,
-                    ..
-                } => {
+                StmtKind::ForQuery { var_name, res_name, body, .. } => {
                     let saved = local_res.len();
                     if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
                         local_res.push((var_name.clone(), ridx));
                     }
-                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, adj, edge_flows);
+                    self.collect_lock_edges(flow_label, params, local_res, body, outer_locks, graph);
                     local_res.truncate(saved);
                 }
                 _ => {}
@@ -3195,60 +2570,33 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Whether some assignment, create, upsert or delete runs inside a `tx`.
     fn stmts_have_tx_write(stmts: &[Stmt]) -> bool {
-        fn has_write(stmts: &[Stmt], in_tx: bool) -> bool {
-            for st in stmts {
-                match &st.kind {
-                    StmtKind::Assign { .. }
-                    | StmtKind::Create { .. }
-                    | StmtKind::Upsert { .. }
-                    | StmtKind::Delete { .. } => {
-                        if in_tx {
-                            return true;
-                        }
-                    }
-                    StmtKind::Tx { body, .. } => {
-                        if has_write(body, true) {
-                            return true;
-                        }
-                    }
-                    StmtKind::If {
-                        then_body,
-                        else_body,
-                        ..
-                    } => {
-                        if has_write(then_body, in_tx) || has_write(else_body, in_tx) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
+        let is_write = |st: &Stmt| {
+            matches!(
+                st.kind,
+                StmtKind::Assign { .. } | StmtKind::Create { .. } | StmtKind::Upsert { .. } | StmtKind::Delete { .. }
+            )
+        };
+        let mut found = false;
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Tx { body, .. } = &st.kind {
+                walk_stmts(body, &mut |inner| found |= is_write(inner));
             }
-            false
-        }
-        has_write(stmts, false)
+        });
+        found
     }
 
-    fn collect_spawns_outside_tx(
-        stmts: &[Stmt],
-        in_tx: bool,
-        out: &mut Vec<(String, SrcLoc)>,
-    ) {
+    fn collect_spawns_outside_tx(stmts: &[Stmt], in_tx: bool, out: &mut Vec<(String, SrcLoc)>) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Spawn { event_name, .. } if !in_tx => {
-                    out.push((event_name.clone(), st.loc));
-                }
+                StmtKind::Spawn { event_name, .. } if !in_tx => out.push((event_name.clone(), st.loc)),
                 StmtKind::Tx { body, .. } => Self::collect_spawns_outside_tx(body, true, out),
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_spawns_outside_tx(then_body, in_tx, out);
-                    Self::collect_spawns_outside_tx(else_body, in_tx, out);
+                _ => {
+                    for block in nested_blocks(st) {
+                        Self::collect_spawns_outside_tx(block, in_tx, out);
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -3271,45 +2619,15 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 StmtKind::Tx { body, .. } => {
-                    // Collect all deleted resource indices inside this tx
                     let mut deleted_in_tx: Vec<(usize, SrcLoc)> = Vec::new();
                     self.collect_deleted_res_in_block(params, local_res, body, &mut deleted_in_tx);
-                    for &(del_ridx, dloc) in &deleted_in_tx {
-                        let del_name = self.spec.resources[del_ridx].name.clone();
-                        // Check if any OTHER resource holds a `ref <del_name>` field and is not also deleted in this tx
-                        let mut dangling: Vec<(String, String)> = Vec::new();
-                        for (other_idx, other_r) in self.spec.resources.iter().enumerate() {
-                            if other_idx == del_ridx {
-                                continue;
-                            }
-                            if deleted_in_tx.iter().any(|(d, _)| *d == other_idx) {
-                                continue;
-                            }
-                            for f in &other_r.fields {
-                                if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == del_ridx) {
-                                    dangling.push((other_r.name.clone(), f.name.clone()));
-                                }
-                            }
-                        }
-                        for (other_name, fname) in dangling {
-                            self.report(
-                                "DANGLING_REFERENCE",
-                                subject,
-                                Some(branch),
-                                dloc,
-                                &format!(
-                                    "Deleting '{}' can leave dangling reference '{}.{}'. Also delete or detach '{}' in the same `tx`.",
-                                    del_name, other_name, fname, other_name
-                                ),
-                                Some(format!(
-                                    "{{\"deleted\":{},\"referencing_resource\":{},\"referencing_field\":{}}}",
-                                    json_escape_str(&del_name),
-                                    json_escape_str(&other_name),
-                                    json_escape_str(&fname)
-                                )),
-                            );
-                        }
-                    }
+                    self.report_dangling_refs(subject, branch, &deleted_in_tx);
+                }
+                StmtKind::Delete { .. } => {
+                    // A delete outside any `tx` commits on its own.
+                    let mut deleted: Vec<(usize, SrcLoc)> = Vec::new();
+                    self.collect_deleted_res_in_block(params, local_res, std::slice::from_ref(st), &mut deleted);
+                    self.report_dangling_refs(subject, branch, &deleted);
                 }
                 StmtKind::If {
                     then_body,
@@ -3333,6 +2651,46 @@ impl<'a> Verifier<'a> {
                     local_res.truncate(saved);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Reports `ref` fields of other resources left dangling by deleting `deleted` rows in one commit.
+    fn report_dangling_refs(&mut self, subject: &str, branch: &str, deleted: &[(usize, SrcLoc)]) {
+        for &(del_ridx, dloc) in deleted {
+            let del_name = self.spec.resources[del_ridx].name.clone();
+            // Check if any OTHER resource holds a `ref <del_name>` field and is not deleted in the same commit
+            let mut dangling: Vec<(String, String)> = Vec::new();
+            for (other_idx, other_r) in self.spec.resources.iter().enumerate() {
+                if other_idx == del_ridx {
+                    continue;
+                }
+                if deleted.iter().any(|(d, _)| *d == other_idx) {
+                    continue;
+                }
+                for f in &other_r.fields {
+                    if matches!(f.ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == del_ridx) {
+                        dangling.push((other_r.name.clone(), f.name.clone()));
+                    }
+                }
+            }
+            for (other_name, fname) in dangling {
+                self.report(
+                    "DANGLING_REFERENCE",
+                    subject,
+                    Some(branch),
+                    dloc,
+                    &format!(
+                        "Deleting '{}' can leave dangling reference '{}.{}'. Also delete or detach '{}' in the same `tx`.",
+                        del_name, other_name, fname, other_name
+                    ),
+                    Some(format!(
+                        "{{\"deleted\":{},\"referencing_resource\":{},\"referencing_field\":{}}}",
+                        json_escape_str(&del_name),
+                        json_escape_str(&other_name),
+                        json_escape_str(&fname)
+                    )),
+                );
             }
         }
     }
@@ -3459,31 +2817,37 @@ impl<'a> Verifier<'a> {
                 dedup_edges.push((u, v, r, loc));
             }
         }
-        let mut reported_storms: Vec<(String, String)> = Vec::new();
-        for act in &self.spec.actions {
-            let mut visited = vec![act.name.clone()];
-            self.dfs_retry_amp(
-                &act.name,
-                &act.name,
-                1,
-                0,
-                &mut visited,
-                &dedup_edges,
-                act.loc,
-                &mut reported_storms,
-            );
-        }
-        for ev in &self.spec.events {
-            let mut visited = vec![ev.name.clone()];
-            self.dfs_retry_amp(
-                &ev.name,
-                &ev.name,
-                1,
-                0,
-                &mut visited,
-                &dedup_edges,
-                ev.loc,
-                &mut reported_storms,
+        let mut roots: Vec<(String, SrcLoc)> = self.spec.actions.iter().map(|a| (a.name.clone(), a.loc)).collect();
+        roots.extend(self.spec.events.iter().map(|e| (e.name.clone(), e.loc)));
+        let mut memo = std::collections::HashMap::new();
+        for (root, root_loc) in roots {
+            let worst = worst_retry_chains(&root, &dedup_edges, &mut memo, &mut Vec::new());
+            let Some(chain) = &worst[2] else { continue };
+            if chain.amp <= 9 {
+                continue;
+            }
+            let mut nodes = vec![root.clone()];
+            nodes.extend(chain.path.iter().cloned());
+            let retrying_hops = nodes
+                .windows(2)
+                .filter(|w| dedup_edges.iter().any(|(u, v, r, _)| *u == w[0] && *v == w[1] && *r > 0))
+                .count();
+            let chain_str = nodes.join(" -> ");
+            self.report(
+                "RETRY_AMPLIFICATION",
+                &root,
+                None,
+                root_loc,
+                &format!(
+                    "Retry storm hazard: nested retries along ({}) amplify traffic by {}x ({} retrying layers, > 9x). Keep retries at a single outer boundary.",
+                    chain_str, chain.amp, retrying_hops
+                ),
+                Some(format!(
+                    "{{\"chain\":{},\"amplification_factor\":{},\"retrying_layers\":{}}}",
+                    json_escape_str(&chain_str),
+                    chain.amp,
+                    retrying_hops
+                )),
             );
         }
 
@@ -3552,104 +2916,12 @@ impl<'a> Verifier<'a> {
         (total, chain)
     }
 
-    fn collect_call_retries(
-        caller: &str,
-        stmts: &[Stmt],
-        out: &mut Vec<(String, String, u32, SrcLoc)>,
-    ) {
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Call { callee, retries, .. }
-                | StmtKind::LetCall { callee, retries, .. } => {
-                    out.push((caller.to_string(), callee.clone(), *retries, st.loc));
-                }
-                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                    Self::collect_call_retries(caller, body, out);
-                }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_call_retries(caller, then_body, out);
-                    Self::collect_call_retries(caller, else_body, out);
-                }
-                _ => {}
+    fn collect_call_retries(caller: &str, stmts: &[Stmt], out: &mut Vec<(String, String, u32, SrcLoc)>) {
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Call { callee, retries, .. } | StmtKind::LetCall { callee, retries, .. } = &st.kind {
+                out.push((caller.to_string(), callee.clone(), *retries, st.loc));
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dfs_retry_amp(
-        &mut self,
-        root: &str,
-        cur: &str,
-        amp: u64,
-        retrying_hops: u32,
-        path: &mut Vec<String>,
-        edges: &[(String, String, u32, SrcLoc)],
-        root_loc: SrcLoc,
-        reported: &mut Vec<(String, String)>,
-    ) {
-        let mut has_further_retrying = false;
-        for (u, v, retries, _) in edges {
-            if u == cur && !path.contains(v) {
-                let next_amp = amp.saturating_mul(1 + (*retries as u64));
-                let next_hops = retrying_hops + if *retries > 0 { 1 } else { 0 };
-                if *retries > 0 {
-                    has_further_retrying = true;
-                }
-                path.push(v.clone());
-                self.dfs_retry_amp(
-                    root,
-                    v,
-                    next_amp,
-                    next_hops,
-                    path,
-                    edges,
-                    root_loc,
-                    reported,
-                );
-                path.pop();
-            }
-        }
-        // Only report at a node where a multiplicative retry storm (>= 2 retrying hops, > 9x)
-        // has just been reached and no further retrying hop extends from here.
-        if retrying_hops >= 2 && amp > 9 && !has_further_retrying && path.len() >= 2 {
-            // Trim any trailing non-retrying hops so we report at the deepest retrying callee
-            let mut last_retrying_idx = path.len() - 1;
-            while last_retrying_idx >= 1 {
-                let u = &path[last_retrying_idx - 1];
-                let v = &path[last_retrying_idx];
-                if edges.iter().any(|(eu, ev, r, _)| eu == u && ev == v && *r > 0) {
-                    break;
-                }
-                last_retrying_idx -= 1;
-            }
-            let trimmed = &path[..=last_retrying_idx];
-            let target = trimmed[last_retrying_idx].clone();
-            let key = (root.to_string(), target);
-            if !reported.contains(&key) {
-                reported.push(key);
-                let chain_str = trimmed.join(" -> ");
-                self.report(
-                    "RETRY_AMPLIFICATION",
-                    root,
-                    None,
-                    root_loc,
-                    &format!(
-                        "Retry storm hazard: nested retries along ({}) amplify traffic by {}x ({} retrying layers, > 9x). Keep retries at a single outer boundary.",
-                        chain_str, amp, retrying_hops
-                    ),
-                    Some(format!(
-                        "{{\"chain\":{},\"amplification_factor\":{},\"retrying_layers\":{}}}",
-                        json_escape_str(&chain_str),
-                        amp,
-                        retrying_hops
-                    )),
-                );
-            }
-        }
+        });
     }
 
     fn check_n_plus_one(
@@ -3775,30 +3047,7 @@ impl<'a> Verifier<'a> {
 
         // 10b. SMT Dead-Branch Detection (`DEAD_BRANCH`)
         // Check every `if cond` branch under pre-state global rules + prior `assume` guards.
-        for aidx in 0..self.spec.actions.len() {
-            let act_name = self.spec.actions[aidx].name.clone();
-            let params = self.spec.actions[aidx].params.clone();
-            let branches = self.spec.actions[aidx].branches.clone();
-            for br in &branches {
-                if br.body.is_empty() {
-                    continue;
-                }
-                let bl = format!("on {}", br.category.as_str());
-                self.check_dead_if_branches(&act_name, &bl, &params, &br.body, &[]);
-            }
-        }
-        for eidx in 0..self.spec.events.len() {
-            let ev_name = self.spec.events[eidx].name.clone();
-            let params = self.spec.events[eidx].params.clone();
-            let handlers = self.spec.events[eidx].handlers.clone();
-            for h in &handlers {
-                if h.body.is_empty() {
-                    continue;
-                }
-                let bl = format!("on {}", h.state_name);
-                self.check_dead_if_branches(&ev_name, &bl, &params, &h.body, &[]);
-            }
-        }
+        self.verify_dead_branches();
 
         // 10c. Confused-Deputy / Privilege Escalation (`CONFUSED_DEPUTY`)
         // If `spec.relations` declares an `Actor -> R` ownership relation, and an action with a permission
@@ -3879,6 +3128,11 @@ impl<'a> Verifier<'a> {
                                     Val::Int(LinExpr::constant((k % self.opts.scope) as i64))
                                 }
                             }
+                            ValueType::Actor => {
+                                let v = self.solver.fresh_int();
+                                Self::assert_domain(&mut self.solver, v, self.actor_count);
+                                Val::Int(LinExpr::var(v))
+                            }
                             _ => Val::Int(LinExpr::var(self.solver.fresh_int())),
                         };
                         env.push(pname, val);
@@ -3936,23 +3190,22 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn find_cross_call_after_tx_write(
-        &self,
-        stmts: &[Stmt],
-        owner_sys: Option<usize>,
-    ) -> Option<String> {
+    fn find_cross_call_after_tx_write(&self, stmts: &[Stmt], owner_sys: Option<usize>) -> Option<String> {
         let mut seen_tx_write = false;
+        self.find_cross_call_after(stmts, owner_sys, &mut seen_tx_write)
+    }
+
+    /// Program-order scan: the first strict cross-system call made after a committed tx write.
+    fn find_cross_call_after(&self, stmts: &[Stmt], owner_sys: Option<usize>, seen_tx_write: &mut bool) -> Option<String> {
         for st in stmts {
             match &st.kind {
-                StmtKind::Tx { body, .. } => {
-                    if Self::stmts_have_tx_write(&[st.clone()]) {
-                        seen_tx_write = true;
+                StmtKind::Tx { .. } => {
+                    if Self::stmts_have_tx_write(std::slice::from_ref(st)) {
+                        *seen_tx_write = true;
                     }
-                    let _ = body;
                 }
-                StmtKind::Call { callee, best_effort, .. }
-                | StmtKind::LetCall { callee, best_effort, .. } => {
-                    if seen_tx_write && !*best_effort {
+                StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } => {
+                    if *seen_tx_write && !*best_effort {
                         if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
                             if !target.best_effort
                                 && owner_sys.is_some()
@@ -3964,157 +3217,26 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    if let Some(c) = self.find_cross_call_after_tx_write(then_body, owner_sys) {
-                        return Some(c);
+                StmtKind::If { then_body, else_body, .. } => {
+                    // Each arm continues from the state before the `if`; afterwards either may have run.
+                    let (mut then_seen, mut else_seen) = (*seen_tx_write, *seen_tx_write);
+                    for (arm, seen) in [(then_body, &mut then_seen), (else_body, &mut else_seen)] {
+                        if let Some(c) = self.find_cross_call_after(arm, owner_sys, seen) {
+                            return Some(c);
+                        }
                     }
-                    if let Some(c) = self.find_cross_call_after_tx_write(else_body, owner_sys) {
-                        return Some(c);
+                    *seen_tx_write = then_seen || else_seen;
+                }
+                _ => {
+                    for block in nested_blocks(st) {
+                        if let Some(c) = self.find_cross_call_after(block, owner_sys, seen_tx_write) {
+                            return Some(c);
+                        }
                     }
                 }
-                _ => {}
             }
         }
         None
-    }
-
-    fn check_dead_if_branches(
-        &mut self,
-        subject: &str,
-        branch: &str,
-        params: &[ParamDecl],
-        stmts: &[Stmt],
-        prior_assumes: &[Expr],
-    ) {
-        let mut assumes = prior_assumes.to_vec();
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Assume { cond } => assumes.push(cond.clone()),
-                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
-                    self.check_dead_if_branches(subject, branch, params, body, &assumes);
-                }
-                StmtKind::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    // Check satisfiability of `then` (assumes ∧ cond) and `else` (assumes ∧ ¬cond)
-                    // on any resource param referenced by `cond`.
-                    let mut checked_res = None;
-                    for p in params {
-                        if let ValueType::Resource { res_idx: Some(ridx), .. } = p.ty {
-                            if Self::expr_mentions_ident(cond, &p._name) {
-                                checked_res = Some((p._name.clone(), ridx));
-                                break;
-                            }
-                        }
-                    }
-                    if let Some((pname, ridx)) = checked_res {
-                        let res = &self.spec.resources[ridx];
-                        let test_sat = |expect_true: bool| -> Option<SatResult> {
-                            let mut s = Solver::new();
-                            let pre_state = if !res.states.is_empty() {
-                                let v = s.fresh_int();
-                                Self::assert_domain(&mut s, v, res.states.len());
-                                Some(LinExpr::var(v))
-                            } else {
-                                None
-                            };
-                            let mut pre_fields = Vec::new();
-                            for f in &res.fields {
-                                let val = match f.ty {
-                                    ValueType::Bool => Val::Bool(BoolExpr::Var(s.fresh_bool())),
-                                    _ => Val::Int(LinExpr::var(s.fresh_int())),
-                                };
-                                pre_fields.push((f.name.clone(), val));
-                            }
-                            let mut scalars = Vec::new();
-                            for p in params {
-                                match p.ty {
-                                    ValueType::Int | ValueType::Key => {
-                                        scalars.push((p._name.clone(), Val::Int(LinExpr::var(s.fresh_int()))));
-                                    }
-                                    ValueType::Bool => {
-                                        scalars.push((p._name.clone(), Val::Bool(BoolExpr::Var(s.fresh_bool()))));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            // Assert single-resource rules on R
-                            for rule in &self.spec.rules {
-                                if let ExprKind::Quant {
-                                    is_forall: true,
-                                    var_name,
-                                    res_idx: Some(rr),
-                                    body,
-                                    ..
-                                } = &rule.body.kind
-                                {
-                                    if *rr == ridx && Self::is_pure_single_res_expr(body, var_name) {
-                                        if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
-                                            body, var_name, ridx, &pre_state, &pre_fields, &scalars,
-                                        ) {
-                                            s.assert(b);
-                                        }
-                                    }
-                                }
-                            }
-                            for a in &assumes {
-                                if let Some(Val::Bool(b)) = Self::eval_skolem_expr(
-                                    a, &pname, ridx, &pre_state, &pre_fields, &scalars,
-                                ) {
-                                    s.assert(b);
-                                }
-                            }
-                            let Val::Bool(cb) = Self::eval_skolem_expr(
-                                cond, &pname, ridx, &pre_state, &pre_fields, &scalars,
-                            )? else {
-                                return None;
-                            };
-                            s.assert(if expect_true { cb } else { BoolExpr::not(cb) });
-                            Some(s.check_sat())
-                        };
-
-                        let then_reachable = if then_body.is_empty() { None } else { test_sat(true) };
-                        let else_reachable = if else_body.is_empty() { None } else { test_sat(false) };
-                        if matches!(then_reachable, Some(SatResult::Unknown))
-                            || matches!(else_reachable, Some(SatResult::Unknown))
-                        {
-                            self.report_inconclusive(subject, Some(branch), cond.loc, "dead-branch");
-                        }
-                        if matches!(then_reachable, Some(SatResult::Unsat)) {
-                            self.report(
-                                "DEAD_BRANCH",
-                                subject,
-                                Some(branch),
-                                cond.loc,
-                                "Unreachable `if` branch: condition is always `false` under global rules and prior `assume` guards.",
-                                Some("{\"branch\":\"then\",\"reason\":\"condition unsatisfiable\"}".to_string()),
-                            );
-                        }
-                        if matches!(else_reachable, Some(SatResult::Unsat)) {
-                            self.report(
-                                "DEAD_BRANCH",
-                                subject,
-                                Some(branch),
-                                cond.loc,
-                                "Unreachable `else` branch: `if` condition is always `true` under global rules and prior `assume` guards.",
-                                Some("{\"branch\":\"else\",\"reason\":\"negated condition unsatisfiable\"}".to_string()),
-                            );
-                        }
-                    }
-                    let mut t_ass = assumes.clone();
-                    t_ass.push(cond.clone());
-                    self.check_dead_if_branches(subject, branch, params, then_body, &t_ass);
-                    self.check_dead_if_branches(subject, branch, params, else_body, &assumes);
-                }
-                _ => {}
-            }
-        }
     }
 
     fn check_pii_egress(
@@ -4316,12 +3438,100 @@ impl<'a> Verifier<'a> {
             return;
         }
 
-        println!("[{}] {}:{}:{} ({})", kind, self.filename, loc.line, loc.col, subject);
+        // File 0 is the checked file (shown with its layer annotation); others are imports.
+        let file = match self.spec.source_files.get(loc.file) {
+            Some(imported) if loc.file > 0 => imported.as_str(),
+            _ => self.filename,
+        };
+        println!("[{}] {}:{}:{} ({})", kind, file, loc.line, loc.col, subject);
         println!("  {}", message);
         if let Some(cx) = counterexample_json {
             println!("  Counterexample: {}", cx);
         }
         println!();
+    }
+}
+
+/// A call chain below some node and the traffic amplification its retries cause.
+#[derive(Clone)]
+struct RetryChain {
+    amp: u64,
+    /// Callees in call order (the starting node excluded).
+    path: Vec<String>,
+}
+
+/// The worst retry chains starting at `node`, indexed by retrying hops: 0, 1 and 2-or-more.
+/// Memoized per node, so shared sub-graphs are explored once (linear in the call graph).
+/// Call cycles (reported as ACTION_CALL_CYCLE) are cut at the back edge.
+fn worst_retry_chains(
+    node: &str,
+    edges: &[(String, String, u32, SrcLoc)],
+    memo: &mut std::collections::HashMap<String, [Option<RetryChain>; 3]>,
+    on_stack: &mut Vec<String>,
+) -> [Option<RetryChain>; 3] {
+    if let Some(known) = memo.get(node) {
+        return known.clone();
+    }
+    on_stack.push(node.to_string());
+    let mut best: [Option<RetryChain>; 3] = [Some(RetryChain { amp: 1, path: Vec::new() }), None, None];
+    for (_, callee, retries, _) in edges.iter().filter(|(u, _, _, _)| u == node) {
+        if on_stack.contains(callee) {
+            continue;
+        }
+        let below = worst_retry_chains(callee, edges, memo, on_stack);
+        for (hops_below, chain) in below.iter().enumerate() {
+            let Some(chain) = chain else { continue };
+            let hops = (hops_below + usize::from(*retries > 0)).min(2);
+            // Chains without any retry amplify nothing; the empty chain already covers them.
+            if hops == 0 {
+                continue;
+            }
+            let amp = chain.amp.saturating_mul(1 + u64::from(*retries));
+            if best[hops].as_ref().is_none_or(|b| amp > b.amp) {
+                let mut path = vec![callee.clone()];
+                path.extend(chain.path.iter().cloned());
+                best[hops] = Some(RetryChain { amp, path });
+            }
+        }
+    }
+    on_stack.pop();
+    memo.insert(node.to_string(), best.clone());
+    best
+}
+
+/// Lock acquisition order across all flows.
+struct LockGraph {
+    /// `adj[a]` contains `b` when some flow locks a `b` row while holding an `a` row.
+    adj: Vec<Vec<usize>>,
+    edge_flows: Vec<(usize, usize, String, SrcLoc)>,
+    /// `(resource, flow, loc)`: a second row of the same type locked inside an enclosing tx.
+    same_type_nested: Vec<(usize, String, SrcLoc)>,
+}
+
+/// Program-order state for the TOCTOU scan: state checks made before the first remote call.
+#[derive(Clone, Default)]
+struct YieldScan {
+    checked: Vec<String>,
+    yield_call: Option<String>,
+}
+
+/// The statement blocks nested directly in `st` (if/else arms, tx and for-loop bodies).
+/// Walkers recurse through this so a new block-bearing statement cannot be missed.
+fn nested_blocks(st: &Stmt) -> Vec<&[Stmt]> {
+    match &st.kind {
+        StmtKind::If { then_body, else_body, .. } => vec![then_body, else_body],
+        StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => vec![body],
+        _ => Vec::new(),
+    }
+}
+
+/// Visits every statement, including all nested ones, in program order.
+fn walk_stmts<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt)) {
+    for st in stmts {
+        visit(st);
+        for block in nested_blocks(st) {
+            walk_stmts(block, visit);
+        }
     }
 }
 

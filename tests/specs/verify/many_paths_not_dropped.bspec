@@ -1,0 +1,32 @@
+// expect: finding INVARIANT_VIOLATION
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    limit : int
+}
+rule R_NON_NEGATIVE {
+    forall a: Account => a.balance >= 0
+}
+action Pay(a: Account, amount: int, f1: bool, f2: bool, f3: bool, f4: bool, f5: bool) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if amount > 5 {
+                a.limit = 1
+            } else {
+                a.balance = a.balance - 100
+            }
+            if f1 { a.limit = 2 } else { a.limit = 3 }
+            if f2 { a.limit = 2 } else { a.limit = 3 }
+            if f3 { a.limit = 2 } else { a.limit = 3 }
+            if f4 { a.limit = 2 } else { a.limit = 3 }
+            if f5 { a.limit = 2 } else { a.limit = 3 }
+        }
+    }
+}
