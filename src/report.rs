@@ -7,7 +7,7 @@
 //! finds it.
 
 use crate::ast::{Expr, ExprKind, ParamDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
-use crate::verify::{json_escape_str, verify_spec_collect_until, VerifyFinding, VerifyOptions};
+use crate::verify::{json_escape_str, rules_satisfiable, VerifyFinding};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use std::fmt::Write as _;
@@ -447,47 +447,26 @@ impl<'s> ContradictionCores<'s> {
     }
 }
 
-/// Checks whether subsets of one view's rules contradict, on a copy of the view without its
-/// flows (they play no part in whether the rules can hold together).
+/// Checks whether subsets of one view's rules contradict.
 struct RuleChecker<'s> {
     spec: &'s Spec,
-    rules_only: std::cell::RefCell<Spec>,
     deadline: Instant,
 }
 
 impl<'s> RuleChecker<'s> {
     fn new(spec: &'s Spec, deadline: Instant) -> Self {
-        let rules_only = Spec {
-            source_files: spec.source_files.clone(),
-            subsystems: spec.subsystems.clone(),
-            systems: spec.systems.clone(),
-            layers: spec.layers.clone(),
-            groups: spec.groups.clone(),
-            group_closure: spec.group_closure.clone(),
-            resources: spec.resources.clone(),
-            relations: spec.relations.clone(),
-            ..Spec::default()
-        };
-        RuleChecker { spec, rules_only: std::cell::RefCell::new(rules_only), deadline }
+        RuleChecker { spec, deadline }
     }
 
     /// Whether the rules `rule_idxs` alone are contradictory: `Some(false)` also when the
     /// check was undecided (which keeps rules in the core: more context, never a wrong merge);
     /// `None` when the budget ran out.
     fn contradict(&self, rule_idxs: &[usize]) -> Option<bool> {
-        if Instant::now() >= self.deadline {
-            return None;
+        match rules_satisfiable(self.spec, rule_idxs, Some(self.deadline)) {
+            Some(satisfiable) => Some(!satisfiable),
+            None if Instant::now() >= self.deadline => None,
+            None => Some(false),
         }
-        let mut rules_only = self.rules_only.borrow_mut();
-        rules_only.rules = rule_idxs.iter().map(|&r| self.spec.rules[r].clone()).collect();
-        // TODO(verify API): a public "are these rules satisfiable" query would avoid running
-        // the verifier's other (here empty) checks and its culprit search.
-        let opts = VerifyOptions { scope: 3, json_mode: false };
-        let (findings, complete) = verify_spec_collect_until(&rules_only, opts, self.deadline);
-        if !complete {
-            return None;
-        }
-        Some(findings.iter().any(|f| f.kind == "RULE_CONTRADICTION"))
     }
 }
 

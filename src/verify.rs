@@ -123,8 +123,45 @@ pub fn verify_spec_collect_until(spec: &Spec, mut opts: VerifyOptions, deadline:
     (v.collected, !v.stopped_at_deadline)
 }
 
+/// Whether the rules `rule_idxs` of `spec` can hold together in a state with at least one row
+/// of every resource: the `RULE_CONTRADICTION` question alone, without the other checks, the
+/// flows, or the search for the rule to blame. `None` when undecided: the solver gave up, or
+/// `deadline` passed (also while a query ran: the solver is cancelled then).
+pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std::time::Instant>) -> Option<bool> {
+    let check = || {
+        let mut v = Verifier::without_flows(spec, VerifyOptions { scope: 3, json_mode: false });
+        let rule_exprs: Vec<BoolExpr> = rule_idxs.iter().map(|&i| v.eval_rule(i)).collect();
+        match v.rules_hold_in_nonempty_state(&rule_exprs) {
+            SatResult::Sat(_) => Some(true),
+            SatResult::Unsat => Some(false),
+            SatResult::Unknown => None,
+        }
+    };
+    let Some(deadline) = deadline else { return check() };
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let never_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (result, gave_up) = crate::smt::cancellation::run_cancellable(deadline, never_cancelled, check);
+    if gave_up {
+        None
+    } else {
+        result
+    }
+}
+
 impl<'a> Verifier<'a> {
     fn new(spec: &'a Spec, opts: VerifyOptions) -> Self {
+        Self::with_summary(spec, opts, summary::SpecSummary::build(spec))
+    }
+
+    /// A verifier for questions about rules only: it skips summarizing the flows.
+    fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
+        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default()))
+    }
+
+    fn with_summary(spec: &'a Spec, mut opts: VerifyOptions, summary: summary::SpecSummary) -> Self {
+        opts.scope = opts.scope.clamp(2, 8);
         let mut solver = Solver::new();
         let scope = opts.scope;
         // Slots `0..scope` are generic actors; slots `scope..scope+systems.len()` are named systems.
@@ -203,7 +240,7 @@ impl<'a> Verifier<'a> {
             collected: Vec::new(),
             deadline: None,
             stopped_at_deadline: false,
-            summary: std::rc::Rc::new(summary::SpecSummary::build(spec)),
+            summary: std::rc::Rc::new(summary),
             call_effects: std::cell::OnceCell::new(),
             permission_free_writes: std::collections::HashMap::new(),
         }
@@ -366,10 +403,7 @@ impl<'a> Verifier<'a> {
     fn check_rules_satisfiable(&mut self, rule_exprs: &[BoolExpr]) {
         let first_rule_loc = self.spec.rules.first().map_or(SrcLoc { line: 1, col: 1, file: 0 }, |r| r.loc);
         self.solver.push();
-        for r in 0..self.spec.resources.len() {
-            let ex = self.pre[r].exists[0].clone();
-            self.solver.assert(ex);
-        }
+        self.assert_some_row_of_every_resource();
         self.solver.push();
         for rule_expr in rule_exprs {
             self.solver.assert(rule_expr.clone());
@@ -405,6 +439,26 @@ impl<'a> Verifier<'a> {
             SatResult::Unknown => self.report_inconclusive("Rules", None, first_rule_loc, "rule satisfiability"),
         }
         self.solver.pop();
+    }
+
+    fn assert_some_row_of_every_resource(&mut self) {
+        for r in 0..self.spec.resources.len() {
+            let ex = self.pre[r].exists[0].clone();
+            self.solver.assert(ex);
+        }
+    }
+
+    /// Whether `rule_exprs` hold together in a state with a row of every resource (see
+    /// `rules_satisfiable`).
+    fn rules_hold_in_nonempty_state(&mut self, rule_exprs: &[BoolExpr]) -> SatResult {
+        self.solver.push();
+        self.assert_some_row_of_every_resource();
+        for rule_expr in rule_exprs {
+            self.solver.assert(rule_expr.clone());
+        }
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     fn eval_rule(&mut self, rule_idx: usize) -> BoolExpr {
