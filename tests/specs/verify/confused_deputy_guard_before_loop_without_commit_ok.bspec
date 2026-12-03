@@ -1,0 +1,50 @@
+// Control for confused_deputy_guard_before_committing_loop_is_stale: the loop commits nothing,
+// so the guard read before it still proves the credit.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+resource Log {
+    states { Open }
+    initial Open
+    n : int
+    bonus : int
+}
+relation owner(Actor, Account)
+action Other(l: Log) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "O" locks(l) {
+            l.n = 1
+        }
+    }
+}
+permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, l: Log, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        for x in query Log {
+            b.balance = b.balance + a.bonus
+        }
+    }
+}

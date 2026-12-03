@@ -4768,10 +4768,19 @@ impl<'a> Verifier<'a> {
                     let returns = self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.clone());
                     let val = self.fresh_value_of(&returns.unwrap_or(ValueType::Int));
                     env.push(var_name, val);
+                    if path.tx_depth == 0 && self.callee_commits(callee) {
+                        path.start_new_epoch();
+                    }
                 }
                 // Conditions on what the callee writes no longer hold, and values reading it
-                // are not the pre-state's.
-                StmtKind::Call { .. } => path.written.extend(self.cells_written_by(st, rows)),
+                // are not the pre-state's. A callee that commits (outside a `tx`, where it does
+                // not join one) is a commit point of this flow too.
+                StmtKind::Call { callee, .. } => {
+                    path.written.extend(self.cells_written_by(st, rows));
+                    if path.tx_depth == 0 && self.callee_commits(callee) {
+                        path.start_new_epoch();
+                    }
+                }
                 // Upserted and created rows are not debits (see README), but an upsert may
                 // update any existing row of its type.
                 StmtKind::Upsert { var_name, .. } => {
@@ -4788,6 +4797,12 @@ impl<'a> Verifier<'a> {
                 StmtKind::ForQuery { var_name, body, .. } => {
                     let val = self.fresh_row();
                     env.push(var_name, val);
+                    // From the second iteration on, the body runs after the commits of the
+                    // previous one: what the path read before the loop is stale in the body
+                    // (over-approximated for the first iteration too).
+                    if self.stmts_commit(body, path.tx_depth > 0) {
+                        path.start_new_epoch();
+                    }
                     // An earlier iteration may already have written what the body writes.
                     let mut loop_path = path.clone();
                     walk_stmts(body, &mut |inner| loop_path.written.extend(self.cells_written_by(inner, rows)));
@@ -4820,6 +4835,26 @@ impl<'a> Verifier<'a> {
             }
         }
         true
+    }
+
+    /// Whether calling action `callee` commits: it (or an action it calls) runs a top-level
+    /// `tx`, or writes or creates rows (committed when it returns).
+    fn callee_commits(&self, callee: &str) -> bool {
+        let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return false };
+        self.summary.committed_txs.get(cidx).is_some_and(|txs| txs.count > 0)
+            || self.summary.actions.get(cidx).is_some_and(|flow| flow.commits_writes())
+    }
+
+    /// Whether running `stmts` (inside a `tx` if `in_tx`) passes a commit point: a top-level
+    /// `tx`, or a call outside a `tx` to an action that commits.
+    fn stmts_commit(&self, stmts: &[Stmt], in_tx: bool) -> bool {
+        stmts.iter().any(|st| match &st.kind {
+            StmtKind::Tx { .. } => !in_tx,
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => !in_tx && self.callee_commits(callee),
+            StmtKind::If { then_body, else_body, .. } => self.stmts_commit(then_body, in_tx) || self.stmts_commit(else_body, in_tx),
+            StmtKind::ForQuery { body, .. } => self.stmts_commit(body, in_tx),
+            _ => false,
+        })
     }
 
     /// `classify_block` for an `if`; returns whether some arm falls through. Each arm starts
