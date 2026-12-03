@@ -1,0 +1,32 @@
+// Pay holds row a while Bump locks another Account row b: swapped concurrent calls lock ABBA.
+// expect: finding LOCK_ORDER_DEADLOCK
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Bump(x: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(x) {
+            x.balance = x.balance + 1
+        }
+    }
+}
+action Pay(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(a) {
+            a.balance = a.balance + 1
+            call Bump(b)
+        }
+    }
+}
