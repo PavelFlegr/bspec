@@ -94,9 +94,8 @@ edits made while it was being checked, and the response's `"overwritten_writes"`
 
 The studio stores one subsystem per layer: the `subsystem` line right before its `layer` line. If
 the `subsystem` lines name different subsystems, each must come right before a `layer` line, one per
-layer, or the import is refused (`400`; `load`, which cannot see where the lines were, refuses only
-when their count differs from the number of layers); lines that all name the same subsystem apply to
-every layer, and without one a layer's is `Main`.
+layer (a reopened layer may repeat its own), or the import (`400`) or `load` is refused; lines that
+all name the same subsystem apply to every layer, and without one a layer's is `Main`.
 
 A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
 first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store

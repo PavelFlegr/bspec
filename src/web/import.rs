@@ -102,7 +102,7 @@ fn check_import(source: &str, deadline: Instant) -> Result<PreparedImport, NotPr
     let rejected = |message: String| NotPrepared::Rejected(message);
     let spec = db::parse_source(IMPORT_LABEL, source).map_err(rejected)?;
     reject_import_lines(&spec)?;
-    db::check_subsystem_lines(source).map_err(rejected)?;
+    db::check_subsystem_lines(&spec).map_err(rejected)?;
     db::check_layer_count(&spec).map_err(rejected)?;
     for view in db::layer_views(&spec) {
         check_deadline(deadline)?;

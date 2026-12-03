@@ -198,11 +198,7 @@ impl<'a, 's> Parser<'a, 's> {
     fn parse(&mut self) -> Result<(), String> {
         while self.cur.kind != TokenKind::Eof {
             match self.cur.kind {
-                TokenKind::Subsystem => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    self.spec.subsystems.push(name);
-                }
+                TokenKind::Subsystem => self.parse_subsystem()?,
                 TokenKind::System => {
                     self.ensure_default_layer();
                     self.parse_system()?;
@@ -470,6 +466,22 @@ impl<'a, 's> Parser<'a, 's> {
             }
         }
         Ok(out)
+    }
+
+    /// `subsystem X`, and the `layer` line right after it, if any: the layer it names the
+    /// subsystem of. Recorded here because only the token order says which layer that is.
+    fn parse_subsystem(&mut self) -> Result<(), String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Subsystem)?;
+        let name = self.expect_ident()?;
+        let layer_idx = if self.cur.kind == TokenKind::Layer {
+            self.parse_layer()?;
+            Some(self.current_layer)
+        } else {
+            None
+        };
+        self.spec.subsystems.push(SubsystemDecl { name, loc, layer_idx });
+        Ok(())
     }
 
     fn parse_layer(&mut self) -> Result<(), String> {
