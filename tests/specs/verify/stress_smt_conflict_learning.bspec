@@ -1,0 +1,99 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+// Generated fuzz spec (rev4 corpus s321): one flow whose solver queries have ~1200 boolean
+// atoms over ~200 integers. The DPLL search without conflict learning ran out of its work
+// budget after 20 s; CDCL with LRA explanations decides it in a fraction of a second.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+    index (note)
+    index (balance)
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+    index (amount)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule OwnerPos { forall o: Owner => o.limit >= 0 }
+action Dec(d: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+            assume d.balance >= 1
+            d.balance = d.balance - 1
+        }
+    }
+}
+action W(a: Account, b: Account, o: Owner, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Owner, Transfer) {
+            if k >= b.note {
+                assume a.balance + 1 == b.balance
+            } else {
+                assume b.balance < 0
+                if b != a {
+                    create Account { balance: b.note - 1, note: -1, owner: b.owner }
+                    create Account { balance: k, note: k, owner: a.owner }
+                }
+                if b.note < b.note - 2 {
+                    let q3 = query Account by(balance == 2)
+                    assume 1 == 3
+                    create Account { balance: -1, note: a.note, owner: a.owner }
+                }
+            }
+            if o.limit <= b.note {
+                for x5 in query Account by(balance == -1) {
+                    x5.note = k
+                    x5.balance = -1
+                }
+                let t6 = query Transfer by(amount == a.note - 3)
+            }
+            call Dec(b)
+            assume o.limit <= a.note + 2
+            a.balance = k
+        }
+        tx "T1" locks(Account, Owner, Transfer) {
+            let q7 = query Account by(note == 0)
+            let q8 = query Account by(note == q7.note)
+            call Dec(q7)
+            if k < 0 {
+                b.balance = q7.note
+                o.limit = k
+                create Account { balance: 3, note: b.balance, owner: b.owner }
+            } else {
+                if k == q8.balance {
+                    q8.balance = -1
+                    q8.note = -1
+                } else {
+                    b.note = 3
+                    create Account { balance: q7.balance - 3, note: o.limit, owner: a.owner }
+                }
+            }
+            for x11 in query Account by(balance == k) {
+                q8.balance = k
+            }
+        }
+    }
+}
