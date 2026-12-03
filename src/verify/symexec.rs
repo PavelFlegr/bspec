@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use super::{Val, Verifier};
 use crate::ast::*;
-use crate::smt::{BoolExpr, LinExpr, Model, SatResult};
+use crate::smt::{cancellation, BoolExpr, LinExpr, Model, SatResult};
 use constraints::{same_bool, same_val, ConstraintStore, StoreMark};
 pub(super) use constraints::iff;
 pub(super) use effects::Cell;
@@ -52,6 +52,12 @@ use write_steps::WriteStep;
 /// would bind rows forever. The flow reading a row assumes its rules anyway. Row-local rules are
 /// assumed on every row; see `assume_rules_on_pre` and `assume_rules_on_rows_read`.
 const MAX_ASSUMPTION_DEPTH: usize = 2;
+
+/// How many rows one run assumes reference-following rules on beyond `MAX_ASSUMPTION_DEPTH`.
+/// Rows fan out (three references per type, six types: 729 rows at the end of the chain), so
+/// past this the rules of further rows are only assumed when the flow reads them, and the run
+/// says so (`assumptions_cut`).
+const MAX_DEEP_ASSUMED_ROWS: usize = 32;
 
 /// A `forall v: R => body(v)` conjunct of a rule. The body may read other rows through `ref`
 /// fields, relations and groups, but contains no nested quantifier.
@@ -430,6 +436,12 @@ pub(super) struct SymExec<'v, 'a> {
     pub mutated_types: Vec<usize>,
     /// A non-linear product was replaced by an unknown value: models may be spurious.
     pub saw_nonlinear: bool,
+    /// Some row's reference-following rules were not assumed although its chain of types
+    /// would have allowed it (`MAX_DEEP_ASSUMED_ROWS`, or the job ran out of time): a dead
+    /// branch or liveness trap that needs them may be missed.
+    pub assumptions_cut: bool,
+    /// Rows whose reference-following rules were assumed beyond `MAX_ASSUMPTION_DEPTH`.
+    deep_assumed_rows: usize,
     type_wide_changes: Vec<TypeWideChange>,
     live: BoolExpr,
     pending: PendingChecks,
@@ -481,6 +493,8 @@ pub(super) struct SymExec<'v, 'a> {
     distinct_rows: Vec<BoolExpr>,
     /// Set while executing a duplicate run (`run_again`).
     duplicate_run: Option<DuplicateRun>,
+    /// Location of the `query` statement whose row `select_row` is selecting (see there).
+    query_stmt_loc: Option<SrcLoc>,
     /// Path guards of the statements enclosing the current one, outermost first: whatever
     /// holds where one of them ran holds where the current statement runs.
     enclosing_guards: Vec<BoolExpr>,
@@ -511,6 +525,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             model_concurrency: true,
             mutated_types: Vec::new(),
             saw_nonlinear: false,
+            assumptions_cut: false,
+            deep_assumed_rows: 0,
             type_wide_changes: Vec::new(),
             live: BoolExpr::True,
             pending: PendingChecks::default(),
@@ -538,6 +554,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             next_step_id: 0,
             distinct_rows: Vec::new(),
             duplicate_run: None,
+            query_stmt_loc: None,
             enclosing_guards: Vec::new(),
             record_spawns: false,
             spawned: Vec::new(),
@@ -632,8 +649,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
 
     /// Delivers an event the first run spawned (see `spawned`): the handler for the state its
     /// primary row is in, where the spawn happened.
+    ///
+    /// Like the duplicate run, the delivery stops where an `assume` fails or a query finds no
+    /// row: what it committed before stays, its later writes do not happen on that path.
     pub fn run_spawned(&mut self, spawn: &SpawnedEvent, params: &[ParamDecl], dispatch: &EventDispatch) {
         self.start_run(false);
+        let outer_run = self.duplicate_run.replace(DuplicateRun {
+            stopped: BoolExpr::False,
+            committed: self.slots.iter().map(|s| s.cur.clone()).collect(),
+        });
         let outer_bindings = self.bindings.len();
         for (idx, p) in params.iter().enumerate() {
             let binding = match (resource_type(&p.ty), spawn.args.get(idx)) {
@@ -657,6 +681,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
             self.commit(&spawn.guard, end.unwrap_or(SrcLoc { line: 0, col: 0, file: 0 }));
         }
         self.bindings.truncate(outer_bindings);
+        // The delivery's result is what it committed before it stopped.
+        let committed: Vec<RowValues> = (0..self.slots.len()).map(|slot| self.committed_values(slot)).collect();
+        for (slot, values) in committed.into_iter().enumerate() {
+            self.slots[slot].cur = values;
+        }
+        self.duplicate_run = outer_run;
     }
 
     fn start_run(&mut self, replaying: bool) {
@@ -794,6 +824,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
                 let (Some(v), Some(ridx)) = (var_name, self.resource_idx(res_name)) else { return };
                 let filters = self.query_filters(ridx, filter_cols, filter_values);
+                self.query_stmt_loc = Some(st.loc);
                 let binding = if self.replaying {
                     // A duplicate run selects again: the first run may have changed which rows
                     // match (`claim the next free job` claims another one).
@@ -801,6 +832,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 } else {
                     self.environment(st.loc, "query", |ex| Binding::Row(ex.select_row(ridx, v, true, &filters, guard)))
                 };
+                self.query_stmt_loc = None;
                 self.bindings.push((v.clone(), binding));
             }
             StmtKind::Call { callee, args, .. } => self.apply_call_effects(callee, args, guard, st.loc),
@@ -1658,6 +1690,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let may_find_nothing = !filters.is_empty() || (require_alive && !matches!(self.slots[own].cur.alive, BoolExpr::True));
         let ran = if may_find_nothing {
             let found = self.store.fresh_bool();
+            // A `query` statement finding nothing ends the flow like a `return`: outside a
+            // transaction, the writes made so far are final there.
+            if let Some(loc) = self.query_stmt_loc.take().filter(|_| self.tx_depth == 0) {
+                let none = self.store.named(BoolExpr::and(vec![guard.clone(), BoolExpr::not(found.clone())]));
+                if self.check_rules {
+                    self.check_pending_rules(Checkpoint::Commit, &none, loc);
+                }
+                self.record_duplicate_commit(&none);
+            }
             self.continue_only_where(guard, found.clone());
             BoolExpr::and(vec![guard.clone(), found])
         } else {
@@ -2003,8 +2044,17 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// assumes the checked rule first (`assume_checked_rule_on_pre`).
     fn assume_rules_on_pre(&mut self, slot: usize) {
         let ridx = self.slots[slot].ridx;
-        let follow_references =
-            self.assumption_chain.len() < MAX_ASSUMPTION_DEPTH || !self.assumption_chain.contains(&ridx);
+        let mut follow_references = self.assumption_chain.len() < MAX_ASSUMPTION_DEPTH;
+        let reads_references = self.rules.iter().any(|r| r.ridx == ridx && !r.row_local);
+        if !follow_references && reads_references && !self.assumption_chain.contains(&ridx) {
+            // Binding rows here can take long: stop when the job's time is up.
+            if self.deep_assumed_rows < MAX_DEEP_ASSUMED_ROWS && !cancellation::should_stop() {
+                self.deep_assumed_rows += 1;
+                follow_references = true;
+            } else {
+                self.assumptions_cut = true;
+            }
+        }
         self.assume_rules_on_pre_where(slot, |rule| rule.row_local || follow_references);
         self.slots[slot].pre_fully_assumed = follow_references;
     }

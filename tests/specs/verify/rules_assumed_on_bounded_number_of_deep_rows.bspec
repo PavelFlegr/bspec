@@ -1,0 +1,71 @@
+// expect: finding INCONCLUSIVE
+// expect: no-finding DEAD_BRANCH
+// Rules fan out through three references per type over six types (729 rows): only a bounded
+// number of rows get their rules assumed, the check says so, and it stays fast.
+subsystem S
+layer test
+resource T0 {
+    v : int
+    x : ref T1
+    y : ref T1
+    z : ref T1
+}
+resource T1 {
+    v : int
+    x : ref T2
+    y : ref T2
+    z : ref T2
+}
+resource T2 {
+    v : int
+    x : ref T3
+    y : ref T3
+    z : ref T3
+}
+resource T3 {
+    v : int
+    x : ref T4
+    y : ref T4
+    z : ref T4
+}
+resource T4 {
+    v : int
+    x : ref T5
+    y : ref T5
+    z : ref T5
+}
+resource T5 {
+    v : int
+    x : ref T6
+    y : ref T6
+    z : ref T6
+}
+resource T6 {
+    v : int
+    x : ref T7
+    y : ref T7
+    z : ref T7
+}
+resource T7 {
+    v : int
+}
+rule R0 { forall t: T0 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R1 { forall t: T1 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R2 { forall t: T2 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R3 { forall t: T3 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R4 { forall t: T4 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R5 { forall t: T5 => t.v >= t.x.v + t.y.v + t.z.v }
+rule R6 { forall t: T6 => t.v >= t.x.v + t.y.v + t.z.v }
+action W(a: T0) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.v < 0 {
+                a.v = 1
+            }
+        }
+    }
+}

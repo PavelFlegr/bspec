@@ -1,0 +1,37 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// The event spawned by the first run stops at its failed `assume` before writing count = 7,
+// so on that path the first delivery leaves count = 9 and the duplicate writes 7.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+    note : int
+}
+event Fix(o: Order) idempotent {
+    on Pending
+    on Done {
+        tx "F1" locks(o) {
+            o.count = 9
+        }
+        tx "F2" locks(o) {
+            assume o.note == 0
+            o.count = 7
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = 7
+            o.state = Done
+            spawn Fix(o)
+        }
+    }
+    on Done {
+        tx "P2" locks(o) {
+            o.count = 7
+        }
+    }
+}

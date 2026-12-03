@@ -254,6 +254,7 @@ impl<'a> Verifier<'a> {
                 self.nonlinear_seen.set(true);
                 continue;
             }
+            let mut cut_reported = false;
             for point in std::mem::take(&mut ex.if_points) {
                 let mut undecided = false;
                 let mut arm_reachable = |cond: BoolExpr| {
@@ -271,6 +272,17 @@ impl<'a> Verifier<'a> {
                 let else_live = arm_reachable(BoolExpr::not(point.cond.clone()));
                 if undecided {
                     findings.push(inconclusive(&flow, point.loc, "dead branch check"));
+                } else if ex.assumptions_cut && (then_live || else_live) && !cut_reported {
+                    // A live arm might be dead under the rules of rows the run did not bind.
+                    cut_reported = true;
+                    findings.push(PendingFinding {
+                        kind: "INCONCLUSIVE",
+                        subject: flow.subject.clone(),
+                        branch: flow.branch.clone(),
+                        loc: point.loc,
+                        message: "The dead branch checks of this flow did not assume the rules of every row the rules reach (too many rows, through references); a branch they find reachable may still be dead.".to_string(),
+                        counterexample: "null".to_string(),
+                    });
                 }
                 if !then_live && !else_live {
                     // The whole `if` is unreachable; that is reported at the enclosing branch.
@@ -489,7 +501,13 @@ impl<'a> Verifier<'a> {
                             BoolExpr::eq_lin(&w.after, &LinExpr::constant(to as i64)),
                         ];
                         match ex.query(committed, &goals) {
-                            SatResult::Sat(_) => edges[ridx].push((from, to)),
+                            SatResult::Sat(_) => {
+                                edges[ridx].push((from, to));
+                                // The edge may need a row whose rules the run did not assume.
+                                if ex.assumptions_cut {
+                                    self.liveness_undecided.set(true);
+                                }
+                            }
                             SatResult::Unsat => {}
                             // An undecided edge may or may not exist: keep it (no spurious trap)
                             // and flag the run so liveness results are not reported as proven.
