@@ -1,0 +1,14 @@
+// The same name in sibling blocks is not shadowing.
+// expect: ok
+resource A { states { X } k: int index (k) }
+action F(n: int) {
+    on NotFound on ResourceUnavailable on Timeout
+    on Ok {
+        if n > 0 {
+            let t = query A by(k == 1)
+        } else {
+            let t = query A by(k == 2)
+        }
+        for t in query A by(k == 3) { }
+    }
+}

@@ -677,6 +677,21 @@ impl Scope {
         self.items.push((name.to_string(), ty));
     }
 
+    /// Binds a variable introduced by a statement or quantifier. Rebinding a name already in
+    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable) is an
+    /// error: the verifier tracks rows, locks and writes by variable name, so a shadowed
+    /// `a` inside `tx locks(a)` would pass for the locked row while naming another one.
+    fn bind(&mut self, names: &SourceNames, loc: SrcLoc, name: &str, ty: ValueType, errors: &mut Vec<String>) {
+        if self.lookup(name).is_some() {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("'{}' is already defined in this scope; use a different name instead of shadowing it", name),
+            ));
+        }
+        self.push(name, ty);
+    }
+
     fn lookup(&self, name: &str) -> Option<&ValueType> {
         self.items
             .iter()
@@ -962,12 +977,15 @@ fn check_expr(
             if let Some(ridx) = ctx.resources.iter().position(|r| &r.name == res_name) {
                 *res_idx = Some(ridx);
                 let saved = sc.items.len();
-                sc.push(
+                sc.bind(
+                    names,
+                    loc,
                     var_name,
                     ValueType::Resource {
                         name: res_name.clone(),
                         res_idx: Some(ridx),
                     },
+                    errors,
                 );
                 sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
@@ -1153,14 +1171,14 @@ fn check_stmt_list(
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                     match ret_ty {
-                        Some(rt) => sc.push(var_name, rt.clone()),
+                        Some(rt) => sc.bind(names, loc, var_name, rt.clone(), errors),
                         None => {
                             errors.push(fmt_err(
                                 names,
                                 loc,
                                 format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
                             ));
-                            sc.push(var_name, ValueType::Unknown);
+                            sc.bind(names, loc, var_name, ValueType::Unknown, errors);
                         }
                     }
                 } else {
@@ -1169,7 +1187,7 @@ fn check_stmt_list(
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
-                    sc.push(var_name, ValueType::Unknown);
+                    sc.bind(names, loc, var_name, ValueType::Unknown, errors);
                 }
             }
             StmtKind::Call { callee, args, has_arg_list, .. } => {
@@ -1287,12 +1305,15 @@ fn check_stmt_list(
                         }
                     }
                     if let Some(v) = var_name {
-                        sc.push(
+                        sc.bind(
+                            names,
+                            loc,
                             v,
                             ValueType::Resource {
                                 name: res_name.clone(),
                                 res_idx: Some(ridx),
                             },
+                            errors,
                         );
                     }
                 } else {
@@ -1302,7 +1323,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in create statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.push(v, ValueType::Unknown);
+                        sc.bind(names, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1341,12 +1362,15 @@ fn check_stmt_list(
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     check_query_filters(names, ctx, sc, "query", ridx, loc, filter_cols, filter_values, errors);
                     if let Some(v) = var_name {
-                        sc.push(
+                        sc.bind(
+                            names,
+                            loc,
                             v,
                             ValueType::Resource {
                                 name: res_name.clone(),
                                 res_idx: Some(ridx),
                             },
+                            errors,
                         );
                     }
                 } else {
@@ -1356,7 +1380,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in query statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.push(v, ValueType::Unknown);
+                        sc.bind(names, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1443,12 +1467,15 @@ fn check_stmt_list(
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
                     check_query_filters(names, ctx, sc, "for-query", ridx, loc, filter_cols, filter_values, errors);
                     let saved = sc.items.len();
-                    sc.push(
+                    sc.bind(
+                        names,
+                        loc,
                         var_name,
                         ValueType::Resource {
                             name: res_name.clone(),
                             res_idx: Some(ridx),
                         },
+                        errors,
                     );
                     check_stmt_block(
                         names, ctx, actions, events, expected_return, sc, body,
