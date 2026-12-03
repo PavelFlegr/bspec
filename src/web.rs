@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ast::Spec;
-use crate::db::{BindVal, Db};
+use crate::db::{self, BindVal, Db};
 use crate::layers;
 use crate::optimize;
 use crate::parser;
@@ -346,9 +346,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<(&'static str,
     if method == "POST" && path == "/api/import" {
         let obj = parse_json_object(body)?;
         let bspec_src = req_str(&obj, "bspec")?;
-        let mut spec = Spec::default();
-        parser::parse_into_spec("import.bspec", &bspec_src, &mut spec)?;
-        db.replace_from_spec(&spec)?;
+        let spec = db::parse_source("import.bspec", &bspec_src)?;
+        db.import_checked("import.bspec", &spec, || db::parse_source("import.bspec", &bspec_src))?;
         return Ok(("200 OK", "application/json", build_state_json(db)?));
     }
 

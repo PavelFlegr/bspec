@@ -251,3 +251,15 @@ fn malformed_json_is_rejected() {
         assert_eq!(server.send_json("POST", "/api/rules", &bad).0, 400, "accepted {:?}", bad);
     }
 }
+
+#[test]
+fn import_refuses_specs_that_do_not_check() {
+    let server = Server::start();
+    let typo = "layer product\\nresource R { states { A, B } initial A }\\n\
+                layer eng refines product\\nrefine resource R { states { C } map C -> A map Typo -> B }\\n";
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", typo));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("Typo"), "{}", body);
+    let (_, state) = server.get_state();
+    assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
+}

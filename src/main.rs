@@ -272,7 +272,16 @@ fn main() {
                 process::exit(1);
             }
         };
-        if let Err(e) = database.replace_from_spec(&spec) {
+        // Re-reads the files for each layer view the import check resolves.
+        let parse_fresh = || {
+            let mut fresh = ast::Spec::default();
+            let mut fresh_visited = HashSet::new();
+            for p in &paths {
+                load_file_recursive(Path::new(p), &mut fresh_visited, &mut fresh)?;
+            }
+            Ok(fresh)
+        };
+        if let Err(e) = database.import_checked(&paths[0], &spec, parse_fresh) {
             eprintln!("error: failed to load spec into '{}': {}", db_path, e);
             process::exit(1);
         }
