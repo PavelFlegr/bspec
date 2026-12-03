@@ -1,0 +1,31 @@
+// The cascade loop returns after deleting its first card, so later cards keep pointing at the
+// deleted account. A return after the loop's delete used to leave it a full cascade.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action Close(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            delete a
+            for c in query Card by(acct == a) {
+                delete c
+                return 0
+            }
+        }
+    }
+}

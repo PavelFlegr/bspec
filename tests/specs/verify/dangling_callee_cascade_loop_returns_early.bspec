@@ -1,0 +1,44 @@
+// The callee's cascade loop may return after its first card, so it does not cover the
+// caller's delete of the account (also when the delete comes after the call).
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action DropCards(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Drop" locks(a) {
+            for c in query Card by(acct == a) {
+                delete c
+                if c.state == Active {
+                    return 1
+                }
+            }
+        }
+    }
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            let n = call DropCards(a)
+            delete a
+        }
+    }
+}

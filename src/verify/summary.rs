@@ -679,7 +679,8 @@ impl<'s> BodyScanner<'s> {
 /// A loop that deletes every row it visits: `for c in query Card by(acct == a) { delete c }`
 /// (the rows referencing `a`) or an unfiltered `for c in query Card { delete c }` (all rows).
 /// The `delete` must run on every iteration (not under an `if`, a nested loop or after a
-/// `return`). The loop itself may run zero times: then no row references the deleted one.
+/// `return`), and the body must not `return` at all: the loop must visit every row. The loop
+/// itself may run zero times: then no row references the deleted one.
 pub(super) struct LoopCascade<'s> {
     /// The row name the filter compares the `ref` field with; `None` for an unfiltered loop.
     pub target: Option<&'s str>,
@@ -691,11 +692,14 @@ pub(super) struct LoopCascade<'s> {
 pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<'s>> {
     let StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } = &st.kind else { return None };
     let referencing = spec.resources.iter().position(|r| r.name == *res_name)?;
-    let mut deletes_each_row = false;
+    let (mut deletes_each_row, mut may_exit_early) = (false, false);
     walk_positions(body, &mut |inner, at| {
         deletes_each_row |= at.always_runs() && matches!(&inner.kind, StmtKind::Delete { target_name, by_key: None } if target_name == var_name);
+        may_exit_early |= matches!(inner.kind, StmtKind::Return { .. });
     });
-    if !deletes_each_row {
+    // A `return` anywhere in the body (even after the delete) may end the loop after its first
+    // rows, leaving the rest pointing at the deleted row.
+    if !deletes_each_row || may_exit_early {
         return None;
     }
     match (filter_cols.as_slice(), filter_values.as_slice()) {
