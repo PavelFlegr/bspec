@@ -4533,7 +4533,8 @@ impl<'a> Verifier<'a> {
         // are conditions read before the first `tx`, like an `assume` there: they hold only
         // until the flow enters one (see `WritePath::condition_is_stale`), so they are kept
         // apart in `run.fresh_permission`. Conjuncts on parameters (and relations) hold
-        // throughout.
+        // throughout, and so does what a row-reading conjunct says about them (see
+        // `eval_lasting_part`).
         run.fresh_permission = None;
         if !permissions.is_empty() {
             let mut any_lasting = Vec::new();
@@ -4562,6 +4563,8 @@ impl<'a> Verifier<'a> {
                         lasting.push(holds.clone());
                     } else {
                         reads_rows = true;
+                        let relaxation = run.abstract_row_atoms.then_some(&mut rx);
+                        lasting.push(self.eval_lasting_part(&mut perm_env, conjunct, relaxation));
                     }
                     all.push(holds);
                 }
@@ -4581,6 +4584,36 @@ impl<'a> Verifier<'a> {
         }
         self.solver.pop();
         out
+    }
+
+    /// What permission condition `expr` still says once the rows it reads may have changed
+    /// (after the flow's first commit): its atoms that read row fields become unknowns, the
+    /// rest is evaluated as usual (under the relaxation `rx` in a relaxed run). So
+    /// `(n <= 100) or (src.balance >= 1000 and n > 0)` keeps `n <= 100 or n > 0` instead of
+    /// being dropped whole: a disjunct's parameter facts outlive its row reads.
+    fn eval_lasting_part(&mut self, env: &mut Env, expr: &Expr, mut rx: Option<&mut RowRelaxation>) -> BoolExpr {
+        let mut reads = Vec::new();
+        collect_field_reads(expr, &mut reads);
+        if reads.is_empty() {
+            return match rx {
+                Some(rx) => self.eval_relaxed(env, expr, rx),
+                None => self.eval_expr(env, expr).into_bool(),
+            };
+        }
+        match &expr.kind {
+            ExprKind::Binary { op: op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Implies), lhs, rhs } => {
+                let l = self.eval_lasting_part(env, lhs, rx.as_deref_mut());
+                let r = self.eval_lasting_part(env, rhs, rx);
+                match op {
+                    BinaryOp::And => BoolExpr::and(vec![l, r]),
+                    BinaryOp::Or => BoolExpr::or(vec![l, r]),
+                    _ => BoolExpr::implies(l, r),
+                }
+            }
+            ExprKind::Unary { op: UnaryOp::Not, operand } => BoolExpr::not(self.eval_lasting_part(env, operand, rx)),
+            // An atom reading rows (a comparison, quantifier, ...): unknown now.
+            _ => BoolExpr::Var(self.solver.fresh_bool()),
+        }
     }
 
     /// `expr` (boolean) under the unaliased relaxation `rx` (see `RowRelaxation`).

@@ -1,0 +1,29 @@
+// Only the first disjunct of the permission bounds `amount` without reading rows; the second
+// bounds it only through src.balance, which is stale inside the tx. So some permitted call
+// may credit dst by a negative amount: the lasting part of the disjunction is not enough.
+// expect: finding CONFUSED_DEPUTY
+// expect: output 'dst'
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst, amount) {
+    (actor in Customer and owner(actor, src) and amount > 0 and amount <= 100)
+    or (actor in Customer and owner(actor, src) and src.balance >= 1000 and amount > src.balance - 2000)
+}
+action Move(src: Account, dst: Account, amount: int) {
+    on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+    on Ok {
+        tx "M" locks(src, dst) {
+            assume src.balance >= amount
+            src.balance = src.balance - amount
+            dst.balance = dst.balance + amount
+        }
+    }
+}

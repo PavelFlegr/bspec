@@ -1,0 +1,28 @@
+// Both disjuncts of the permission say `amount > 0`; the second also reads src.balance. The
+// row read is stale inside the tx, but `amount > 0` still holds there, so crediting dst by
+// `amount` is a credit. The whole disjunction used to be dropped after the first commit.
+// expect: ok
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, src, dst, amount) {
+    (actor in Customer and owner(actor, src) and amount > 0 and amount <= 100)
+    or (actor in Customer and owner(actor, src) and src.balance >= 1000 and amount > 0)
+}
+action Move(src: Account, dst: Account, amount: int) {
+    on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+    on Ok {
+        tx "M" locks(src, dst) {
+            assume src.balance >= amount
+            src.balance = src.balance - amount
+            dst.balance = dst.balance + amount
+        }
+    }
+}
