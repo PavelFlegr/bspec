@@ -150,17 +150,8 @@ pub fn resolve_layers(
                     state_name,
                     loc,
                 } => {
-                    let declared = layer_or_ancestor_has_state(spec, tidx, res_name, state_name);
-                    if !declared {
-                        errors.push(format!(
-                            "{}: UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}'",
-                            names.at(*loc),
-                            res_name,
-                            state_name,
-                            spec.layers[d.from_layer].name,
-                            spec.layers[tidx].name,
-                            spec.layers[tidx].name
-                        ));
+                    if let Some(problem) = state_delegation_problem(spec, d.from_layer, tidx, res_name, state_name) {
+                        errors.push(format!("{}: {}", names.at(*loc), problem));
                     }
                 }
             }
@@ -736,6 +727,53 @@ fn layer_or_ancestor_handles_event(spec: &Spec, layer_idx: usize, event_name: &s
     spec.events.iter().any(|e| {
         e.name == event_name && is_ancestor_or_same(&spec.layers, layer_idx, e.layer_idx)
     })
+}
+
+/// Why delegating state `res_name.state_name` from layer `from` to its ancestor `target`
+/// fails, if it does. A state a lower layer adds through `refine resource` is never declared
+/// in the target, and does not need delegating: its `map Child -> Parent` already tells the
+/// ancestor which of its own states the row is in.
+fn state_delegation_problem(
+    spec: &Spec,
+    from: usize,
+    target: usize,
+    res_name: &str,
+    state_name: &str,
+) -> Option<String> {
+    if layer_or_ancestor_has_state(spec, target, res_name, state_name) {
+        return None;
+    }
+    let (from_name, target_name) = (&spec.layers[from].name, &spec.layers[target].name);
+    let resource_visible = spec
+        .resources
+        .iter()
+        .any(|r| r.name == res_name && is_ancestor_or_same(&spec.layers, from, r.layer_idx));
+    if !resource_visible {
+        return Some(format!(
+            "delegation error: unknown resource '{}' in `state {}.{}` (not declared in '{}' or its ancestors)",
+            res_name, res_name, state_name, from_name
+        ));
+    }
+    let adding_refinement = spec.refine_resources.iter().find(|rr| {
+        rr.name == res_name
+            && is_ancestor_or_same(&spec.layers, from, rr.layer_idx)
+            && rr.added_states.iter().any(|s| s == state_name)
+    });
+    if let Some(rr) = adding_refinement {
+        let mapping = rr
+            .state_maps
+            .iter()
+            .find(|m| m.child_state == state_name)
+            .map_or(String::new(), |m| format!(" (mapped to {})", m.parent_state));
+        return Some(format!(
+            "delegation error: '{}' is added by layer '{}'{}; state delegation is unnecessary, remove it (the `map` tells '{}' which of its states the row is in)",
+            state_name, spec.layers[rr.layer_idx].name, mapping, target_name
+        ));
+    }
+    Some(format!(
+        "UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}' or its ancestors",
+        res_name, state_name, from_name, target_name, target_name
+    ))
 }
 
 fn layer_or_ancestor_has_state(

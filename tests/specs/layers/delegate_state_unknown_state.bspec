@@ -1,0 +1,5 @@
+// expect: error UNHANDLED_DELEGATION: state 'Order.Zip' was delegated from 'eng' to 'product' but is not declared in 'product' or its ancestors
+layer product
+resource Order { states { Pending, Done } }
+layer eng refines product
+delegate to product { state Order.Zip }

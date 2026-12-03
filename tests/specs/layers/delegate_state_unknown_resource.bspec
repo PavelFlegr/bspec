@@ -1,0 +1,6 @@
+// A typo in the resource name used to be reported as an undeclared state.
+// expect: error unknown resource 'Nope' in `state Nope.Zip` (not declared in 'eng' or its ancestors)
+layer product
+resource Order { states { Pending, Done } }
+layer eng refines product
+delegate to product { state Nope.Zip }
