@@ -27,6 +27,7 @@ fn print_usage() {
     eprintln!("  bspec-rs compile  [--target go] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
+    eprintln!("  bspec-rs migrate  <old.bspec> <new.bspec> [--out <dir>]");
     eprintln!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
@@ -267,6 +268,83 @@ fn run_command() {
                 eprintln!("error: {}", e);
                 process::exit(1);
             }
+        }
+        return;
+    }
+
+    if args[1] == "migrate" {
+        let mut out_file: Option<String> = None;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out" if i + 1 < args.len() => {
+                    i += 1;
+                    out_file = Some(args[i].clone());
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown migrate argument '{}'", flag);
+                    print_usage();
+                    process::exit(2);
+                }
+                p => positional.push(p.to_string()),
+            }
+            i += 1;
+        }
+        if positional.len() != 2 {
+            print_usage();
+            process::exit(2);
+        }
+        let load_resolved = |path: &str| -> ast::Spec {
+            let mut spec = ast::Spec::default();
+            let mut visited = HashSet::new();
+            if let Err(e) = load_file_recursive(Path::new(path), &mut visited, &mut spec) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+            if let Err(errs) = layers::resolve_layers(path, &mut spec, None) {
+                for e in errs { eprintln!("{}", e); }
+                process::exit(1);
+            }
+            if let Err(errs) = sema::sema_check(path, &mut spec) {
+                for e in errs { eprintln!("{}", e); }
+                process::exit(1);
+            }
+            spec
+        };
+        let old_spec = load_resolved(&positional[0]);
+        let new_spec = load_resolved(&positional[1]);
+        let mig = diff::generate_migration_sql(&old_spec, &new_spec);
+        if let Some(ref dir) = out_file {
+            let out_path = Path::new(dir);
+            if let Err(e) = fs::create_dir_all(out_path) {
+                eprintln!("error: failed to create '{}': {}", dir, e);
+                process::exit(1);
+            }
+            for (fname, content) in [
+                ("01_expand.sql", &mig.expand_sql),
+                ("02_backfill.sql", &mig.backfill_sql),
+                ("03_contract.sql", &mig.contract_sql),
+            ] {
+                let fp = out_path.join(fname);
+                if let Err(e) = fs::write(&fp, content) {
+                    eprintln!("error: failed to write '{}': {}", fp.display(), e);
+                    process::exit(1);
+                }
+            }
+            println!(
+                "Wrote 3-stage zero-downtime migration to {}/ (expand={}, backfill={}, contract={})",
+                dir, mig.expand_ops, mig.backfill_ops, mig.contract_ops
+            );
+            println!("  {}/01_expand.sql", dir);
+            println!("  {}/02_backfill.sql", dir);
+            println!("  {}/03_contract.sql", dir);
+        } else {
+            println!("{}\n{}\n{}", mig.expand_sql, mig.backfill_sql, mig.contract_sql);
+            eprintln!(
+                "-- 3-stage plan: expand={} op(s), backfill={} op(s), contract={} op(s)",
+                mig.expand_ops, mig.backfill_ops, mig.contract_ops
+            );
         }
         return;
     }

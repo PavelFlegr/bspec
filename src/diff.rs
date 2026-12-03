@@ -21,6 +21,342 @@ pub fn diff_specs(old: &Spec, new: &Spec) -> Vec<BreakingChange> {
     out
 }
 
+pub struct MigrationPlan {
+    pub expand_sql: String,
+    pub backfill_sql: String,
+    pub contract_sql: String,
+    pub expand_ops: usize,
+    pub backfill_ops: usize,
+    pub contract_ops: usize,
+}
+
+fn to_snake(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if ch == '.' || ch == '-' || ch == ' ' {
+            out.push('_');
+        } else if ch.is_ascii_uppercase() {
+            if i > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sql_col_def(f: &FieldDecl) -> String {
+    match &f.ty {
+        ValueType::Int => "BIGINT NOT NULL DEFAULT 0".to_string(),
+        ValueType::Bool => "BOOLEAN NOT NULL DEFAULT FALSE".to_string(),
+        ValueType::Key | ValueType::Actor => "TEXT NOT NULL DEFAULT ''".to_string(),
+        ValueType::Resource { name, .. } => {
+            format!("TEXT NOT NULL REFERENCES {}(id)", to_snake(name))
+        }
+        _ => "TEXT NOT NULL DEFAULT ''".to_string(),
+    }
+}
+
+fn sql_col_type_only(f: &FieldDecl) -> &'static str {
+    match &f.ty {
+        ValueType::Int => "BIGINT",
+        ValueType::Bool => "BOOLEAN",
+        _ => "TEXT",
+    }
+}
+
+fn idx_name(tbl: &str, cols: &[String]) -> String {
+    let joined: Vec<String> = cols.iter().map(|c| to_snake(c)).collect();
+    format!("idx_{}_{}", tbl, joined.join("_"))
+}
+
+/// Generates a 3-stage zero-downtime Expand -> Backfill -> Contract PostgreSQL migration plan.
+/// - Stage 1 (`01_expand.sql`):   Backwards-compatible additions (new tables/columns, widened state checks,
+///                                 shadow columns for type changes, concurrent new indexes). Deploy BEFORE new code.
+/// - Stage 2 (`02_backfill.sql`): Data migration (remap removed states via `map` parent/initial, backfill shadow
+///                                 columns). Run while rolling out new code.
+/// - Stage 3 (`03_contract.sql`): Safe cleanup (tighten state checks with NOT VALID + VALIDATE, swap shadow
+///                                 columns, drop old columns/indexes/tables). Deploy AFTER old code is drained.
+pub fn generate_migration_sql(old: &Spec, new: &Spec) -> MigrationPlan {
+    let mut expand = String::from(
+        "-- =====================================================================\n\
+         -- STAGE 1: EXPAND (safe to run BEFORE deploying new application code)\n\
+         -- 100% backwards-compatible with both old and new application versions.\n\
+         -- =====================================================================\n\n",
+    );
+    let mut backfill = String::from(
+        "-- =====================================================================\n\
+         -- STAGE 2: BACKFILL / MIGRATE DATA (run during rollout / dual-write)\n\
+         -- Migrates existing rows so Stage 3 contraction can succeed safely.\n\
+         -- =====================================================================\n\n",
+    );
+    let mut contract = String::from(
+        "-- =====================================================================\n\
+         -- STAGE 3: CONTRACT (run AFTER all old application instances are drained)\n\
+         -- Tightens constraints and removes obsolete columns, indexes & tables.\n\
+         -- =====================================================================\n\n",
+    );
+
+    let mut expand_ops = 0usize;
+    let mut backfill_ops = 0usize;
+    let mut contract_ops = 0usize;
+
+    // 1. Added & Modified Resources
+    for nr in &new.resources {
+        let tbl = to_snake(&nr.name);
+        let Some(or) = old.resources.iter().find(|r| r.name == nr.name) else {
+            // Brand new table -> Stage 1 (Expand)
+            expand_ops += 1;
+            expand.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n    id TEXT PRIMARY KEY", tbl));
+            if !nr.states.is_empty() {
+                let quoted: Vec<String> = nr.states.iter().map(|s| format!("'{}'", s)).collect();
+                let def = nr.initial_state.as_deref().unwrap_or(nr.states[0].as_str());
+                expand.push_str(&format!(
+                    ",\n    state TEXT NOT NULL DEFAULT '{}' CONSTRAINT {}_state_check CHECK (state IN ({}))",
+                    def,
+                    tbl,
+                    quoted.join(", ")
+                ));
+            }
+            for f in &nr.fields {
+                let pii = if f.is_pii { " -- PII / SENSITIVE" } else { "" };
+                expand.push_str(&format!(",\n    {} {}{}", to_snake(&f.name), sql_col_def(f), pii));
+            }
+            expand.push_str(",\n    version BIGINT NOT NULL DEFAULT 0\n);\n");
+            for ix in &nr.indexes {
+                let cols: Vec<String> = ix.columns.iter().map(|c| to_snake(c)).collect();
+                let uniq = if ix.is_unique { "UNIQUE " } else { "" };
+                let iname = idx_name(&tbl, &ix.columns);
+                expand.push_str(&format!(
+                    "CREATE {}INDEX IF NOT EXISTS {} ON {} ({});\n",
+                    uniq,
+                    iname,
+                    tbl,
+                    cols.join(", ")
+                ));
+            }
+            expand.push('\n');
+            continue;
+        };
+
+        // State enum evolution:
+        //  - Stage 1 (Expand): widen CHECK to `old.states ∪ new.states` if any new state was added
+        //  - Stage 2 (Backfill): remap rows in removed states -> parent mapped state (or new initial state)
+        //  - Stage 3 (Contract): tighten CHECK to `new.states` using NOT VALID + VALIDATE CONSTRAINT
+        if or.states != nr.states {
+            let added: Vec<&String> = nr.states.iter().filter(|s| !or.states.contains(s)).collect();
+            let removed: Vec<&String> = or.states.iter().filter(|s| !nr.states.contains(s)).collect();
+
+            if !added.is_empty() {
+                expand_ops += 1;
+                let mut union_states = or.states.clone();
+                for s in &added {
+                    union_states.push((*s).clone());
+                }
+                let uq: Vec<String> = union_states.iter().map(|s| format!("'{}'", s)).collect();
+                expand.push_str(&format!(
+                    "-- Widen {}.state to accept both old and new states\n\
+                     ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}_state_check;\n\
+                     ALTER TABLE {} ADD CONSTRAINT {}_state_check CHECK (state IN ({})) NOT VALID;\n\
+                     ALTER TABLE {} VALIDATE CONSTRAINT {}_state_check;\n\n",
+                    tbl, tbl, tbl, tbl, tbl, uq.join(", "), tbl, tbl
+                ));
+            }
+
+            if !removed.is_empty() {
+                let fallback = nr
+                    .initial_state
+                    .as_deref()
+                    .or_else(|| nr.states.first().map(|s| s.as_str()))
+                    .unwrap_or("Active");
+                for rem in &removed {
+                    backfill_ops += 1;
+                    // Use `map ChildState -> ParentState` from old spec if present!
+                    let target = or
+                        .states
+                        .iter()
+                        .position(|s| s == *rem)
+                        .and_then(|idx| or.state_parent_map.get(idx).copied().flatten())
+                        .and_then(|pidx| or.states.get(pidx))
+                        .filter(|ps| nr.states.contains(ps))
+                        .map(|s| s.as_str())
+                        .unwrap_or(fallback);
+                    backfill.push_str(&format!(
+                        "-- Remap removed state '{}.{}' -> '{}'\n\
+                         UPDATE {} SET state = '{}' WHERE state = '{}';\n\n",
+                        nr.name, rem, target, tbl, target, rem
+                    ));
+                }
+
+                if !nr.states.is_empty() {
+                    contract_ops += 1;
+                    let nq: Vec<String> = nr.states.iter().map(|s| format!("'{}'", s)).collect();
+                    contract.push_str(&format!(
+                        "-- Tighten {}.state to new state set (zero-downtime NOT VALID + VALIDATE)\n\
+                         ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}_state_check;\n\
+                         ALTER TABLE {} ADD CONSTRAINT {}_state_check CHECK (state IN ({})) NOT VALID;\n\
+                         ALTER TABLE {} VALIDATE CONSTRAINT {}_state_check;\n\n",
+                        tbl, tbl, tbl, tbl, tbl, nq.join(", "), tbl, tbl
+                    ));
+                }
+            }
+        }
+
+        // Columns: added (Expand) / type-changed (3-stage shadow column!) / removed (Contract)
+        for nf in &nr.fields {
+            let col = to_snake(&nf.name);
+            match or.fields.iter().find(|f| f.name == nf.name) {
+                None => {
+                    expand_ops += 1;
+                    let pii = if nf.is_pii { " -- PII / SENSITIVE" } else { "" };
+                    expand.push_str(&format!(
+                        "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {};{}\n",
+                        tbl,
+                        col,
+                        sql_col_def(nf),
+                        pii
+                    ));
+                }
+                Some(of) if of.ty != nf.ty => {
+                    // 3-stage zero-downtime column type migration via shadow column `<col>_v2`
+                    let new_ty = sql_col_type_only(nf);
+                    let shadow = format!("{}_v2", col);
+                    expand_ops += 1;
+                    expand.push_str(&format!(
+                        "-- Type change on {}.{}: add shadow column '{}' (avoid table rewrite lock)\n\
+                         ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {};\n\n",
+                        tbl, col, shadow, tbl, shadow, new_ty
+                    ));
+                    backfill_ops += 1;
+                    backfill.push_str(&format!(
+                        "-- Backfill shadow column '{}.{}' from '{}'\n\
+                         UPDATE {} SET {} = CAST({} AS {}) WHERE {} IS NULL;\n\n",
+                        tbl, shadow, col, tbl, shadow, col, new_ty, shadow
+                    ));
+                    contract_ops += 1;
+                    contract.push_str(&format!(
+                        "-- Swap shadow column '{}.{}' into '{}'\n\
+                         ALTER TABLE {} DROP COLUMN IF EXISTS {};\n\
+                         ALTER TABLE {} RENAME COLUMN {} TO {};\n\n",
+                        tbl, shadow, col, tbl, col, tbl, shadow, col
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Removed columns -> Stage 3 (Contract)
+        for of in &or.fields {
+            if !nr.fields.iter().any(|f| f.name == of.name) {
+                let col = to_snake(&of.name);
+                contract_ops += 1;
+                contract.push_str(&format!(
+                    "ALTER TABLE {} DROP COLUMN IF EXISTS {};\n",
+                    tbl, col
+                ));
+            }
+        }
+
+        // Added indexes -> Stage 1 (Expand, CONCURRENTLY)
+        for nix in &nr.indexes {
+            let existed = or
+                .indexes
+                .iter()
+                .any(|oix| oix.is_unique == nix.is_unique && oix.columns == nix.columns);
+            if !existed {
+                expand_ops += 1;
+                let cols: Vec<String> = nix.columns.iter().map(|c| to_snake(c)).collect();
+                let uniq = if nix.is_unique { "UNIQUE " } else { "" };
+                let iname = idx_name(&tbl, &nix.columns);
+                expand.push_str(&format!(
+                    "CREATE {}INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({});\n",
+                    uniq,
+                    iname,
+                    tbl,
+                    cols.join(", ")
+                ));
+            }
+        }
+
+        // Dropped indexes -> Stage 3 (Contract, CONCURRENTLY)
+        for oix in &or.indexes {
+            let kept = nr
+                .indexes
+                .iter()
+                .any(|nix| nix.is_unique == oix.is_unique && nix.columns == oix.columns);
+            if !kept {
+                contract_ops += 1;
+                let iname = idx_name(&tbl, &oix.columns);
+                contract.push_str(&format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {};\n",
+                    iname
+                ));
+            }
+        }
+    }
+
+    // 2. Removed Resources -> Stage 3 (Contract)
+    for or in &old.resources {
+        if !new.resources.iter().any(|r| r.name == or.name) {
+            let tbl = to_snake(&or.name);
+            contract_ops += 1;
+            contract.push_str(&format!("DROP TABLE IF EXISTS {};\n", tbl));
+        }
+    }
+
+    // 3. Infrastructure tables (idempotency_keys & outbox_events) -> Stage 1 (Expand)
+    let old_idem = old.actions.iter().any(|a| a.idempotency_key.is_some())
+        || old.events.iter().any(|e| e.idempotency_key.is_some());
+    let new_idem = new.actions.iter().any(|a| a.idempotency_key.is_some())
+        || new.events.iter().any(|e| e.idempotency_key.is_some());
+    if !old_idem && new_idem {
+        expand_ops += 1;
+        expand.push_str(
+            "\nCREATE TABLE IF NOT EXISTS idempotency_keys (\n\
+             \x20   action_name TEXT NOT NULL,\n\
+             \x20   idem_key    TEXT NOT NULL,\n\
+             \x20   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\
+             \x20   PRIMARY KEY (action_name, idem_key)\n\
+             );\n",
+        );
+    }
+
+    if old.events.is_empty() && !new.events.is_empty() {
+        expand_ops += 1;
+        expand.push_str(
+            "\nCREATE TABLE IF NOT EXISTS outbox_events (\n\
+             \x20   id           BIGSERIAL PRIMARY KEY,\n\
+             \x20   event_name   TEXT NOT NULL,\n\
+             \x20   payload_json JSONB NOT NULL,\n\
+             \x20   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\
+             \x20   published_at TIMESTAMPTZ\n\
+             );\n\
+             CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;\n",
+        );
+    }
+
+    if expand_ops == 0 {
+        expand.push_str("-- No expand operations required.\n");
+    }
+    if backfill_ops == 0 {
+        backfill.push_str("-- No backfill operations required.\n");
+    }
+    if contract_ops == 0 {
+        contract.push_str("-- No contract operations required.\n");
+    }
+
+    MigrationPlan {
+        expand_sql: expand,
+        backfill_sql: backfill,
+        contract_sql: contract,
+        expand_ops,
+        backfill_ops,
+        contract_ops,
+    }
+}
+
 fn change(kind: &'static str, subject: impl Into<String>, message: String) -> BreakingChange {
     BreakingChange {
         kind,
