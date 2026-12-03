@@ -3859,7 +3859,7 @@ impl<'a> Verifier<'a> {
         let staff_gidx = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
         let internal_gidx = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
         // Computed on first use: specs without guarded effectful actions pay nothing.
-        let mut callee_writes: Option<Vec<Vec<ArgWrite>>> = None;
+        let mut flow_effects: Option<DeputyFlows> = None;
         for aidx in 0..self.spec.actions.len() {
             if self.out_of_time() {
                 return;
@@ -3870,48 +3870,51 @@ impl<'a> Verifier<'a> {
             let perms_for_act: Vec<usize> = (0..self.spec.permissions.len())
                 .filter(|&i| self.spec.permissions[i].action_idx == Some(aidx))
                 .collect();
-            let has_effects = self.spec.actions[aidx].branches.iter().any(|b| !b.body.is_empty());
+            let has_effects = self.spec.actions[aidx].branches.iter().any(|b| !b.body.is_empty()) || self.summary.actions[aidx].has_effects();
             if perms_for_act.is_empty() || !has_effects {
                 continue;
             }
-            let callee_writes = match &callee_writes {
-                Some(w) => w,
-                None => callee_writes.insert(self.callee_arg_writes()),
+            let flows = match &flow_effects {
+                Some(f) => f,
+                None => flow_effects.insert(self.deputy_flow_effects()),
             };
             let own_writes = self.classify_row_writes(FlowOwner::Action(aidx), true);
-            let writes = self.arg_writes(aidx, &own_writes, callee_writes);
-            let key_selected = self.key_selected_debits(aidx, &own_writes, callee_writes);
+            let writes = self.arg_writes(aidx, &own_writes, flows);
+            let key_selected = self.key_selected_debits(aidx, &own_writes, flows);
             self.report_key_selected_debits(aidx, &params, &perms_for_act, &key_selected, staff_gidx, internal_gidx);
 
-            let mut checked_types: Vec<usize> = Vec::new();
-            for p in &params {
-                let ValueType::Resource { name: ref rname, res_idx: Some(ridx) } = p.ty else { continue };
-                if checked_types.contains(&ridx) {
-                    continue;
+            // Resource types in order of first appearance among the written or passed rows.
+            let mut types: Vec<usize> = Vec::new();
+            for (row, _) in &writes {
+                if let Some(t) = self.arg_row_type(&params, *row) {
+                    if !types.contains(&t) {
+                        types.push(t);
+                    }
                 }
-                checked_types.push(ridx);
+            }
+            for ridx in types {
                 if !self.resource_has_ownership(ridx) {
                     continue;
                 }
-                let typed_positions: Vec<usize> = (0..params.len())
-                    .filter(|&k| matches!(params[k].ty, ValueType::Resource { res_idx: Some(ri), .. } if ri == ridx))
-                    .collect();
-                let debited: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] == ArgWrite::Debit).collect();
-                let written: Vec<usize> = typed_positions.iter().copied().filter(|&k| writes[k] != ArgWrite::None).collect();
+                let rname = self.spec.resources[ridx].name.clone();
+                let typed: Vec<(ArgRow, ArgWrite)> =
+                    writes.iter().copied().filter(|(row, _)| self.arg_row_type(&params, *row) == Some(ridx)).collect();
+                let debited: Vec<ArgRow> = typed.iter().filter(|(_, w)| *w == ArgWrite::Debit).map(|(r, _)| *r).collect();
+                let written: Vec<ArgRow> = typed.iter().filter(|(_, w)| *w != ArgWrite::None).map(|(r, _)| *r).collect();
                 // Each entry is one requirement: the actor must have authority over some row in it.
-                let requirements: Vec<Vec<usize>> = if !debited.is_empty() {
-                    debited.iter().map(|&k| vec![k]).collect()
+                let requirements: Vec<Vec<ArgRow>> = if !debited.is_empty() {
+                    debited.iter().map(|&r| vec![r]).collect()
                 } else if !written.is_empty() {
                     vec![written]
                 } else {
-                    vec![typed_positions]
+                    vec![typed.iter().map(|(r, _)| *r).filter(|r| matches!(r, ArgRow::Param(_))).collect()]
                 };
 
                 let mut exposed_args: Vec<String> = Vec::new();
                 let mut undecided = false;
                 for unowned in &requirements {
                     match self.unrelated_actor_permitted_any_aliasing(aidx, &params, &perms_for_act, ridx, unowned, staff_gidx, internal_gidx) {
-                        SatResult::Sat(_) => exposed_args.extend(unowned.iter().map(|&k| params[k]._name.clone())),
+                        SatResult::Sat(_) => exposed_args.extend(unowned.iter().map(|&r| self.arg_row_name(&params, r))),
                         SatResult::Unknown => undecided = true,
                         SatResult::Unsat => {}
                     }
@@ -3932,12 +3935,32 @@ impl<'a> Verifier<'a> {
                             "{{\"action\":{},\"params\":[{}],\"resource\":{},\"issue\":\"permission allows unrelated non-staff actor\"}}",
                             json_escape_str(&act_name),
                             args_json.join(","),
-                            json_escape_str(rname)
+                            json_escape_str(&rname)
                         )),
                     );
                 } else if undecided {
                     self.report_inconclusive(&act_name, None, act_loc, "confused-deputy");
                 }
+            }
+        }
+    }
+
+    /// The resource type of an argument row.
+    fn arg_row_type(&self, params: &[ParamDecl], row: ArgRow) -> Option<usize> {
+        let summary_row = match row {
+            ArgRow::Param(k) => summary::RowRef::Param(k),
+            ArgRow::ParamRef(k, f) => summary::RowRef::ParamRef(k, f),
+        };
+        summary::row_type(self.spec, params, summary_row)
+    }
+
+    /// How an argument row is written in messages: `a`, or `c.acct` for a referenced row.
+    fn arg_row_name(&self, params: &[ParamDecl], row: ArgRow) -> String {
+        match row {
+            ArgRow::Param(k) => params[k]._name.clone(),
+            ArgRow::ParamRef(k, f) => {
+                let field = self.arg_row_type(params, ArgRow::Param(k)).map(|t| self.spec.resources[t].fields[f].name.clone());
+                format!("{}.{}", params[k]._name, field.unwrap_or_default())
             }
         }
     }
@@ -3993,65 +4016,39 @@ impl<'a> Verifier<'a> {
         has_owner_relation || self.spec.resources[ridx].fields.iter().any(|f| f.ty == ValueType::Actor)
     }
 
-    /// How each argument of the action is written: directly (`own_writes`, classified under the
-    /// action's permissions) or through the calls it is passed to (`callee_writes`).
-    fn arg_writes(&self, action_idx: usize, own_writes: &[RowWrite], callee_writes: &[Vec<ArgWrite>]) -> Vec<ArgWrite> {
+    /// How each argument row of the action is written: its resource parameters (written
+    /// directly, classified under the action's permissions, or by the calls and spawns they
+    /// are passed to) and the rows their `ref` fields point at (written by calls and spawns
+    /// they are passed to as `c.acct`). Every resource parameter is listed, written or not.
+    fn arg_writes(&self, action_idx: usize, own_writes: &[RowWrite], flows: &DeputyFlows) -> Vec<(ArgRow, ArgWrite)> {
         let act = &self.spec.actions[action_idx];
-        let mut writes = vec![ArgWrite::None; act.params.len()];
+        let mut writes: Vec<(ArgRow, ArgWrite)> = (0..act.params.len())
+            .filter(|&k| matches!(act.params[k].ty, ValueType::Resource { res_idx: Some(_), .. }))
+            .map(|k| (ArgRow::Param(k), ArgWrite::None))
+            .collect();
         for w in own_writes {
             if let Some(k) = act.params.iter().position(|p| p._name == w.row) {
-                writes[k] = writes[k].max(w.write);
+                join_arg_write(&mut writes, ArgRow::Param(k), w.write);
             }
         }
-        for (k, param) in act.params.iter().enumerate() {
-            for (callee, i, _) in self.calls_passing(action_idx, &param._name) {
-                writes[k] = writes[k].max(callee_writes[callee].get(i).copied().unwrap_or(ArgWrite::None));
-            }
+        let through_calls = &flows.of(FlowOwner::Action(action_idx)).args;
+        for &(row, w) in through_calls {
+            join_arg_write(&mut writes, row, w);
         }
         writes
     }
 
-    /// `(callee, argument position, loc)` for every call in the action that passes `var`.
-    fn calls_passing(&self, action_idx: usize, var: &str) -> Vec<(usize, usize, SrcLoc)> {
-        let mut passed = Vec::new();
-        for br in &self.spec.actions[action_idx].branches {
-            walk_stmts(&br.body, &mut |st| {
-                let (StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. }) = &st.kind else { return };
-                let Some(callee) = self.spec.actions.iter().position(|a| a.name == *callee) else { return };
-                for (i, arg) in args.iter().enumerate() {
-                    if matches!(&arg.kind, ExprKind::Ident { name, .. } if name == var) {
-                        passed.push((callee, i, st.loc));
-                    }
-                }
-            });
-        }
-        passed
-    }
-
     /// Debits of rows the caller selects by value rather than passing as a parameter: rows bound
     /// by `query`, `for ... in query` or `let x = call` (written directly or passed to a callee
-    /// that debits them), and `delete Res by(key)`. A permission can only relate the actor to
-    /// parameter rows, so nothing establishes the actor's authority over these.
-    fn key_selected_debits(&self, action_idx: usize, own_writes: &[RowWrite], callee_writes: &[Vec<ArgWrite>]) -> Vec<(usize, String, SrcLoc)> {
+    /// that debits them), `delete Res by(key)`, rows a callee or spawned event selects itself
+    /// and debits, and rows referenced from such rows. A permission can only relate the actor
+    /// to parameter rows, so nothing establishes the actor's authority over these.
+    fn key_selected_debits(&self, action_idx: usize, own_writes: &[RowWrite], flows: &DeputyFlows) -> Vec<(usize, String, SrcLoc)> {
         let act = &self.spec.actions[action_idx];
         let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
         let mut selected: Vec<(String, usize)> = Vec::new();
         for br in &act.branches {
-            walk_stmts(&br.body, &mut |st| {
-                let bound = match &st.kind {
-                    StmtKind::Query { var_name: Some(v), res_name, .. } | StmtKind::ForQuery { var_name: v, res_name, .. } => {
-                        resource_named(res_name).map(|r| (v.clone(), r))
-                    }
-                    StmtKind::LetCall { var_name, callee, .. } => {
-                        match self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref()) {
-                            Some(ValueType::Resource { res_idx: Some(r), .. }) => Some((var_name.clone(), *r)),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                selected.extend(bound);
-            });
+            selected.extend(self.selected_row_bindings(&br.body));
         }
         let mut debits = Vec::new();
         for w in own_writes.iter().filter(|w| w.write == ArgWrite::Debit) {
@@ -4061,35 +4058,168 @@ impl<'a> Verifier<'a> {
                 debits.extend(resource_named(res).map(|ridx| (ridx, w.row.clone(), w.loc)));
             }
         }
-        for (var, ridx) in &selected {
-            for (callee, i, loc) in self.calls_passing(action_idx, var) {
-                if callee_writes[callee].get(i) == Some(&ArgWrite::Debit) {
-                    debits.push((*ridx, var.clone(), loc));
-                }
+        for site in self.deputy_call_sites(FlowOwner::Action(action_idx)) {
+            for (ridx, what) in flows.selected_debits_at(self, &site) {
+                debits.push((ridx, what, site.loc));
             }
         }
         debits
     }
 
-    /// Per-action argument writes including calls, without permissions (a callee's writes are
-    /// made on behalf of whoever called it), propagated through calls to a fixpoint.
-    fn callee_arg_writes(&mut self) -> Vec<Vec<ArgWrite>> {
-        let mut summaries: Vec<Vec<ArgWrite>> = Vec::with_capacity(self.spec.actions.len());
-        for aidx in 0..self.spec.actions.len() {
-            let params = &self.spec.actions[aidx].params;
-            let mut writes = vec![ArgWrite::None; params.len()];
-            for w in self.classify_row_writes(FlowOwner::Action(aidx), false) {
-                if let Some(k) = self.spec.actions[aidx].params.iter().position(|p| p._name == w.row) {
-                    writes[k] = writes[k].max(w.write);
+    /// `(variable, resource)` for rows a body selects by value: `query`, `for ... in query` and
+    /// resource-returning `let x = call`.
+    fn selected_row_bindings(&self, body: &[Stmt]) -> Vec<(String, usize)> {
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let mut selected = Vec::new();
+        walk_stmts(body, &mut |st| {
+            let bound = match &st.kind {
+                StmtKind::Query { var_name: Some(v), res_name, .. } | StmtKind::ForQuery { var_name: v, res_name, .. } => {
+                    resource_named(res_name).map(|r| (v.clone(), r))
+                }
+                StmtKind::LetCall { var_name, callee, .. } => {
+                    match self.spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref()) {
+                        Some(ValueType::Resource { res_idx: Some(r), .. }) => Some((var_name.clone(), *r)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            selected.extend(bound);
+        });
+        selected
+    }
+
+    /// Every `call` and `spawn` (with an argument list) in the flow's bodies.
+    fn deputy_call_sites(&self, owner: FlowOwner) -> Vec<DeputyCallSite> {
+        let params = self.owner_params(owner);
+        let mut sites = Vec::new();
+        for body in self.owner_bodies(owner) {
+            let selected = self.selected_row_bindings(body);
+            walk_stmts(body, &mut |st| {
+                let (target, args) = match &st.kind {
+                    StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                        match self.spec.actions.iter().position(|a| a.name == *callee) {
+                            Some(t) => (FlowOwner::Action(t), args),
+                            None => return,
+                        }
+                    }
+                    StmtKind::Spawn { event_name, args, .. } => match self.spec.events.iter().position(|e| e.name == *event_name) {
+                        Some(t) => (FlowOwner::Event(t), args),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                let args = args.iter().map(|arg| self.deputy_arg(params, &selected, arg)).collect();
+                sites.push(DeputyCallSite { target, args, loc: st.loc });
+            });
+        }
+        sites
+    }
+
+    /// What an argument expression passes, for the confused-deputy summaries.
+    fn deputy_arg(&self, params: &[ParamDecl], selected: &[(String, usize)], arg: &Expr) -> DeputyArg {
+        let row_param = |name: &str| {
+            params
+                .iter()
+                .position(|p| p._name == name && matches!(p.ty, ValueType::Resource { res_idx: Some(_), .. }))
+        };
+        match &arg.kind {
+            ExprKind::Ident { name, .. } => {
+                if let Some(k) = row_param(name) {
+                    DeputyArg::Row(ArgRow::Param(k))
+                } else if let Some(&(_, t)) = selected.iter().find(|(v, _)| v == name) {
+                    DeputyArg::Selected(t, name.clone())
+                } else {
+                    DeputyArg::Other
                 }
             }
-            summaries.push(writes);
+            ExprKind::Field { target, field, field_idx: Some(fidx), res_idx: Some(ridx), .. } => {
+                let Some(referenced) = summary_ref_target(self.spec, *ridx, *fidx) else { return DeputyArg::Other };
+                match &target.kind {
+                    ExprKind::Ident { name, .. } if row_param(name).is_some() => DeputyArg::Row(ArgRow::ParamRef(row_param(name).unwrap_or(0), *fidx)),
+                    ExprKind::Ident { name, .. } => DeputyArg::Selected(referenced, format!("{}.{}", name, field)),
+                    _ => DeputyArg::Selected(referenced, format!("{}", field)),
+                }
+            }
+            _ => DeputyArg::Other,
         }
-        propagate_param_summaries(self.spec, &mut summaries, |into, from| {
-            let joined = (*into).max(*from);
-            std::mem::replace(into, joined) != joined
-        });
-        summaries
+    }
+
+    /// Argument writes and selected-row debits of every action and event, without
+    /// permissions (a callee's writes are made on behalf of whoever called it), propagated
+    /// through calls and spawns to a fixpoint (results only grow, so cycles terminate).
+    fn deputy_flow_effects(&mut self) -> DeputyFlows {
+        let owners: Vec<FlowOwner> = (0..self.spec.actions.len())
+            .map(FlowOwner::Action)
+            .chain((0..self.spec.events.len()).map(FlowOwner::Event))
+            .collect();
+        let mut flows = DeputyFlows { action_count: self.spec.actions.len(), flows: Vec::with_capacity(owners.len()) };
+        let mut sites = Vec::with_capacity(owners.len());
+        for &owner in &owners {
+            let params = self.owner_params(owner);
+            let mut own = DeputyFlow::default();
+            let mut selected = Vec::new();
+            for body in self.owner_bodies(owner) {
+                selected.extend(self.selected_row_bindings(body));
+            }
+            for w in self.classify_row_writes(owner, false) {
+                if let Some(k) = params.iter().position(|p| p._name == w.row) {
+                    join_arg_write(&mut own.args, ArgRow::Param(k), w.write);
+                } else if w.write == ArgWrite::Debit {
+                    let selected_type = selected
+                        .iter()
+                        .find(|(v, _)| *v == w.row)
+                        .map(|&(_, t)| t)
+                        .or_else(|| w.row.strip_suffix(" by(key)").and_then(|r| self.spec.resources.iter().position(|res| res.name == r)));
+                    if let Some(t) = selected_type {
+                        if !own.selected_debits.contains(&t) {
+                            own.selected_debits.push(t);
+                        }
+                    }
+                }
+            }
+            flows.flows.push(own);
+            sites.push(self.deputy_call_sites(owner));
+        }
+        loop {
+            let mut changed = false;
+            for (i, owner_sites) in sites.iter().enumerate() {
+                for site in owner_sites {
+                    let target = flows.of(site.target).clone();
+                    let flow = &mut flows.flows[i];
+                    for &(row, w) in &target.args {
+                        let passed = match row {
+                            ArgRow::Param(p) => site.args.get(p).cloned(),
+                            ArgRow::ParamRef(p, f) => match site.args.get(p) {
+                                Some(DeputyArg::Row(ArgRow::Param(k))) => Some(DeputyArg::Row(ArgRow::ParamRef(*k, f))),
+                                Some(DeputyArg::Row(ArgRow::ParamRef(..)) | DeputyArg::Selected(..)) => {
+                                    let referenced = self.arg_row_type(self.owner_params(site.target), row);
+                                    referenced.map(|t| DeputyArg::Selected(t, String::new()))
+                                }
+                                _ => None,
+                            },
+                        };
+                        match passed {
+                            Some(DeputyArg::Row(arg_row)) => changed |= join_arg_write(&mut flow.args, arg_row, w),
+                            Some(DeputyArg::Selected(t, _)) if w == ArgWrite::Debit && !flow.selected_debits.contains(&t) => {
+                                flow.selected_debits.push(t);
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for &t in &target.selected_debits {
+                        if !flow.selected_debits.contains(&t) {
+                            flow.selected_debits.push(t);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return flows;
+            }
+        }
     }
 
     /// Classifies every row write in the flow's bodies. `x.f = v` is a credit only when
@@ -4421,13 +4551,13 @@ impl<'a> Verifier<'a> {
         params: &[ParamDecl],
         perms_for_act: &[usize],
         ridx: usize,
-        unowned: &[usize],
+        unowned: &[ArgRow],
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
     ) -> SatResult {
         // Same-type arguments may be distinct rows or aliases; concrete rows keep queries small.
         let mut relevant = self.params_mentioned_by_permissions(action_idx, params.len());
-        for &k in unowned {
+        for &(ArgRow::Param(k) | ArgRow::ParamRef(k, _)) in unowned {
             relevant[k] = true;
         }
         let Some(assignments) = self.param_row_assignments(params, &relevant) else {
@@ -4448,14 +4578,15 @@ impl<'a> Verifier<'a> {
     }
 
     /// Can a non-staff, non-internal actor (slot 0) without authority over any of the `unowned`
-    /// arguments (resource `ridx`, at rows `rows[k]`) pass any of the action's permissions?
+    /// argument rows (resource `ridx`; parameter `k` at row `rows[k]`) pass any of the
+    /// action's permissions?
     #[allow(clippy::too_many_arguments)]
     fn unrelated_actor_permitted(
         &mut self,
         params: &[ParamDecl],
         perms_for_act: &[usize],
         ridx: usize,
-        unowned: &[usize],
+        unowned: &[ArgRow],
         rows: &[usize],
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
@@ -4467,9 +4598,28 @@ impl<'a> Verifier<'a> {
         if let Some(ig) = internal_gidx {
             self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
         }
-        for &k in unowned {
-            let no_authority = BoolExpr::not(self.actor_has_authority_over(0, ridx, rows[k]));
-            self.solver.assert(no_authority);
+        for &row in unowned {
+            let authority = match row {
+                ArgRow::Param(k) => self.actor_has_authority_over(0, ridx, rows[k]),
+                ArgRow::ParamRef(k, field) => {
+                    // The referenced row is whichever row the field holds.
+                    let holder = self.arg_row_type(params, ArgRow::Param(k));
+                    match holder.map(|t| self.pre[t].fields[field][rows[k]].clone()) {
+                        Some(Val::Int(referenced)) => BoolExpr::or(
+                            (0..self.opts.scope)
+                                .map(|row| {
+                                    BoolExpr::and(vec![
+                                        BoolExpr::eq_lin(&referenced, &LinExpr::constant(row as i64)),
+                                        self.actor_has_authority_over(0, ridx, row),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                        _ => BoolExpr::False,
+                    }
+                }
+            };
+            self.solver.assert(BoolExpr::not(authority));
         }
         let mut arg_vals = Vec::with_capacity(params.len());
         for (k, ap) in params.iter().enumerate() {
@@ -4669,6 +4819,105 @@ enum ArgWrite {
 enum FlowOwner {
     Action(usize),
     Event(usize),
+}
+
+/// A row an action is handed: a resource parameter, or the row a `ref` field of one points at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArgRow {
+    Param(usize),
+    /// Parameter `.0`'s `ref` field `.1` (`c.acct`).
+    ParamRef(usize, usize),
+}
+
+/// What a call or spawn argument passes, for the confused-deputy summaries.
+#[derive(Clone)]
+enum DeputyArg {
+    /// A row the caller was handed.
+    Row(ArgRow),
+    /// A row of this type the caller selected by value (named as in the caller's source).
+    Selected(usize, String),
+    /// Anything else (scalars, created rows).
+    Other,
+}
+
+/// A `call` or `spawn` with an argument list.
+struct DeputyCallSite {
+    target: FlowOwner,
+    args: Vec<DeputyArg>,
+    loc: SrcLoc,
+}
+
+/// How a flow (with everything it calls and spawns) writes the rows it is handed, and which
+/// types it debits rows of that it selects by value.
+#[derive(Clone, Default)]
+struct DeputyFlow {
+    args: Vec<(ArgRow, ArgWrite)>,
+    selected_debits: Vec<usize>,
+}
+
+/// `DeputyFlow` of every action, then every event.
+struct DeputyFlows {
+    action_count: usize,
+    flows: Vec<DeputyFlow>,
+}
+
+impl DeputyFlows {
+    fn of(&self, owner: FlowOwner) -> &DeputyFlow {
+        match owner {
+            FlowOwner::Action(a) => &self.flows[a],
+            FlowOwner::Event(e) => &self.flows[self.action_count + e],
+        }
+    }
+
+    /// Rows selected by value that a call or spawn debits, as `(type, description)`: rows the
+    /// target selects itself, and selected rows the caller passes to it that it debits.
+    fn selected_debits_at(&self, verifier: &Verifier, site: &DeputyCallSite) -> Vec<(usize, String)> {
+        let target = self.of(site.target);
+        let target_name = match site.target {
+            FlowOwner::Action(a) => &verifier.spec.actions[a].name,
+            FlowOwner::Event(e) => &verifier.spec.events[e].name,
+        };
+        let mut debits: Vec<(usize, String)> = target.selected_debits.iter().map(|&t| (t, format!("selected inside {}", target_name))).collect();
+        for &(row, w) in &target.args {
+            if w != ArgWrite::Debit {
+                continue;
+            }
+            let (ArgRow::Param(p) | ArgRow::ParamRef(p, _)) = row;
+            let Some(DeputyArg::Selected(t, name)) = site.args.get(p) else { continue };
+            match row {
+                ArgRow::Param(_) => debits.push((*t, name.clone())),
+                ArgRow::ParamRef(_, f) => {
+                    if let Some(referenced) = summary_ref_target(verifier.spec, *t, f) {
+                        debits.push((referenced, format!("{}.{}", name, verifier.spec.resources[*t].fields[f].name)));
+                    }
+                }
+            }
+        }
+        debits
+    }
+}
+
+/// Joins `w` into the write recorded for `row`; returns whether that changed it.
+fn join_arg_write(writes: &mut Vec<(ArgRow, ArgWrite)>, row: ArgRow, w: ArgWrite) -> bool {
+    match writes.iter_mut().find(|(r, _)| *r == row) {
+        Some((_, existing)) if *existing >= w => false,
+        Some((_, existing)) => {
+            *existing = w;
+            true
+        }
+        None => {
+            writes.push((row, w));
+            true
+        }
+    }
+}
+
+/// The type a `ref` field of a resource points at.
+fn summary_ref_target(spec: &Spec, ridx: usize, field: usize) -> Option<usize> {
+    match spec.resources.get(ridx)?.fields.get(field)?.ty {
+        ValueType::Resource { res_idx: Some(t), .. } => Some(t),
+        _ => None,
+    }
 }
 
 /// One classification run of `Verifier::classify_row_writes`: the aliasing it runs under and
