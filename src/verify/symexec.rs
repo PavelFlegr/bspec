@@ -45,10 +45,12 @@ pub(super) use effects::BodyEffects;
 use effects::{field_cell_of, resource_type};
 use write_steps::WriteStep;
 
-/// Rules that read other rows are only assumed on rows reached this many references deep
-/// while assuming the rules of other rows (each assumption may reach further rows), unless the
-/// flow reads the row itself. Row-local rules are assumed on every row; see
-/// `assume_rules_on_pre` and `assume_rules_on_rows_read`.
+/// Rules that read other rows are assumed on rows reached while assuming the rules of other
+/// rows (each assumption may reach further rows) up to this many references deep, and beyond it
+/// as long as the chain of references has not come back to a type: a chain through distinct
+/// types ends, while a rule following its own type's references (`o.boss.limit >= o.limit`)
+/// would bind rows forever. The flow reading a row assumes its rules anyway. Row-local rules are
+/// assumed on every row; see `assume_rules_on_pre` and `assume_rules_on_rows_read`.
 const MAX_ASSUMPTION_DEPTH: usize = 2;
 
 /// A `forall v: R => body(v)` conjunct of a rule. The body may read other rows through `ref`
@@ -440,7 +442,9 @@ pub(super) struct SymExec<'v, 'a> {
     /// While evaluating an assignment for one possible row of the target handle, reads through
     /// that handle read that row directly (see `assign`).
     focus: Option<(usize, usize)>,
-    assumption_depth: usize,
+    /// The types of the rows whose rules are being assumed, outermost first (each assumption
+    /// binds the rows its rule reaches, whose rules are assumed in turn).
+    assumption_chain: Vec<usize>,
     static_applications: Vec<StaticApplication>,
     /// Quantifiers in flow conditions are unknown but fixed per state: `(key, value)`.
     quantifier_values: Vec<(String, BoolExpr)>,
@@ -512,7 +516,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             tracking_reads: false,
             reading_pre_state: false,
             focus: None,
-            assumption_depth: 0,
+            assumption_chain: Vec::new(),
             static_applications: Vec::new(),
             quantifier_values: Vec::new(),
             cell_epochs: HashMap::new(),
@@ -1919,10 +1923,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// on the pre-state values. Row-local rules are cheap (they bind no further rows) and
     /// always assumed: a row without them could be blamed for a violation it started with.
     /// Rules that follow references bind the rows they reach, whose rules bind more rows, so
-    /// they are only assumed up to `MAX_ASSUMPTION_DEPTH`; a rule check on a row beyond it
+    /// they are only assumed as far as `MAX_ASSUMPTION_DEPTH` allows; a rule check on a row beyond it
     /// assumes the checked rule first (`assume_checked_rule_on_pre`).
     fn assume_rules_on_pre(&mut self, slot: usize) {
-        let follow_references = self.assumption_depth < MAX_ASSUMPTION_DEPTH;
+        let ridx = self.slots[slot].ridx;
+        let follow_references =
+            self.assumption_chain.len() < MAX_ASSUMPTION_DEPTH || !self.assumption_chain.contains(&ridx);
         self.assume_rules_on_pre_where(slot, |rule| rule.row_local || follow_references);
         self.slots[slot].pre_fully_assumed = follow_references;
     }
@@ -1931,12 +1937,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn assume_rules_on_pre_where(&mut self, slot: usize, which: impl Fn(&InvariantRule) -> bool) {
         let rules = self.rules;
         let ridx = self.slots[slot].ridx;
-        self.assumption_depth += 1;
+        self.assumption_chain.push(ridx);
         for rule in rules.iter().filter(|r| r.ridx == ridx && which(r)) {
             let holds = self.rule_holds_on(rule, slot, true);
             self.store.constrain(holds);
         }
-        self.assumption_depth -= 1;
+        self.assumption_chain.pop();
     }
 
     /// The flow reads a row bound too deep for its reference-following rules to be assumed
@@ -1953,9 +1959,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 continue;
             }
             self.slots[slot].pre_fully_assumed = true;
-            let depth = std::mem::replace(&mut self.assumption_depth, 0);
+            let chain = std::mem::take(&mut self.assumption_chain);
             self.assume_rules_on_pre_where(slot, |rule| !rule.row_local);
-            self.assumption_depth = depth;
+            self.assumption_chain = chain;
         }
     }
 
