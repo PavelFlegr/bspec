@@ -251,7 +251,17 @@ const SEED_EXAMPLE_KEY: &str = "seed_example";
 /// The first release of version 3 converted '' locks too, and also subcodes next to a plain
 /// branch of the same category. DBs it already upgraded cannot be told apart from correct
 /// ones (the '' is gone), so nothing is done about them; only fresh upgrades are correct.
-const DATA_VERSION: i64 = 3;
+/// 4: a qualified action or event (`S.H`) is owned by the system its qualifier names.
+///    Earlier versions stored the system of the `system` line before it, so after
+///    `system T` an `action S.H` showed as T's (and kept `DELETE /api/systems/<T>` refused).
+const DATA_VERSION: i64 = 4;
+
+/// Sets the stored owner of qualified actions and events to their qualifier (version 4).
+/// Refinements keep '' (they are rendered as `refine action`, never owned).
+const QUALIFIED_OWNERS_FROM_QUALIFIER: &str = "UPDATE actions SET system_name = substr(name, 1, instr(name, '.') - 1)
+     WHERE is_refinement = 0 AND instr(name, '.') > 0;
+     UPDATE events SET system_name = substr(name, 1, instr(name, '.') - 1)
+     WHERE instr(name, '.') > 0;";
 
 /// Before version 2, '' was stored for "no lock"; turns it into NULL.
 const EMPTY_LOCKS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
@@ -471,6 +481,9 @@ impl Db {
         // DB as `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
         if data_version < 3 {
             self.exec(EMPTY_SUBCODES_TO_NULL)?;
+        }
+        if data_version < 4 {
+            self.exec(QUALIFIED_OWNERS_FROM_QUALIFIER)?;
         }
         self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
     }
@@ -1078,11 +1091,7 @@ impl Db {
         }
 
         for act in &spec.actions {
-            let sys_name = act
-                .system_idx
-                .and_then(|i| spec.systems.get(i))
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
+            let sys_name = stored_owner(spec, &act.name, act.system_idx);
             let params = format_params(&act.params);
             let ret_ty = act
                 .return_type
@@ -1169,11 +1178,7 @@ impl Db {
         }
 
         for ev in &spec.events {
-            let sys_name = ev
-                .system_idx
-                .and_then(|i| spec.systems.get(i))
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
+            let sys_name = stored_owner(spec, &ev.name, ev.system_idx);
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
             let ikey = ev.idempotency_key.as_deref().unwrap_or("");
@@ -1453,9 +1458,7 @@ impl Db {
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
-            if !sys_name.trim().is_empty() {
-                out.push_str(&format!("system {}\n", sys_name.trim()));
-            }
+            push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
                 if idem_key.trim().is_empty() {
                     " idempotent".to_string()
@@ -1529,9 +1532,7 @@ impl Db {
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.opt_text(7)),
         )?;
         for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
-            if !sys_name.trim().is_empty() {
-                out.push_str(&format!("system {}\n", sys_name.trim()));
-            }
+            push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
                 if idem_key.trim().is_empty() {
                     " idempotent".to_string()
@@ -1601,6 +1602,25 @@ impl Ownership {
             Ownership::Unowned => "TRIM(system_name) = ''",
             Ownership::OwnedBySystem => "TRIM(system_name) <> ''",
         }
+    }
+}
+
+/// The owner stored for an action or event of `spec`: the system its qualifier names
+/// (`S.H` is owned by `S`, as layer resolution decides, whatever `system` line came before
+/// it), else the system of the `system` line it follows, else none ('').
+fn stored_owner<'s>(spec: &'s Spec, decl_name: &'s str, system_idx: Option<usize>) -> &'s str {
+    if let Some((qualifier, _)) = decl_name.split_once('.') {
+        return qualifier;
+    }
+    system_idx.and_then(|i| spec.systems.get(i)).map_or("", |s| s.name.as_str())
+}
+
+/// The `system` line that gives an unqualified action or event its owner. A qualified one
+/// (`S.H`) names its owner itself and gets none: the line would declare `S` in this layer
+/// even when only an ancestor declares it.
+fn push_owner_line(owner: &str, decl_name: &str, out: &mut String) {
+    if !owner.trim().is_empty() && !decl_name.contains('.') {
+        out.push_str(&format!("system {}\n", owner.trim()));
     }
 }
 
@@ -2627,12 +2647,13 @@ mod persistence_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Owner (system name, if any) of every action and event of `source`, by name.
+    /// Owner (system name, if any) of every action and event of `source`, by name: the
+    /// qualifier of a qualified name, else the system of the `system` line before it.
     fn owners(source: &str) -> Vec<(String, Option<String>)> {
         let spec = parse_source("t.bspec", source).unwrap();
-        let system_name = |idx: Option<usize>| idx.map(|i| spec.systems[i].name.clone());
-        let actions = spec.actions.iter().map(|a| (format!("action {}", a.name), system_name(a.system_idx)));
-        let events = spec.events.iter().map(|e| (format!("event {}", e.name), system_name(e.system_idx)));
+        let owner = |name: &str, idx: Option<usize>| Some(stored_owner(&spec, name, idx).to_string()).filter(|o| !o.is_empty());
+        let actions = spec.actions.iter().map(|a| (format!("action {}", a.name), owner(&a.name, a.system_idx)));
+        let events = spec.events.iter().map(|e| (format!("event {}", e.name), owner(&e.name, e.system_idx)));
         actions.chain(events).collect()
     }
 
@@ -2654,6 +2675,41 @@ mod persistence_tests {
         let rendered = db.render_all_bspec().unwrap();
         assert_eq!(owners(&rendered), expected, "{}", rendered);
         assert!(rendered.contains("system Vendor"), "{}", rendered);
+    }
+
+    /// `action S.H` after a `system T` line is S's: layer resolution takes the owner from
+    /// the qualifier. It was stored as T's, so the studio showed it under T and refused to
+    /// delete T. DBs written that way are corrected by the version-4 upgrade.
+    #[test]
+    fn qualified_actions_and_events_are_owned_by_their_qualifier() {
+        let source = "layer base\nresource R { states { A } initial A }\n\
+                      system S\nsystem T\n\
+                      action S.H(r: R) { on Ok }\nevent S.E(r: R) { on A }\naction G(r: R) { on Ok }\n";
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+        let stored = || {
+            db.query("SELECT name, system_name FROM actions UNION ALL SELECT name, system_name FROM events ORDER BY 1", &[], |r| (r.text(0), r.text(1)))
+                .unwrap()
+        };
+        let expected = [("G".to_string(), "T".to_string()), ("S.E".to_string(), "S".to_string()), ("S.H".to_string(), "S".to_string())];
+        assert_eq!(stored(), expected);
+        let rendered = db.render_all_bspec().unwrap();
+        assert_eq!(owners(&rendered), owners(source), "{}", rendered);
+
+        // As an older version stored it: upgraded to the qualifier's system.
+        let path = temp_db_path("v3-qualified-owner");
+        {
+            let old = Db::open(path.to_str().unwrap()).unwrap();
+            old.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+            old.exec("UPDATE actions SET system_name = 'T'; UPDATE events SET system_name = 'T'; PRAGMA user_version = 3;").unwrap();
+        }
+        let upgraded = Db::open(path.to_str().unwrap()).unwrap();
+        let rows = upgraded
+            .query("SELECT name, system_name FROM actions UNION ALL SELECT name, system_name FROM events ORDER BY 1", &[], |r| (r.text(0), r.text(1)))
+            .unwrap();
+        assert_eq!(rows, expected);
+        drop(upgraded);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Each layer keeps its own subsystem when a spec is stored (as `/api/optimize` does with

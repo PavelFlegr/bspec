@@ -166,11 +166,17 @@ mod tests {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn prepare_alone(source: &str, budget: Duration) -> Result<PreparedImport, NotPrepared> {
-        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let _alone = wait_for_free_slot();
+        prepare(source.to_string(), budget)
+    }
+
+    /// Holds the tests' turn until dropped, once no worker holds the slot.
+    fn wait_for_free_slot() -> std::sync::MutexGuard<'static, ()> {
+        let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
         while IMPORT_CHECK_RUNNING.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10)); // a refused worker still finishing
         }
-        prepare(source.to_string(), budget)
+        alone
     }
 
     #[test]
@@ -197,10 +203,7 @@ mod tests {
     /// one client were refused as Busy while the finished worker had not yet ended.
     #[test]
     fn back_to_back_imports_are_never_busy() {
-        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-        while IMPORT_CHECK_RUNNING.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(10)); // a refused worker still finishing
-        }
+        let _alone = wait_for_free_slot();
         for attempt in 0..200 {
             let outcome = prepare(SPEC.to_string(), IMPORT_CHECK_BUDGET);
             assert!(outcome.is_ok(), "import {} was refused: {:?}", attempt, outcome.err());
@@ -215,10 +218,13 @@ mod tests {
         for i in 1..2000 {
             source.push_str(&format!("group g{} in g{}\n", i, i - 1));
         }
+        let alone = wait_for_free_slot();
+        // Timed from here: waiting for the other tests' turn is not the import's wait.
         let started = Instant::now();
-        let outcome = prepare_alone(&source, Duration::from_millis(1));
+        let outcome = prepare(source, Duration::from_millis(1));
         assert!(matches!(outcome, Err(NotPrepared::OverBudget(_))), "{:?}", outcome.err());
         assert!(started.elapsed() < Duration::from_secs(1), "waited {:?}", started.elapsed());
+        drop(alone);
         assert!(prepare_alone(SPEC, IMPORT_CHECK_BUDGET).is_ok(), "the slot was not freed");
     }
 }

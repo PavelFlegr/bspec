@@ -515,6 +515,8 @@ function render() {
 
   // 4. Actions & Error Branches
   const actList = STATE.actions.filter(a => has(a.layer_id));
+  // The flow diagram knows actions and events by canonical name (see `canonicalMemberName`).
+  const declaredActionNames = new Set(actList.filter(a => !a.is_refinement).map(a => canonicalMemberName(a.name, a.system_name)));
   html += `<div class="card"><div class="card-hdr"><span>Actions &amp; Error Category Handlers</span>
     <span class="muted">${actList.length} declaration(s)</span></div><div class="card-body">`;
   for (const a of actList) {
@@ -530,7 +532,7 @@ function render() {
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(a.name)}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(actionKeyIn(declaredActionNames, a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
@@ -574,7 +576,7 @@ function render() {
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(e.name)}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(canonicalMemberName(e.name, e.system_name))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
         </div>
       </div>
@@ -598,6 +600,27 @@ function render() {
 
   content.innerHTML = html;
 }
+
+// Canonical action/event names, as layer resolution gives them: `F` declared after a
+// `system S` line is `S.F`, the same item as `S.F` written out, so both spellings must map to
+// one node. References (calls, spawns, refinements, permissions) resolve like
+// `resolve_member_reference` in layers.rs: exact name, then the referrer's own system's,
+// then the only declaration with that local name.
+function canonicalMemberName(name, owner) {
+  return !owner || name.includes('.') ? name : `${owner}.${name}`;
+}
+function resolveMemberRef(name, referrerSystem, declared) {
+  if (declared.has(name) || name.includes('.')) return name;
+  if (referrerSystem && declared.has(`${referrerSystem}.${name}`)) return `${referrerSystem}.${name}`;
+  const sameLocal = [...declared.keys()].filter(d => d.includes('.') && d.slice(d.lastIndexOf('.') + 1) === name);
+  return sameLocal.length === 1 ? sameLocal[0] : name;
+}
+// The owner of a canonical name (`S` of `S.F`), or ''.
+const ownerOfMember = name => (name.includes('.') ? name.split('.')[0] : '');
+// Declarations before refinements, so refinements resolve against the declared names.
+const declarationsFirst = actions => [...actions.filter(a => !a.is_refinement), ...actions.filter(a => a.is_refinement)];
+const actionKeyIn = (declared, a) =>
+  a.is_refinement ? resolveMemberRef(a.name, null, declared) : canonicalMemberName(a.name, a.system_name);
 
 function renderSystemGraph(cur, container) {
   const chainIds = getChainIds(cur.name);
@@ -623,17 +646,19 @@ function renderSystemGraph(cur, container) {
     return out;
   };
 
+  // Keyed by canonical name; calls are kept as written and resolved when edges are drawn.
   const actionMap = new Map();
-  for (const a of (STATE.actions || []).filter(x => inChain(x.layer_id))) {
-    if (!actionMap.has(a.name)) {
-      actionMap.set(a.name, {
-        name: a.name,
-        system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+  for (const a of declarationsFirst((STATE.actions || []).filter(x => inChain(x.layer_id)))) {
+    const key = actionKeyIn(actionMap, a);
+    if (!actionMap.has(key)) {
+      actionMap.set(key, {
+        name: key,
+        system_name: ownerOfMember(key) || a.system_name || '',
         return_type: a.return_type || '',
         calls: [], faults: [], spawns: [],
       });
     }
-    const entry = actionMap.get(a.name);
+    const entry = actionMap.get(key);
     if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
     if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
     if (a.calls_csv) a.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => {
@@ -655,7 +680,12 @@ function renderSystemGraph(cur, container) {
     }
   }
   const actions = Array.from(actionMap.values());
-  const events = (STATE.events || []).filter(x => inChain(x.layer_id));
+  const events = (STATE.events || [])
+    .filter(x => inChain(x.layer_id))
+    .map(e => ({ ...e, name: canonicalMemberName(e.name, e.system_name) }));
+  const eventNames = new Set(events.map(e => e.name));
+  const resolveEvent = (name, referrerSystem) => resolveMemberRef(name, referrerSystem, eventNames);
+  const resolveAction = (name, referrerSystem) => resolveMemberRef(name, referrerSystem, actionMap);
   const perms = (STATE.permissions || []).filter(x => inChain(x.layer_id));
 
   const findings = cur.verify?.findings || [];
@@ -670,6 +700,7 @@ function renderSystemGraph(cur, container) {
     }
   }
 
+  const eventOwner = e => ownerOfMember(e.name) || e.system_name || '';
   // Collect ALL systems: declared `system` rows + any system referenced by actions or events
   const systemMap = new Map();
   for (const s of (STATE.systems || []).filter(x => inChain(x.layer_id))) {
@@ -683,13 +714,12 @@ function renderSystemGraph(cur, container) {
     }
   }
   for (const e of events) {
-    const esys = e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
+    const esys = eventOwner(e);
     if (esys && !systemMap.has(esys)) {
       systemMap.set(esys, { name: esys, groups_csv: 'External' });
     }
   }
   const systems = Array.from(systemMap.values());
-  const eventOwner = e => e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
   const eventNodeId = evName => {
     const ev = events.find(x => x.name === evName);
     if (!ev) return null;
@@ -748,7 +778,7 @@ function renderSystemGraph(cur, container) {
 
   // 1. Group -> Action permissions
   for (const p of perms) {
-    const act = actionMap.get(p.action_name);
+    const act = actionMap.get(resolveAction(p.action_name, null));
     if (!act) continue;
     const toId = `act:${act.name}`;
     for (const g of humanGroups) {
@@ -761,14 +791,14 @@ function renderSystemGraph(cur, container) {
   // 2. Action -> Action calls & Action -> Event spawns
   for (const a of actions) {
     const fromId = `act:${a.name}`;
-    for (const calleeName of a.calls) {
+    for (const calleeName of a.calls.map(c => resolveAction(c, a.system_name))) {
       if (!actionMap.has(calleeName)) continue;
       const isUnauth = badCalls.has(`${a.system_name}->${calleeName}`);
       const isCyc = Array.from(badCycles).some(c => c.includes(a.name) && c.includes(calleeName));
       addEdge(fromId, `act:${calleeName}`, 'call', 'calls', isUnauth || isCyc);
     }
     for (const sp of a.spawns) {
-      addEdge(fromId, `ev:${sp.event}`, 'spawn', `on ${sp.via}`, false);
+      addEdge(fromId, `ev:${resolveEvent(sp.event, a.system_name)}`, 'spawn', `on ${sp.via}`, false);
     }
   }
 
@@ -777,7 +807,7 @@ function renderSystemGraph(cur, container) {
     const fromId = `ev:${e.name}`;
     const owner = eventOwner(e);
     if (e.calls_csv) {
-      for (const calleeName of e.calls_csv.split(',').map(x => x.trim()).filter(Boolean)) {
+      for (const calleeName of e.calls_csv.split(',').map(x => resolveAction(x.trim(), owner)).filter(Boolean)) {
         const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
         addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
       }
@@ -787,7 +817,7 @@ function renderSystemGraph(cur, container) {
         ...(h.calls_csv ? h.calls_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
         ...extractBodyCalls(h.body_txt),
       ];
-      for (const calleeName of hCalls) {
+      for (const calleeName of hCalls.map(c => resolveAction(c, owner))) {
         const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
         addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
       }
@@ -795,7 +825,7 @@ function renderSystemGraph(cur, container) {
         ...(h.spawns_csv ? h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
         ...extractBodySpawns(h.body_txt),
       ];
-      for (const targetEv of hSpawns) {
+      for (const targetEv of hSpawns.map(sp => resolveEvent(sp, owner))) {
         const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
         addEdge(fromId, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
@@ -1763,17 +1793,19 @@ function renderFlowDiagram(cur, container) {
   const actMap = new Map();
   for (const lid of chainIds) {
     const lname = getLayerById(lid)?.name || '';
-    for (const a of (STATE.actions || []).filter(x => x.layer_id === lid)) {
-      if (!actMap.has(a.name)) {
-        actMap.set(a.name, {
-          key: `act:${a.name}`, kind: 'action', name: a.name,
-          system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+    // Keyed by canonical name, so `refine action F` lands on `Pay.F` (declared as `F` after `system Pay`).
+    for (const a of declarationsFirst((STATE.actions || []).filter(x => x.layer_id === lid))) {
+      const name = actionKeyIn(actMap, a);
+      if (!actMap.has(name)) {
+        actMap.set(name, {
+          key: `act:${name}`, kind: 'action', name,
+          system_name: ownerOfMember(name) || a.system_name || '',
           params_decl: a.params_decl || '', return_type: a.return_type || '',
           idempotent: !!a.idempotent, idempotency_key: a.idempotency_key || '',
           branches: [],
         });
       }
-      const entry = actMap.get(a.name);
+      const entry = actMap.get(name);
       if (!entry.params_decl && a.params_decl) entry.params_decl = a.params_decl;
       if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
       if (a.idempotent) entry.idempotent = true;
@@ -1799,9 +1831,10 @@ function renderFlowDiagram(cur, container) {
   for (const lid of chainIds) {
     const lname = getLayerById(lid)?.name || '';
     for (const e of (STATE.events || []).filter(x => x.layer_id === lid)) {
+      const name = canonicalMemberName(e.name, e.system_name);
       evList.push({
-        key: `ev:${e.name}`, kind: 'event', name: e.name,
-        system_name: e.system_name || '', params_decl: e.params_decl || '', return_type: '',
+        key: `ev:${name}`, kind: 'event', name,
+        system_name: ownerOfMember(name) || e.system_name || '', params_decl: e.params_decl || '', return_type: '',
         idempotent: !!e.idempotent, idempotency_key: e.idempotency_key || '',
         branches: (e.handlers || []).map(h => {
           let synth = h.body_txt || '';
