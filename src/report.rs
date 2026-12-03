@@ -6,10 +6,10 @@
 //! declarations: see `finding_context`) is printed and counted once, in the first view that
 //! finds it.
 
-use crate::ast::{Expr, ExprKind, ParamDecl, PermissionDecl, RuleDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
-use crate::verify::{json_escape_str, rules_satisfiable, verify_spec_collect_until, VerifyFinding, VerifyOptions};
+use crate::ast::{Expr, ExprKind, ParamDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
+use crate::verify::{json_escape_str, permission_dead_under, rules_satisfiable, VerifyFinding};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -86,6 +86,11 @@ struct ViewIndex<'s> {
     /// may write it. `(R, "state")` lists the flows that may change the state of `R` rows:
     /// they decide which states are reachable for liveness and which checks can go stale.
     cell_writers: HashMap<(usize, &'s str), Vec<SrcLoc>>,
+    /// Per resource, the resources touched by the flows that may change its rows' state: their
+    /// guards decide which state transitions are possible (liveness).
+    state_writer_resources: HashMap<usize, Vec<usize>>,
+    /// Per rule index, the resources its body reads rows of.
+    rule_resources: Vec<Vec<usize>>,
 }
 
 impl<'s> ViewIndex<'s> {
@@ -107,10 +112,19 @@ impl<'s> ViewIndex<'s> {
         }
         let actions = first_by_name(&spec.actions, |a| a.name.as_str());
         let mut cell_writers: HashMap<(usize, &'s str), Vec<SrcLoc>> = HashMap::new();
+        let mut state_writer_resources: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut note_state_writes = |rows: &FlowRows| {
+            for &(r, field) in &rows.written_cells {
+                if field == "state" {
+                    state_writer_resources.entry(r).or_default().extend(&rows.touched);
+                }
+            }
+        };
         let mut action_resources = Vec::with_capacity(spec.actions.len());
         for act in &spec.actions {
             let bodies: Vec<&[Stmt]> = act.branches.iter().map(|b| b.body.as_slice()).collect();
             let rows = FlowRows::of(spec, &actions, &act.params, &bodies);
+            note_state_writes(&rows);
             for cell in rows.written_cells {
                 let entry = cell_writers.entry(cell).or_default();
                 entry.push(act.loc);
@@ -128,6 +142,7 @@ impl<'s> ViewIndex<'s> {
             }
             rows.written_cells.sort_unstable();
             rows.written_cells.dedup();
+            note_state_writes(&rows);
             for cell in rows.written_cells {
                 cell_writers.entry(cell).or_default().push(ev.loc);
             }
@@ -146,6 +161,16 @@ impl<'s> ViewIndex<'s> {
             action_resources,
             event_resources,
             cell_writers,
+            state_writer_resources,
+            rule_resources: spec
+                .rules
+                .iter()
+                .map(|rule| {
+                    let mut read = Vec::new();
+                    resources_read_by(&rule.body, &mut read);
+                    read
+                })
+                .collect(),
         }
     }
 
@@ -254,6 +279,34 @@ fn for_each_stmt<'b>(body: &'b [Stmt], f: &mut dyn FnMut(&'b Stmt)) {
     }
 }
 
+/// The resources an expression reads rows of: quantifier ranges and the rows fields are read
+/// from (also through `ref` fields).
+fn resources_read_by(expr: &Expr, out: &mut Vec<usize>) {
+    match &expr.kind {
+        ExprKind::Quant { res_idx, body, .. } => {
+            out.extend(*res_idx);
+            resources_read_by(body, out);
+        }
+        ExprKind::Field { target, .. } => {
+            if let ValueType::Resource { res_idx: Some(r), .. } = target.ty {
+                out.push(r);
+            }
+            resources_read_by(target, out);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            resources_read_by(arg0, out);
+            resources_read_by(arg1, out);
+        }
+        ExprKind::InGroup { actor, .. } => resources_read_by(actor, out),
+        ExprKind::Unary { operand, .. } => resources_read_by(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            resources_read_by(lhs, out);
+            resources_read_by(rhs, out);
+        }
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => {}
+    }
+}
+
 /// The relations and groups an expression (a rule or permission body) refers to.
 fn relations_and_groups_in<'e>(expr: &'e Expr, out: &mut Vec<&'e str>) {
     match &expr.kind {
@@ -281,6 +334,8 @@ fn relations_and_groups_in<'e>(expr: &'e Expr, out: &mut Vec<&'e str>) {
 struct ContextBuilder<'i, 's> {
     index: &'i ViewIndex<'s>,
     context: Vec<DeclId<'s>>,
+    /// The resources added so far (see `add_rules_reading_involved_resources`).
+    resources: Vec<usize>,
 }
 
 impl<'s> ContextBuilder<'_, 's> {
@@ -383,6 +438,7 @@ impl<'s> ContextBuilder<'_, 's> {
     }
 
     fn add_resource(&mut self, res_idx: usize) {
+        self.resources.push(res_idx);
         let r = &self.index.spec.resources[res_idx];
         self.add(r.loc);
         r.refined_at.iter().for_each(|&loc| self.add(loc));
@@ -426,7 +482,7 @@ impl<'s> ContextBuilder<'_, 's> {
 /// change (in one leaf only) could fix it in that leaf alone.
 fn finding_context<'s>(index: &ViewIndex<'s>, finding: &'s VerifyFinding, cores: &mut RuleCores<'s>, view_idx: usize) -> Vec<DeclId<'s>> {
     let spec = index.spec;
-    let mut ctx = ContextBuilder { index, context: Vec::new() };
+    let mut ctx = ContextBuilder { index, context: Vec::new(), resources: Vec::new() };
     ctx.add_subject(&finding.subject);
     ctx.add_permissions_of(&finding.subject);
     // The other side of an interleaving, a write race or a lock-order cycle is as much a
@@ -468,12 +524,44 @@ fn finding_context<'s>(index: &ViewIndex<'s>, finding: &'s VerifyFinding, cores:
     if finding.kind == "CONFUSED_DEPUTY" {
         ctx.add_relations();
     }
+    if decided_under_rules(&finding.kind) {
+        if let Some(r) = index.liveness.get(finding.subject.as_str()).and_then(|&l| spec.liveness[l].res_idx) {
+            for &touched in index.state_writer_resources.get(&r).into_iter().flatten() {
+                ctx.add_resource(touched);
+            }
+        }
+        ctx.add_rules_reading_involved_resources();
+    }
     for name in finding.rule.as_deref().into_iter().chain(rule_names_in_message(&finding.message)) {
         for &r in index.rules.get(name).into_iter().flatten() {
             ctx.add_rule(r);
         }
     }
     ctx.finish()
+}
+
+/// Whether findings of `kind` answer a question asked under the view's rules (a guard that can
+/// never hold, a transition that can never fire, a write that may break a rule or decrease a
+/// cell), so a leaf's own rule can cause or fix them in that leaf alone. Contradictions and
+/// dead permissions have their own minimal rule cores.
+fn decided_under_rules(kind: &str) -> bool {
+    matches!(
+        kind,
+        "DEAD_BRANCH" | "LIVENESS_VIOLATION" | "CONFUSED_DEPUTY" | "INVARIANT_VIOLATION" | "NON_IDEMPOTENT_MUTATION" | "INCONCLUSIVE"
+    )
+}
+
+impl ContextBuilder<'_, '_> {
+    /// Every rule that reads rows of a resource the finding involves: conservatively, the
+    /// rules the finding's question may depend on (no minimal core is computed for it).
+    fn add_rules_reading_involved_resources(&mut self) {
+        let index = self.index;
+        for (rule_idx, read) in index.rule_resources.iter().enumerate() {
+            if read.iter().any(|r| self.resources.contains(r)) {
+                self.add_rule(rule_idx);
+            }
+        }
+    }
 }
 
 /// The flows a finding names besides its subject, as flow labels (`Flow :: on Branch`) quoted
@@ -531,35 +619,58 @@ impl<'s> ContextBuilder<'_, 's> {
 /// view's index, it makes the finding that view's own.
 const UNDECIDED_CORE: &str = "<rule core not computed>";
 
-/// How long all rule-core computations of one `check` may take together. Past it,
-/// contradictions and dead permissions are reported per view instead of merged (more output,
-/// never a wrong merge).
-const RULE_CORE_BUDGET: Duration = Duration::from_secs(3);
+/// How many satisfiability checks all rule-core computations of one `check` may make
+/// together. Past it, contradictions and dead permissions are reported per view instead of
+/// merged (more output, never a wrong merge). A count rather than a time limit, so the same
+/// spec always gives the same output.
+const RULE_CORE_CHECK_BUDGET: usize = 4000;
 
-/// Minimal rule cores of `RULE_CONTRADICTION` and `DEAD_PERMISSION` findings, computed once
-/// per distinct set of declarations: leaf views share their ancestors' rules, so the same
-/// finding is usually caused by the same rule declarations.
+/// What one rule core answers, apart from the rules: the blamed rule of a contradiction, or a
+/// dead-permission finding with the declarations its permissions read (see the callers). Two
+/// views asking the same question about the same rule declarations get the same answer.
+type CoreQuestion<'s> = Vec<DeclId<'s>>;
+
+/// Minimal rule cores of `RULE_CONTRADICTION` and `DEAD_PERMISSION` findings. Leaf views share
+/// their ancestors' rules, so the same finding is usually caused by the same rule
+/// declarations: a core found in one view is reused by every later view that has all its
+/// rules. A minimal core stays one in any view with the same question, because whether a set
+/// of rules contradicts (or kills a permission) depends only on that set; reusing it also
+/// gives the views the same core when there are several.
 struct RuleCores<'s> {
-    /// By the declarations the core is computed from (see the callers); `None` if the budget
-    /// ran out.
-    cache: HashMap<Vec<DeclId<'s>>, Option<Vec<DeclId<'s>>>>,
-    deadline: Option<Instant>,
+    /// Per question, the cores found so far (as rule declarations), in the order found.
+    known: HashMap<CoreQuestion<'s>, Vec<Vec<DeclId<'s>>>>,
+    checks_left: Cell<usize>,
     /// The verification scope, for re-checking permissions.
     scope: usize,
 }
 
 impl<'s> RuleCores<'s> {
     fn new(scope: usize) -> Self {
-        RuleCores { cache: HashMap::new(), deadline: None, scope }
+        RuleCores { known: HashMap::new(), checks_left: Cell::new(RULE_CORE_CHECK_BUDGET), scope }
+    }
+
+    /// Takes one check from the budget; `None` when it is used up.
+    fn take_check(&self) -> Option<()> {
+        let left = self.checks_left.get().checked_sub(1)?;
+        self.checks_left.set(left);
+        Some(())
     }
 
     /// The indexes (into `spec.rules`) of a minimal contradiction core blamed on rule `blamed`
     /// (see `minimal_contradiction_core`), or `None` when the budget is used up.
     fn contradiction_core(&mut self, spec: &'s Spec, blamed: usize) -> Option<Vec<usize>> {
+        let question = vec![("<contradiction>", 0, 0), decl_id(spec, spec.rules[blamed].loc)];
+        // The core may use only the rules up to the blamed one (it is blamed because the
+        // rules before it are satisfiable together).
         let rule_ids: Vec<DeclId<'s>> = spec.rules[..=blamed].iter().map(|r| decl_id(spec, r.loc)).collect();
-        self.cached(rule_ids.clone(), &rule_ids, |deadline| {
-            let checker = RuleChecker::new(spec, deadline);
-            minimal_contradiction_core(&|rules| checker.contradict(rules), blamed)
+        self.known_or_computed(question, &rule_ids, |cores| {
+            let contradict = |rules: &[usize]| {
+                cores.take_check()?;
+                // Undecided counts as satisfiable: it keeps rules in the core (more context,
+                // never a wrong merge).
+                Some(rules_satisfiable(spec, rules, None) == Some(false))
+            };
+            minimal_contradiction_core(&contradict, blamed)
         })
     }
 
@@ -567,118 +678,56 @@ impl<'s> RuleCores<'s> {
     /// `DEAD_PERMISSION` finding `message` about action `action_idx` still holds (empty when
     /// its permission is unsatisfiable on its own), or `None` when the budget is used up.
     fn dead_permission_core(&mut self, spec: &'s Spec, action_idx: usize, message: &'s str) -> Option<Vec<usize>> {
-        let rule_ids: Vec<DeclId<'s>> = spec.rules.iter().map(|r| decl_id(spec, r.loc)).collect();
         // Everything the answer depends on besides the rules: the finding, the action, its
         // permissions, and the relations and groups (their declarations decide what the bodies
-        // mean). Marked by the message, so it never equals a contradiction's key.
-        let mut key: Vec<DeclId<'s>> = vec![(message, 0, 0), decl_id(spec, spec.actions[action_idx].loc)];
-        key.extend(spec.permissions.iter().filter(|p| p.action_idx == Some(action_idx)).map(|p| decl_id(spec, p.loc)));
-        key.extend(spec.relations.iter().map(|r| decl_id(spec, r.loc)));
-        key.extend(spec.groups.iter().map(|g| decl_id(spec, g.loc)));
-        key.extend(&rule_ids);
+        // mean).
+        let permissions: Vec<usize> = (0..spec.permissions.len()).filter(|&p| spec.permissions[p].action_idx == Some(action_idx)).collect();
+        let mut question: CoreQuestion<'s> = vec![(message, 0, 0), decl_id(spec, spec.actions[action_idx].loc)];
+        question.extend(permissions.iter().map(|&p| decl_id(spec, spec.permissions[p].loc)));
+        question.extend(spec.relations.iter().map(|r| decl_id(spec, r.loc)));
+        question.extend(spec.groups.iter().map(|g| decl_id(spec, g.loc)));
+        // "Permission 'P' of ..." is about permission `P` alone (another one admits callers,
+        // with any subset of the rules too); otherwise no permission admits anyone.
+        let only = name_quoted_after(message, "Permission '")
+            .and_then(|name| permissions.iter().copied().find(|&p| spec.permissions[p].name == name));
+        let rule_ids: Vec<DeclId<'s>> = spec.rules.iter().map(|r| decl_id(spec, r.loc)).collect();
         let scope = self.scope;
-        self.cached(key, &rule_ids, |deadline| {
-            let checker = DeadPermissionChecker::new(spec, action_idx, message, scope, deadline);
+        self.known_or_computed(question, &rule_ids, |cores| {
+            let still_dead = |rules: &[usize]| {
+                cores.take_check()?;
+                // Undecided counts as not dead: it keeps rules in the core.
+                Some(permission_dead_under(spec, action_idx, only, rules, scope) == Some(true))
+            };
             let all_rules: Vec<usize> = (0..spec.rules.len()).collect();
             // No rule is known to be needed: the permission may be dead on its own.
-            let mut core = quick_xplain(&|rules| checker.still_dead(rules), &[], true, &all_rules)?;
+            let mut core = quick_xplain(&still_dead, &[], true, &all_rules)?;
             core.sort_unstable();
             Some(core)
         })
     }
 
-    /// The core cached under `key`, computing it with `compute` (given the deadline) the
-    /// first time. Cores are cached as declarations and mapped back to this view's indexes
-    /// through `rule_ids`, the declarations of `spec.rules` (or a prefix of them).
-    fn cached(&mut self, key: Vec<DeclId<'s>>, rule_ids: &[DeclId<'s>], compute: impl FnOnce(Instant) -> Option<Vec<usize>>) -> Option<Vec<usize>> {
-        if !self.cache.contains_key(&key) {
-            let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + RULE_CORE_BUDGET);
-            let core = compute(deadline).map(|core| core.into_iter().map(|r| rule_ids[r]).collect());
-            self.cache.insert(key.clone(), core);
+    /// A core of `question` among the rules `rule_ids` (this view's declarations, indexed like
+    /// the rules `compute` sees): the first known one whose rules all are among them, else one
+    /// computed by `compute` and remembered.
+    fn known_or_computed(
+        &mut self,
+        question: CoreQuestion<'s>,
+        rule_ids: &[DeclId<'s>],
+        compute: impl FnOnce(&Self) -> Option<Vec<usize>>,
+    ) -> Option<Vec<usize>> {
+        let as_indexes = |core: &[DeclId<'s>]| -> Option<Vec<usize>> { core.iter().map(|id| rule_ids.iter().position(|r| r == id)).collect() };
+        if let Some(core) = self.known.get(&question).into_iter().flatten().find_map(|core| as_indexes(core)) {
+            return Some(core);
         }
-        let core = self.cache[&key].as_ref()?;
-        Some(core.iter().filter_map(|id| rule_ids.iter().position(|r| r == id)).collect())
+        let core = compute(self)?;
+        self.known.entry(question).or_default().push(core.iter().map(|&r| rule_ids[r]).collect());
+        Some(core)
     }
 }
 
-/// Checks whether subsets of one view's rules contradict.
-struct RuleChecker<'s> {
-    spec: &'s Spec,
-    deadline: Instant,
-}
-
-impl<'s> RuleChecker<'s> {
-    fn new(spec: &'s Spec, deadline: Instant) -> Self {
-        RuleChecker { spec, deadline }
-    }
-
-    /// Whether the rules `rule_idxs` alone are contradictory: `Some(false)` also when the
-    /// check was undecided (which keeps rules in the core: more context, never a wrong merge);
-    /// `None` when the budget ran out.
-    fn contradict(&self, rule_idxs: &[usize]) -> Option<bool> {
-        match rules_satisfiable(self.spec, rule_idxs, Some(self.deadline)) {
-            Some(satisfiable) => Some(!satisfiable),
-            None if Instant::now() >= self.deadline => None,
-            None => Some(false),
-        }
-    }
-}
-
-/// Checks whether a `DEAD_PERMISSION` finding still holds under subsets of one view's rules,
-/// by verifying a copy of the view cut down to the finding's action (without its flows: the
-/// permission check reads only the permissions, the rules and what they refer to).
-struct DeadPermissionChecker<'s> {
-    /// The view with only the action and its permissions, and no rules.
-    permission_only: Spec,
-    rules: &'s [RuleDecl],
-    message: &'s str,
-    scope: usize,
-    deadline: Instant,
-}
-
-impl<'s> DeadPermissionChecker<'s> {
-    fn new(spec: &'s Spec, action_idx: usize, message: &'s str, scope: usize, deadline: Instant) -> Self {
-        let mut action = spec.actions[action_idx].clone();
-        action.calls.clear();
-        for branch in &mut action.branches {
-            branch.body.clear();
-            branch.spawns.clear();
-        }
-        let permissions = spec
-            .permissions
-            .iter()
-            .filter(|p| p.action_idx == Some(action_idx))
-            .map(|p| PermissionDecl { action_idx: Some(0), ..p.clone() })
-            .collect();
-        let permission_only = Spec {
-            source_files: spec.source_files.clone(),
-            systems: spec.systems.clone(),
-            layers: spec.layers.clone(),
-            groups: spec.groups.clone(),
-            group_closure: spec.group_closure.clone(),
-            resources: spec.resources.clone(),
-            relations: spec.relations.clone(),
-            permissions,
-            actions: vec![action],
-            ..Spec::default()
-        };
-        DeadPermissionChecker { permission_only, rules: &spec.rules, message, scope, deadline }
-    }
-
-    /// Whether the finding is reported under the rules `rule_idxs` alone: `Some(false)` also
-    /// when undecided (keeps rules in the core); `None` when the budget ran out.
-    fn still_dead(&self, rule_idxs: &[usize]) -> Option<bool> {
-        if Instant::now() >= self.deadline {
-            return None;
-        }
-        let spec = Spec { rules: rule_idxs.iter().map(|&r| self.rules[r].clone()).collect(), ..self.permission_only.clone() };
-        let opts = VerifyOptions { scope: self.scope, json_mode: false };
-        let (findings, complete) = verify_spec_collect_until(&spec, opts, self.deadline);
-        if !complete {
-            return None;
-        }
-        Some(findings.iter().any(|f| f.kind == "DEAD_PERMISSION" && f.message == self.message))
-    }
+/// The name quoted right after `prefix` in `message`, e.g. `P` in `Permission 'P' of ...`.
+fn name_quoted_after<'m>(message: &'m str, prefix: &str) -> Option<&'m str> {
+    message.strip_prefix(prefix)?.split('\'').next()
 }
 
 /// The rules a contradiction blamed on rule `blamed` actually needs: a minimal subset of the
@@ -885,7 +934,6 @@ pub fn write_stdout_or_exit(text: &str, status: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     /// A stand-in for the solver: rules contradict when they include one of `conflicts`.
     fn contradicts_if_any<'c>(conflicts: &[&[usize]], checks: &'c Cell<usize>) -> impl Fn(&[usize]) -> Option<bool> + 'c {

@@ -150,6 +150,23 @@ pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std:
     }
 }
 
+/// Whether no actor can pass the permissions of action `action_idx` (only permission `only`,
+/// if given) under the rules `rule_idxs` of `spec` alone: the `DEAD_PERMISSION` question,
+/// without the flows or the other checks. `None` when the solver gave up.
+pub fn permission_dead_under(spec: &Spec, action_idx: usize, only: Option<usize>, rule_idxs: &[usize], scope: usize) -> Option<bool> {
+    let mut v = Verifier::without_flows(spec, VerifyOptions { scope, json_mode: false });
+    for &r in rule_idxs {
+        let rule = v.eval_rule(r);
+        v.solver.assert(rule);
+    }
+    let actor = v.fresh_actor();
+    match v.check_action_permitted_for(action_idx, actor, only) {
+        SatResult::Sat(_) => Some(false),
+        SatResult::Unsat => Some(true),
+        SatResult::Unknown => None,
+    }
+}
+
 impl<'a> Verifier<'a> {
     fn new(spec: &'a Spec, opts: VerifyOptions, deadline: Option<std::time::Instant>) -> Self {
         let mut v = Self::with_summary(spec, opts, summary::SpecSummary::build(spec, deadline));

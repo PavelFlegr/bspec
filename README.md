@@ -77,8 +77,15 @@ same source declarations, i.e. one edit would fix both:
 - for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
   if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
 
-  Both rule sets are computed once per distinct set of declarations, within a 3 s budget for
-  the whole check; past it, each view's finding is reported in that view.
+  A minimal set found in one view is reused by every later view that has all its rules (so the
+  views agree on it). They are computed within a budget of 4000 satisfiability checks for the
+  whole check (a count, not a time limit, so the output does not depend on timing); past it,
+  each view's finding is reported in that view.
+- for `DEAD_BRANCH`, `LIVENESS_VIOLATION`, `CONFUSED_DEPUTY`, `INVARIANT_VIOLATION`,
+  `NON_IDEMPOTENT_MUTATION` and `INCONCLUSIVE` (questions decided under the rules), every rule
+  that reads rows of a resource the finding involves (for a liveness property, also of the
+  resources the flows changing its state touch): a leaf's own rule that makes a base `if` dead
+  gives that leaf its own finding.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
