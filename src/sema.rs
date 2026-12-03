@@ -449,6 +449,45 @@ fn report_duplicates<'a>(
     }
 }
 
+/// `action F` after `system Pay` and `action Pay.F` both declare F of system Pay, with
+/// differently spelled names, so the plain duplicate-name check misses them. Exact duplicates
+/// are left to that check.
+fn report_same_system_member<'a>(
+    names: &SourceNames,
+    spec: &Spec,
+    what: &str,
+    members: impl IntoIterator<Item = (&'a str, Option<usize>, SrcLoc)>,
+    errors: &mut Vec<String>,
+) {
+    let mut seen: std::collections::HashMap<(String, &str), (&str, SrcLoc)> = std::collections::HashMap::new();
+    for (name, system_idx, loc) in members {
+        let Some(system) = system_idx.and_then(|idx| spec.systems.get(idx)) else {
+            continue;
+        };
+        let local_name = name.rsplit_once('.').map_or(name, |(_, local)| local);
+        match seen.get(&(system.name.clone(), local_name)) {
+            Some(&(first_name, first_loc)) if first_name != name => errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "duplicate {}: '{}' is {} '{}' of system '{}', already declared as '{}' at {}",
+                    what,
+                    name,
+                    what,
+                    local_name,
+                    system.name,
+                    first_name,
+                    names.at(first_loc)
+                ),
+            )),
+            Some(_) => {}
+            None => {
+                seen.insert((system.name.clone(), local_name), (name, loc));
+            }
+        }
+    }
+}
+
 fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
     report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     for r in &spec.resources {
@@ -473,6 +512,8 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
     report_duplicates(names, "permission", spec.permissions.iter().map(|p| (p.name.as_str(), p.loc)), errors);
     report_duplicates(names, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.loc)), errors);
     report_duplicates(names, "event", spec.events.iter().map(|e| (e.name.as_str(), e.loc)), errors);
+    report_same_system_member(names, spec, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.system_idx, a.loc)), errors);
+    report_same_system_member(names, spec, "event", spec.events.iter().map(|e| (e.name.as_str(), e.system_idx, e.loc)), errors);
     for a in &spec.actions {
         report_duplicates(
             names,

@@ -1,0 +1,7 @@
+// The same local name in different systems is two different actions.
+// expect: ok
+system Pay
+system Led
+resource A { states { X } }
+action Led.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Pay.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
