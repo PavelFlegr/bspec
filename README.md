@@ -24,6 +24,9 @@ cargo build --release
 ./target/release/bspec-rs check --json examples/layered/engineering.bspec
 ```
 
+A flag value cannot start with `-` (`check --layer --json` is a usage error); `--` ends the
+options, so later arguments are file paths even if they start with `-`.
+
 Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).

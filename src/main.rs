@@ -64,7 +64,8 @@ fn usage_error(msg: &str) -> ! {
 /// usage error can stop argument parsing before `--json` is reached.
 fn check_json_requested() -> bool {
     let args: Vec<String> = env::args().skip(1).collect();
-    args.first().is_some_and(|cmd| cmd == "check") && args.iter().any(|a| a == "--json")
+    let options = args.iter().take_while(|a| a.as_str() != END_OF_OPTIONS);
+    args.first().is_some_and(|cmd| cmd == "check") && options.into_iter().any(|a| a == "--json")
 }
 
 /// Reports errors that stopped `check` and exits with `EXIT_ERROR`. In `--json` mode they
@@ -80,15 +81,21 @@ fn exit_with_check_errors(file: &str, layer: Option<&str>, opts: verify::VerifyO
     process::exit(EXIT_ERROR);
 }
 
-/// Returns the value after the flag at `args[*i]` and advances `i` onto it.
+/// Returns the value after the flag at `args[*i]` and advances `i` onto it. A value that
+/// looks like a flag is a missing value (`check --layer --json f.bspec` must not verify a
+/// layer named `--json`).
 fn flag_value<'a>(args: &'a [String], i: &mut usize) -> &'a str {
     let flag = &args[*i];
     *i += 1;
     match args.get(*i) {
-        Some(v) => v,
+        Some(v) if !v.starts_with('-') => v,
+        Some(v) => usage_error(&format!("missing value for {} (got the flag '{}')", flag, v)),
         None => usage_error(&format!("missing value for {}", flag)),
     }
 }
+
+/// `--` ends the options: every later argument is a file path, even one starting with `-`.
+const END_OF_OPTIONS: &str = "--";
 
 fn load_file_recursive(
     path: &Path,
@@ -336,6 +343,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown diff argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -371,6 +382,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown optimize argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -468,6 +483,10 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--db" => db_path = flag_value(&args, &mut i).to_string(),
+                END_OF_OPTIONS => {
+                    paths.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown load argument '{}'", flag)),
                 p => paths.push(p.to_string()),
             }
@@ -573,6 +592,10 @@ fn run_command() {
                     Ok(n) if (2..=8).contains(&n) => n,
                     _ => usage_error(&format!("invalid --scope '{}' (expected an integer from 2 to 8)", value)),
                 };
+            }
+            END_OF_OPTIONS => {
+                paths.extend(args[i + 1..].iter().cloned());
+                break;
             }
             flag if flag.starts_with('-') => usage_error(&format!("unknown flag '{}'", flag)),
             p => paths.push(p.to_string()),
