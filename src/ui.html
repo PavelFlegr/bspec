@@ -347,6 +347,7 @@ document.addEventListener('click', ev => {
     case 'flow-diagram': openFlowDiagramFor(d.key); break;
     case 'flow-modal': openFlowModal(d.kind, Number(d.id), d.title); break;
     case 'flow-item': ACTIVE_FLOW_ITEM = d.key; render(); break;
+    case 'delete-declaration': deleteDeclaration(d.path, d.what); break;
   }
 });
 
@@ -538,7 +539,7 @@ function render() {
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
-          <button class="btn small danger" onclick="deleteDeclaration('/api/actions/${a.id}', '${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}')">Delete</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/actions/${a.id}" data-what="${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -580,7 +581,7 @@ function render() {
         <div>
           <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(memberKey(e))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
-          <button class="btn small danger" onclick="deleteDeclaration('/api/events/${e.id}', 'event ${esc(e.name)}')">Delete</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/events/${e.id}" data-what="event ${esc(e.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -634,6 +635,26 @@ const outcomeTargets = o => o.resolved || {
   spawns: [...splitCsv(o.spawns_csv), ...bodySpawns(o.body_txt)],
 };
 
+// Adds `branch` ({category, subcode, ...}) to an action's effective branches as layer resolution
+// does (layers.rs): it replaces the branch with the same category and subcode (a `refine action`
+// overriding a declared outcome), else goes before `on Ok`, which stays last. A null subcode
+// (`on X`) and "" (`on X("")`) are different branches.
+function mergeBranch(branches, branch) {
+  const pos = branches.findIndex(b => b.category === branch.category && b.subcode === branch.subcode);
+  if (pos >= 0) branches[pos] = branch;
+  else {
+    const okPos = branches.findIndex(b => b.category === 'Ok');
+    if (okPos >= 0) branches.splice(okPos, 0, branch);
+    else branches.push(branch);
+  }
+}
+// The action rows of a view in the order layer resolution applies them: root layer first, and
+// in each layer declarations before refinements, so later refinements replace earlier branches.
+function actionRowsInResolutionOrder(layerName) {
+  const rootFirst = getChainIds(layerName).slice().reverse();
+  return rootFirst.flatMap(lid => declarationsFirst((STATE.actions || []).filter(a => a.layer_id === lid)));
+}
+
 function renderSystemGraph(cur, container) {
   const chainIds = getChainIds(cur.name);
   const inChain = id => chainIds.includes(id);
@@ -645,30 +666,35 @@ function renderSystemGraph(cur, container) {
     if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
   }
 
-  // Keyed by canonical name; calls and spawns are the targets the server resolved.
+  // Keyed by canonical name; calls and spawns are the targets the server resolved. Header
+  // `calls` and faults accumulate over refinements; outcomes are the effective branches, so a
+  // refinement's `on Ok { }` drops the calls of the `on Ok` it replaces.
   const actionMap = new Map();
-  for (const a of declarationsFirst((STATE.actions || []).filter(x => inChain(x.layer_id)))) {
+  for (const a of actionRowsInResolutionOrder(cur.name)) {
     const key = memberKey(a);
     if (!actionMap.has(key)) {
       actionMap.set(key, {
         name: key,
         system_name: ownerOfMember(key) || a.system_name || '',
         return_type: a.return_type || '',
-        calls: [], faults: [], spawns: [],
+        calls: [], faults: [], spawns: [], branches: [],
       });
     }
     const entry = actionMap.get(key);
     if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
     if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
-    const addCall = c => { if (!entry.calls.includes(c)) entry.calls.push(c); };
-    headerCallTargets(a).forEach(addCall);
+    headerCallTargets(a).forEach(c => { if (!entry.calls.includes(c)) entry.calls.push(c); });
     splitCsv(a.faults_csv).forEach(f => {
       if (!entry.faults.includes(f)) entry.faults.push(f);
     });
     for (const b of a.branches || []) {
-      const targets = outcomeTargets(b);
-      targets.calls.forEach(addCall);
-      targets.spawns.forEach(sp => entry.spawns.push({ via: b.category, event: sp }));
+      mergeBranch(entry.branches, { category: b.category, subcode: b.subcode ?? null, targets: outcomeTargets(b) });
+    }
+  }
+  for (const entry of actionMap.values()) {
+    for (const b of entry.branches) {
+      b.targets.calls.forEach(c => { if (!entry.calls.includes(c)) entry.calls.push(c); });
+      b.targets.spawns.forEach(sp => entry.spawns.push({ via: b.category, event: sp }));
     }
   }
   const actions = Array.from(actionMap.values());
@@ -1798,13 +1824,7 @@ function renderFlowDiagram(cur, container) {
           category: b.category, subcode: b.subcode ?? null,
           body_txt: b.body_txt || splitCsv(b.spawns_csv).map(x => `spawn ${x}`).join('\n'),
         };
-        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === bObj.subcode);
-        if (pos >= 0) entry.branches[pos] = bObj;
-        else {
-          const okPos = entry.branches.findIndex(eb => eb.category === 'Ok');
-          if (okPos >= 0) entry.branches.splice(okPos, 0, bObj);
-          else entry.branches.push(bObj);
-        }
+        mergeBranch(entry.branches, bObj);
       }
     }
   }

@@ -119,7 +119,9 @@ pub enum NotApplied {
 }
 
 /// Stores a prepared optimization, but only over the exact source it was prepared from: a
-/// write that landed meanwhile must neither be lost nor be "optimized" unchecked.
+/// write that landed meanwhile must neither be lost nor be "optimized" unchecked. The
+/// caller holds the write lock (`Db::begin_write`), so no other process can commit between
+/// the comparison and the store.
 pub fn apply(db: &Db, prepared: &PreparedOptimization) -> Result<(), NotApplied> {
     let current = db.render_all_bspec().map_err(NotApplied::Failed)?;
     if current != prepared.base_source {

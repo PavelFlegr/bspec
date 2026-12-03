@@ -985,7 +985,10 @@ for (const [start, end] of [['function getLayerByName', '// One delegated handle
 /// The studio's system graph draws the edges layer resolution sees (the base layer's
 /// `calls F` goes to `Vendor.F`, not to the leaf's unowned `F`) through all 40 layers of the
 /// stack (it used to stop after 32), and its flow diagram keeps `on Timeout("")` and
-/// `on Timeout` apart, as layer resolution does.
+/// `on Timeout` apart, as layer resolution does. A `refine action` branch replaces the
+/// declared branch with the same outcome in the graph too: the leaf's `on Ok { }` drops the
+/// base's `call F`, so the leaf view has no `Pay.G -> Vendor.F` edge (it used to draw the
+/// calls of both branches).
 #[test]
 fn studio_graphs_follow_layer_resolution() {
     let server = Server::start();
@@ -1015,4 +1018,66 @@ console.log('flow', flow.innerHTML.includes('>on Timeout(&quot;&quot;)<'), flow.
     assert!(printed.contains("edge act:Pay.Caller act:Vendor.F\n"), "{}", printed);
     assert!(!printed.contains("edge act:Pay.Caller act:F\n"), "{}", printed);
     assert!(printed.contains("flow true true\n"), "{}", printed);
+
+    let refined = "layer base\ngroup InternalSystem\nsystem Pay in InternalSystem\nsystem Vendor\n\
+                   resource A { states { X } initial X }\n\
+                   action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Pay.G(a) } }\n\
+                   action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n\
+                   layer leaf refines base\nrefine action Pay.G { on Ok { } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(refined));
+    assert_eq!(status, 200, "{}", state);
+    let script = r#"
+for (const view of ['base', 'leaf']) {
+  renderSystemGraph(getLayerByName(view), {});
+  for (const e of GRAPH_SIM.edges) console.log(view, 'edge', e.from, e.to);
+}
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("base edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("leaf edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(printed.contains("leaf edge act:Vendor.F act:Pay.G\n"), "{}", printed);
+}
+
+/// Inline handlers (`onclick="..."`) of the studio may only interpolate row ids and numbers:
+/// HTML entities are decoded before the handler's JS runs, so `esc(name)` inside one does not
+/// stop a name from breaking out of its string literal. Names go through `data-*` attributes
+/// and the delegated click handler instead (the Delete buttons of actions and events did not).
+#[test]
+fn studio_inline_handlers_interpolate_no_names() {
+    let html = include_str!("../src/ui.html");
+    // Locals that hold numbers computed by the studio itself.
+    const NUMERIC_LOCALS: [&str; 2] = ["canvasW", "canvasH"];
+    let mut offenders = Vec::new();
+    for attribute in html.split("onclick=\"").skip(1) {
+        let handler = &attribute[..attribute.find('"').unwrap_or(attribute.len())];
+        for interpolation in handler.split("${").skip(1) {
+            let expr = interpolation.split('}').next().unwrap_or("").trim();
+            let is_id = expr.split_once('.').is_some_and(|(row, field)| field == "id" && row.chars().all(|c| c.is_ascii_alphanumeric()));
+            if !is_id && !NUMERIC_LOCALS.contains(&expr) {
+                offenders.push(handler.to_string());
+            }
+        }
+    }
+    // The comment that states the rule quotes a bad example.
+    offenders.retain(|handler| !handler.starts_with("...'"));
+    assert!(offenders.is_empty(), "inline handlers interpolating non-ids: {:#?}", offenders);
+    assert!(html.contains("case 'delete-declaration': deleteDeclaration(d.path, d.what)"));
+}
+
+/// A reference is not re-resolved when its target is deleted: `Pay.G`'s `call F` means
+/// `Pay.F`, so deleting `Pay.F` is refused even though `Vendor.F` would answer `F` afterwards;
+/// allowing it would silently redirect the call to another action.
+#[test]
+fn deletes_never_redirect_references_to_another_declaration() {
+    let server = Server::start();
+    let source = "layer base\nsystem Vendor\nsystem Pay\nresource A { states { X } initial X }\n\
+                  action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let pay_f = ids_named(&state, "actions", "Pay.F")[0];
+    let (status, body) = server.send_json("DELETE", &format!("/api/actions/{}", pay_f), "{}");
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Pay.F' is still referenced") && body.contains("call in action Pay.G"), "{}", body);
 }
