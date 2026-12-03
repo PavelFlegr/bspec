@@ -1,0 +1,53 @@
+// The loop body writes `x.n` outside a tx: from the second iteration the credit of b runs
+// after that commit, so the guard on a.bonus read before the loop is stale. A loop body
+// used to commit only through a `tx` or a committing call.
+// expect: finding CONFUSED_DEPUTY
+// expect: output 'b'
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+resource Log {
+    states { Open }
+    initial Open
+    n : int
+    bonus : int
+}
+relation owner(Actor, Account)
+action Other(l: Log) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "O" locks(l) {
+            l.n = 1
+        }
+    }
+}
+permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, l: Log, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        for x in query Log {
+            b.balance = b.balance + a.bonus
+            x.n = 3
+        }
+    }
+}

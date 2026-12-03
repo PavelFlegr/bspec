@@ -1,0 +1,50 @@
+// The callee Other commits only in its `on Timeout` branch; `call Other(l)` goes on only when
+// it returns Ok, so the guard on a.bonus read after tx "D" is still fresh at the credit of b.
+// A commit on any callee branch used to start a new epoch.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+resource Log {
+    states { Open }
+    initial Open
+    n : int
+    bonus : int
+}
+relation owner(Actor, Account)
+action Other(l: Log) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "O" locks(l) {
+            l.n = 1
+        }
+    }
+    on Ok
+}
+permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, l: Log, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        call Other(l)
+        b.balance = b.balance + a.bonus
+    }
+}

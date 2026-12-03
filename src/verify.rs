@@ -100,6 +100,9 @@ struct Verifier<'a> {
     call_effects: std::cell::OnceCell<std::rc::Rc<Vec<symexec::BodyEffects>>>,
     /// `classify_row_writes(owner, false)`, computed once per flow.
     permission_free_writes: std::collections::HashMap<FlowOwner, Vec<RowWrite>>,
+    /// Per action: whether a run of it that returns `Ok` passes a commit point (see
+    /// `commits_before_ok_return`; built on first use).
+    commits_before_ok: std::cell::OnceCell<Vec<bool>>,
 }
 
 /// Verifies a resolved, sema-checked spec and returns its findings. Printing them (text or
@@ -262,6 +265,7 @@ impl<'a> Verifier<'a> {
             summary: std::rc::Rc::new(summary),
             call_effects: std::cell::OnceCell::new(),
             permission_free_writes: std::collections::HashMap::new(),
+            commits_before_ok: std::cell::OnceCell::new(),
         }
     }
 
@@ -4789,12 +4793,14 @@ impl<'a> Verifier<'a> {
                     };
                     out.push(RowWrite { row: target_name.clone(), write, loc: st.loc });
                     path.written.extend(self.cells_written_by(st, rows));
+                    path.commit_if_outside_tx();
                 }
                 StmtKind::Delete { target_name, by_key } => {
                     let row = if by_key.is_some() { format!("{} by(key)", target_name) } else { target_name.clone() };
                     run.memo.record(out.len(), ArgWrite::Debit);
                     out.push(RowWrite { row, write: ArgWrite::Debit, loc: st.loc });
                     path.written.extend(self.cells_written_by(st, rows));
+                    path.commit_if_outside_tx();
                 }
                 StmtKind::LetCall { var_name, callee, .. } => {
                     path.written.extend(self.cells_written_by(st, rows));
@@ -4822,8 +4828,16 @@ impl<'a> Verifier<'a> {
                         let val = self.fresh_row();
                         env.push(v, val);
                     }
+                    path.commit_if_outside_tx();
                 }
-                StmtKind::Query { var_name: Some(v), .. } | StmtKind::Create { var_name: Some(v), .. } => {
+                StmtKind::Create { var_name, .. } => {
+                    if let Some(v) = var_name {
+                        let val = self.fresh_row();
+                        env.push(v, val);
+                    }
+                    path.commit_if_outside_tx();
+                }
+                StmtKind::Query { var_name: Some(v), .. } => {
                     let val = self.fresh_row();
                     env.push(v, val);
                 }
@@ -4870,23 +4884,49 @@ impl<'a> Verifier<'a> {
         true
     }
 
-    /// Whether calling action `callee` commits: it (or an action it calls) runs a top-level
-    /// `tx`, or writes or creates rows (committed when it returns).
+    /// Whether the statements after `call callee` run after a commit: the caller goes on only
+    /// when the callee returns `Ok`, so only what its `Ok` branches (with the header calls
+    /// they make) commit counts, not e.g. a `tx` in its `on Timeout`.
     fn callee_commits(&self, callee: &str) -> bool {
         let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return false };
-        self.summary.committed_txs.get(cidx).is_some_and(|txs| txs.count > 0)
-            || self.summary.actions.get(cidx).is_some_and(|flow| flow.commits_writes())
+        self.commits_before_ok_return()[cidx]
     }
 
-    /// Whether running `stmts` (inside a `tx` if `in_tx`) passes a commit point: a top-level
-    /// `tx`, or a call outside a `tx` to an action that commits.
+    /// Whether running `stmts` (inside a `tx` if `in_tx`) passes a commit point.
     fn stmts_commit(&self, stmts: &[Stmt], in_tx: bool) -> bool {
-        stmts.iter().any(|st| match &st.kind {
-            StmtKind::Tx { .. } => !in_tx,
-            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => !in_tx && self.callee_commits(callee),
-            StmtKind::If { then_body, else_body, .. } => self.stmts_commit(then_body, in_tx) || self.stmts_commit(else_body, in_tx),
-            StmtKind::ForQuery { body, .. } => self.stmts_commit(body, in_tx),
-            _ => false,
+        stmts_pass_commit(stmts, in_tx, &|callee| self.callee_commits(callee))
+    }
+
+    /// Per action, whether a run of it that returns `Ok` passes a commit point: its `Ok`
+    /// branches (every branch if it has none) commit by `stmts_pass_commit`. A least fixpoint
+    /// over the call graph, so recursive calls settle.
+    fn commits_before_ok_return(&self) -> &[bool] {
+        self.commits_before_ok.get_or_init(|| {
+            let actions = &self.spec.actions;
+            let index_of: std::collections::HashMap<&str, usize> =
+                actions.iter().enumerate().rev().map(|(i, a)| (a.name.as_str(), i)).collect();
+            let mut commits = vec![false; actions.len()];
+            loop {
+                let mut changed = false;
+                for aidx in 0..actions.len() {
+                    if commits[aidx] {
+                        continue;
+                    }
+                    let has_ok = actions[aidx].branches.iter().any(|b| b.category == ErrorCategory::Ok);
+                    let branches = actions[aidx].branches.iter().zip(self.summary.branch_stmts(aidx));
+                    let callee_commits = |callee: &str| index_of.get(callee).is_some_and(|&c| commits[c]);
+                    if branches
+                        .filter(|(branch, _)| !has_ok || branch.category == ErrorCategory::Ok)
+                        .any(|(_, stmts)| stmts_pass_commit(stmts, false, &callee_commits))
+                    {
+                        commits[aidx] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return commits;
+                }
+            }
         })
     }
 
@@ -5705,6 +5745,25 @@ struct WrittenCells<'r> {
 /// `Account` row): such a read may alias any written row of that type (see
 /// `WrittenCells::alias`).
 /// The top-level `and`-conjuncts of `expr`.
+/// Whether running `stmts` (inside a `tx` if `in_tx`) passes a commit point: a top-level
+/// `tx`, a write, delete, create or upsert outside a `tx` (committed on its own), or a call
+/// outside a `tx` to an action that commits (`callee_commits`). Inside a `tx` everything
+/// joins it.
+fn stmts_pass_commit(stmts: &[Stmt], in_tx: bool, callee_commits: &dyn Fn(&str) -> bool) -> bool {
+    if in_tx {
+        return false;
+    }
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Tx { .. } | StmtKind::Assign { .. } | StmtKind::Delete { .. } | StmtKind::Create { .. } | StmtKind::Upsert { .. } => true,
+        StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee_commits(callee),
+        StmtKind::If { then_body, else_body, .. } => {
+            stmts_pass_commit(then_body, in_tx, callee_commits) || stmts_pass_commit(else_body, in_tx, callee_commits)
+        }
+        StmtKind::ForQuery { body, .. } => stmts_pass_commit(body, in_tx, callee_commits),
+        _ => false,
+    })
+}
+
 fn conjuncts_of<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match &expr.kind {
         ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
@@ -5902,6 +5961,14 @@ impl WritePath {
     fn start_new_epoch(&mut self) {
         self.epochs_used += 1;
         self.epoch = self.epochs_used;
+    }
+
+    /// After a write, delete, create or upsert: outside a `tx` it commits on its own, so
+    /// later statements run in a new epoch (as after a callee that writes outside a `tx`).
+    fn commit_if_outside_tx(&mut self) {
+        if self.tx_depth == 0 {
+            self.start_new_epoch();
+        }
     }
 
     /// Whether condition `i` was read before the last commit point and reads rows: those rows
