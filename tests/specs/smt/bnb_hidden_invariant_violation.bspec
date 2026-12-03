@@ -1,0 +1,28 @@
+// The assumes only admit x = 9124 + 10007t, y = 9093 + 9973t (t >= 0), so balance can go
+// negative. Budget exhaustion used to hide this as UNSAT and the spec verified cleanly.
+// expect: finding INVARIANT_VIOLATION
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    limit : int
+}
+rule R_NON_NEGATIVE {
+    forall a: Account => a.balance >= 0
+}
+action Pay(a: Account, x: int, y: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            assume 9973 * x - 10007 * y == 1
+            assume x >= 0
+            assume y >= 0
+            a.balance = a.balance - x
+        }
+    }
+}

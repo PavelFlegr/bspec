@@ -1,0 +1,14 @@
+// Thin lattice: the smallest solution of 9973*b - 10007*l == 1 with b, l >= 0 is far from
+// the LP optimum. Equality elimination solves it; it used to be reported as a contradiction.
+// expect: ok
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    limit : int
+}
+rule R_EQ {
+    forall a: Account => 9973 * a.balance - 10007 * a.limit == 1 and a.balance >= 0 and a.limit >= 0
+}

@@ -1,0 +1,18 @@
+// Branch-and-bound used to dive forever on the unbounded a/b and report the exhausted
+// budget as UNSAT. Satisfiable with c = 1 (e.g. a = b = 0).
+// expect: ok
+subsystem S
+layer product
+
+resource Box {
+    states { Open }
+    initial Open
+    a : int
+    b : int
+    c : int
+}
+
+rule R_PARITY {
+    forall x: Box =>
+        2 * x.a - 2 * x.b + x.c == 1 and x.c >= 0 and x.c <= 1
+}

@@ -1,0 +1,17 @@
+// Coefficients 4 * 2^62 wrapped to 0 in i64, dropping the term: the contradictory rule
+// verified cleanly. Overflow must make the check inconclusive instead.
+// expect: finding INCONCLUSIVE
+// expect: no-finding RULE_CONTRADICTION
+subsystem S
+layer product
+
+resource Box {
+    states { Open }
+    initial Open
+    a : int
+}
+
+rule R_WRAP {
+    forall x: Box =>
+        x.a * 4 * 4611686018427387904 == 0 and x.a != 0
+}

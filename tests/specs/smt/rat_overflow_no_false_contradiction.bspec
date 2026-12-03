@@ -1,0 +1,24 @@
+// i128 cross products in Rat used to wrap and produce a false RULE_CONTRADICTION, although
+// (a, b, c) = (3, 0, -6) satisfies every conjunct. Intermediate rationals exceed i128, so
+// the honest answer is "undecided" rather than a contradiction.
+// expect: no-finding RULE_CONTRADICTION
+// expect: finding INCONCLUSIVE
+subsystem S
+layer product
+
+resource Box {
+    states { Open }
+    initial Open
+    a : int
+    b : int
+    c : int
+}
+
+rule R_OVF {
+    forall x: Box =>
+        152300 * x.b + 437555 * x.c + 132816 <= 0 and
+        0 - 223523 * x.a - 179231 * x.b + 504652 <= 0 and
+        167722 * x.a - 388715 * x.b + 491351 * x.c + 192961 <= 0 and
+        0 - 113566 * x.a + 471562 * x.b - 30861 * x.c + 128916 <= 0 and
+        143739 * x.a - 113234 * x.b + 202272 * x.c + 752284 <= 0
+}
