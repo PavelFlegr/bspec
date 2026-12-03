@@ -1,0 +1,7 @@
+// Delegation goes upward only; delegating to a child layer used to be accepted.
+// expect: error layer 'product' can only delegate to an ancestor layer, but 'eng' is not one
+layer product
+resource R { states { A } initial A }
+action Do(r: R) faults { DbDown } { on Ok on Unauthorized on NotFound on InvalidState on ResourceUnavailable on Timeout on DbDown }
+delegate to eng { action Do { DbDown } }
+layer eng refines product

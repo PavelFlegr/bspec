@@ -1,0 +1,6 @@
+// Two layers refining each other used to loop forever (OOM).
+// expect: error refinement cycle involving layer 'a'
+// expect: error refinement cycle involving layer 'b'
+layer a refines b
+layer b refines a
+resource R { states { X } }

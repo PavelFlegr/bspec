@@ -1,0 +1,4 @@
+// i64::MIN must be writable as a literal (its magnitude only fits when negated).
+// expect: ok
+resource R { states { A } initial A  n : int }
+rule lower { forall r: R => r.n >= -9223372036854775808 }

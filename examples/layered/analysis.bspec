@@ -57,7 +57,9 @@ action FraudEngine.CheckRisk(src: Account, amount: int) -> int idempotent {
     }
 }
 
-refine action InitiateTransfer {
+// Analysis owns the recovery for rail timeouts, so it declares the fault itself;
+// this keeps the file checkable on its own (Engineering delegates the same fault here).
+refine action InitiateTransfer faults { PaymentRailTimeout } {
     on PaymentRailTimeout {
         tx "ScheduleReconciliation" {
             spawn ReconciliationRequired

@@ -1,0 +1,4 @@
+// Errors inside an imported file must name that file, not the top-level one.
+// expect: error bad_rule_helper.inc:3:1: semantic error: rule 'bad' must evaluate to bool
+import "bad_rule_helper.inc"
+resource R { states { A } initial A }

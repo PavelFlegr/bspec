@@ -1,0 +1,4 @@
+// A layer refining itself used to loop forever building the parent chain (OOM).
+// expect: error refinement cycle involving layer 'a'
+layer a refines a
+resource R { states { X } }

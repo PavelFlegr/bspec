@@ -1,0 +1,4 @@
+// 2^63 is only writable negated (as i64::MIN).
+// expect: error integer literal out of range
+resource R { states { A } initial A  n : int }
+rule x { forall r: R => r.n < 9223372036854775808 }

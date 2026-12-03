@@ -1,0 +1,4 @@
+// A timeout whose millisecond value overflows used to saturate.
+// expect: error timeout is out of range
+resource R { states { A } initial A }
+action Do(x: int) timeout 9223372036854775807 s { on Ok }

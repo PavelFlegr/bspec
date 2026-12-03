@@ -1,0 +1,4 @@
+// A stray non-ASCII character is reported whole, not as its first byte read as Latin-1.
+// expect: error :4:10: lex error: unexpected character 'é'
+resource R { states { A } }
+rule x { é }

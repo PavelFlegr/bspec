@@ -1,0 +1,6 @@
+// `map` for a state the refinement does not add (a typo) used to be ignored silently.
+// expect: error `map Typo` names a state that this `refine resource R` does not add
+layer product
+resource R { states { A, B } initial A }
+layer eng refines product
+refine resource R { states { C } map C -> A map Typo -> B }

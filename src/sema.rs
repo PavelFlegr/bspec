@@ -1,8 +1,10 @@
 use crate::ast::*;
 
 pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
+    let names = &SourceNames::new(filename, spec);
     let mut errors = Vec::new();
-    compute_group_closure(filename, spec, &mut errors);
+    check_duplicate_names(names, spec, &mut errors);
+    compute_group_closure(names, spec, &mut errors);
 
     /* Resolve system group memberships */
     let group_names: Vec<String> = spec.groups.iter().map(|g| g.name.clone()).collect();
@@ -12,7 +14,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             match group_names.iter().position(|g| g == gname) {
                 Some(gidx) => sys.group_idxs.push(gidx),
                 None => errors.push(fmt_err(
-                    filename,
+                    names,
                     sys.loc,
                     format!("system '{}' references unknown group '{}'", sys.name, gname),
                 )),
@@ -28,7 +30,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 match r.states.iter().position(|s| s == init_name) {
                     Some(idx) => r.initial_state_idx = Some(idx),
                     None => errors.push(fmt_err(
-                        filename,
+                        names,
                         r.loc,
                         format!("initial state '{}' not declared in resource '{}'", init_name, r.name),
                     )),
@@ -38,12 +40,12 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             }
         }
         for f in &mut r.fields {
-            resolve_type(filename, f.loc, &mut f.ty, &res_names, &mut errors);
+            resolve_type(names, f.loc, &mut f.ty, &res_names, &mut errors);
         }
         for ix in &r.indexes {
             if ix.columns.is_empty() {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     ix.loc,
                     format!("index on resource '{}' must list at least one column", r.name),
                 ));
@@ -52,7 +54,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 let valid = col == "state" || r.fields.iter().any(|f| &f.name == col);
                 if !valid {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         ix.loc,
                         format!("index on resource '{}' references unknown column '{}'", r.name, col),
                     ));
@@ -63,22 +65,22 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
 
     /* Resolve relation types */
     for rel in &mut spec.relations {
-        resolve_type(filename, rel.loc, &mut rel.left_type, &res_names, &mut errors);
-        resolve_type(filename, rel.loc, &mut rel.right_type, &res_names, &mut errors);
+        resolve_type(names, rel.loc, &mut rel.left_type, &res_names, &mut errors);
+        resolve_type(names, rel.loc, &mut rel.right_type, &res_names, &mut errors);
     }
 
     /* Resolve action & event parameter types + action return types + idempotency keys */
     for act in &mut spec.actions {
         for p in &mut act.params {
-            resolve_type(filename, p.loc, &mut p.ty, &res_names, &mut errors);
+            resolve_type(names, p.loc, &mut p.ty, &res_names, &mut errors);
         }
         if let Some(ref mut rt) = act.return_type {
-            resolve_type(filename, act.loc, rt, &res_names, &mut errors);
+            resolve_type(names, act.loc, rt, &res_names, &mut errors);
         }
         if let Some(ref k) = act.idempotency_key {
             if !act.params.iter().any(|p| &p._name == k) {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     act.loc,
                     format!(
                         "idempotency key '{}' on action '{}' is not a declared parameter",
@@ -90,12 +92,12 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     }
     for ev in &mut spec.events {
         for p in &mut ev.params {
-            resolve_type(filename, p.loc, &mut p.ty, &res_names, &mut errors);
+            resolve_type(names, p.loc, &mut p.ty, &res_names, &mut errors);
         }
         if let Some(ref k) = ev.idempotency_key {
             if !ev.params.iter().any(|p| &p._name == k) {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     ev.loc,
                     format!(
                         "idempotency key '{}' on event '{}' is not a declared parameter",
@@ -112,10 +114,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     /* Check rules */
     for rule in &mut spec.rules {
         let mut sc = Scope::new(false);
-        let ty = check_expr(filename, &ctx, &mut sc, &mut rule.body, None, &mut errors);
+        let ty = check_expr(names, &ctx, &mut sc, &mut rule.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
             errors.push(fmt_err(
-                filename,
+                names,
                 rule.loc,
                 format!("rule '{}' must evaluate to bool", rule.name),
             ));
@@ -131,7 +133,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 lv.from_state_idx = Some(sidx);
             } else {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     lv.loc,
                     format!(
                         "liveness '{}': resource '{}' has no state '{}'",
@@ -144,7 +146,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                     lv.target_state_idxs.push(tidx);
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         lv.loc,
                         format!(
                             "liveness '{}': resource '{}' has no target state '{}'",
@@ -155,7 +157,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             }
         } else {
             errors.push(fmt_err(
-                filename,
+                names,
                 lv.loc,
                 format!("liveness '{}': unknown resource '{}'", lv.name, lv.res_name),
             ));
@@ -172,7 +174,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     for perm in &mut spec.permissions {
         let Some(aidx) = action_sigs.iter().position(|(n, _)| n == &perm.action_name) else {
             errors.push(fmt_err(
-                filename,
+                names,
                 perm.loc,
                 format!(
                     "permission '{}' references unknown action '{}'",
@@ -185,7 +187,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         let expected_params = &action_sigs[aidx].1;
         if perm.param_names.len() != expected_params.len() + 1 {
             errors.push(fmt_err(
-                filename,
+                names,
                 perm.loc,
                 format!(
                     "permission '{}' expects {} params (actor + {} action params), got {}",
@@ -202,10 +204,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         for (i, ty) in expected_params.iter().enumerate() {
             sc.push(&perm.param_names[i + 1], ty.clone());
         }
-        let ty = check_expr(filename, &ctx, &mut sc, &mut perm.body, None, &mut errors);
+        let ty = check_expr(names, &ctx, &mut sc, &mut perm.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
             errors.push(fmt_err(
-                filename,
+                names,
                 perm.loc,
                 format!("permission '{}' must evaluate to bool", perm.name),
             ));
@@ -234,7 +236,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         for callee in &act.calls {
             if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     act.loc,
                     format!(
                         "action '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
@@ -250,7 +252,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                     && !act.declared_faults.iter().any(|f| f == fname)
                 {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         br.loc,
                         format!(
                             "action '{}' handles undeclared fault '{}' (declare it in `faults {{ ... }}`)",
@@ -262,7 +264,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             for sp in &br.spawns {
                 if !event_sigs.iter().any(|(n, _)| n == sp) {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         br.loc,
                         format!(
                             "action '{}' spawns unknown event '{}' (not declared in this layer or an ancestor)",
@@ -280,7 +282,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
                 check_stmt_block(
-                    filename,
+                    names,
                     &ctx,
                     &action_full_sigs,
                     &event_sigs,
@@ -310,7 +312,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         for callee in &ev.calls {
             if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     ev.loc,
                     format!(
                         "event '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
@@ -328,7 +330,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 match ctx.resources[ridx].states.iter().position(|s| s == &h.state_name) {
                     Some(sidx) => h.state_idx = Some(sidx),
                     None => errors.push(fmt_err(
-                        filename,
+                        names,
                         h.loc,
                         format!(
                             "event '{}' references unknown state '{}' on resource '{}'",
@@ -338,7 +340,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             } else {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     h.loc,
                     format!("event '{}' has no resource parameter for state '{}'", ev.name, h.state_name),
                 ));
@@ -346,7 +348,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             for callee in &h.calls {
                 if !action_full_sigs.iter().any(|(n, _, _)| n == callee) {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         h.loc,
                         format!(
                             "event '{}' calls unknown action '{}' (not declared in this layer or an ancestor)",
@@ -358,7 +360,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             for sp in &h.spawns {
                 if !event_sigs.iter().any(|(n, _)| n == sp) {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         h.loc,
                         format!(
                             "event '{}' spawns unknown event '{}' (not declared in this layer or an ancestor)",
@@ -375,7 +377,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
                 check_stmt_block(
-                    filename,
+                    names,
                     &ctx,
                     &action_full_sigs,
                     &event_sigs,
@@ -407,12 +409,75 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     }
 }
 
-fn fmt_err(filename: &str, loc: SrcLoc, msg: String) -> String {
-    format!("{}:{}:{}: semantic error: {}", filename, loc.line, loc.col, msg)
+fn fmt_err(names: &SourceNames, loc: SrcLoc, msg: String) -> String {
+    format!("{}: semantic error: {}", names.at(loc), msg)
+}
+
+/// Reports every name in `items` that was already used earlier in the same list.
+/// Lookups elsewhere take the first match, so a duplicate would be silently shadowed.
+fn report_duplicates<'a>(
+    names: &SourceNames,
+    what: &str,
+    items: impl IntoIterator<Item = (&'a str, SrcLoc)>,
+    errors: &mut Vec<String>,
+) {
+    let mut seen: Vec<(&str, SrcLoc)> = Vec::new();
+    for (name, loc) in items {
+        match seen.iter().find(|(n, _)| *n == name) {
+            Some((_, first)) => errors.push(fmt_err(
+                names,
+                loc,
+                format!("duplicate {}: '{}' (first declared at {})", what, name, names.at(*first)),
+            )),
+            None => seen.push((name, loc)),
+        }
+    }
+}
+
+fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
+    for r in &spec.resources {
+        // States carry no individual location; report them at the resource.
+        report_duplicates(
+            names,
+            &format!("state in resource '{}'", r.name),
+            r.states.iter().map(|s| (s.as_str(), r.loc)),
+            errors,
+        );
+        report_duplicates(
+            names,
+            &format!("field in resource '{}'", r.name),
+            r.fields.iter().map(|f| (f.name.as_str(), f.loc)),
+            errors,
+        );
+    }
+    report_duplicates(names, "relation", spec.relations.iter().map(|r| (r.name.as_str(), r.loc)), errors);
+    report_duplicates(names, "group", spec.groups.iter().map(|g| (g.name.as_str(), g.loc)), errors);
+    report_duplicates(names, "rule", spec.rules.iter().map(|r| (r.name.as_str(), r.loc)), errors);
+    report_duplicates(names, "liveness property", spec.liveness.iter().map(|l| (l.name.as_str(), l.loc)), errors);
+    report_duplicates(names, "permission", spec.permissions.iter().map(|p| (p.name.as_str(), p.loc)), errors);
+    report_duplicates(names, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.loc)), errors);
+    report_duplicates(names, "event", spec.events.iter().map(|e| (e.name.as_str(), e.loc)), errors);
+    for a in &spec.actions {
+        report_duplicates(
+            names,
+            &format!("parameter of action '{}'", a.name),
+            a.params.iter().map(|p| (p._name.as_str(), p.loc)),
+            errors,
+        );
+    }
+    for e in &spec.events {
+        report_duplicates(
+            names,
+            &format!("parameter of event '{}'", e.name),
+            e.params.iter().map(|p| (p._name.as_str(), p.loc)),
+            errors,
+        );
+    }
 }
 
 fn resolve_type(
-    filename: &str,
+    names: &SourceNames,
     loc: SrcLoc,
     ty: &mut ValueType,
     res_names: &[String],
@@ -423,7 +488,7 @@ fn resolve_type(
             Some(idx) => *res_idx = Some(idx),
             None => {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     loc,
                     format!("unknown resource type '{}'", name),
                 ));
@@ -433,7 +498,7 @@ fn resolve_type(
     }
 }
 
-fn compute_group_closure(filename: &str, spec: &mut Spec, errors: &mut Vec<String>) {
+fn compute_group_closure(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
     let n = spec.groups.len();
     let mut closure = vec![vec![false; n]; n];
     for i in 0..n {
@@ -442,7 +507,7 @@ fn compute_group_closure(filename: &str, spec: &mut Spec, errors: &mut Vec<Strin
             match spec.groups.iter().position(|g| &g.name == parent) {
                 Some(pidx) => closure[i][pidx] = true,
                 None => errors.push(fmt_err(
-                    filename,
+                    names,
                     spec.groups[i].loc,
                     format!("unknown parent group '{}'", parent),
                 )),
@@ -465,7 +530,7 @@ fn compute_group_closure(filename: &str, spec: &mut Spec, errors: &mut Vec<Strin
         for j in (i + 1)..n {
             if closure[i][j] && closure[j][i] {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     spec.groups[i].loc,
                     format!(
                         "group hierarchy cycle detected between '{}' and '{}'",
@@ -555,7 +620,7 @@ impl Scope {
 }
 
 fn check_expr(
-    filename: &str,
+    names: &SourceNames,
     ctx: &LookupCtx,
     sc: &mut Scope,
     expr: &mut Expr,
@@ -575,7 +640,7 @@ fn check_expr(
             if name == "permitted" {
                 if !sc.allow_permitted {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "'permitted' can only be used inside action guards".to_string(),
                     ));
@@ -594,7 +659,7 @@ fn check_expr(
                     *state_val_idx = Some(sidx);
                     ValueType::State { res_idx: ridx }
                 } else {
-                    errors.push(fmt_err(filename, loc, format!("undefined identifier '{}'", name)));
+                    errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
                     ValueType::Unknown
                 }
             } else {
@@ -610,10 +675,10 @@ fn check_expr(
                     *state_val_idx = Some(sidx);
                     ValueType::State { res_idx: ridx }
                 } else if found.len() > 1 {
-                    errors.push(fmt_err(filename, loc, format!("ambiguous state literal '{}'", name)));
+                    errors.push(fmt_err(names, loc, format!("ambiguous state literal '{}'", name)));
                     ValueType::Unknown
                 } else {
-                    errors.push(fmt_err(filename, loc, format!("undefined identifier '{}'", name)));
+                    errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
                     ValueType::Unknown
                 }
             }
@@ -624,7 +689,7 @@ fn check_expr(
             res_idx,
             field_idx,
         } => {
-            let tgt_ty = check_expr(filename, ctx, sc, target, None, errors);
+            let tgt_ty = check_expr(names, ctx, sc, target, None, errors);
             match tgt_ty {
                 ValueType::Resource {
                     res_idx: Some(ridx),
@@ -635,7 +700,7 @@ fn check_expr(
                     if field == "state" {
                         if r.states.is_empty() {
                             errors.push(fmt_err(
-                                filename,
+                                names,
                                 loc,
                                 format!("resource '{}' has no states", r.name),
                             ));
@@ -649,7 +714,7 @@ fn check_expr(
                         r.fields[fidx].1.clone()
                     } else {
                         errors.push(fmt_err(
-                            filename,
+                            names,
                             loc,
                             format!("resource '{}' has no field '{}'", r.name, field),
                         ));
@@ -659,7 +724,7 @@ fn check_expr(
                 ValueType::Unknown => ValueType::Unknown,
                 _ => {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("field access '.{}' requires a resource value", field),
                     ));
@@ -675,25 +740,25 @@ fn check_expr(
         } => {
             if let Some(ridx) = ctx.relations.iter().position(|r| &r.name == name) {
                 *rel_idx = Some(ridx);
-                let t0 = check_expr(filename, ctx, sc, arg0, None, errors);
-                let t1 = check_expr(filename, ctx, sc, arg1, None, errors);
+                let t0 = check_expr(names, ctx, sc, arg0, None, errors);
+                let t1 = check_expr(names, ctx, sc, arg1, None, errors);
                 if t0 != ValueType::Unknown && t0 != ctx.relations[ridx].left {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("first argument to relation '{}' has wrong type", name),
                     ));
                 }
                 if t1 != ValueType::Unknown && t1 != ctx.relations[ridx].right {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("second argument to relation '{}' has wrong type", name),
                     ));
                 }
                 ValueType::Bool
             } else {
-                errors.push(fmt_err(filename, loc, format!("unknown relation '{}'", name)));
+                errors.push(fmt_err(names, loc, format!("unknown relation '{}'", name)));
                 ValueType::Unknown
             }
         }
@@ -702,10 +767,10 @@ fn check_expr(
             group_name,
             group_idx,
         } => {
-            let at = check_expr(filename, ctx, sc, actor, None, errors);
+            let at = check_expr(names, ctx, sc, actor, None, errors);
             if at != ValueType::Unknown && at != ValueType::Actor {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     loc,
                     "left side of 'in' must be an Actor".to_string(),
                 ));
@@ -713,7 +778,7 @@ fn check_expr(
             match ctx.groups.iter().position(|g| g == group_name) {
                 Some(gidx) => *group_idx = Some(gidx),
                 None => errors.push(fmt_err(
-                    filename,
+                    names,
                     loc,
                     format!("unknown group '{}'", group_name),
                 )),
@@ -721,17 +786,17 @@ fn check_expr(
             ValueType::Bool
         }
         ExprKind::Unary { op, operand } => {
-            let t = check_expr(filename, ctx, sc, operand, None, errors);
+            let t = check_expr(names, ctx, sc, operand, None, errors);
             match op {
                 UnaryOp::Not => {
                     if t != ValueType::Unknown && t != ValueType::Bool {
-                        errors.push(fmt_err(filename, loc, "'!' requires a bool operand".to_string()));
+                        errors.push(fmt_err(names, loc, "'!' requires a bool operand".to_string()));
                     }
                     ValueType::Bool
                 }
                 UnaryOp::Neg => {
                     if t != ValueType::Unknown && t != ValueType::Int {
-                        errors.push(fmt_err(filename, loc, "unary '-' requires an int operand".to_string()));
+                        errors.push(fmt_err(names, loc, "unary '-' requires an int operand".to_string()));
                     }
                     ValueType::Int
                 }
@@ -739,15 +804,15 @@ fn check_expr(
         }
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::Eq | BinaryOp::Neq => {
-                let lt = check_expr(filename, ctx, sc, lhs, None, errors);
+                let lt = check_expr(names, ctx, sc, lhs, None, errors);
                 let hint = match lt {
                     ValueType::State { res_idx } => Some(res_idx),
                     _ => None,
                 };
-                let rt = check_expr(filename, ctx, sc, rhs, hint, errors);
+                let rt = check_expr(names, ctx, sc, rhs, hint, errors);
                 if lt != ValueType::Unknown && rt != ValueType::Unknown && lt != rt {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "incompatible types in equality comparison".to_string(),
                     ));
@@ -755,27 +820,36 @@ fn check_expr(
                 ValueType::Bool
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-                let lt = check_expr(filename, ctx, sc, lhs, None, errors);
-                let rt = check_expr(filename, ctx, sc, rhs, None, errors);
+                let lt = check_expr(names, ctx, sc, lhs, None, errors);
+                let rt = check_expr(names, ctx, sc, rhs, None, errors);
                 if (lt != ValueType::Unknown && lt != ValueType::Int)
                     || (rt != ValueType::Unknown && rt != ValueType::Int)
                 {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "arithmetic operator requires int operands".to_string(),
+                    ));
+                }
+                // The verifier works in linear integer arithmetic (QF_LIA).
+                if *op == BinaryOp::Mul && !is_constant_int(lhs) && !is_constant_int(rhs) {
+                    errors.push(fmt_err(
+                        names,
+                        loc,
+                        "multiplication requires at least one constant operand (non-linear arithmetic is not supported)"
+                            .to_string(),
                     ));
                 }
                 ValueType::Int
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                let lt = check_expr(filename, ctx, sc, lhs, None, errors);
-                let rt = check_expr(filename, ctx, sc, rhs, None, errors);
+                let lt = check_expr(names, ctx, sc, lhs, None, errors);
+                let rt = check_expr(names, ctx, sc, rhs, None, errors);
                 if (lt != ValueType::Unknown && lt != ValueType::Int)
                     || (rt != ValueType::Unknown && rt != ValueType::Int)
                 {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "comparison operator requires int operands".to_string(),
                     ));
@@ -783,13 +857,13 @@ fn check_expr(
                 ValueType::Bool
             }
             BinaryOp::And | BinaryOp::Or | BinaryOp::Implies => {
-                let lt = check_expr(filename, ctx, sc, lhs, None, errors);
-                let rt = check_expr(filename, ctx, sc, rhs, None, errors);
+                let lt = check_expr(names, ctx, sc, lhs, None, errors);
+                let rt = check_expr(names, ctx, sc, rhs, None, errors);
                 if (lt != ValueType::Unknown && lt != ValueType::Bool)
                     || (rt != ValueType::Unknown && rt != ValueType::Bool)
                 {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "logical operator requires bool operands".to_string(),
                     ));
@@ -814,11 +888,11 @@ fn check_expr(
                         res_idx: Some(ridx),
                     },
                 );
-                let bt = check_expr(filename, ctx, sc, body, None, errors);
+                let bt = check_expr(names, ctx, sc, body, None, errors);
                 sc.items.truncate(saved);
                 if bt != ValueType::Unknown && bt != ValueType::Bool {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "quantifier body must be a bool expression".to_string(),
                     ));
@@ -826,7 +900,7 @@ fn check_expr(
                 ValueType::Bool
             } else {
                 errors.push(fmt_err(
-                    filename,
+                    names,
                     loc,
                     format!("unknown resource '{}' in quantifier", res_name),
                 ));
@@ -838,9 +912,101 @@ fn check_expr(
     ty
 }
 
+/// True for integer expressions built only from literals, e.g. `3`, `-2`, `(4 + 1) * 2`.
+fn is_constant_int(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(_) => true,
+        ExprKind::Unary { op: UnaryOp::Neg, operand } => is_constant_int(operand),
+        ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, lhs, rhs } => {
+            is_constant_int(lhs) && is_constant_int(rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Checks a call/spawn argument list against the callee's parameter types.
+/// The bare `call X` / `spawn X` shorthand (no parentheses) leaves the arguments unspecified.
+#[allow(clippy::too_many_arguments)]
+fn check_call_args(
+    names: &SourceNames,
+    ctx: &LookupCtx,
+    sc: &mut Scope,
+    what: &str,
+    callee: &str,
+    loc: SrcLoc,
+    param_tys: &[ValueType],
+    args: &mut [Expr],
+    has_arg_list: bool,
+    errors: &mut Vec<String>,
+) {
+    if has_arg_list && args.len() != param_tys.len() {
+        errors.push(fmt_err(
+            names,
+            loc,
+            format!("{} '{}' expects {} arg(s), got {}", what, callee, param_tys.len(), args.len()),
+        ));
+    }
+    for (i, arg) in args.iter_mut().enumerate() {
+        let at = check_expr(names, ctx, sc, arg, None, errors);
+        if let Some(pt) = param_tys.get(i) {
+            if at != ValueType::Unknown && &at != pt {
+                errors.push(fmt_err(
+                    names,
+                    arg.loc,
+                    format!("argument {} to {} '{}' has wrong type", i + 1, what, callee),
+                ));
+            }
+        }
+    }
+}
+
+/// Validates `query R by(col == value, ...)`: every column exists and every compared value
+/// has the column's type.
+#[allow(clippy::too_many_arguments)]
+fn check_query_filters(
+    names: &SourceNames,
+    ctx: &LookupCtx,
+    sc: &mut Scope,
+    what: &str,
+    ridx: usize,
+    loc: SrcLoc,
+    filter_cols: &[String],
+    filter_values: &mut [Option<Expr>],
+    errors: &mut Vec<String>,
+) {
+    let r = &ctx.resources[ridx];
+    for (i, col) in filter_cols.iter().enumerate() {
+        let col_ty = if col == "state" {
+            Some(ValueType::State { res_idx: ridx })
+        } else {
+            r.fields.iter().find(|(n, _)| n == col).map(|(_, t)| t.clone())
+        };
+        let Some(col_ty) = col_ty else {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("{} on '{}' filters by unknown column '{}'", what, r.name, col),
+            ));
+            continue;
+        };
+        let Some(Some(value)) = filter_values.get_mut(i) else {
+            continue;
+        };
+        let state_hint = if col == "state" { Some(ridx) } else { None };
+        let vt = check_expr(names, ctx, sc, value, state_hint, errors);
+        if vt != ValueType::Unknown && vt != col_ty {
+            errors.push(fmt_err(
+                names,
+                value.loc,
+                format!("{} on '{}' compares column '{}' with a value of the wrong type", what, r.name, col),
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_stmt_block(
-    filename: &str,
+    names: &SourceNames,
     ctx: &LookupCtx,
     actions: &[(String, Vec<ValueType>, Option<ValueType>)],
     events: &[(String, Vec<ValueType>)],
@@ -853,7 +1019,7 @@ fn check_stmt_block(
 ) {
     let saved = sc.items.len();
     check_stmt_list(
-        filename, ctx, actions, events, expected_return, sc, stmts,
+        names, ctx, actions, events, expected_return, sc, stmts,
         out_calls, out_spawns, errors,
     );
     sc.items.truncate(saved);
@@ -861,7 +1027,7 @@ fn check_stmt_block(
 
 #[allow(clippy::too_many_arguments)]
 fn check_stmt_list(
-    filename: &str,
+    names: &SourceNames,
     ctx: &LookupCtx,
     actions: &[(String, Vec<ValueType>, Option<ValueType>)],
     events: &[(String, Vec<ValueType>)],
@@ -879,34 +1045,17 @@ fn check_stmt_list(
                 var_name,
                 callee,
                 args,
+                has_arg_list,
                 ..
             } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
-                    if !args.is_empty() && args.len() != param_tys.len() {
-                        errors.push(fmt_err(
-                            filename,
-                            loc,
-                            format!("call '{}' expects {} arg(s), got {}", callee, param_tys.len(), args.len()),
-                        ));
-                    }
-                    for (i, arg) in args.iter_mut().enumerate() {
-                        let at = check_expr(filename, ctx, sc, arg, None, errors);
-                        if let Some(pt) = param_tys.get(i) {
-                            if at != ValueType::Unknown && &at != pt {
-                                errors.push(fmt_err(
-                                    filename,
-                                    arg.loc,
-                                    format!("argument {} to '{}' has wrong type", i + 1, callee),
-                                ));
-                            }
-                        }
-                    }
+                    check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                     match ret_ty {
                         Some(rt) => sc.push(var_name, rt.clone()),
                         None => {
                             errors.push(fmt_err(
-                                filename,
+                                names,
                                 loc,
                                 format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
                             ));
@@ -915,68 +1064,32 @@ fn check_stmt_list(
                     }
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
                     sc.push(var_name, ValueType::Unknown);
                 }
             }
-            StmtKind::Call { callee, args, .. } => {
+            StmtKind::Call { callee, args, has_arg_list, .. } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, _)) = actions.iter().find(|(n, _, _)| n == callee) {
-                    if !args.is_empty() && args.len() != param_tys.len() {
-                        errors.push(fmt_err(
-                            filename,
-                            loc,
-                            format!("call '{}' expects {} arg(s), got {}", callee, param_tys.len(), args.len()),
-                        ));
-                    }
-                    for (i, arg) in args.iter_mut().enumerate() {
-                        let at = check_expr(filename, ctx, sc, arg, None, errors);
-                        if let Some(pt) = param_tys.get(i) {
-                            if at != ValueType::Unknown && &at != pt {
-                                errors.push(fmt_err(
-                                    filename,
-                                    arg.loc,
-                                    format!("argument {} to '{}' has wrong type", i + 1, callee),
-                                ));
-                            }
-                        }
-                    }
+                    check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
                 }
             }
-            StmtKind::Spawn { event_name, args } => {
+            StmtKind::Spawn { event_name, args, has_arg_list } => {
                 out_spawns.push(event_name.clone());
                 if let Some((_, param_tys)) = events.iter().find(|(n, _)| n == event_name) {
-                    if !args.is_empty() && args.len() != param_tys.len() {
-                        errors.push(fmt_err(
-                            filename,
-                            loc,
-                            format!("spawn '{}' expects {} arg(s), got {}", event_name, param_tys.len(), args.len()),
-                        ));
-                    }
-                    for (i, arg) in args.iter_mut().enumerate() {
-                        let at = check_expr(filename, ctx, sc, arg, None, errors);
-                        if let Some(pt) = param_tys.get(i) {
-                            if at != ValueType::Unknown && &at != pt {
-                                errors.push(fmt_err(
-                                    filename,
-                                    arg.loc,
-                                    format!("argument {} to spawn '{}' has wrong type", i + 1, event_name),
-                                ));
-                            }
-                        }
-                    }
+                    check_call_args(names, ctx, sc, "spawn", event_name, loc, param_tys, args, *has_arg_list, errors);
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown event '{}' in spawn", event_name),
                     ));
@@ -993,7 +1106,7 @@ fn check_stmt_list(
                 }) = sc.lookup(target_name).cloned()
                 else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("assignment target '{}' is not a resource variable", target_name),
                     ));
@@ -1001,26 +1114,26 @@ fn check_stmt_list(
                 };
                 let r = &ctx.resources[ridx];
                 if field_name == "state" {
-                    let vt = check_expr(filename, ctx, sc, value, Some(ridx), errors);
+                    let vt = check_expr(names, ctx, sc, value, Some(ridx), errors);
                     if vt != ValueType::Unknown && vt != (ValueType::State { res_idx: ridx }) {
                         errors.push(fmt_err(
-                            filename,
+                            names,
                             loc,
                             format!("invalid state assigned to '{}.state'", target_name),
                         ));
                     }
                 } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field_name) {
-                    let vt = check_expr(filename, ctx, sc, value, None, errors);
+                    let vt = check_expr(names, ctx, sc, value, None, errors);
                     if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
                         errors.push(fmt_err(
-                            filename,
+                            names,
                             loc,
                             format!("type mismatch assigning to '{}.{}'", target_name, field_name),
                         ));
                     }
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("resource '{}' has no field '{}'", r.name, field_name),
                     ));
@@ -1040,26 +1153,26 @@ fn check_stmt_list(
                     let r = &ctx.resources[ridx];
                     for (fname, val) in fields.iter_mut() {
                         if fname == "state" {
-                            let vt = check_expr(filename, ctx, sc, val, Some(ridx), errors);
+                            let vt = check_expr(names, ctx, sc, val, Some(ridx), errors);
                             if vt != ValueType::Unknown && vt != (ValueType::State { res_idx: ridx }) {
                                 errors.push(fmt_err(
-                                    filename,
+                                    names,
                                     val.loc,
                                     format!("invalid state in create '{}' initializer", res_name),
                                 ));
                             }
                         } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == fname) {
-                            let vt = check_expr(filename, ctx, sc, val, None, errors);
+                            let vt = check_expr(names, ctx, sc, val, None, errors);
                             if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
                                 errors.push(fmt_err(
-                                    filename,
+                                    names,
                                     val.loc,
                                     format!("type mismatch for field '{}' in create '{}'", fname, res_name),
                                 ));
                             }
                         } else {
                             errors.push(fmt_err(
-                                filename,
+                                names,
                                 val.loc,
                                 format!("resource '{}' has no field '{}'", res_name, fname),
                             ));
@@ -1076,7 +1189,7 @@ fn check_stmt_list(
                     }
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown resource '{}' in create statement", res_name),
                     ));
@@ -1089,15 +1202,15 @@ fn check_stmt_list(
                 if let Some(ref mut kexpr) = by_key {
                     if !ctx.resources.iter().any(|r| r.name == *target_name) {
                         errors.push(fmt_err(
-                            filename,
+                            names,
                             loc,
                             format!("unknown resource '{}' in `delete ... by(...)`", target_name),
                         ));
                     }
-                    check_expr(filename, ctx, sc, kexpr, None, errors);
+                    check_expr(names, ctx, sc, kexpr, None, errors);
                 } else if !matches!(sc.lookup(target_name), Some(ValueType::Resource { .. })) {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("delete target '{}' is not a resource variable in scope", target_name),
                     ));
@@ -1107,19 +1220,10 @@ fn check_stmt_list(
                 var_name,
                 res_name,
                 filter_cols,
+                filter_values,
             } => {
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
-                    let r = &ctx.resources[ridx];
-                    for col in filter_cols.iter() {
-                        let valid = col == "state" || r.fields.iter().any(|(n, _)| n == col);
-                        if !valid {
-                            errors.push(fmt_err(
-                                filename,
-                                loc,
-                                format!("query on '{}' filters by unknown column '{}'", res_name, col),
-                            ));
-                        }
-                    }
+                    check_query_filters(names, ctx, sc, "query", ridx, loc, filter_cols, filter_values, errors);
                     if let Some(v) = var_name {
                         sc.push(
                             v,
@@ -1131,7 +1235,7 @@ fn check_stmt_list(
                     }
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown resource '{}' in query statement", res_name),
                     ));
@@ -1141,29 +1245,29 @@ fn check_stmt_list(
                 }
             }
             StmtKind::Assume { cond } => {
-                let ct = check_expr(filename, ctx, sc, cond, None, errors);
+                let ct = check_expr(names, ctx, sc, cond, None, errors);
                 if ct != ValueType::Unknown && ct != ValueType::Bool {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         cond.loc,
                         "`assume` condition must evaluate to bool".to_string(),
                     ));
                 }
             }
             StmtKind::Return { value } => {
-                let vt = check_expr(filename, ctx, sc, value, None, errors);
+                let vt = check_expr(names, ctx, sc, value, None, errors);
                 match expected_return {
                     Some(exp) => {
                         if vt != ValueType::Unknown && &vt != exp {
                             errors.push(fmt_err(
-                                filename,
+                                names,
                                 loc,
                                 "return expression does not match action return type".to_string(),
                             ));
                         }
                     }
                     None => errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         "`return` used in an action/event with no declared return type".to_string(),
                     )),
@@ -1174,20 +1278,20 @@ fn check_stmt_list(
                 then_body,
                 else_body,
             } => {
-                let ct = check_expr(filename, ctx, sc, cond, None, errors);
+                let ct = check_expr(names, ctx, sc, cond, None, errors);
                 if ct != ValueType::Unknown && ct != ValueType::Bool {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         cond.loc,
                         "`if` condition must evaluate to bool".to_string(),
                     ));
                 }
                 check_stmt_block(
-                    filename, ctx, actions, events, expected_return, sc, then_body,
+                    names, ctx, actions, events, expected_return, sc, then_body,
                     out_calls, out_spawns, errors,
                 );
                 check_stmt_block(
-                    filename, ctx, actions, events, expected_return, sc, else_body,
+                    names, ctx, actions, events, expected_return, sc, else_body,
                     out_calls, out_spawns, errors,
                 );
             }
@@ -1197,7 +1301,7 @@ fn check_stmt_list(
                     let is_res_type = ctx.resources.iter().any(|r| &r.name == lvar);
                     if !is_res_var && !is_res_type {
                         errors.push(fmt_err(
-                            filename,
+                            names,
                             loc,
                             format!(
                                 "tx lock target '{}' is neither a resource variable in scope nor a declared resource",
@@ -1209,7 +1313,7 @@ fn check_stmt_list(
                 // `tx` is a transactional boundary, not a lexical scope curtain:
                 // `let` bindings created inside `tx` remain visible in subsequent statements and later `tx` blocks.
                 check_stmt_list(
-                    filename, ctx, actions, events, expected_return, sc, body,
+                    names, ctx, actions, events, expected_return, sc, body,
                     out_calls, out_spawns, errors,
                 );
             }
@@ -1217,20 +1321,11 @@ fn check_stmt_list(
                 var_name,
                 res_name,
                 filter_cols,
+                filter_values,
                 body,
             } => {
                 if let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) {
-                    let r = &ctx.resources[ridx];
-                    for col in filter_cols.iter() {
-                        let valid = col == "state" || r.fields.iter().any(|(n, _)| n == col);
-                        if !valid {
-                            errors.push(fmt_err(
-                                filename,
-                                loc,
-                                format!("for-query on '{}' filters by unknown column '{}'", res_name, col),
-                            ));
-                        }
-                    }
+                    check_query_filters(names, ctx, sc, "for-query", ridx, loc, filter_cols, filter_values, errors);
                     let saved = sc.items.len();
                     sc.push(
                         var_name,
@@ -1240,13 +1335,13 @@ fn check_stmt_list(
                         },
                     );
                     check_stmt_block(
-                        filename, ctx, actions, events, expected_return, sc, body,
+                        names, ctx, actions, events, expected_return, sc, body,
                         out_calls, out_spawns, errors,
                     );
                     sc.items.truncate(saved);
                 } else {
                     errors.push(fmt_err(
-                        filename,
+                        names,
                         loc,
                         format!("unknown resource '{}' in `for ... in query`", res_name),
                     ));
