@@ -15,7 +15,9 @@
 //!
 //! This applies to rules whose truth on a row depends on that row's cells alone, plus rows of
 //! types the flow never changes (`locally_checkable`). Changes not made by a step (a callee
-//! changing rows it finds itself, earlier loop iterations) mark the row for a direct check.
+//! changing rows it finds itself, earlier loop iterations) mark the row for a direct check,
+//! unless they keep the row-local rules and the steps prove every one of those (see
+//! `proven_by_steps`).
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -76,8 +78,9 @@ impl PendingChecks {
         }
     }
 
-    /// A change to `slot` that no step describes; `keeps_row_local` when it is known to
-    /// preserve the row-local rules (havocs constrain them, see `havoc_type_cells`).
+    /// A change to `slot` that no step fully describes; `keeps_row_local` when it is known to
+    /// preserve the row-local rules taken together (havocs constrain them, see
+    /// `havoc_type_cells`; `proven_by_steps` says what that allows).
     pub(super) fn note_change_without_step(&mut self, slot: usize, keeps_row_local: bool) {
         match self.changed_without_step.iter_mut().find(|(s, _)| *s == slot) {
             Some(entry) => entry.1 &= keeps_row_local,
@@ -176,15 +179,38 @@ impl SymExec<'_, '_> {
 
     /// Is `rule` known to hold on `slot` because every change since the last commit point
     /// preserved it? `proofs` caches step results for the current checkpoint.
+    ///
+    /// A havoc (a callee's or earlier loop iterations' writes) only keeps the row-local rules
+    /// *together*: the callee preserves them from a state where they all hold, and promises
+    /// nothing about a row the caller already broke one of them on (`a.balance += 10` above
+    /// `a.cap`, then a callee computing `a.cap - a.balance`). So after such a havoc a row-local
+    /// rule is proven only if the steps preserve every row-local rule of the row, which keeps
+    /// all of them holding up to and across each havoc.
     pub(super) fn proven_by_steps(&mut self, rule_idx: usize, slot: usize, proofs: &mut HashMap<(u64, usize), bool>) -> bool {
         if !self.locally_checkable(rule_idx) || self.slots[slot].created {
             return false;
         }
         let row_local = self.rules[rule_idx].row_local;
-        let unexplained = self.pending.changed_without_step.iter().any(|&(s, keeps_row_local)| s == slot && !(row_local && keeps_row_local));
-        if unexplained {
-            return false;
+        let mut havocked_together = false;
+        for &(s, keeps_row_local) in &self.pending.changed_without_step {
+            if s == slot {
+                if !(row_local && keeps_row_local) {
+                    return false;
+                }
+                havocked_together = true;
+            }
         }
+        if !havocked_together {
+            return self.steps_preserve(rule_idx, slot, proofs);
+        }
+        let ridx = self.slots[slot].ridx;
+        let row_local_rules: Vec<usize> =
+            (0..self.rules.len()).filter(|&r| self.rules[r].ridx == ridx && self.rules[r].row_local).collect();
+        row_local_rules.into_iter().all(|r| self.steps_preserve(r, slot, proofs))
+    }
+
+    /// Does every step on `slot` since the last commit point preserve `rule` on its own?
+    fn steps_preserve(&mut self, rule_idx: usize, slot: usize, proofs: &mut HashMap<(u64, usize), bool>) -> bool {
         let steps: Vec<Rc<WriteStep>> = self.pending.steps.iter().filter(|step| step.slot == slot).cloned().collect();
         for step in steps {
             let Some(r) = step.rules.iter().find(|r| r.rule == rule_idx) else {

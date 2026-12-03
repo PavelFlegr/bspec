@@ -1,0 +1,37 @@
+// expect: finding INVARIANT_VIOLATION
+// A callee preserves the row-local rules only together: after a.balance += 10 breaks UnderCap,
+// Mirror's a.cap - a.balance is negative, and a.cap = a.balance keeps it so (ends -10/-10).
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    cap : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule UnderCap { forall a: Account => a.balance <= a.cap }
+action Mirror(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M" locks(a) {
+            a.balance = a.cap - a.balance
+        }
+    }
+}
+action Bonus(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            a.balance = a.balance + 10
+            call Mirror(a)
+            a.cap = a.balance
+        }
+    }
+}

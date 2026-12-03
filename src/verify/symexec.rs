@@ -1133,9 +1133,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// The handle's row gets unknown values in `cells`, staying valid if it was.
     fn havoc_handle_cells(&mut self, handle: usize, cells: &[Cell], guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
-        // The havoc keeps the row-local rules (constrained below) unless it may revive a row.
-        let step = self.begin_step(handle, cells, !cells.contains(&Cell::Alive));
+        // The havoc keeps the row-local rules together (constrained below) unless it may
+        // revive a row; not each one on its own (see `proven_by_steps`).
+        let keeps_row_local = !cells.contains(&Cell::Alive);
+        let step = self.begin_step(handle, cells, keeps_row_local);
         for (slot, chosen) in self.handles[handle].options.clone() {
+            self.pending.note_change_without_step(slot, keeps_row_local);
             let when = BoolExpr::and(vec![chosen, self.live.clone()]);
             let valid_before = self.row_local_rules_hold(slot);
             for &cell in cells {
