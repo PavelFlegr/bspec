@@ -334,6 +334,21 @@ impl Db {
     }
 
     pub fn reset_to_banking_example(&self) -> Result<(), String> {
+        self.in_transaction(|| self.insert_banking_example())
+    }
+
+    /// Runs `body` in a transaction; any error, including a failed COMMIT, rolls back
+    /// so the connection is never left inside an open transaction.
+    fn in_transaction(&self, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.exec("BEGIN TRANSACTION;")?;
+        let result = body().and_then(|_| self.exec("COMMIT;"));
+        if result.is_err() {
+            let _ = self.exec("ROLLBACK;");
+        }
+        result
+    }
+
+    fn insert_banking_example(&self) -> Result<(), String> {
         self.exec("DELETE FROM layers;")?;
 
         // 1. Product Owner layer
@@ -581,14 +596,20 @@ impl Db {
 
     /// Atomically replaces all spec data in SQLite from a parsed `Spec` AST.
     pub fn replace_from_spec(&self, spec: &Spec) -> Result<(), String> {
-        self.exec("BEGIN TRANSACTION;")?;
-        let res = self.replace_from_spec_inner(spec);
-        if res.is_ok() {
-            self.exec("COMMIT;")?;
-        } else {
-            let _ = self.exec("ROLLBACK;");
-        }
-        res
+        self.in_transaction(|| self.replace_from_spec_inner(spec))
+    }
+
+    /// Like `replace_from_spec`, but `accept` runs inside the transaction (it sees the new
+    /// contents) and an error from it rolls the replacement back.
+    pub fn replace_from_spec_if(
+        &self,
+        spec: &Spec,
+        accept: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.in_transaction(|| {
+            self.replace_from_spec_inner(spec)?;
+            accept()
+        })
     }
 
     fn replace_from_spec_inner(&self, spec: &Spec) -> Result<(), String> {
