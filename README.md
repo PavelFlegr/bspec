@@ -76,6 +76,28 @@ it, or you may apply it twice.
   - Relations, group membership and quantifiers in conditions are unknown but fixed while the rows (and cells) they read are unchanged.
 - `NON_IDEMPOTENT_MUTATION` (natural idempotency): the flow runs twice back to back on the same inputs; a field, state or row existence (`delete`) that can differ after the second run is reported. A redelivered event runs the handler for the state the first delivery left its primary row in.
 
+## Spec Diff
+`bspec-rs diff old.bspec new.bspec` reports changes that break existing data, callers or
+guarantees, per layer view (exit `1` if any):
+- **Rules and permissions are constraints.** A change is breaking when it rejects something the
+  old spec accepted: a new or tightened rule that existing data may violate
+  (`BREAKING_ADDED_RULE` / `BREAKING_TIGHTENED_RULE`), or permissions of an action that reject a
+  caller the old ones admitted (`BREAKING_TIGHTENED_PERMISSION`; an action's permissions are
+  compared as a whole). Removing a rule or permission is the same as loosening it to `true`, so
+  neither loosening nor removal is breaking — but removing one of several alternative permissions
+  can be a tightening. Names are not part of the contract: a renamed rule or permission with the
+  same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
+  matches the child states a lower layer maps to it).
+- **Signatures**: removed resources, states, fields, actions, events, relations, groups and
+  systems; changed parameter or field types; parameters that kept their names but moved
+  (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
+  dropped or newly unique indexes.
+- **Behavioural guarantees** callers rely on: lost idempotency (or idempotency key) on actions and
+  events, lost or renamed `serialized` locks, tighter timeouts, removed outcomes and new error
+  outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
+  `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
+  fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
 JSON `errors` list), not as findings:

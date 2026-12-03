@@ -74,10 +74,128 @@ fn contract_changes_are_breaking() {
             "[BREAKING_WEAKENED_SERIALIZATION] (Do)",
             "[BREAKING_ADDED_ERROR_OUTCOME] (Do)",
             "[BREAKING_CHANGED_SIGNATURE] (E)",
-            "[BREAKING_REMOVED_RULE] (KeepMe)",
-            "[BREAKING_REMOVED_PERMISSION] (P)",
             "[BREAKING_REMOVED_RELATION] (member)",
         ],
+    );
+    // Removing a rule or the only permission is loosening it to `true`: not breaking.
+    assert!(!run.stdout.contains("KeepMe") && !run.stdout.contains("(P)"), "{}", run.stdout);
+}
+
+#[test]
+fn removing_rules_and_permissions_is_like_loosening_them_to_true() {
+    let base = "group Staff\nrelation owner(Actor, Acct)\naction Pay(a: Acct) { on Ok on Unauthorized }\n";
+    let old = format!(
+        "{ACCT}{base}rule Pos {{ forall a: Acct => a.n >= 0 }}\n\
+         permission P on Pay(actor, a) {{ owner(actor, a) }}\n"
+    );
+    let loosened = format!("{ACCT}{base}rule Pos {{ true }}\npermission P on Pay(actor, a) {{ true }}\n");
+    let removed = format!("{ACCT}{base}");
+    assert_not_breaking(&run_diff("loosen-to-true", &old, &loosened));
+    assert_not_breaking(&run_diff("remove-rule-perm", &old, &removed));
+    // Removing one of two alternative permissions rejects callers only it admitted.
+    let two = format!("{old}permission Q on Pay(actor, a) {{ actor in Staff }}\n");
+    assert_breaking(&run_diff("remove-alternative", &two, &old), &["[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+}
+
+#[test]
+fn renamed_rules_and_permissions_are_not_removals() {
+    // The pairwise rule is outside the implication encoding: only rename detection keeps it
+    // from being reported as a new, unprovable rule.
+    let base = "relation owner(Actor, Acct)\naction Pay(a: Acct) { on Ok on Unauthorized }\n";
+    let rules = |pos: &str, pair: &str, perm: &str| {
+        format!(
+            "{ACCT}{base}rule {pos} {{ forall a: Acct => a.n >= 0 }}\n\
+             rule {pair} {{ forall a: Acct => forall b: Acct => a.k == b.k -> a.n == b.n }}\n\
+             permission {perm} on Pay(actor, a) {{ owner(actor, a) }}\n"
+        )
+    };
+    let run = run_diff("rename", &rules("R_NON_NEG", "Pair", "P"), &rules("R_NONNEG", "PairRenamed", "P2"));
+    assert_not_breaking(&run);
+}
+
+#[test]
+fn newly_required_fault_handling_is_breaking() {
+    // Dropping `best_effort`: callers of Notify must now handle Boom.
+    let notify = |best_effort: &str| {
+        format!(
+            "system S\nsystem T\naction T.Notify(n: int) {best_effort} faults {{ Boom }} {{ on Boom on Ok }}\n\
+             action S.Do(n: int) {{ on Ok {{ call T.Notify(n) }} }}\n"
+        )
+    };
+    let run = run_diff("best-effort", &notify("best_effort"), &notify(""));
+    assert_breaking(&run, &["[BREAKING_ADDED_CALLER_FAULT] (T.Notify) Action 'T.Notify' is no longer `best_effort`"]);
+    assert_not_breaking(&run_diff("best-effort-added", &notify(""), &notify("best_effort")));
+
+    // A layer makes F raise a fault its callers did not have to handle.
+    let layered = |refine: &str| {
+        format!(
+            "layer analysis\nresource A {{ states {{ X }} }}\n\
+             action F(a: A) {{ on NotFound on ResourceUnavailable on Timeout on Ok on RailTimeout }}\n\
+             action G(a: A) {{ on NotFound on ResourceUnavailable on Timeout on Ok {{ call F(a) }} }}\n\
+             layer eng refines analysis\ndelegate to analysis {{ action F {{ RailTimeout }} }}\n{refine}\n\
+             layer ops refines analysis\n"
+        )
+    };
+    let run = run_diff("refined-fault", &layered(""), &layered("refine action F faults { RailTimeout } { }"));
+    assert_breaking(&run, &["[BREAKING_ADDED_CALLER_FAULT] (F) Action 'F' now raises fault 'RailTimeout'"]);
+}
+
+#[test]
+fn weakened_guarantees_are_breaking() {
+    let job = "resource J { states { Open, Done, Gone } initial Open }\n";
+    let event = |idempotency: &str| format!("{job}event Ping(j: J, k: key) {idempotency} {{ on Open on Done on Gone }}\n");
+    let run = run_diff("event-key", &event("idempotent key(k)"), &event("idempotent"));
+    assert_breaking(&run, &["[BREAKING_WEAKENED_IDEMPOTENCY] (Ping) Event 'Ping' changed or removed its idempotency key"]);
+
+    let live = format!("{job}liveness L {{ J: Open ~> Done }}\n");
+    assert_breaking(&run_diff("liveness-removed", &live, job), &["[BREAKING_REMOVED_LIVENESS] (L)"]);
+    let more_targets = format!("{job}liveness L {{ J: Open ~> Done | Gone }}\n");
+    assert_breaking(&run_diff("liveness-weakened", &live, &more_targets), &["[BREAKING_WEAKENED_LIVENESS] (L)"]);
+    // Fewer targets, or the same promise under another name, is not weaker.
+    assert_not_breaking(&run_diff("liveness-stronger", &more_targets, &live));
+    assert_not_breaking(&run_diff("liveness-renamed", &live, &live.replace("liveness L", "liveness L2")));
+
+    let user = |email: &str| format!("resource U {{ states {{ A }} initial A  email : {email} }}\n");
+    let run = run_diff("pii", &user("pii key"), &user("key"));
+    assert_breaking(&run, &["[BREAKING_REMOVED_PII] (U.email)"]);
+    assert_not_breaking(&run_diff("pii-added", &user("key"), &user("pii key")));
+}
+
+#[test]
+fn swapped_parameters_are_breaking() {
+    let account = "resource Account { states { A } initial A  n : int }\n";
+    let action = |params: &str| format!("{account}action Move({params}, n: int) {{ on Ok }}\nevent Moved({params}) {{ on A }}\n");
+    let run = run_diff("swap", &action("src: Account, dst: Account"), &action("dst: Account, src: Account"));
+    assert_breaking(&run, &["[BREAKING_REORDERED_PARAMS] (Move)", "[BREAKING_REORDERED_PARAMS] (Moved)"]);
+    // Renaming parameters keeps every position.
+    assert_not_breaking(&run_diff("rename-params", &action("src: Account, dst: Account"), &action("a: Account, b: Account")));
+}
+
+#[test]
+fn new_refinement_state_keeps_unchanged_rules_proven() {
+    // Adding `Dormant -> Frozen` changes what `a.state == Frozen` means, but no rule or
+    // permission here is about Frozen, and existing rows cannot be Dormant.
+    let spec = |states: &str, maps: &str| {
+        format!(
+            "layer product\n\
+             resource Account {{ states {{ Active, Frozen }} initial Active  balance : int }}\n\
+             rule NonNeg {{ forall a: Account => a.state == Active -> a.balance >= 0 }}\n\
+             rule FrozenEmpty {{ forall a: Account => a.state == Frozen -> a.balance == 0 }}\n\
+             relation owner(Actor, Account)\n\
+             permission P on Pay(actor, a) {{ owner(actor, a) and a.state != Frozen }}\n\
+             action Pay(a: Account) {{ on Unauthorized on Ok }}\n\
+             layer analysis refines product\n\
+             refine resource Account {{\n  states {{ {states} }}\n  {maps}\n}}\n"
+        )
+    };
+    let old = spec("Overdrawn", "map Overdrawn -> Active");
+    let new = spec("Overdrawn, Dormant", "map Overdrawn -> Active\n  map Dormant -> Frozen");
+    assert_not_breaking(&run_diff("map-new-state", &old, &new));
+    // Re-mapping an existing state still changes what old rows mean.
+    let remapped = spec("Overdrawn", "map Overdrawn -> Frozen");
+    assert_breaking(
+        &run_diff("map-remapped", &old, &remapped),
+        &["[BREAKING_CHANGED_STATE_MAP] (Account.Overdrawn)", "[BREAKING_TIGHTENED_RULE] (FrozenEmpty)"],
     );
 }
 
