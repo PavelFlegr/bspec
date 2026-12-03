@@ -142,7 +142,9 @@ impl<'a> Lexer<'a> {
         Some(b)
     }
 
-    fn skip_ws_and_comments(&mut self) {
+    /// Skips whitespace and comments. Returns the start of a `/* ...` comment that runs to
+    /// the end of the input: silently treating it as closed would drop the rest of the file.
+    fn skip_ws_and_comments(&mut self) -> Result<(), SrcLoc> {
         loop {
             match self.peek() {
                 Some(b' ' | b'\t' | b'\r' | b'\n') => {
@@ -157,29 +159,44 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 Some(b'/') if self.peek_next() == Some(b'*') => {
+                    let comment_start = self.loc();
                     self.advance();
                     self.advance();
-                    while let Some(c) = self.peek() {
-                        if c == b'*' && self.peek_next() == Some(b'/') {
-                            self.advance();
-                            self.advance();
-                            break;
+                    loop {
+                        match self.peek() {
+                            None => return Err(comment_start),
+                            Some(b'*') if self.peek_next() == Some(b'/') => {
+                                self.advance();
+                                self.advance();
+                                break;
+                            }
+                            Some(_) => {
+                                self.advance();
+                            }
                         }
-                        self.advance();
                     }
                 }
-                _ => break,
+                _ => return Ok(()),
             }
         }
     }
 
-    pub fn next_token(&mut self) -> Token {
-        self.skip_ws_and_comments();
-        let loc = SrcLoc {
+    fn loc(&self) -> SrcLoc {
+        SrcLoc {
             line: self.line,
             col: self.col,
             file: self.file,
-        };
+        }
+    }
+
+    pub fn next_token(&mut self) -> Token {
+        if let Err(comment_start) = self.skip_ws_and_comments() {
+            return Token {
+                kind: TokenKind::Error("unterminated block comment (missing '*/')".to_string()),
+                loc: comment_start,
+            };
+        }
+        let loc = self.loc();
 
         let Some(c) = self.peek() else {
             return Token {
