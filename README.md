@@ -157,7 +157,10 @@ it, or you may apply it twice. `409` means it conflicts with the current spec an
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
 first); `DELETE /api/actions/<id>` or `DELETE /api/events/<id>` of an action or event that is still
 referenced: a call, spawn, header `calls`/`spawns` list, permission, `refine action` or delegation
-that resolves to it (in the layer that wrote it) and that no other declaration would answer. The
+that resolves to it (in the layer that wrote it), unless another declaration with the same
+canonical name that the reference's layer sees still answers it. References are not re-resolved:
+deleting `Pay.F` is refused while `Pay.G` calls `F`, even if `Vendor.F` would answer that call once
+`Pay.F` is gone, because the delete would silently redirect it. The
 error lists them; change or delete those first. Otherwise these delete the action (or `refine action`)
 or event with all its outcomes or handlers; like every write, a delete is rolled back (`400`) if it
 leaves a layer unresolvable. An action or event
