@@ -182,6 +182,11 @@ pub struct SystemDecl {
     pub layer_idx: usize,
     pub groups: Vec<String>,
     pub group_idxs: Vec<usize>,
+    /// In a resolved view: the `system` lines of lower layers merged into this one (they may
+    /// add groups). Two views share the system only if they share these too (see `report`).
+    /// Repeated lines in one layer are merged by the parser without a trace: every view has
+    /// all of them.
+    pub redeclared_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +270,17 @@ pub struct DelegateDecl {
     pub target_layer_idx: Option<usize>,
     pub loc: SrcLoc,
     pub items: Vec<DelegateItem>,
+}
+
+/// A `subsystem X` line. It names the subsystem of the layer whose `layer` line comes right
+/// after it (the studio stores one subsystem per layer and renders each layer that way).
+#[derive(Debug, Clone)]
+pub struct SubsystemDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    /// The layer declared or reopened by the `layer` line right after this line; `None` when
+    /// anything else follows (another declaration, or the end of the file).
+    pub layer_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -491,7 +507,7 @@ pub struct EventDecl {
 pub struct Spec {
     /// Paths of all parsed files, indexed by `SrcLoc::file`.
     pub source_files: Vec<String>,
-    pub subsystems: Vec<String>,
+    pub subsystems: Vec<SubsystemDecl>,
     pub systems: Vec<SystemDecl>,
     pub imports: Vec<String>,
     pub layers: Vec<LayerDecl>,

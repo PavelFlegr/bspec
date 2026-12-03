@@ -1,3 +1,4 @@
+mod cdcl;
 pub mod rat;
 pub mod simplex;
 
@@ -61,18 +62,20 @@ pub mod cancellation {
         })
     }
 
-    /// How many work units pass between two `should_stop` polls: a unit is a DPLL node or a
-    /// simplex pivot (microseconds each), so cancellation takes effect within milliseconds.
+    /// How many work steps pass between two `should_stop` polls: a step is a CDCL decision or
+    /// conflict or a simplex pivot (microseconds each), so cancellation takes effect within
+    /// milliseconds.
     pub const POLL_INTERVAL: usize = 64;
 
-    /// `should_stop`, polled once every `POLL_INTERVAL` units of the remaining `work`.
-    pub fn should_stop_at(work: usize) -> bool {
-        work % POLL_INTERVAL == 0 && should_stop()
+    /// `should_stop`, polled once every `POLL_INTERVAL` steps of a counter `step` that changes
+    /// by one per step (the remaining work of a simplex check, a search's iteration count).
+    pub fn should_stop_at(step: usize) -> bool {
+        step % POLL_INTERVAL == 0 && should_stop()
     }
 }
 
 use std::collections::HashMap;
-use simplex::{LiaResult, LinConstraint, LraResult};
+use simplex::LinConstraint;
 
 /// Linear expression over integer variables: `sum(coeff_i * x_i) + constant`.
 ///
@@ -369,21 +372,20 @@ impl Solver {
         if cnf.saw_overflow {
             return SatResult::Unknown;
         }
-        cnf.solve()
+        cdcl::solve(cnf.finish(), MAX_SEARCH_WORK)
     }
 }
 
-/* ---- Tseitin CNF + DPLL(T) ---- */
+/* ---- Tseitin CNF (searched by `cdcl`) ---- */
 
-/// Total work one `check_sat` may spend before answering Unknown. One unit is one DPLL node or
-/// one simplex pivot (in LRA pruning, core minimization, or branch-and-bound), so every query
-/// terminates promptly no matter how many boolean assignments it would otherwise visit.
+/// Total work one `check_sat` may spend before answering Unknown. One unit is one decision or
+/// conflict of the CDCL search or one simplex pivot (in LRA pruning, core minimization, or
+/// branch-and-bound), so every query terminates promptly however large its search space.
 const MAX_SEARCH_WORK: usize = 200_000;
 
 /// Signed literal: positive `v` means `var(v) == true`, negative `-v` means `var(v) == false`.
 /// SAT variables are 1-indexed (`1..=num_sat_vars`).
 struct CnfBuilder {
-    num_orig_bools: usize,
     num_int_vars: usize,
     num_sat_vars: usize,
     clauses: Vec<Vec<i32>>,
@@ -395,8 +397,6 @@ struct CnfBuilder {
     theory: Vec<Option<(LinConstraint, LinConstraint)>>,
     /// Some atom's arithmetic overflowed, so the formula cannot be decided.
     saw_overflow: bool,
-    /// Remaining units of `MAX_SEARCH_WORK`.
-    work_left: usize,
 }
 
 impl CnfBuilder {
@@ -408,7 +408,6 @@ impl CnfBuilder {
             theory.push(None);
         }
         Self {
-            num_orig_bools,
             num_int_vars,
             num_sat_vars: num_orig_bools,
             clauses: Vec::new(),
@@ -416,30 +415,17 @@ impl CnfBuilder {
             lin_to_lit: HashMap::new(),
             theory,
             saw_overflow: false,
-            work_left: MAX_SEARCH_WORK,
         }
     }
 
-    /// Consumes one unit of search work; false once the budget is exhausted or the job was
-    /// cancelled (see `cancellation`).
-    fn spend_work(&mut self) -> bool {
-        if self.work_left == 0 || cancellation::should_stop_at(self.work_left) {
-            self.work_left = 0;
-            return false;
+    fn finish(self) -> cdcl::Cnf {
+        cdcl::Cnf {
+            num_sat_vars: self.num_sat_vars,
+            num_int_vars: self.num_int_vars,
+            clauses: self.clauses,
+            theory: self.theory,
+            bool_to_sat: self.bool_to_sat,
         }
-        self.work_left -= 1;
-        true
-    }
-
-    /// LRA check that counts against the search budget (an exhausted budget answers Unknown).
-    fn check_lra_budgeted(&mut self, constraints: &[LinConstraint]) -> LraResult {
-        // Building the tableau costs far more than polling, and pivots are polled only every
-        // `POLL_INTERVAL` units, so poll before every theory check as well.
-        if cancellation::should_stop() {
-            self.work_left = 0;
-            return LraResult::Unknown;
-        }
-        simplex::check_lra_within(self.num_int_vars, constraints, &mut self.work_left)
     }
 
     fn fresh_sat_var(&mut self) -> i32 {
@@ -540,301 +526,6 @@ impl CnfBuilder {
             }
         }
     }
-
-    /// Iterative DPLL(T) with theory-conflict learning and backjumping (an explicit decision
-    /// stack instead of recursion, so deep searches cannot overflow the call stack).
-    fn solve(&mut self) -> SatResult {
-        let mut search = Search::new(self.num_sat_vars);
-        let mut decisions: Vec<Decision> = Vec::new();
-        // Set when an integer check gave up: an exhausted search then proves nothing.
-        let mut incomplete = false;
-        loop {
-            if !self.spend_work() {
-                return SatResult::Unknown;
-            }
-            let cur_level = decisions.len();
-            let mut conflict_lvl = match self.explore_node(cur_level, &mut search, &mut incomplete) {
-                NodeOutcome::Sat(model) => return SatResult::Sat(model),
-                NodeOutcome::Decide(lit) => {
-                    let level = cur_level + 1;
-                    decisions.push(Decision {
-                        lit,
-                        level,
-                        saved_trail: search.trail.len(),
-                        saved_lin: search.active_lin.len(),
-                        first_branch_conflict: None,
-                    });
-                    if self.assign_lit(lit, level, &mut search) {
-                        continue;
-                    }
-                    level
-                }
-                NodeOutcome::Conflict(lvl) => lvl,
-            };
-
-            // Backtrack until some decision still has its second branch to try.
-            loop {
-                let Some(decision) = decisions.last_mut() else {
-                    return if incomplete { SatResult::Unknown } else { SatResult::Unsat };
-                };
-                search.undo_to(decision.saved_trail, decision.saved_lin);
-                match decision.first_branch_conflict {
-                    None if conflict_lvl < decision.level => {
-                        // The conflict did not depend on this decision: backjump past it.
-                        decisions.pop();
-                    }
-                    None => {
-                        decision.first_branch_conflict = Some(conflict_lvl);
-                        let (lit, level) = (-decision.lit, decision.level);
-                        if self.assign_lit(lit, level, &mut search) {
-                            break;
-                        }
-                        conflict_lvl = level;
-                    }
-                    Some(first) => {
-                        // Both branches failed: blame the enclosing decisions.
-                        conflict_lvl = first.max(conflict_lvl).min(decision.level - 1);
-                        decisions.pop();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Propagates at `cur_level`, prunes with the LRA relaxation, and either picks the next
-    /// decision literal or (with every clause satisfied) decides the integer constraints.
-    fn explore_node(
-        &mut self,
-        cur_level: usize,
-        search: &mut Search,
-        incomplete: &mut bool,
-    ) -> NodeOutcome {
-        let lin_before_propagation = search.active_lin.len();
-        if let Err(conflict_lvl) = self.propagate(cur_level, search) {
-            return NodeOutcome::Conflict(conflict_lvl);
-        }
-
-        // Early LRA pruning (only when propagation added theory atoms, to keep it cheap) with
-        // minimal UNSAT core learning + backjumping. An Unknown relaxation just skips pruning.
-        if search.active_lin.len() > lin_before_propagation {
-            let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-            if self.check_lra_budgeted(&cs) == LraResult::Infeasible {
-                return NodeOutcome::Conflict(self.learn_theory_conflict(&search.active_lin));
-            }
-        }
-
-        if let Some(lit) = self.pick_branch_literal(&search.assign) {
-            return NodeOutcome::Decide(lit);
-        }
-
-        let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-        if cancellation::should_stop() {
-            self.work_left = 0;
-        }
-        match simplex::check_lia_within(self.num_int_vars, &cs, &mut self.work_left) {
-            LiaResult::Sat(ints) => {
-                let bools = (0..self.num_orig_bools)
-                    .map(|i| search.assign[self.bool_to_sat[i] as usize].unwrap_or(false))
-                    .collect();
-                NodeOutcome::Sat(Model { bools, ints })
-            }
-            LiaResult::Unsat => {
-                let max_lvl = search.active_lin.iter().map(|&(_, _, l)| l).max().unwrap_or(0);
-                NodeOutcome::Conflict(max_lvl)
-            }
-            LiaResult::Unknown => {
-                // Never claim UNSAT from here on, but do block this theory assignment: otherwise
-                // every assignment of unrelated booleans re-runs the same failing integer search,
-                // exponentially often. The blocking clause may cut off models, which is fine
-                // because `incomplete` already downgrades an exhausted search to Unknown.
-                *incomplete = true;
-                NodeOutcome::Conflict(self.block_theory_assignment(&search.active_lin))
-            }
-        }
-    }
-
-    /// Picks an unassigned literal from the smallest unsatisfied clause.
-    fn pick_branch_literal(&self, assign: &[Option<bool>]) -> Option<i32> {
-        let mut branch_lit: Option<i32> = None;
-        let mut best_len = usize::MAX;
-        for cl in &self.clauses {
-            let mut sat = false;
-            let mut first_unassigned = None;
-            let mut count = 0;
-            for &lit in cl {
-                match assign[lit.unsigned_abs() as usize] {
-                    Some(v) if v == (lit > 0) => {
-                        sat = true;
-                        break;
-                    }
-                    Some(_) => {}
-                    None => {
-                        first_unassigned.get_or_insert(lit);
-                        count += 1;
-                    }
-                }
-            }
-            if !sat && count < best_len {
-                best_len = count;
-                branch_lit = first_unassigned;
-                if best_len == 2 {
-                    break;
-                }
-            }
-        }
-        branch_lit
-    }
-
-    fn assign_lit(&self, lit: i32, cur_level: usize, search: &mut Search) -> bool {
-        let var = lit.unsigned_abs() as usize;
-        let val = lit > 0;
-        if let Some(existing) = search.assign[var] {
-            return existing == val;
-        }
-        search.assign[var] = Some(val);
-        search.level[var] = cur_level;
-        search.trail.push(lit);
-        if let Some((ref pos_c, ref neg_c)) = self.theory[var] {
-            let constraint = if val { pos_c.clone() } else { neg_c.clone() };
-            search.active_lin.push((constraint, lit, cur_level));
-        }
-        true
-    }
-
-    /// Unit propagation to a fixpoint; `Err(level)` reports a conflict and its highest level.
-    fn propagate(&self, cur_level: usize, search: &mut Search) -> Result<(), usize> {
-        loop {
-            let mut changed = false;
-            for cl in &self.clauses {
-                let mut satisfied = false;
-                let mut unassigned_lit = 0i32;
-                let mut unassigned_count = 0usize;
-                let mut max_conflict_lvl = 0usize;
-                for &lit in cl {
-                    let var = lit.unsigned_abs() as usize;
-                    match search.assign[var] {
-                        Some(v) if v == (lit > 0) => {
-                            satisfied = true;
-                            break;
-                        }
-                        Some(_) => {
-                            max_conflict_lvl = max_conflict_lvl.max(search.level[var]);
-                        }
-                        None => {
-                            unassigned_lit = lit;
-                            unassigned_count += 1;
-                            if unassigned_count > 1 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if satisfied {
-                    continue;
-                }
-                if unassigned_count == 0 {
-                    return Err(max_conflict_lvl);
-                }
-                if unassigned_count == 1 {
-                    if !self.assign_lit(unassigned_lit, cur_level, search) {
-                        return Err(cur_level);
-                    }
-                    changed = true;
-                }
-            }
-            if !changed {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Shrinks an LRA-infeasible set of active linear constraints to a minimal infeasible core,
-    /// learns the blocking clause, and returns the highest decision level in the core.
-    fn learn_theory_conflict(&mut self, active_lin: &[(LinConstraint, i32, usize)]) -> usize {
-        let mut keep = vec![true; active_lin.len()];
-        // Greedy deletion from oldest to newest (keeps recent conflicts tight).
-        for i in 0..active_lin.len() {
-            keep[i] = false;
-            let subset: Vec<LinConstraint> = active_lin
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| keep[j])
-                .map(|(_, (c, _, _))| c.clone())
-                .collect();
-            // Drop a constraint only when the rest is *proven* infeasible, so the lemma stays sound.
-            if self.check_lra_budgeted(&subset) != LraResult::Infeasible {
-                keep[i] = true;
-            }
-        }
-
-        let mut lemma = Vec::new();
-        let mut max_lvl = 0usize;
-        for (i, &(_, lit, lvl)) in active_lin.iter().enumerate() {
-            if keep[i] {
-                lemma.push(-lit);
-                max_lvl = max_lvl.max(lvl);
-            }
-        }
-        if !lemma.is_empty() {
-            self.clauses.push(lemma);
-        }
-        max_lvl
-    }
-
-    /// Learns a clause forbidding the current set of active theory literals (the integer check
-    /// on exactly these gave up) and returns the highest decision level among them.
-    fn block_theory_assignment(&mut self, active_lin: &[(LinConstraint, i32, usize)]) -> usize {
-        let blocking_clause: Vec<i32> = active_lin.iter().map(|&(_, lit, _)| -lit).collect();
-        let max_lvl = active_lin.iter().map(|&(_, _, lvl)| lvl).max().unwrap_or(0);
-        if !blocking_clause.is_empty() {
-            self.clauses.push(blocking_clause);
-        }
-        max_lvl
-    }
-}
-
-/// Mutable assignment state of the DPLL search.
-struct Search {
-    assign: Vec<Option<bool>>,
-    level: Vec<usize>,
-    trail: Vec<i32>,
-    /// Active theory constraints: (constraint, activating SAT literal, decision level).
-    active_lin: Vec<(LinConstraint, i32, usize)>,
-}
-
-impl Search {
-    fn new(num_sat_vars: usize) -> Self {
-        Self {
-            assign: vec![None; num_sat_vars + 1],
-            level: vec![0; num_sat_vars + 1],
-            trail: Vec::with_capacity(num_sat_vars),
-            active_lin: Vec::new(),
-        }
-    }
-
-    fn undo_to(&mut self, saved_trail: usize, saved_lin: usize) {
-        for lit in self.trail.drain(saved_trail..) {
-            self.assign[lit.unsigned_abs() as usize] = None;
-        }
-        self.active_lin.truncate(saved_lin);
-    }
-}
-
-/// One entry of the DPLL decision stack.
-struct Decision {
-    lit: i32,
-    /// Decision level of `lit` (stack depth including this decision).
-    level: usize,
-    saved_trail: usize,
-    saved_lin: usize,
-    /// Backjump level reported by the `lit = true` branch once it failed.
-    first_branch_conflict: Option<usize>,
-}
-
-enum NodeOutcome {
-    Sat(Model),
-    Decide(i32),
-    Conflict(usize),
 }
 
 #[cfg(test)]
@@ -914,7 +605,7 @@ mod tests {
 
     #[test]
     fn theory_unknown_is_not_retried_for_every_boolean_assignment() {
-        // Twelve unrelated `a | b` clauses: the old DPLL re-ran the failing integer search for
+        // Twelve unrelated `a | b` clauses: a plain DPLL re-ran the failing integer search for
         // each of their 3^12 satisfying assignments (~4x slower per clause).
         let mut s = Solver::new();
         let (_, core) = undecidable_core(&mut s);
@@ -929,9 +620,10 @@ mod tests {
     }
 
     #[test]
-    fn theory_unknown_with_varying_atoms_stops_at_work_budget() {
+    fn theory_unknown_with_varying_atoms_is_unknown() {
         // Each clause adds a distinct (irrelevant) theory atom, so every boolean assignment yields
-        // a new active constraint set; only the global work budget bounds the search.
+        // a new active constraint set. Each gives up; learning from the blocking clauses must
+        // still end in Unknown (never Unsat), well within the work budget.
         let mut s = Solver::new();
         let (vars, core) = undecidable_core(&mut s);
         s.assert(core);
@@ -950,14 +642,12 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::time::{Duration, Instant};
+        // Ten pigeons in nine holes: exponential for resolution, so even CDCL runs until its
+        // work budget is spent.
         let slow_query = || {
             let mut s = Solver::new();
-            let (vars, core) = undecidable_core(&mut s);
-            s.assert(core);
-            for i in 0..24 {
-                let b = s.fresh_bool();
-                s.assert(BoolExpr::or(vec![BoolExpr::le(&vars[i % 4], &int(100 + i as i64)), BoolExpr::Var(b)]));
-            }
+            let holes = pigeonhole(&mut s, 9);
+            s.assert(holes);
             s
         };
         let started = Instant::now();
@@ -993,6 +683,24 @@ mod tests {
         assert!(!cancellation::should_stop());
     }
 
+    /// `holes + 1` pigeons sit in `holes` holes, at most one per hole: unsatisfiable, and
+    /// exponentially hard for resolution.
+    fn pigeonhole(s: &mut Solver, holes: usize) -> BoolExpr {
+        let sits: Vec<Vec<usize>> = (0..=holes).map(|_| (0..holes).map(|_| s.fresh_bool()).collect()).collect();
+        let mut clauses = Vec::new();
+        for pigeon in &sits {
+            clauses.push(BoolExpr::or(pigeon.iter().map(|&v| BoolExpr::Var(v)).collect()));
+        }
+        for hole in 0..holes {
+            for a in 0..=holes {
+                for b in a + 1..=holes {
+                    clauses.push(BoolExpr::or(vec![BoolExpr::not(BoolExpr::Var(sits[a][hole])), BoolExpr::not(BoolExpr::Var(sits[b][hole]))]));
+                }
+            }
+        }
+        BoolExpr::and(clauses)
+    }
+
     #[test]
     fn theory_unknown_is_never_reported_unsat() {
         // The only alternative to the undecidable core is infeasible: the search exhausts every
@@ -1005,6 +713,68 @@ mod tests {
         let other = s.fresh_bool();
         s.assert(BoolExpr::or(vec![BoolExpr::Var(flag), BoolExpr::Var(other)]));
         assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    #[test]
+    fn learned_clauses_never_turn_theory_unknown_into_unsat() {
+        // `(flag & core) | (!flag & pigeonhole)`: the pigeonhole side is refuted only through
+        // many learned clauses, and after the core's integer check gives up its blocking clause
+        // takes part in conflict analysis too. Level-0 conflicts still must not answer Unsat.
+        let mut s = Solver::new();
+        let (_, core) = undecidable_core(&mut s);
+        let flag = s.fresh_bool();
+        let holes = pigeonhole(&mut s, 5);
+        s.assert(BoolExpr::or(vec![
+            BoolExpr::and(vec![BoolExpr::Var(flag), core]),
+            BoolExpr::and(vec![BoolExpr::not(BoolExpr::Var(flag)), holes]),
+        ]));
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    #[test]
+    fn conflict_learning_skips_unrelated_decisions() {
+        // Thirty unrelated open choices next to an unsatisfiable pigeonhole core: chronological
+        // backtracking retries the core under every combination of the choices it made first;
+        // learning refutes it once.
+        let mut s = Solver::new();
+        for _ in 0..30 {
+            let (a, b) = (s.fresh_bool(), s.fresh_bool());
+            s.assert(BoolExpr::or(vec![BoolExpr::Var(a), BoolExpr::Var(b)]));
+        }
+        let holes = pigeonhole(&mut s, 5);
+        s.assert(holes);
+        assert!(matches!(s.check_sat(), SatResult::Unsat));
+    }
+
+    /// `count` integers in `0..slots`, pairwise distinct: each distinctness is a disjunction
+    /// `x_i < x_j | x_j < x_i`, so the search lives on LRA conflict explanations.
+    fn distinct_in_range(s: &mut Solver, count: usize, slots: i64) -> BoolExpr {
+        let xs: Vec<LinExpr> = (0..count).map(|_| LinExpr::var(s.fresh_int())).collect();
+        let mut parts = Vec::new();
+        for x in &xs {
+            parts.push(BoolExpr::ge(x, &int(0)));
+            parts.push(BoolExpr::le(x, &int(slots - 1)));
+        }
+        for i in 0..count {
+            for j in i + 1..count {
+                parts.push(BoolExpr::neq_lin(&xs[i], &xs[j]));
+            }
+        }
+        BoolExpr::and(parts)
+    }
+
+    #[test]
+    fn theory_lemmas_from_explanations_decide_integer_disjunctions() {
+        let mut s = Solver::new();
+        let too_many = distinct_in_range(&mut s, 6, 5);
+        s.assert(too_many);
+        assert!(matches!(s.check_sat(), SatResult::Unsat));
+
+        let mut s = Solver::new();
+        let permutation = distinct_in_range(&mut s, 8, 8);
+        s.assert(permutation.clone());
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert!(holds(&permutation, &m), "{m:?}");
     }
 
     #[test]

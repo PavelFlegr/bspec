@@ -61,8 +61,13 @@ action FraudEngine.CheckRisk(src: Account, amount: int) -> int idempotent {
 // this keeps the file checkable on its own (Engineering delegates the same fault here).
 refine action InitiateTransfer faults { PaymentRailTimeout } {
     on PaymentRailTimeout {
+        // Record the transfer whose outcome is unknown and hand that row to the reconciler
+        // (in the same tx: transactional outbox). A bare `spawn ReconciliationRequired` would
+        // let a customer's timeout settle any transfer (CONFUSED_DEPUTY).
         tx "ScheduleReconciliation" {
-            spawn ReconciliationRequired
+            assume amount > 0 and src != dst
+            let t = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }
+            spawn ReconciliationRequired(t)
         }
     }
     on Ok {

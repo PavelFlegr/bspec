@@ -1,0 +1,29 @@
+// With `assume a != c`, writing c.bonus leaves a.bonus (assumed >= 0) untouched: crediting b
+// by it is a credit, and owning a and c suffices.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b, c) { actor in Customer and owner(actor, a) and owner(actor, c) }
+action Move(a: Account, b: Account, c: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(a, b, c) {
+            assume a.bonus >= 0 and a != c
+            c.bonus = 0 - 5
+            b.balance = b.balance + a.bonus
+        }
+    }
+}

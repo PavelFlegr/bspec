@@ -257,10 +257,13 @@ fn nearest_ancestor_in(spec: &ast::Spec, layer: &str, candidates: &[String]) -> 
     None
 }
 
-/// Where the declaration a change is about comes from in one view: the item named by the
+/// Where the declarations a change is about come from in one view: the item named by the
 /// change's subject (`T`, `Pay.F`, `R`), or the resource of `Account.state`-style subjects,
-/// with the refinements that changed it. Empty when the view has no such item.
-fn change_origin(spec: &ast::Spec, subject: &str) -> Vec<ast::SrcLoc> {
+/// with the refinements that changed it, every `system` line of a system (a lower layer's
+/// `system Vendor in InternalSystem` is its own edit), and for a permission change every
+/// permission of the action (each leaf's own `permission P on F` is its own edit). Empty when
+/// the view has no such item.
+fn change_origin(spec: &ast::Spec, change: &diff::BreakingChange) -> Vec<ast::SrcLoc> {
     let named = |name: &str| -> Vec<ast::SrcLoc> {
         if let Some(r) = spec.resources.iter().find(|r| r.name == name) {
             return std::iter::once(r.loc).chain(r.refined_at.iter().copied()).collect();
@@ -268,19 +271,27 @@ fn change_origin(spec: &ast::Spec, subject: &str) -> Vec<ast::SrcLoc> {
         if let Some(a) = spec.actions.iter().find(|a| a.name == name) {
             return std::iter::once(a.loc).chain(a.refined_at.iter().copied()).collect();
         }
+        if let Some(s) = spec.systems.iter().find(|s| s.name == name) {
+            return std::iter::once(s.loc).chain(s.redeclared_at.iter().copied()).collect();
+        }
         let other = spec.events.iter().filter(|e| e.name == name).map(|e| e.loc)
             .chain(spec.rules.iter().filter(|r| r.name == name).map(|r| r.loc))
             .chain(spec.liveness.iter().filter(|l| l.name == name).map(|l| l.loc))
             .chain(spec.relations.iter().filter(|r| r.name == name).map(|r| r.loc))
-            .chain(spec.groups.iter().filter(|g| g.name == name).map(|g| g.loc))
-            .chain(spec.systems.iter().filter(|s| s.name == name).map(|s| s.loc));
+            .chain(spec.groups.iter().filter(|g| g.name == name).map(|g| g.loc));
         other.collect()
     };
-    let origin = named(subject);
-    match subject.split_once('.') {
-        Some((owner, _)) if origin.is_empty() => named(owner),
-        _ => origin,
+    let subject = change.subject.as_str();
+    let mut origin = named(subject);
+    if origin.is_empty() {
+        if let Some((owner, _)) = subject.split_once('.') {
+            origin = named(owner);
+        }
     }
+    if change.kind == "BREAKING_TIGHTENED_PERMISSION" {
+        origin.extend(spec.permissions.iter().filter(|p| p.action_name == subject).map(|p| p.loc));
+    }
+    origin
 }
 
 /// Diffs the old spec against the new one over the view pairs of `diff_view_pairs`. A change
@@ -313,7 +324,7 @@ fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewCh
         let old_spec = load_resolved_or_exit(old_path, pair.old.as_deref());
         let new_spec = load_resolved_or_exit(new_path, pair.new.as_deref());
         for c in diff::diff_specs(&old_spec, &new_spec) {
-            let origin = (loc_key(change_origin(&old_spec, &c.subject)), loc_key(change_origin(&new_spec, &c.subject)));
+            let origin = (loc_key(change_origin(&old_spec, &c)), loc_key(change_origin(&new_spec, &c)));
             if !seen.iter().any(|(seen_change, seen_origin)| seen_change == &c && seen_origin == &origin) {
                 changes.push(ViewChange { change: c.clone(), view: pair.label() });
                 seen.push((c, origin));
@@ -321,6 +332,34 @@ fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewCh
         }
     }
     changes
+}
+
+/// The findings `optimize` compares before and after a rewrite.
+fn verify_for_optimize(label: &str, spec: &ast::Spec) -> Vec<verify::VerifyFinding> {
+    verify::verify_spec_collect(label, spec, verify::VerifyOptions { scope: 3, json_mode: false })
+}
+
+/// Checks an optimized spec and returns its findings. The rewrites are heuristics, so the
+/// result is refused (exit 1) if it fails semantic checks or changes what a flow does.
+fn check_rewritten_spec(label: &str, original: &ast::Spec, spec: &mut ast::Spec) -> Vec<verify::VerifyFinding> {
+    if let Err(errs) = sema::sema_check(label, spec) {
+        eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
+        for e in errs {
+            eprintln_lossy!("  {}", e);
+        }
+        process::exit(1);
+    }
+    // The verifier only sees what it reports; also refuse rewrites that change what a flow
+    // does (an effect dropped, reordered or moved to another row, a lost lock).
+    let problems = optimize::rewrite_problems(original, spec);
+    if !problems.is_empty() {
+        eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
+        for p in problems {
+            eprintln_lossy!("  {}", p);
+        }
+        process::exit(1);
+    }
+    verify_for_optimize(label, spec)
 }
 
 fn main() {
@@ -416,37 +455,25 @@ fn run_command() {
             }
             process::exit(EXIT_ERROR);
         }
-        let before = verify::verify_spec_collect(
-            &label,
-            &spec,
-            verify::VerifyOptions { scope: 3, json_mode: false },
-        );
         let original = spec.clone();
-        let changes = optimize::optimize_spec(&mut spec);
-        // The rewrites are heuristics: re-check sema and verify, and refuse the result if it
-        // broke the spec or introduced any finding the original did not have.
-        if let Err(errs) = sema::sema_check(&label, &mut spec) {
-            eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
-            for e in errs {
-                eprintln_lossy!("  {}", e);
-            }
-            process::exit(1);
-        }
-        // The verifier only sees what it reports; also refuse rewrites that change what a flow
-        // does (an effect dropped, reordered or moved to another row, a lost lock).
-        let problems = optimize::rewrite_problems(&original, &spec);
-        if !problems.is_empty() {
-            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
-            for p in problems {
-                eprintln_lossy!("  {}", p);
-            }
-            process::exit(1);
-        }
-        let after = verify::verify_spec_collect(
-            &label,
-            &spec,
-            verify::VerifyOptions { scope: 3, json_mode: false },
-        );
+        // Verifying the original does not depend on the rewrite: it runs on its own thread
+        // while the rewrite is made, checked and verified, so `optimize` takes about as long
+        // as one `check` instead of two.
+        let (before, changes, after) = std::thread::scope(|scope| {
+            let original_findings = std::thread::Builder::new()
+                .name("bspec-verify-original".to_string())
+                .stack_size(deep_stack::PIPELINE_STACK_BYTES)
+                .spawn_scoped(scope, || verify_for_optimize(&label, &original))
+                .expect("failed to spawn the verifier thread");
+            let changes = optimize::optimize_spec(&mut spec);
+            // An unchanged spec has the original's findings (compared by value, not by
+            // `changes`, in case a pass rewrites something without listing it).
+            let unchanged = changes.is_empty() && format!("{:?}", spec) == format!("{:?}", original);
+            let after = if unchanged { None } else { Some(check_rewritten_spec(&label, &original, &mut spec)) };
+            let before = original_findings.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let after = after.unwrap_or_else(|| before.clone());
+            (before, changes, after)
+        });
         let introduced = optimize::findings_introduced(&before, &after);
         if !introduced.is_empty() {
             eprintln_lossy!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());

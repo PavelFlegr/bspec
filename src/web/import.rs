@@ -69,9 +69,12 @@ pub fn prepare(source: String, budget: Duration) -> Result<PreparedImport, NotPr
     let deadline = Instant::now() + budget;
     let (result_sender, result_receiver) = mpsc::channel();
     let worker = move || {
-        let _release = release;
         let result = panic::catch_unwind(AssertUnwindSafe(|| check_import(&source, deadline)))
             .unwrap_or_else(|_| Err(NotPrepared::Rejected("internal error while checking the import".to_string())));
+        // Free the slot before handing the result over: once the client has its answer it
+        // may send the next import at once, which must not find this finished check still
+        // holding the slot ("another import is being checked").
+        drop(release);
         let _ = result_sender.send(result);
     };
     // Parsing and sema recurse over the spec's nesting: give them the deep stack.
@@ -99,6 +102,7 @@ fn check_import(source: &str, deadline: Instant) -> Result<PreparedImport, NotPr
     let rejected = |message: String| NotPrepared::Rejected(message);
     let spec = db::parse_source(IMPORT_LABEL, source).map_err(rejected)?;
     reject_import_lines(&spec)?;
+    db::check_subsystem_lines(&spec).map_err(rejected)?;
     db::check_layer_count(&spec).map_err(rejected)?;
     for view in db::layer_views(&spec) {
         check_deadline(deadline)?;
@@ -163,11 +167,17 @@ mod tests {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn prepare_alone(source: &str, budget: Duration) -> Result<PreparedImport, NotPrepared> {
-        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let _alone = wait_for_free_slot();
+        prepare(source.to_string(), budget)
+    }
+
+    /// Holds the tests' turn until dropped, once no worker holds the slot.
+    fn wait_for_free_slot() -> std::sync::MutexGuard<'static, ()> {
+        let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
         while IMPORT_CHECK_RUNNING.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10)); // a refused worker still finishing
         }
-        prepare(source.to_string(), budget)
+        alone
     }
 
     #[test]
@@ -188,6 +198,22 @@ mod tests {
             prepare_alone(&with_import, IMPORT_CHECK_BUDGET),
             Err(NotPrepared::Rejected(e)) if e.contains("import \"other.bspec\"")
         ));
+        let subsystems_after_layers = "layer base\nsubsystem A\nresource R { states { A } initial A }\nlayer eng refines base\nsubsystem B\n";
+        assert!(matches!(
+            prepare_alone(subsystems_after_layers, IMPORT_CHECK_BUDGET),
+            Err(NotPrepared::Rejected(e)) if e.contains("not right before a `layer` line")
+        ));
+    }
+
+    /// The slot is free as soon as an import's result is known: back-to-back imports from
+    /// one client were refused as Busy while the finished worker had not yet ended.
+    #[test]
+    fn back_to_back_imports_are_never_busy() {
+        let _alone = wait_for_free_slot();
+        for attempt in 0..200 {
+            let outcome = prepare(SPEC.to_string(), IMPORT_CHECK_BUDGET);
+            assert!(outcome.is_ok(), "import {} was refused: {:?}", attempt, outcome.err());
+        }
     }
 
     /// A long chain of groups takes a while to check; with a tiny budget the import is
@@ -198,10 +224,13 @@ mod tests {
         for i in 1..2000 {
             source.push_str(&format!("group g{} in g{}\n", i, i - 1));
         }
+        let alone = wait_for_free_slot();
+        // Timed from here: waiting for the other tests' turn is not the import's wait.
         let started = Instant::now();
-        let outcome = prepare_alone(&source, Duration::from_millis(1));
+        let outcome = prepare(source, Duration::from_millis(1));
         assert!(matches!(outcome, Err(NotPrepared::OverBudget(_))), "{:?}", outcome.err());
         assert!(started.elapsed() < Duration::from_secs(1), "waited {:?}", started.elapsed());
+        drop(alone);
         assert!(prepare_alone(SPEC, IMPORT_CHECK_BUDGET).is_ok(), "the slot was not freed");
     }
 }

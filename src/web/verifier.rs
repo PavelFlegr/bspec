@@ -392,8 +392,9 @@ mod tests {
     }
 
     /// A spec whose one action has `10 * size` `if` arms writing two rows that may be the same
-    /// row; with 20 the checks run for tens of seconds (release build), most of it inside single
-    /// solver queries.
+    /// row; with 80 the checks run for over ten seconds in a debug build (about three in release),
+    /// most of it inside single solver queries. (With conflict learning in the solver, 20 no
+    /// longer outlasts the half-second budgets below reliably.)
     pub fn slow_spec(size: usize) -> String {
         let mut source = String::from(
             "layer base\nresource Account { states { Active } initial Active balance: int note: int }\n\
@@ -413,7 +414,7 @@ mod tests {
     /// The budget holds even while one solver query is running, and so does cancellation.
     #[test]
     fn slow_checks_stop_at_the_deadline_or_when_cancelled() {
-        let source = slow_spec(20);
+        let source = slow_spec(80);
         let started = Instant::now();
         let report = verify_layer(&source, "base", started + Duration::from_millis(500), Arc::new(AtomicBool::new(false)));
         assert_eq!(report.status, ReportStatus::BudgetExceeded);
@@ -444,7 +445,7 @@ mod tests {
             source: Arc::from(source),
             layer_names: Arc::new(vec!["base".to_string()]),
         };
-        let slow = version(1, slow_spec(20));
+        let slow = version(1, slow_spec(80));
         assert!(service.report_within(&slow, "base", Duration::from_millis(300)).is_none(), "the slow view is still running");
         let started = Instant::now();
         let quick = version(2, "layer base\nresource R { states { A } initial A }\n".to_string());

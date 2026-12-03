@@ -1,0 +1,6 @@
+// Header `spawns` takes a qualified event name, like `spawn` and `calls` (used to be a parse error).
+// expect: ok
+system Pay
+resource O { states { P } initial P }
+event E(o: O) { on P }
+action F(o: O) { on NotFound on ResourceUnavailable on Timeout on Ok spawns Pay.E }

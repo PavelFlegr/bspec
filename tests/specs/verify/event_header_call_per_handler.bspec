@@ -1,0 +1,33 @@
+// The event-level `calls Pub` runs at the end of the Done handler, whose body does not call
+// Pub: its spawn is published after the handler's tx commits. That the Pending handler calls
+// Pub in its body used to drop the header call from every handler.
+// expect: finding DUAL_WRITE_HAZARD
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Notify(o: Order) {
+    on Pending
+    on Done
+}
+action Pub() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Notify
+}
+event E(o: Order) calls Pub {
+    on Pending {
+        tx "A" locks(o) {
+            o.count = o.count + 1
+            call Pub()
+        }
+    }
+    on Done {
+        tx "B" locks(o) {
+            o.count = o.count + 1
+        }
+    }
+}

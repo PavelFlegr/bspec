@@ -1,0 +1,41 @@
+// expect: finding DANGLING_REFERENCE
+// The header `calls WipeCards` also runs at the `return` inside tx C, but it has no position in
+// the branch: it is no cascade of C's delete (README "Header Calls and Spawns").
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action WipeCards() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" {
+            for c in query Card {
+                delete c
+            }
+        }
+    }
+}
+action Close(a: Account) -> int calls WipeCards {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            delete a
+            return 0
+        }
+    }
+}

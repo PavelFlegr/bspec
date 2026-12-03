@@ -123,8 +123,45 @@ pub fn verify_spec_collect_until(spec: &Spec, mut opts: VerifyOptions, deadline:
     (v.collected, !v.stopped_at_deadline)
 }
 
+/// Whether the rules `rule_idxs` of `spec` can hold together in a state with at least one row
+/// of every resource: the `RULE_CONTRADICTION` question alone, without the other checks, the
+/// flows, or the search for the rule to blame. `None` when undecided: the solver gave up, or
+/// `deadline` passed (also while a query ran: the solver is cancelled then).
+pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std::time::Instant>) -> Option<bool> {
+    let check = || {
+        let mut v = Verifier::without_flows(spec, VerifyOptions { scope: 3, json_mode: false });
+        let rule_exprs: Vec<BoolExpr> = rule_idxs.iter().map(|&i| v.eval_rule(i)).collect();
+        match v.rules_hold_in_nonempty_state(&rule_exprs) {
+            SatResult::Sat(_) => Some(true),
+            SatResult::Unsat => Some(false),
+            SatResult::Unknown => None,
+        }
+    };
+    let Some(deadline) = deadline else { return check() };
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let never_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (result, gave_up) = crate::smt::cancellation::run_cancellable(deadline, never_cancelled, check);
+    if gave_up {
+        None
+    } else {
+        result
+    }
+}
+
 impl<'a> Verifier<'a> {
     fn new(spec: &'a Spec, opts: VerifyOptions) -> Self {
+        Self::with_summary(spec, opts, summary::SpecSummary::build(spec))
+    }
+
+    /// A verifier for questions about rules only: it skips summarizing the flows.
+    fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
+        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default()))
+    }
+
+    fn with_summary(spec: &'a Spec, mut opts: VerifyOptions, summary: summary::SpecSummary) -> Self {
+        opts.scope = opts.scope.clamp(2, 8);
         let mut solver = Solver::new();
         let scope = opts.scope;
         // Slots `0..scope` are generic actors; slots `scope..scope+systems.len()` are named systems.
@@ -203,7 +240,7 @@ impl<'a> Verifier<'a> {
             collected: Vec::new(),
             deadline: None,
             stopped_at_deadline: false,
-            summary: std::rc::Rc::new(summary::SpecSummary::build(spec)),
+            summary: std::rc::Rc::new(summary),
             call_effects: std::cell::OnceCell::new(),
             permission_free_writes: std::collections::HashMap::new(),
         }
@@ -366,10 +403,7 @@ impl<'a> Verifier<'a> {
     fn check_rules_satisfiable(&mut self, rule_exprs: &[BoolExpr]) {
         let first_rule_loc = self.spec.rules.first().map_or(SrcLoc { line: 1, col: 1, file: 0 }, |r| r.loc);
         self.solver.push();
-        for r in 0..self.spec.resources.len() {
-            let ex = self.pre[r].exists[0].clone();
-            self.solver.assert(ex);
-        }
+        self.assert_some_row_of_every_resource();
         self.solver.push();
         for rule_expr in rule_exprs {
             self.solver.assert(rule_expr.clone());
@@ -405,6 +439,26 @@ impl<'a> Verifier<'a> {
             SatResult::Unknown => self.report_inconclusive("Rules", None, first_rule_loc, "rule satisfiability"),
         }
         self.solver.pop();
+    }
+
+    fn assert_some_row_of_every_resource(&mut self) {
+        for r in 0..self.spec.resources.len() {
+            let ex = self.pre[r].exists[0].clone();
+            self.solver.assert(ex);
+        }
+    }
+
+    /// Whether `rule_exprs` hold together in a state with a row of every resource (see
+    /// `rules_satisfiable`).
+    fn rules_hold_in_nonempty_state(&mut self, rule_exprs: &[BoolExpr]) -> SatResult {
+        self.solver.push();
+        self.assert_some_row_of_every_resource();
+        for rule_expr in rule_exprs {
+            self.solver.assert(rule_expr.clone());
+        }
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     fn eval_rule(&mut self, rule_idx: usize) -> BoolExpr {
@@ -2447,9 +2501,13 @@ impl<'a> Verifier<'a> {
     /// statements it dominates), a `state` filter of the query that bound the row, or event
     /// dispatch. Calls inside a `tx` run within its atomic section and do not yield. A write is
     /// an assignment, a `delete`, or passing the row to a call that (transitively) writes it.
-    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, scan: &mut StaleCheckScan) {
+    ///
+    /// Returns whether the block can fall through: a path that hit a `return` ends there, so
+    /// what it did (e.g. a header call run before the `return`) does not reach later statements.
+    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, scan: &mut StaleCheckScan) -> bool {
         for st in stmts {
             match &st.kind {
+                StmtKind::Return { .. } => return false,
                 StmtKind::Assume { cond } => {
                     let mut vars = Vec::new();
                     Self::collect_checked_state_vars(cond, &mut vars);
@@ -2458,16 +2516,22 @@ impl<'a> Verifier<'a> {
                 StmtKind::If { cond, then_body, else_body } => {
                     let mut vars = Vec::new();
                     Self::collect_checked_state_vars(cond, &mut vars);
-                    let mut arms = Vec::new();
+                    // The state after the `if` joins the arms that fall through.
+                    let mut after: Option<StateChecks> = None;
                     for arm in [then_body, else_body] {
                         let mut arm_checks = checks.clone();
                         vars.iter().for_each(|v| arm_checks.check(v));
-                        self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan);
-                        arms.push(arm_checks);
+                        if self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan) {
+                            match &mut after {
+                                None => after = Some(arm_checks),
+                                Some(joined) => joined.merge(&arm_checks),
+                            }
+                        }
                     }
-                    let else_checks = arms.pop().unwrap_or_default();
-                    *checks = arms.pop().unwrap_or_default();
-                    checks.merge(&else_checks);
+                    match after {
+                        Some(joined) => *checks = joined,
+                        None => return false,
+                    }
                 }
                 StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                     for (arg, param_idx) in args.iter().zip(0..) {
@@ -2497,7 +2561,11 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 StmtKind::Create { var_name: Some(var), .. } | StmtKind::Upsert { var_name: Some(var), .. } => checks.forget(var),
-                StmtKind::Tx { body, .. } => self.scan_stale_state_checks(body, true, checks, scan),
+                StmtKind::Tx { body, .. } => {
+                    if !self.scan_stale_state_checks(body, true, checks, scan) {
+                        return false;
+                    }
+                }
                 StmtKind::ForQuery { var_name, filter_cols, body, .. } => {
                     let filters_state = filter_cols.iter().any(|c| c == "state");
                     *checks = self.scan_loop_stale_checks(st.loc, var_name, filters_state, body, in_tx, checks, scan);
@@ -2505,6 +2573,7 @@ impl<'a> Verifier<'a> {
                 _ => {}
             }
         }
+        true
     }
 
     /// Scans a `for` loop for stale writes and returns the state after it. An iteration starts
@@ -2540,11 +2609,15 @@ impl<'a> Verifier<'a> {
             if filters_state {
                 iteration.check(var_name);
             }
-            self.scan_stale_state_checks(body, in_tx, &mut iteration, scan);
+            // An iteration that returns starts no further one and does not leave the loop
+            // normally: only completed iterations carry their state on.
+            let completed = self.scan_stale_state_checks(body, in_tx, &mut iteration, scan);
             // The loop variable is out of scope after the body.
             iteration.forget(var_name);
             let mut next = entry.clone();
-            next.merge(&iteration);
+            if completed {
+                next.merge(&iteration);
+            }
             if next == entry {
                 // Zero or more iterations: the fixpoint already joins the state before the loop.
                 scan.loop_entries.insert(key, entry.clone());
@@ -2767,10 +2840,11 @@ impl<'a> Verifier<'a> {
         };
         let mut lock_walk = LockWalk::default();
 
-        // Collect all flows (actions + events), header calls and spawns included.
+        // Collect all flows (actions + events), header calls and spawns included once, after
+        // the body (`effects_last`): outside the branch's locks and commit units.
         let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
         for (aidx, act) in self.spec.actions.iter().enumerate() {
-            for (br, stmts) in act.branches.iter().zip(self.summary.branch_stmts(aidx)) {
+            for (br, stmts) in act.branches.iter().zip(self.summary.branch_stmts_effects_last(aidx)) {
                 if stmts.is_empty() {
                     continue;
                 }
@@ -2779,7 +2853,7 @@ impl<'a> Verifier<'a> {
             }
         }
         for (eidx, ev) in self.spec.events.iter().enumerate() {
-            for (h, stmts) in ev.handlers.iter().zip(self.summary.handler_stmts(eidx)) {
+            for (h, stmts) in ev.handlers.iter().zip(self.summary.handler_stmts_effects_last(eidx)) {
                 if stmts.is_empty() {
                     continue;
                 }
@@ -3107,7 +3181,7 @@ impl<'a> Verifier<'a> {
         walk.call_stack.push(callee.to_string());
         let mut raw = Vec::new();
         let cidx = self.spec.actions.iter().position(|a| a.name == callee).unwrap_or_default();
-        for stmts in self.summary.branch_stmts(cidx) {
+        for stmts in self.summary.branch_stmts_effects_last(cidx) {
             let rows = self.row_var_bindings(&callee_act.params, stmts);
             self.collect_lock_events(&rows, stmts, &key.1, walk, &mut raw);
         }
@@ -4174,11 +4248,32 @@ impl<'a> Verifier<'a> {
                     },
                     _ => return,
                 };
-                let args = args.iter().map(|arg| self.deputy_arg(params, &selected, arg)).collect();
+                let mut args: Vec<DeputyArg> = args.iter().map(|arg| self.deputy_arg(params, &selected, arg)).collect();
+                self.fill_missing_deputy_args(target, &mut args);
                 sites.push(DeputyCallSite { target, args, loc: st.loc });
             });
         }
         sites
+    }
+
+    /// Completes the arguments of a call or spawn that passes fewer than the target takes:
+    /// a header `calls X` / `spawns X` (README "Header Calls and Spawns") runs on any rows, so
+    /// each missing row argument is a row of the parameter's type the caller did not name,
+    /// i.e. selected by value (like `summary::BodyScanner::map_row` does). Dropping them
+    /// would hide what the target debits.
+    fn fill_missing_deputy_args(&self, target: FlowOwner, args: &mut Vec<DeputyArg>) {
+        let (target_name, target_params) = match target {
+            FlowOwner::Action(a) => (&self.spec.actions[a].name, &self.spec.actions[a].params),
+            FlowOwner::Event(e) => (&self.spec.events[e].name, &self.spec.events[e].params),
+        };
+        for param in target_params.iter().skip(args.len()) {
+            args.push(match param.ty {
+                ValueType::Resource { res_idx: Some(t), .. } => {
+                    DeputyArg::Selected(t, format!("any row as {}.{} (no argument passed)", target_name, param._name))
+                }
+                _ => DeputyArg::Other,
+            });
+        }
     }
 
     /// What an argument expression passes, for the confused-deputy summaries.
@@ -4573,14 +4668,14 @@ impl<'a> Verifier<'a> {
     ) {
         for st in stmts {
             match &st.kind {
-                StmtKind::Assume { cond } => path.conditions.push((cond.clone(), true)),
+                StmtKind::Assume { cond } => path.assume(cond),
                 StmtKind::If { cond, then_body, else_body } => {
                     // Each arm starts from the path before the `if` (the then-arm's writes are
                     // set aside while the else-arm runs); afterwards either arm may have run, so
                     // the path keeps both arms' writes. Done in place: copying the path per arm
                     // made `written` grow threefold per `if`.
                     let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
-                    path.conditions.push((cond.clone(), true));
+                    path.assume(cond);
                     self.classify_block(then_body, rows, params, env, path, run, out);
                     path.conditions.truncate(conditions_before);
                     let then_written = path.written.split_off(written_before);
@@ -4700,11 +4795,14 @@ impl<'a> Verifier<'a> {
         let Some(fidx) = self.spec.resources[ridx].fields.iter().position(|f| f.name == field) else {
             return ArgWrite::Debit; // `.state`
         };
-        let reads_other_written = path.written.iter().any(|(v, f)| !(v == target && f == field) && Self::expr_reads_field(value, v, f));
-        if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int
-            || !Self::expr_reads_field(value, target, field)
-            || reads_other_written
-        {
+        if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int || !Self::expr_reads_field(value, target, field) {
+            return ArgWrite::Debit;
+        }
+        // Rows a concrete run pinned to slots are known apart; the relaxed run's slots are
+        // placeholders (rebound below), so there any two rows of a type may be one.
+        let aliasing = WrittenCells { rows, env, concrete_rows: !run.abstract_row_atoms };
+        let value_reads_written = aliasing.reads_written(self.spec, &path.written, value, Some((target, field)));
+        if value_reads_written && run.abstract_row_atoms {
             return ArgWrite::Debit;
         }
         let old_value = Expr {
@@ -4723,8 +4821,17 @@ impl<'a> Verifier<'a> {
             ty: ValueType::Int,
             origin_layer: value.origin_layer,
         };
-        let conditions: Vec<&(Expr, bool)> =
-            path.conditions.iter().filter(|(cond, _)| !path.written.iter().any(|(v, f)| Self::expr_reads_field(cond, v, f))).collect();
+        let kept_conditions: Vec<usize> =
+            (0..path.conditions.len()).filter(|&i| !aliasing.reads_written(self.spec, &path.written, &path.conditions[i].0, None)).collect();
+        let conditions: Vec<&(Expr, bool)> = kept_conditions.iter().map(|&i| &path.conditions[i]).collect();
+        if value_reads_written {
+            // The value is not the pre-state's, so nothing bounds it: a debit, unless this
+            // run's aliasing cannot reach the write at all (e.g. `assume a != c` with a == c).
+            return match self.conditions_satisfiable(env, &conditions) {
+                SatResult::Unsat => ArgWrite::Credit,
+                SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
+            };
+        }
         let reads_param = |k: usize| {
             let name = &params[k]._name;
             name == target || Self::expr_mentions_ident(value, name) || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
@@ -4748,14 +4855,13 @@ impl<'a> Verifier<'a> {
             return ArgWrite::Credit;
         }
         // The query reads only the rows of the parameters it mentions (and, under the
-        // permission, those the permission mentions): aliasings that agree on them agree.
-        let query_rows: Option<Vec<usize>> = run.param_rows.as_ref().map(|param_rows| {
-            (0..params.len())
-                .filter(|&k| run.permission_params[k] || reads_param(k))
-                .map(|k| param_rows[k])
-                .collect()
+        // permission, those the permission mentions) and assumes the conditions kept above
+        // (which ones depends on the aliasing too): aliasings that agree on both agree.
+        let query_key: Option<QueryKey> = run.param_rows.as_ref().map(|param_rows| {
+            let rows = (0..params.len()).filter(|&k| run.permission_params[k] || reads_param(k)).map(|k| param_rows[k]).collect();
+            (ordinal, rows, kept_conditions.clone())
         });
-        if let Some(write) = query_rows.as_ref().and_then(|q| run.memo.by_query_rows.get(&(ordinal, q.clone()))) {
+        if let Some(write) = query_key.as_ref().and_then(|key| run.memo.by_query.get(key)) {
             return *write;
         }
         let can_decrease = self.write_can_decrease(env, &conditions, value, &old_value);
@@ -4763,10 +4869,22 @@ impl<'a> Verifier<'a> {
             SatResult::Unsat => ArgWrite::Credit,
             SatResult::Sat(_) | SatResult::Unknown => ArgWrite::Debit,
         };
-        if let Some(q) = query_rows {
-            run.memo.by_query_rows.insert((ordinal, q), write);
+        if let Some(key) = query_key {
+            run.memo.by_query.insert(key, write);
         }
         write
+    }
+
+    /// Can the `(condition, holds)` pairs hold together (under the assertions in force)?
+    fn conditions_satisfiable(&mut self, env: &mut Env, conditions: &[&(Expr, bool)]) -> SatResult {
+        self.solver.push();
+        for (cond, holds) in conditions {
+            let c = self.eval_expr(env, cond).into_bool();
+            self.solver.assert(if *holds { c } else { BoolExpr::not(c) });
+        }
+        let result = self.solver.check_sat();
+        self.solver.pop();
+        result
     }
 
     /// Can `value` be below `old_value` (the cell's value before the write) when the
@@ -5308,8 +5426,108 @@ struct WriteMemo {
     /// A result no further aliasing can change: a debit (some aliasing shows one; results
     /// join by `max`), or a credit proved without the permission.
     settled: Vec<Option<ArgWrite>>,
-    /// Query results by write and the rows of the parameters the query reads.
-    by_query_rows: std::collections::HashMap<(usize, Vec<usize>), ArgWrite>,
+    /// Query results by `QueryKey`.
+    by_query: std::collections::HashMap<QueryKey, ArgWrite>,
+}
+
+/// What decides a write's classification query in one run: the write's ordinal, the rows of
+/// the parameters the query reads, and the indices of the path conditions it assumes.
+type QueryKey = (usize, Vec<usize>, Vec<usize>);
+
+/// The cells a classification path already wrote, seen from one run's aliasing: a read of
+/// `x.f` is not the pre-state's value when some written `y.f` may be the same cell, i.e. `x`
+/// and `y` are the same variable or two rows of one type this run does not keep apart. (By
+/// name alone, `c.bonus = 0 - 5` would leave a read of `a.bonus` looking untouched although
+/// `a` may be `c`.)
+struct WrittenCells<'r> {
+    /// The flow's row variables and their types.
+    rows: &'r [(String, usize)],
+    env: &'r Env,
+    /// Whether parameter rows bound to constant slots are the rows they denote (two
+    /// different slots: two different rows).
+    concrete_rows: bool,
+}
+
+/// The `(row, field)` cells `expr` reads as `row.field` (the cells `Verifier::expr_reads_field`
+/// finds).
+fn collect_field_reads<'e>(expr: &'e Expr, out: &mut Vec<(&'e str, &'e str)>) {
+    match &expr.kind {
+        ExprKind::Field { target, field, .. } => {
+            if let ExprKind::Ident { name, .. } = &target.kind {
+                out.push((name, field));
+            }
+            collect_field_reads(target, out);
+        }
+        ExprKind::Unary { operand, .. } => collect_field_reads(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_field_reads(lhs, out);
+            collect_field_reads(rhs, out);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            collect_field_reads(arg0, out);
+            collect_field_reads(arg1, out);
+        }
+        ExprKind::InGroup { actor, .. } => collect_field_reads(actor, out),
+        ExprKind::Quant { body, .. } => collect_field_reads(body, out),
+        _ => {}
+    }
+}
+
+/// How two row names relate under one run's aliasing.
+#[derive(Clone, Copy, PartialEq)]
+enum RowAlias {
+    Same,
+    Maybe,
+    Distinct,
+}
+
+impl WrittenCells<'_> {
+    /// Whether `expr` reads a cell in `written`. `assigned` is the cell being assigned: reading
+    /// it (under any name that is surely the same row) is consistent with the old value the
+    /// write is compared with, so it does not count.
+    fn reads_written(&self, spec: &Spec, written: &[(String, String)], expr: &Expr, assigned: Option<(&str, &str)>) -> bool {
+        if written.is_empty() {
+            return false;
+        }
+        let mut reads = Vec::new();
+        collect_field_reads(expr, &mut reads);
+        reads.iter().any(|&(read_row, read_field)| {
+            let is_assigned_cell =
+                assigned.is_some_and(|(target, field)| field == read_field && self.alias(spec, read_row, target) == RowAlias::Same);
+            !is_assigned_cell
+                && written.iter().any(|(written_row, written_field)| {
+                    written_field == read_field && self.alias(spec, read_row, written_row) != RowAlias::Distinct
+                })
+        })
+    }
+
+    /// `x` and `y` are row variables, or (for `delete R by(key)`) a resource name standing
+    /// for any row of it.
+    fn alias(&self, spec: &Spec, x: &str, y: &str) -> RowAlias {
+        if x == y {
+            return RowAlias::Same;
+        }
+        let type_of = |name: &str| Verifier::row_var_res(self.rows, name).or_else(|| spec.resources.iter().position(|r| r.name == name));
+        if type_of(x).is_none() || type_of(x) != type_of(y) {
+            return RowAlias::Distinct;
+        }
+        match (self.concrete_slot(x), self.concrete_slot(y)) {
+            (Some(sx), Some(sy)) if sx == sy => RowAlias::Same,
+            (Some(_), Some(_)) => RowAlias::Distinct,
+            _ => RowAlias::Maybe,
+        }
+    }
+
+    /// The slot a row variable is pinned to in a concrete run.
+    fn concrete_slot(&self, name: &str) -> Option<i64> {
+        if !self.concrete_rows {
+            return None;
+        }
+        match self.env.vars.iter().rev().find(|(n, _)| n == name) {
+            Some((_, Val::Int(slot))) if slot.terms.is_empty() => Some(slot.constant),
+            _ => None,
+        }
+    }
 }
 
 impl WriteMemo {
@@ -5346,6 +5564,20 @@ struct RowWrite {
 struct WritePath {
     conditions: Vec<(Expr, bool)>,
     written: Vec<(String, String)>,
+}
+
+impl WritePath {
+    /// Adds a condition that holds on the path, one conjunct at a time: a conjunct reading a
+    /// written cell is dropped later (see `WrittenCells`) without taking the others with it.
+    fn assume(&mut self, cond: &Expr) {
+        match &cond.kind {
+            ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
+                self.assume(lhs);
+                self.assume(rhs);
+            }
+            _ => self.conditions.push((cond.clone(), true)),
+        }
+    }
 }
 
 /// Lock acquisition order across all flows.

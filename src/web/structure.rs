@@ -4,12 +4,20 @@
 //! finding. A view that was already broken stays editable so it can be repaired.
 //!
 //! On a large spec (64 layers, 800 KB) re-rendering the spec twice and resolving all 64 views
-//! for every write held the DB thread for seconds. So the spec is rendered once per write
-//! (the "before" rendering is the state snapshot reads already made), and only the views a
-//! write can affect are resolved: those of the layers whose rendering changed, and of their
-//! descendants.
+//! for every write held the DB thread for seconds. So:
+//! - the spec is rendered once per write (the "before" rendering is the state snapshot reads
+//!   already made);
+//! - only the views a write can affect are resolved: those of the layers whose rendering
+//!   changed, and of their descendants;
+//! - each of those views resolves only its own chain's refinements, and they are resolved in
+//!   parallel (`db::failing_structure_views`): a write to the base layer of 64 layers × 300
+//!   refined actions affects all 64, which took 0.15 s each;
+//! - the spec before the write is resolved again only for views that fail after it and are
+//!   not known to have resolved before (`RenderedLayers::resolving_views`), so a refused
+//!   write costs no more than an accepted one.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use crate::db::{self, Db, LayerRow, ViewCheck};
 
@@ -17,13 +25,30 @@ use crate::db::{self, Db, LayerRow, ViewCheck};
 pub struct RenderedLayers {
     pub layers: Vec<LayerRow>,
     pub sources: Vec<String>,
+    /// Layers whose views are known to resolve in this spec: they resolved when a write
+    /// produced it, or when an earlier write did and nothing that affects them changed since,
+    /// or a refused write resolved them here. Empty for a spec just read from the DB. In a
+    /// mutex because refused writes add to it while the spec is shared as the state snapshot.
+    resolving_views: Mutex<HashSet<String>>,
 }
 
 impl RenderedLayers {
     pub fn read(db: &Db) -> Result<Self, String> {
         let layers = db.load_layers()?;
         let sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
-        Ok(RenderedLayers { layers, sources })
+        Ok(RenderedLayers { layers, sources, resolving_views: Mutex::default() })
+    }
+
+    fn known_resolving_views(&self) -> HashSet<String> {
+        self.resolving_views.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_resolving_views(&mut self, views: HashSet<String>) {
+        *self.resolving_views.get_mut().unwrap_or_else(PoisonError::into_inner) = views;
+    }
+
+    fn learn_resolving_views(&self, views: impl IntoIterator<Item = String>) {
+        self.resolving_views.lock().unwrap_or_else(PoisonError::into_inner).extend(views);
     }
 
     /// The whole spec, as `Db::render_all_bspec` renders it.
@@ -38,7 +63,7 @@ impl RenderedLayers {
     /// The layers whose views depend on a layer named in `changed`: those layers and their
     /// descendants. A parent that does not exist (any more) is still followed by name, so the
     /// children of a deleted or renamed layer count as affected.
-    fn views_depending_on(&self, changed: &HashSet<String>) -> Vec<Option<String>> {
+    fn views_depending_on(&self, changed: &HashSet<String>) -> Vec<String> {
         let parent_of: HashMap<&str, Option<&str>> =
             self.layers.iter().map(|l| (l.name.as_str(), l.parent_name.as_deref())).collect();
         let depends = |layer: &str| {
@@ -53,7 +78,11 @@ impl RenderedLayers {
             }
             false
         };
-        self.layers.iter().filter(|l| depends(&l.name)).map(|l| Some(l.name.clone())).collect()
+        self.layers.iter().filter(|l| depends(&l.name)).map(|l| l.name.clone()).collect()
+    }
+
+    fn has_layer(&self, name: &str) -> bool {
+        self.layers.iter().any(|l| l.name == name)
     }
 }
 
@@ -70,28 +99,68 @@ fn changed_layers(before: &RenderedLayers, after: &RenderedLayers) -> HashSet<St
     changed
 }
 
-/// Resolves the `views` of `source` (all views when it declares no layers).
-fn check_views(source: &str, rendered: &RenderedLayers, views: &[Option<String>]) -> Result<(), String> {
-    let parsed = db::parse_source("db.bspec", source)?;
-    if rendered.layers.is_empty() {
-        return db::check_layer_views("db.bspec", || Ok(parsed.clone()), ViewCheck::Structure);
+/// The `views` of `source` that do not resolve, with their errors. If the source does not
+/// even parse, every view fails with the parse error.
+fn failing_views(source: &str, views: &[String]) -> HashMap<String, String> {
+    match db::parse_source("db.bspec", source) {
+        Ok(parsed) => db::failing_structure_views("db.bspec", &parsed, views).into_iter().collect(),
+        Err(error) => views.iter().map(|view| (view.clone(), error.clone())).collect(),
     }
-    db::check_views("db.bspec", &parsed, views, ViewCheck::Structure)
 }
 
-/// An error if the write from `before` to `after` breaks a view it affects that was fine
-/// before the write.
-pub fn check_write(before: &RenderedLayers, after: &RenderedLayers) -> Result<(), String> {
+fn rejected(error: &str) -> String {
+    format!("change rejected: the spec would no longer parse or resolve: {}", error)
+}
+
+/// An error if the write from `before` to `after` breaks a view it affects that resolved
+/// before the write (a view that was already broken stays editable, so it can be
+/// repaired). Records which views are known to resolve: in `after` on success, and in
+/// `before` for those it had to resolve there (the spec stays `before` when refused).
+pub fn check_write(before: &RenderedLayers, after: &mut RenderedLayers) -> Result<(), String> {
     let changed = changed_layers(before, after);
+    let known_before = before.known_resolving_views();
     if changed.is_empty() {
+        after.set_resolving_views(known_before);
         return Ok(());
     }
-    let Err(error) = check_views(&after.source(), after, &after.views_depending_on(&changed)) else {
-        return Ok(());
+    if after.layers.is_empty() {
+        // Every layer was deleted: an empty spec, checked as its single (implicit) view.
+        return db::check_layer_views("db.bspec", || db::parse_source("db.bspec", &after.source()), ViewCheck::Structure)
+            .map_err(|error| rejected(&error));
+    }
+    let affected = after.views_depending_on(&changed);
+    let failing_after = failing_views(&after.source(), &affected);
+
+    // A failing view is refused if it resolved before. That is known for views in
+    // `resolving_views`, and for a new layer's (it had no view to be broken); the rest
+    // are resolved in the spec as it was before.
+    let unknown_before: Vec<String> = failing_after
+        .keys()
+        .filter(|view| !known_before.contains(*view) && before.has_layer(view))
+        .cloned()
+        .collect();
+    let failing_before = if unknown_before.is_empty() { HashMap::new() } else { failing_views(&before.source(), &unknown_before) };
+    before.learn_resolving_views(unknown_before.into_iter().filter(|view| !failing_before.contains_key(view)));
+    let newly_broken = affected
+        .iter()
+        .filter(|view| failing_after.contains_key(*view) && !failing_before.contains_key(*view))
+        .find_map(|view| failing_after.get(view));
+    if let Some(error) = newly_broken {
+        return Err(rejected(error));
+    }
+
+    let known_after = if failing_after.is_empty() {
+        // Views the write does not affect resolve as before: their resolution reads only
+        // their own chain, which is unchanged, and the `layer` lines, whose changes the
+        // affected views checked.
+        let unaffected_known = known_before.into_iter().filter(|view| after.has_layer(view) && !changed.contains(view));
+        unaffected_known.chain(affected).collect()
+    } else {
+        // Some affected view was already broken and still is (e.g. a refinement cycle);
+        // that may break other views too, so only the affected views that resolved are known.
+        affected.into_iter().filter(|view| !failing_after.contains_key(view)).collect()
     };
-    if check_views(&before.source(), before, &before.views_depending_on(&changed)).is_ok() {
-        return Err(format!("change rejected: the spec would no longer parse or resolve: {}", error));
-    }
+    after.set_resolving_views(known_after);
     Ok(())
 }
 
@@ -119,6 +188,7 @@ mod tests {
                     None => format!("layer {}\n{}\n", name, body),
                 })
                 .collect(),
+            resolving_views: Mutex::default(),
         }
     }
 
@@ -130,12 +200,49 @@ mod tests {
         let after = rendered(&[("a", None, ""), ("b", Some("a"), "rule R { true }"), ("c", Some("b"), ""), ("x", Some("a"), "")]);
         let changed = changed_layers(&before, &after);
         assert_eq!(changed, HashSet::from(["b".to_string()]));
-        assert_eq!(after.views_depending_on(&changed), [Some("b".to_string()), Some("c".to_string())]);
+        assert_eq!(after.views_depending_on(&changed), ["b", "c"]);
 
-        let deleted = rendered(&[("a", None, ""), ("c", Some("b"), ""), ("x", Some("a"), "")]);
+        let mut deleted = rendered(&[("a", None, ""), ("c", Some("b"), ""), ("x", Some("a"), "")]);
         let changed = changed_layers(&before, &deleted);
-        assert_eq!(deleted.views_depending_on(&changed), [Some("c".to_string())]);
-        assert!(check_write(&before, &deleted).is_err(), "deleting a refined layer must be refused");
-        assert!(check_write(&before, &after).is_ok());
+        assert_eq!(deleted.views_depending_on(&changed), ["c"]);
+        assert!(check_write(&before, &mut deleted).is_err(), "deleting a refined layer must be refused");
+        let mut after = after;
+        assert!(check_write(&before, &mut after).is_ok());
+    }
+
+    fn views(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Accepted writes record which views resolve, so a write that breaks one of them is
+    /// refused without resolving the spec before it again. Views not known to resolve are
+    /// resolved before the write; one that was already broken stays editable.
+    #[test]
+    fn known_resolving_views_decide_without_resolving_the_spec_before() {
+        let start = rendered(&[("a", None, ""), ("b", Some("a"), "")]);
+        let mut edited = rendered(&[("a", None, "rule R { true }"), ("b", Some("a"), "")]);
+        check_write(&start, &mut edited).unwrap();
+        assert_eq!(edited.known_resolving_views(), views(&["a", "b"]));
+
+        // The "before" spec is marked as resolving everywhere but rendered unparsable: had
+        // it been resolved again, the break would count as already there and be accepted.
+        let mut known_good_but_garbled = rendered(&[("a", None, "rule R { true }"), ("b", Some("a"), "")]);
+        known_good_but_garbled.sources[0].push_str("}}} garbage");
+        known_good_but_garbled.set_resolving_views(views(&["a", "b"]));
+        let mut broken = rendered(&[("a", None, "rule R { true }"), ("b", Some("b"), "")]);
+        assert!(check_write(&known_good_but_garbled, &mut broken).is_err());
+
+        // Not known: resolved again, found broken before too, so the write is accepted, and
+        // only what the write checked is known afterwards.
+        known_good_but_garbled.set_resolving_views(HashSet::new());
+        let mut still_broken = rendered(&[("a", None, "rule R { true } }}}"), ("b", Some("a"), "")]);
+        assert!(check_write(&known_good_but_garbled, &mut still_broken).is_ok());
+        assert!(still_broken.known_resolving_views().is_empty());
+
+        // A refused write leaves the spec as it was, now known to resolve where it checked.
+        let start = rendered(&[("a", None, ""), ("b", Some("a"), "")]);
+        let mut cycle = rendered(&[("a", None, ""), ("b", Some("b"), "")]);
+        assert!(check_write(&start, &mut cycle).is_err());
+        assert_eq!(start.known_resolving_views(), views(&["b"]));
     }
 }
