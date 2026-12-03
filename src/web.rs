@@ -184,15 +184,34 @@ fn accept_connections(
             write_response_by(&mut stream, &busy, true, Instant::now() + Duration::from_secs(1));
             continue;
         }
-        open_connections.fetch_add(1, Ordering::SeqCst);
+        let slot = ConnectionSlot::take(&open_connections);
         let jobs = jobs.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
-        let open_connections = Arc::clone(&open_connections);
         let verifier = verifier.clone();
         thread::spawn(move || {
+            let _slot = slot;
             handle_connection(stream, &jobs, &allowed_hosts, &verifier);
-            open_connections.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// One of the `MAX_OPEN_CONNECTIONS` slots, held by a connection thread. It is given back
+/// when dropped, so also when the thread panics (or cannot be started): a slot given back
+/// only after `handle_connection` returned leaked on every panic, until no slot was left.
+struct ConnectionSlot {
+    open_connections: Arc<AtomicUsize>,
+}
+
+impl ConnectionSlot {
+    fn take(open_connections: &Arc<AtomicUsize>) -> Self {
+        open_connections.fetch_add(1, Ordering::SeqCst);
+        ConnectionSlot { open_connections: Arc::clone(open_connections) }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.open_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -231,12 +250,16 @@ fn optimize(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyServi
         Reply::Version(version) => version,
         other => return finish(other, verifier),
     };
-    let prepared = match optimization::prepare(&version.source, &version.layer_names) {
-        Ok(prepared) => prepared.map(Box::new),
-        Err(NotPrepared::Busy) => {
+    // The rewrite and its checks run the whole pipeline; a bug there is answered 500 (and
+    // releases the optimization slot as it unwinds) instead of ending the connection unanswered.
+    let prepared = panic::catch_unwind(AssertUnwindSafe(|| optimization::prepare(&version.source, &version.layer_names)));
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared.map(Box::new),
+        Ok(Err(NotPrepared::Busy)) => {
             return Response::error("503 Service Unavailable", "another optimization is running; nothing was changed, try again later")
         }
-        Err(NotPrepared::Rejected(message)) => return Response::error("400 Bad Request", &message),
+        Ok(Err(NotPrepared::Rejected(message))) => return Response::error("400 Bad Request", &message),
+        Err(_) => return Response::error("500 Internal Server Error", "internal error while optimizing; nothing was changed"),
     };
     let task = DbTask::ApplyOptimization { prepared, shown_layer: request.shown_layer };
     finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
@@ -1701,6 +1724,19 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(200);
+
+    /// A connection slot is given back when its holder is dropped, which also happens when
+    /// a connection thread unwinds from a panic (not exercised here: dev builds use the
+    /// Cranelift backend, where a panic aborts instead of unwinding).
+    #[test]
+    fn a_connection_slot_is_given_back_when_dropped() {
+        let open_connections = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<ConnectionSlot> = (0..3).map(|_| ConnectionSlot::take(&open_connections)).collect();
+        assert_eq!(open_connections.load(Ordering::SeqCst), 3);
+        let holder = thread::spawn(move || drop(slots));
+        holder.join().unwrap();
+        assert_eq!(open_connections.load(Ordering::SeqCst), 0);
+    }
 
     /// A request still queued when its client gives up is withdrawn: it gets 503 and the
     /// DB thread can no longer start it.
