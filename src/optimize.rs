@@ -109,26 +109,49 @@ fn dispatch_check(resources: &[ResourceDecl], ev: &EventDecl, handler: &EventHan
 }
 
 /// Findings present after an optimization that were not present before it. Findings are
-/// compared as a multiset keyed by kind, flow (action or event), branch or handler, and rule,
-/// but not by location or message: rewrites move lines and rename calls in messages. A second
-/// finding of a kind in the same branch counts as new even if one already existed there.
+/// compared as a multiset keyed by kind, flow (action or event), branch or handler, rule, and
+/// what the finding is about: its message (which names the rows, fields, calls and rules
+/// involved), but not its location, since rewrites move lines. A rewrite that fixes one finding
+/// and introduces another of the same kind in the same branch (another row, another field) is
+/// therefore rejected, and so is a second finding of a kind where one already existed.
 /// A non-empty result means the rewrite must be rejected.
 pub fn findings_introduced<'a>(before: &[VerifyFinding], after: &'a [VerifyFinding]) -> Vec<&'a VerifyFinding> {
     let key = |f: &VerifyFinding| (f.kind.clone(), f.subject.clone(), f.branch.clone(), f.rule.clone());
-    let mut unmatched_before: HashMap<_, usize> = HashMap::new();
+    let mut unmatched_before: HashMap<_, Vec<&str>> = HashMap::new();
     for f in before {
-        *unmatched_before.entry(key(f)).or_default() += 1;
+        unmatched_before.entry(key(f)).or_default().push(&f.message);
     }
     after
         .iter()
-        .filter(|a| match unmatched_before.get_mut(&key(a)) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                false
+        .filter(|a| {
+            let Some(messages) = unmatched_before.get_mut(&key(a)) else { return true };
+            // Prefer an identical message, so a renamed transaction does not take another
+            // finding's counterpart.
+            let counterpart = messages
+                .iter()
+                .position(|m| *m == a.message)
+                .or_else(|| messages.iter().position(|m| same_finding_message(m, &a.message)));
+            match counterpart {
+                Some(i) => {
+                    messages.swap_remove(i);
+                    false
+                }
+                None => true,
             }
-            _ => true,
         })
         .collect()
+}
+
+/// Do two finding messages describe the same thing? They must be equal except that a quoted
+/// name may have become a merged transaction label that contains it (`'T'` -> `'T+U'`: the
+/// coalescing pass merges adjacent `tx` blocks and joins their labels).
+fn same_finding_message(before: &str, after: &str) -> bool {
+    let (before_parts, after_parts): (Vec<&str>, Vec<&str>) = (before.split('\'').collect(), after.split('\'').collect());
+    before_parts.len() == after_parts.len()
+        && before_parts.iter().zip(&after_parts).enumerate().all(|(i, (b, a))| {
+            // Odd parts are the quoted ones.
+            b == a || (i % 2 == 1 && a.split('+').any(|label| label == *b))
+        })
 }
 
 /// Explains every flow of `optimized` (the result of `optimize_spec` on a copy of `original`)
@@ -1862,11 +1885,31 @@ event Tick(j: Job) {
         assert_eq!(introduced[0].branch.as_deref(), Some("on Open"));
         // Nor is a second finding in the same branch.
         assert_eq!(findings_introduced(&before, &[finding("on Closed"), finding("on Closed")]).len(), 1);
-        // Moved findings (other line, other message) are not new.
+        // Moved findings (other line) are not new.
         let mut moved = finding("on Closed");
         moved.loc.line = 9;
-        moved.message = "other call".to_string();
         assert!(findings_introduced(&before, &[moved]).is_empty());
+    }
+
+    #[test]
+    fn introduced_findings_compare_what_the_finding_is_about() {
+        let finding = |message: &str| VerifyFinding {
+            kind: "TOCTOU_INTERLEAVING_BUG".to_string(),
+            subject: "Sweep".to_string(),
+            branch: Some("on Ok".to_string()),
+            rule: None,
+            loc: crate::ast::SrcLoc { line: 0, col: 0, file: 0 },
+            message: message.to_string(),
+            counterexample_json: None,
+        };
+        // A rewrite that fixes the finding on row 'a' but introduces one on row 'b' is rejected.
+        let before = vec![finding("Stale state check on 'a' (Account) before the write.")];
+        let after = vec![finding("Stale state check on 'b' (Account) before the write.")];
+        assert_eq!(findings_introduced(&before, &after).len(), 1);
+        // A finding that now names a merged transaction ('T' coalesced with 'U') is the same one.
+        let before = vec![finding("Call 'Post' inside transaction 'T'.")];
+        assert!(findings_introduced(&before, &[finding("Call 'Post' inside transaction 'T+U'.")]).is_empty());
+        assert_eq!(findings_introduced(&before, &[finding("Call 'Post' inside transaction 'V+U'.")]).len(), 1);
     }
 
     #[test]
