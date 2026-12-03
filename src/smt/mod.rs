@@ -2,13 +2,18 @@ pub mod rat;
 pub mod simplex;
 
 use std::collections::HashMap;
-use simplex::LinConstraint;
+use simplex::{LiaResult, LinConstraint, LraResult};
 
 /// Linear expression over integer variables: `sum(coeff_i * x_i) + constant`.
+///
+/// Arithmetic is checked: when a coefficient or the constant leaves the `i64` range (or hits
+/// `i64::MIN`, so negation stays safe) the result is "overflowed" and carries no value. Any
+/// solver query that uses an overflowed expression answers `SatResult::Unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LinExpr {
     pub terms: Vec<(usize, i64)>,
     pub constant: i64,
+    pub overflowed: bool,
 }
 
 impl LinExpr {
@@ -16,41 +21,70 @@ impl LinExpr {
         Self {
             terms: Vec::new(),
             constant: c,
+            overflowed: false,
         }
+        .normalize()
     }
 
     pub fn var(v: usize) -> Self {
         Self {
             terms: vec![(v, 1)],
             constant: 0,
+            overflowed: false,
         }
     }
 
+    fn overflow() -> Self {
+        Self {
+            terms: Vec::new(),
+            constant: 0,
+            overflowed: true,
+        }
+    }
+
+    /// Sorts and merges terms, drops zero coefficients, and poisons the expression on overflow.
     pub fn normalize(mut self) -> Self {
+        if self.overflowed {
+            return Self::overflow();
+        }
         self.terms.sort_unstable_by_key(|&(v, _)| v);
         let mut merged: Vec<(usize, i64)> = Vec::with_capacity(self.terms.len());
         for (v, c) in self.terms {
             if let Some(last) = merged.last_mut() {
                 if last.0 == v {
-                    last.1 += c;
+                    let Some(sum) = last.1.checked_add(c) else {
+                        return Self::overflow();
+                    };
+                    last.1 = sum;
                     continue;
                 }
             }
             merged.push((v, c));
         }
         merged.retain(|&(_, c)| c != 0);
+        if self.constant == i64::MIN || merged.iter().any(|&(_, c)| c == i64::MIN) {
+            return Self::overflow();
+        }
         self.terms = merged;
         self
     }
 
     pub fn add(&self, other: &Self) -> Self {
+        let Some(constant) = self.constant.checked_add(other.constant) else {
+            return Self::overflow();
+        };
         let mut terms = self.terms.clone();
         terms.extend_from_slice(&other.terms);
         Self {
             terms,
-            constant: self.constant + other.constant,
+            constant,
+            overflowed: self.overflowed || other.overflowed,
         }
         .normalize()
+    }
+
+    pub fn add_constant(&self, k: i64) -> Self {
+        self.add(&Self::constant(k))
     }
 
     pub fn sub(&self, other: &Self) -> Self {
@@ -58,20 +92,36 @@ impl LinExpr {
     }
 
     pub fn neg(&self) -> Self {
-        Self {
-            terms: self.terms.iter().map(|&(v, c)| (v, -c)).collect(),
-            constant: -self.constant,
-        }
+        self.scale(-1)
     }
 
     pub fn scale(&self, k: i64) -> Self {
+        if self.overflowed {
+            return Self::overflow();
+        }
         if k == 0 {
             return Self::constant(0);
         }
-        Self {
-            terms: self.terms.iter().map(|&(v, c)| (v, c * k)).collect(),
-            constant: self.constant * k,
+        let terms: Option<Vec<(usize, i64)>> =
+            self.terms.iter().map(|&(v, c)| c.checked_mul(k).map(|ck| (v, ck))).collect();
+        match (terms, self.constant.checked_mul(k)) {
+            (Some(terms), Some(constant)) => Self {
+                terms,
+                constant,
+                overflowed: false,
+            }
+            .normalize(),
+            _ => Self::overflow(),
         }
+    }
+
+    /// Multiplies by `factor`, which must be a constant expression (no terms).
+    pub fn scale_by_constant(&self, factor: &LinExpr) -> Self {
+        debug_assert!(factor.terms.is_empty());
+        if factor.overflowed {
+            return Self::overflow();
+        }
+        self.scale(factor.constant)
     }
 }
 
@@ -94,11 +144,7 @@ impl BoolExpr {
             BoolExpr::False => BoolExpr::True,
             BoolExpr::Not(inner) => *inner,
             // Exact integer negation: !(e <= 0) <=> e >= 1 <=> -e + 1 <= 0
-            BoolExpr::LeZero(lin) => {
-                let mut neg = lin.neg();
-                neg.constant += 1;
-                BoolExpr::LeZero(neg)
-            }
+            BoolExpr::LeZero(lin) => BoolExpr::LeZero(lin.neg().add_constant(1)),
             other => BoolExpr::Not(Box::new(other)),
         }
     }
@@ -146,9 +192,7 @@ impl BoolExpr {
     }
 
     pub fn lt(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
-        let mut diff = lhs.sub(rhs);
-        diff.constant += 1;
-        BoolExpr::LeZero(diff)
+        BoolExpr::LeZero(lhs.sub(rhs).add_constant(1))
     }
 
     pub fn ge(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
@@ -166,6 +210,15 @@ impl BoolExpr {
     pub fn neq_lin(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
         BoolExpr::or(vec![BoolExpr::lt(lhs, rhs), BoolExpr::lt(rhs, lhs)])
     }
+}
+
+/// Answer of a satisfiability query.
+#[derive(Debug, Clone)]
+pub enum SatResult {
+    Sat(Model),
+    Unsat,
+    /// The solver gave up (search budget, arithmetic overflow): neither SAT nor UNSAT is proven.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -221,11 +274,14 @@ impl Solver {
         }
     }
 
-    pub fn check_sat(&self) -> Option<Model> {
+    pub fn check_sat(&self) -> SatResult {
         let mut cnf = CnfBuilder::new(self.num_bool_vars, self.num_int_vars);
         for a in &self.assertions {
             let lit = cnf.encode(a);
             cnf.add_clause(vec![lit]);
+        }
+        if cnf.saw_overflow {
+            return SatResult::Unknown;
         }
         cnf.solve()
     }
@@ -246,6 +302,8 @@ struct CnfBuilder {
     lin_to_lit: HashMap<LinExpr, i32>,
     /// Theory atom attached to a SAT var: `theory[sat_var] = Some((pos_constraint, neg_constraint))`
     theory: Vec<Option<(LinConstraint, LinConstraint)>>,
+    /// Some atom's arithmetic overflowed, so the formula cannot be decided.
+    saw_overflow: bool,
 }
 
 impl CnfBuilder {
@@ -264,6 +322,7 @@ impl CnfBuilder {
             bool_to_sat,
             lin_to_lit: HashMap::new(),
             theory,
+            saw_overflow: false,
         }
     }
 
@@ -292,6 +351,13 @@ impl CnfBuilder {
             BoolExpr::Var(b) => self.bool_to_sat[*b],
             BoolExpr::LeZero(lin) => {
                 let norm = lin.clone().normalize();
+                // Exact integer negation: !(e <= 0) <=> -e + 1 <= 0
+                let neg = norm.neg().add_constant(1);
+                if norm.overflowed || neg.overflowed {
+                    // Leave the atom unconstrained; `check_sat` reports Unknown anyway.
+                    self.saw_overflow = true;
+                    return self.fresh_sat_var();
+                }
                 if norm.terms.is_empty() {
                     return if norm.constant <= 0 {
                         self.encode(&BoolExpr::True)
@@ -302,13 +368,11 @@ impl CnfBuilder {
                 if let Some(&lit) = self.lin_to_lit.get(&norm) {
                     return lit;
                 }
-                // Check if the exact negation `-norm + 1 <= 0` already has a literal!
-                let mut neg = norm.neg();
-                neg.constant += 1;
                 if let Some(&neg_lit) = self.lin_to_lit.get(&neg) {
                     return -neg_lit;
                 }
 
+                // Negating the constants is safe: a normalized LinExpr never holds i64::MIN.
                 let v = self.fresh_sat_var();
                 let pos_c = LinConstraint {
                     terms: norm.terms.clone(),
@@ -358,68 +422,159 @@ impl CnfBuilder {
         }
     }
 
-    fn solve(&mut self) -> Option<Model> {
-        let mut assign: Vec<Option<bool>> = vec![None; self.num_sat_vars + 1];
-        let mut level: Vec<usize> = vec![0; self.num_sat_vars + 1];
-        let mut trail: Vec<i32> = Vec::with_capacity(self.num_sat_vars);
-        // Each entry: (constraint, activating SAT literal, decision level)
-        let mut active_lin: Vec<(LinConstraint, i32, usize)> = Vec::new();
-        match self.dpll(0, &mut assign, &mut level, &mut trail, &mut active_lin) {
-            DpllResult::Sat(m) => Some(m),
-            DpllResult::Unsat(_) => None,
+    /// Iterative DPLL(T) with theory-conflict learning and backjumping (an explicit decision
+    /// stack instead of recursion, so deep searches cannot overflow the call stack).
+    fn solve(&mut self) -> SatResult {
+        let mut search = Search::new(self.num_sat_vars);
+        let mut decisions: Vec<Decision> = Vec::new();
+        // Set when an integer check gave up: an exhausted search then proves nothing.
+        let mut incomplete = false;
+        loop {
+            let cur_level = decisions.len();
+            let mut conflict_lvl = match self.explore_node(cur_level, &mut search, &mut incomplete) {
+                NodeOutcome::Sat(model) => return SatResult::Sat(model),
+                NodeOutcome::Decide(lit) => {
+                    let level = cur_level + 1;
+                    decisions.push(Decision {
+                        lit,
+                        level,
+                        saved_trail: search.trail.len(),
+                        saved_lin: search.active_lin.len(),
+                        first_branch_conflict: None,
+                    });
+                    if self.assign_lit(lit, level, &mut search) {
+                        continue;
+                    }
+                    level
+                }
+                NodeOutcome::Conflict(lvl) => lvl,
+            };
+
+            // Backtrack until some decision still has its second branch to try.
+            loop {
+                let Some(decision) = decisions.last_mut() else {
+                    return if incomplete { SatResult::Unknown } else { SatResult::Unsat };
+                };
+                search.undo_to(decision.saved_trail, decision.saved_lin);
+                match decision.first_branch_conflict {
+                    None if conflict_lvl < decision.level => {
+                        // The conflict did not depend on this decision: backjump past it.
+                        decisions.pop();
+                    }
+                    None => {
+                        decision.first_branch_conflict = Some(conflict_lvl);
+                        let (lit, level) = (-decision.lit, decision.level);
+                        if self.assign_lit(lit, level, &mut search) {
+                            break;
+                        }
+                        conflict_lvl = level;
+                    }
+                    Some(first) => {
+                        // Both branches failed: blame the enclosing decisions.
+                        conflict_lvl = first.max(conflict_lvl).min(decision.level - 1);
+                        decisions.pop();
+                    }
+                }
+            }
         }
     }
 
-    fn assign_lit(
-        &self,
-        lit: i32,
+    /// Propagates at `cur_level`, prunes with the LRA relaxation, and either picks the next
+    /// decision literal or (with every clause satisfied) decides the integer constraints.
+    fn explore_node(
+        &mut self,
         cur_level: usize,
-        assign: &mut [Option<bool>],
-        level: &mut [usize],
-        trail: &mut Vec<i32>,
-        active_lin: &mut Vec<(LinConstraint, i32, usize)>,
-    ) -> bool {
+        search: &mut Search,
+        incomplete: &mut bool,
+    ) -> NodeOutcome {
+        let lin_before_propagation = search.active_lin.len();
+        if let Err(conflict_lvl) = self.propagate(cur_level, search) {
+            return NodeOutcome::Conflict(conflict_lvl);
+        }
+
+        // Early LRA pruning (only when propagation added theory atoms, to keep it cheap) with
+        // minimal UNSAT core learning + backjumping. An Unknown relaxation just skips pruning.
+        if search.active_lin.len() > lin_before_propagation {
+            let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
+            if simplex::check_lra(self.num_int_vars, &cs) == LraResult::Infeasible {
+                return NodeOutcome::Conflict(self.learn_theory_conflict(&search.active_lin));
+            }
+        }
+
+        if let Some(lit) = self.pick_branch_literal(&search.assign) {
+            return NodeOutcome::Decide(lit);
+        }
+
+        let cs: Vec<LinConstraint> = search.active_lin.iter().map(|(c, _, _)| c.clone()).collect();
+        match simplex::check_lia(self.num_int_vars, &cs) {
+            LiaResult::Sat(ints) => {
+                let bools = (0..self.num_orig_bools)
+                    .map(|i| search.assign[self.bool_to_sat[i] as usize].unwrap_or(false))
+                    .collect();
+                NodeOutcome::Sat(Model { bools, ints })
+            }
+            LiaResult::Unsat => {
+                let max_lvl = search.active_lin.iter().map(|&(_, _, l)| l).max().unwrap_or(0);
+                NodeOutcome::Conflict(max_lvl)
+            }
+            LiaResult::Unknown => {
+                // Keep searching other branches (chronologically), but never claim UNSAT.
+                *incomplete = true;
+                NodeOutcome::Conflict(cur_level)
+            }
+        }
+    }
+
+    /// Picks an unassigned literal from the smallest unsatisfied clause.
+    fn pick_branch_literal(&self, assign: &[Option<bool>]) -> Option<i32> {
+        let mut branch_lit: Option<i32> = None;
+        let mut best_len = usize::MAX;
+        for cl in &self.clauses {
+            let mut sat = false;
+            let mut first_unassigned = None;
+            let mut count = 0;
+            for &lit in cl {
+                match assign[lit.unsigned_abs() as usize] {
+                    Some(v) if v == (lit > 0) => {
+                        sat = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        first_unassigned.get_or_insert(lit);
+                        count += 1;
+                    }
+                }
+            }
+            if !sat && count < best_len {
+                best_len = count;
+                branch_lit = first_unassigned;
+                if best_len == 2 {
+                    break;
+                }
+            }
+        }
+        branch_lit
+    }
+
+    fn assign_lit(&self, lit: i32, cur_level: usize, search: &mut Search) -> bool {
         let var = lit.unsigned_abs() as usize;
         let val = lit > 0;
-        if let Some(existing) = assign[var] {
+        if let Some(existing) = search.assign[var] {
             return existing == val;
         }
-        assign[var] = Some(val);
-        level[var] = cur_level;
-        trail.push(lit);
+        search.assign[var] = Some(val);
+        search.level[var] = cur_level;
+        search.trail.push(lit);
         if let Some((ref pos_c, ref neg_c)) = self.theory[var] {
-            active_lin.push((
-                if val { pos_c.clone() } else { neg_c.clone() },
-                lit,
-                cur_level,
-            ));
+            let constraint = if val { pos_c.clone() } else { neg_c.clone() };
+            search.active_lin.push((constraint, lit, cur_level));
         }
         true
     }
 
-    fn undo_to(
-        &self,
-        saved_trail: usize,
-        saved_lin: usize,
-        assign: &mut [Option<bool>],
-        trail: &mut Vec<i32>,
-        active_lin: &mut Vec<(LinConstraint, i32, usize)>,
-    ) {
-        while trail.len() > saved_trail {
-            let lit = trail.pop().unwrap();
-            assign[lit.unsigned_abs() as usize] = None;
-        }
-        active_lin.truncate(saved_lin);
-    }
-
-    fn propagate(
-        &self,
-        cur_level: usize,
-        assign: &mut [Option<bool>],
-        level: &mut [usize],
-        trail: &mut Vec<i32>,
-        active_lin: &mut Vec<(LinConstraint, i32, usize)>,
-    ) -> Result<(), usize> {
+    /// Unit propagation to a fixpoint; `Err(level)` reports a conflict and its highest level.
+    fn propagate(&self, cur_level: usize, search: &mut Search) -> Result<(), usize> {
         loop {
             let mut changed = false;
             for cl in &self.clauses {
@@ -429,13 +584,13 @@ impl CnfBuilder {
                 let mut max_conflict_lvl = 0usize;
                 for &lit in cl {
                     let var = lit.unsigned_abs() as usize;
-                    match assign[var] {
+                    match search.assign[var] {
                         Some(v) if v == (lit > 0) => {
                             satisfied = true;
                             break;
                         }
                         Some(_) => {
-                            max_conflict_lvl = max_conflict_lvl.max(level[var]);
+                            max_conflict_lvl = max_conflict_lvl.max(search.level[var]);
                         }
                         None => {
                             unassigned_lit = lit;
@@ -453,7 +608,7 @@ impl CnfBuilder {
                     return Err(max_conflict_lvl);
                 }
                 if unassigned_count == 1 {
-                    if !self.assign_lit(unassigned_lit, cur_level, assign, level, trail, active_lin) {
+                    if !self.assign_lit(unassigned_lit, cur_level, search) {
                         return Err(cur_level);
                     }
                     changed = true;
@@ -465,7 +620,7 @@ impl CnfBuilder {
         }
     }
 
-    /// Shrinks an UNSAT set of active linear constraints to a minimal UNSAT core,
+    /// Shrinks an LRA-infeasible set of active linear constraints to a minimal infeasible core,
     /// learns the blocking clause, and returns the highest decision level in the core.
     fn learn_theory_conflict(&mut self, active_lin: &[(LinConstraint, i32, usize)]) -> usize {
         let mut keep = vec![true; active_lin.len()];
@@ -478,8 +633,9 @@ impl CnfBuilder {
                 .filter(|&(j, _)| keep[j])
                 .map(|(_, (c, _, _))| c.clone())
                 .collect();
-            if simplex::check_lra(self.num_int_vars, &subset) {
-                keep[i] = true; // Needed for UNSAT
+            // Drop a constraint only when the rest is *proven* infeasible, so the lemma stays sound.
+            if simplex::check_lra(self.num_int_vars, &subset) != LraResult::Infeasible {
+                keep[i] = true;
             }
         }
 
@@ -496,110 +652,155 @@ impl CnfBuilder {
         }
         max_lvl
     }
+}
 
-    fn dpll(
-        &mut self,
-        cur_level: usize,
-        assign: &mut [Option<bool>],
-        level: &mut [usize],
-        trail: &mut Vec<i32>,
-        active_lin: &mut Vec<(LinConstraint, i32, usize)>,
-    ) -> DpllResult {
-        let lin_before = active_lin.len();
-        if let Err(conflict_lvl) = self.propagate(cur_level, assign, level, trail, active_lin) {
-            return DpllResult::Unsat(conflict_lvl);
+/// Mutable assignment state of the DPLL search.
+struct Search {
+    assign: Vec<Option<bool>>,
+    level: Vec<usize>,
+    trail: Vec<i32>,
+    /// Active theory constraints: (constraint, activating SAT literal, decision level).
+    active_lin: Vec<(LinConstraint, i32, usize)>,
+}
+
+impl Search {
+    fn new(num_sat_vars: usize) -> Self {
+        Self {
+            assign: vec![None; num_sat_vars + 1],
+            level: vec![0; num_sat_vars + 1],
+            trail: Vec::with_capacity(num_sat_vars),
+            active_lin: Vec::new(),
         }
+    }
 
-        // Early LRA theory pruning with minimal UNSAT core learning + backjumping.
-        if active_lin.len() > lin_before {
-            let cs: Vec<LinConstraint> = active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-            if !simplex::check_lra(self.num_int_vars, &cs) {
-                let backjump_lvl = self.learn_theory_conflict(active_lin);
-                return DpllResult::Unsat(backjump_lvl);
-            }
+    fn undo_to(&mut self, saved_trail: usize, saved_lin: usize) {
+        for lit in self.trail.drain(saved_trail..) {
+            self.assign[lit.unsigned_abs() as usize] = None;
         }
-
-        // Pick an unassigned literal from the smallest unsatisfied clause.
-        let mut branch_lit: Option<i32> = None;
-        let mut best_len = usize::MAX;
-        for cl in &self.clauses {
-            let mut sat = false;
-            let mut first_unassigned = None;
-            let mut count = 0;
-            for &lit in cl {
-                let var = lit.unsigned_abs() as usize;
-                match assign[var] {
-                    Some(v) if v == (lit > 0) => {
-                        sat = true;
-                        break;
-                    }
-                    Some(_) => {}
-                    None => {
-                        if first_unassigned.is_none() {
-                            first_unassigned = Some(lit);
-                        }
-                        count += 1;
-                    }
-                }
-            }
-            if !sat && count < best_len {
-                best_len = count;
-                branch_lit = first_unassigned;
-                if best_len == 2 {
-                    break;
-                }
-            }
-        }
-
-        let Some(lit) = branch_lit else {
-            let cs: Vec<LinConstraint> = active_lin.iter().map(|(c, _, _)| c.clone()).collect();
-            if let Some(ints) = simplex::check_lia(self.num_int_vars, &cs) {
-                let mut bools = vec![false; self.num_orig_bools];
-                for i in 0..self.num_orig_bools {
-                    bools[i] = assign[self.bool_to_sat[i] as usize].unwrap_or(false);
-                }
-                return DpllResult::Sat(Model { bools, ints });
-            }
-            let max_lvl = active_lin.iter().map(|&(_, _, l)| l).max().unwrap_or(0);
-            return DpllResult::Unsat(max_lvl);
-        };
-
-        let next_lvl = cur_level + 1;
-        let saved_trail = trail.len();
-        let saved_lin = active_lin.len();
-
-        // Try `lit` true
-        let left_backjump = if self.assign_lit(lit, next_lvl, assign, level, trail, active_lin) {
-            match self.dpll(next_lvl, assign, level, trail, active_lin) {
-                DpllResult::Sat(m) => return DpllResult::Sat(m),
-                DpllResult::Unsat(lvl) => lvl,
-            }
-        } else {
-            next_lvl
-        };
-        self.undo_to(saved_trail, saved_lin, assign, trail, active_lin);
-
-        // If the conflict did not depend on this decision, backjump immediately!
-        if left_backjump < next_lvl {
-            return DpllResult::Unsat(left_backjump);
-        }
-
-        // Try `lit` false
-        let right_backjump = if self.assign_lit(-lit, next_lvl, assign, level, trail, active_lin) {
-            match self.dpll(next_lvl, assign, level, trail, active_lin) {
-                DpllResult::Sat(m) => return DpllResult::Sat(m),
-                DpllResult::Unsat(lvl) => lvl,
-            }
-        } else {
-            next_lvl
-        };
-        self.undo_to(saved_trail, saved_lin, assign, trail, active_lin);
-
-        DpllResult::Unsat(left_backjump.max(right_backjump).min(cur_level))
+        self.active_lin.truncate(saved_lin);
     }
 }
 
-enum DpllResult {
+/// One entry of the DPLL decision stack.
+struct Decision {
+    lit: i32,
+    /// Decision level of `lit` (stack depth including this decision).
+    level: usize,
+    saved_trail: usize,
+    saved_lin: usize,
+    /// Backjump level reported by the `lit = true` branch once it failed.
+    first_branch_conflict: Option<usize>,
+}
+
+enum NodeOutcome {
     Sat(Model),
-    Unsat(usize),
+    Decide(i32),
+    Conflict(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(c: i64) -> LinExpr {
+        LinExpr::constant(c)
+    }
+
+    fn eval(e: &LinExpr, ints: &[i64]) -> i128 {
+        e.terms.iter().map(|&(v, k)| k as i128 * ints[v] as i128).sum::<i128>() + e.constant as i128
+    }
+
+    fn holds(b: &BoolExpr, m: &Model) -> bool {
+        match b {
+            BoolExpr::True => true,
+            BoolExpr::False => false,
+            BoolExpr::Var(v) => m.bools[*v],
+            BoolExpr::LeZero(e) => eval(e, &m.ints) <= 0,
+            BoolExpr::Not(inner) => !holds(inner, m),
+            BoolExpr::And(items) => items.iter().all(|e| holds(e, m)),
+            BoolExpr::Or(items) => items.iter().any(|e| holds(e, m)),
+        }
+    }
+
+    #[test]
+    fn lin_expr_overflow_poisons_instead_of_wrapping() {
+        let x = LinExpr::var(0);
+        assert!(x.scale(4611686018427387904).scale(4).overflowed); // 2^64 used to wrap to 0
+        assert!(int(i64::MAX).add(&int(1)).overflowed);
+        assert!(x.scale(i64::MAX).add(&x).overflowed); // merged coefficient overflows
+        assert!(int(i64::MIN).overflowed); // i64::MIN could not be negated safely
+        assert!(x.scale(4611686018427387904).scale(-2).overflowed);
+        let poisoned = int(i64::MAX).add(&int(1));
+        assert!(x.scale_by_constant(&poisoned).overflowed);
+        assert!(poisoned.neg().add(&x).overflowed);
+        assert!(!x.scale(3).sub(&x.scale(3)).overflowed);
+    }
+
+    #[test]
+    fn overflowing_assertion_is_unknown() {
+        // x * 4 * 2^62 == 0 and x != 0: wrapped coefficients used to make this look SAT.
+        let mut s = Solver::new();
+        let x = LinExpr::var(s.fresh_int());
+        s.assert(BoolExpr::eq_lin(&x.scale(4).scale(4611686018427387904), &int(0)));
+        s.assert(BoolExpr::neq_lin(&x, &int(0)));
+        assert!(matches!(s.check_sat(), SatResult::Unknown));
+    }
+
+    #[test]
+    fn parity_rule_is_sat() {
+        // 2a - 2b + c == 1, 0 <= c <= 1 (review repro reported as RULE_CONTRADICTION).
+        let mut s = Solver::new();
+        let (a, b, c) = (LinExpr::var(s.fresh_int()), LinExpr::var(s.fresh_int()), LinExpr::var(s.fresh_int()));
+        let rule = BoolExpr::and(vec![
+            BoolExpr::eq_lin(&a.scale(2).sub(&b.scale(2)).add(&c), &int(1)),
+            BoolExpr::ge(&c, &int(0)),
+            BoolExpr::le(&c, &int(1)),
+        ]);
+        s.assert(rule.clone());
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert!(holds(&rule, &m), "{m:?}");
+    }
+
+    #[test]
+    fn disjunctions_agree_with_brute_force() {
+        // Random formulas `AND of ORs of linear atoms` over two vars boxed in -3..=3.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |range: i64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % range as u64) as i64
+        };
+        for _ in 0..300 {
+            let mut s = Solver::new();
+            let (x, y) = (LinExpr::var(s.fresh_int()), LinExpr::var(s.fresh_int()));
+            let mut parts = Vec::new();
+            for v in [&x, &y] {
+                parts.push(BoolExpr::ge(v, &int(-3)));
+                parts.push(BoolExpr::le(v, &int(3)));
+            }
+            for _ in 0..2 + next(4) {
+                let atoms = (0..1 + next(3))
+                    .map(|_| {
+                        let lhs = x.scale(next(7) - 3).add(&y.scale(next(7) - 3));
+                        let rhs = int(next(7) - 3);
+                        match next(3) {
+                            0 => BoolExpr::le(&lhs, &rhs),
+                            1 => BoolExpr::eq_lin(&lhs, &rhs),
+                            _ => BoolExpr::neq_lin(&lhs, &rhs),
+                        }
+                    })
+                    .collect();
+                parts.push(BoolExpr::or(atoms));
+            }
+            let formula = BoolExpr::and(parts);
+            s.assert(formula.clone());
+            let brute_force_sat = (-3..=3).any(|a| {
+                (-3..=3).any(|b| holds(&formula, &Model { bools: Vec::new(), ints: vec![a, b] }))
+            });
+            match s.check_sat() {
+                SatResult::Sat(m) => assert!(holds(&formula, &m), "bad model {m:?} for {formula:?}"),
+                SatResult::Unsat => assert!(!brute_force_sat, "false UNSAT for {formula:?}"),
+                SatResult::Unknown => panic!("unexpected Unknown for {formula:?}"),
+            }
+        }
+    }
 }

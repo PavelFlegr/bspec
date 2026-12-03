@@ -33,6 +33,7 @@ cargo build --release
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable.
 - `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
+- `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
 - `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
 - `UNMAPPED_REFINEMENT_STATE`: checks that every new state added by a lower layer either maps to a parent state (`map Child -> Parent`) or is explicitly delegated upward.

@@ -1,13 +1,19 @@
 use std::cmp::Ordering;
-use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::ops::Neg;
+
+/// An arithmetic result did not fit in `i128`; the solver reports "unknown" instead of guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overflow;
 
 /// Exact rational number backed by `i128` with `den > 0` and `gcd(|num|, den) == 1`.
+/// Neither part is ever `i128::MIN`, so `abs` and negation can never overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rat {
     pub num: i128,
     pub den: i128,
 }
 
+/// Greatest common divisor of two values that are not `i128::MIN`.
 fn gcd(mut a: i128, mut b: i128) -> i128 {
     a = a.abs();
     b = b.abs();
@@ -23,24 +29,25 @@ impl Rat {
     pub const ZERO: Rat = Rat { num: 0, den: 1 };
     pub const ONE: Rat = Rat { num: 1, den: 1 };
 
-    pub fn from_int(n: i128) -> Self {
-        Self { num: n, den: 1 }
+    /// `num / den` for `i64` inputs, which can never produce `i128::MIN`.
+    pub fn from_i64_ratio(num: i64, den: i64) -> Self {
+        Self::new(num as i128, den as i128).expect("i64 ratio fits in i128")
     }
 
-    pub fn new(mut num: i128, mut den: i128) -> Self {
+    pub fn new(mut num: i128, mut den: i128) -> Result<Self, Overflow> {
         debug_assert!(den != 0);
+        if num == i128::MIN || den == i128::MIN {
+            return Err(Overflow);
+        }
         if num == 0 {
-            return Self::ZERO;
+            return Ok(Self::ZERO);
         }
         if den < 0 {
             num = -num;
             den = -den;
         }
         let g = gcd(num, den);
-        Self {
-            num: num / g,
-            den: den / g,
-        }
+        Ok(Self { num: num / g, den: den / g })
     }
 
     pub fn is_zero(self) -> bool {
@@ -60,11 +67,65 @@ impl Rat {
     }
 
     pub fn floor(self) -> i128 {
-        if self.num >= 0 {
-            self.num / self.den
-        } else {
-            (self.num - self.den + 1) / self.den
+        self.num.div_euclid(self.den)
+    }
+
+    pub fn checked_add(self, rhs: Rat) -> Result<Rat, Overflow> {
+        if self.den == rhs.den {
+            return Rat::new(self.num.checked_add(rhs.num).ok_or(Overflow)?, self.den);
         }
+        let g = gcd(self.den, rhs.den);
+        let left = self.num.checked_mul(rhs.den / g).ok_or(Overflow)?;
+        let right = rhs.num.checked_mul(self.den / g).ok_or(Overflow)?;
+        let num = left.checked_add(right).ok_or(Overflow)?;
+        let den = (self.den / g).checked_mul(rhs.den).ok_or(Overflow)?;
+        Rat::new(num, den)
+    }
+
+    pub fn checked_sub(self, rhs: Rat) -> Result<Rat, Overflow> {
+        self.checked_add(-rhs)
+    }
+
+    pub fn checked_mul(self, rhs: Rat) -> Result<Rat, Overflow> {
+        if self.num == 0 || rhs.num == 0 {
+            return Ok(Rat::ZERO);
+        }
+        // Cross-reduce first so the products stay as small as possible.
+        let g1 = gcd(self.num, rhs.den);
+        let g2 = gcd(rhs.num, self.den);
+        let num = (self.num / g1).checked_mul(rhs.num / g2).ok_or(Overflow)?;
+        let den = (self.den / g2).checked_mul(rhs.den / g1).ok_or(Overflow)?;
+        if num == i128::MIN {
+            return Err(Overflow);
+        }
+        Ok(Rat { num, den })
+    }
+
+    pub fn checked_div(self, rhs: Rat) -> Result<Rat, Overflow> {
+        debug_assert!(!rhs.is_zero());
+        self.checked_mul(Rat::new(rhs.den, rhs.num)?)
+    }
+}
+
+/// Exact comparison of `a/b` and `c/d` (`b, d > 0`) without overflow, by comparing
+/// integer parts and then the inverted remainders (continued-fraction expansion).
+fn cmp_fractions(mut a: i128, mut b: i128, mut c: i128, mut d: i128) -> Ordering {
+    let mut flipped = false;
+    loop {
+        let (q1, r1) = (a.div_euclid(b), a.rem_euclid(b));
+        let (q2, r2) = (c.div_euclid(d), c.rem_euclid(d));
+        let ord = q1.cmp(&q2).then_with(|| match (r1 == 0, r2 == 0) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => Ordering::Equal, // undecided: compare the remainders below
+        });
+        if ord != Ordering::Equal || r1 == 0 {
+            return if flipped { ord.reverse() } else { ord };
+        }
+        // r1/b vs r2/d with both in (0, 1)  <=>  d/r2 vs b/r1 (order reversed).
+        (a, b, c, d) = (b, r1, d, r2);
+        flipped = !flipped;
     }
 }
 
@@ -76,61 +137,63 @@ impl PartialOrd for Rat {
 
 impl Ord for Rat {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Cross-multiply; for small integer business specs i128 has huge headroom.
-        (self.num * other.den).cmp(&(other.num * self.den))
-    }
-}
-
-impl Add for Rat {
-    type Output = Rat;
-    fn add(self, rhs: Rat) -> Rat {
-        if self.den == rhs.den {
-            Rat::new(self.num + rhs.num, self.den)
-        } else {
-            let g = gcd(self.den, rhs.den);
-            let num = self.num * (rhs.den / g) + rhs.num * (self.den / g);
-            let den = (self.den / g) * rhs.den;
-            Rat::new(num, den)
+        // Fast path: cross-multiplication usually fits in i128.
+        match (self.num.checked_mul(other.den), other.num.checked_mul(self.den)) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            _ => cmp_fractions(self.num, self.den, other.num, other.den),
         }
-    }
-}
-
-impl Sub for Rat {
-    type Output = Rat;
-    fn sub(self, rhs: Rat) -> Rat {
-        self + (-rhs)
     }
 }
 
 impl Neg for Rat {
     type Output = Rat;
     fn neg(self) -> Rat {
-        Rat {
-            num: -self.num,
-            den: self.den,
-        }
+        // Cannot overflow: `num` is never `i128::MIN`.
+        Rat { num: -self.num, den: self.den }
     }
 }
 
-impl Mul for Rat {
-    type Output = Rat;
-    fn mul(self, rhs: Rat) -> Rat {
-        if self.num == 0 || rhs.num == 0 {
-            return Rat::ZERO;
-        }
-        let g1 = gcd(self.num, rhs.den);
-        let g2 = gcd(rhs.num, self.den);
-        Rat {
-            num: (self.num / g1) * (rhs.num / g2),
-            den: (self.den / g2) * (rhs.den / g1),
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Div for Rat {
-    type Output = Rat;
-    fn div(self, rhs: Rat) -> Rat {
-        debug_assert!(!rhs.is_zero());
-        self * Rat::new(rhs.den, rhs.num)
+    fn rat(num: i128, den: i128) -> Rat {
+        Rat::new(num, den).unwrap()
+    }
+
+    #[test]
+    fn new_rejects_min_instead_of_panicking() {
+        assert_eq!(Rat::new(i128::MIN, -1), Err(Overflow));
+        assert_eq!(Rat::new(1, i128::MIN), Err(Overflow));
+        assert_eq!(rat(-6, -4), rat(3, 2));
+    }
+
+    #[test]
+    fn add_and_mul_report_overflow() {
+        let big = rat(i128::MAX, 1);
+        assert_eq!(big.checked_add(Rat::ONE), Err(Overflow));
+        assert_eq!(big.checked_mul(rat(2, 1)), Err(Overflow));
+        assert_eq!(rat(1, i128::MAX).checked_add(rat(1, i128::MAX - 1)), Err(Overflow));
+        assert_eq!(rat(1, 3).checked_add(rat(1, 6)), Ok(rat(1, 2)));
+        assert_eq!(rat(2, 3).checked_mul(rat(3, 4)), Ok(rat(1, 2)));
+        assert_eq!(rat(1, 2).checked_div(rat(-1, 4)), Ok(rat(-2, 1)));
+    }
+
+    #[test]
+    fn cmp_is_exact_when_cross_products_overflow() {
+        let a = rat(i128::MAX, i128::MAX - 1); // slightly above 1
+        let b = rat(i128::MAX - 2, i128::MAX - 3); // slightly more above 1
+        assert_eq!(a.cmp(&b), Ordering::Less);
+        assert_eq!(b.cmp(&a), Ordering::Greater);
+        assert_eq!(a.cmp(&a), Ordering::Equal);
+        assert_eq!(rat(-i128::MAX, 3).cmp(&rat(i128::MAX, 7)), Ordering::Less);
+        assert_eq!(rat(-i128::MAX, i128::MAX - 1).cmp(&rat(-i128::MAX + 2, i128::MAX - 3)), Ordering::Greater);
+    }
+
+    #[test]
+    fn floor_rounds_toward_negative_infinity() {
+        assert_eq!(rat(-1, 2).floor(), -1);
+        assert_eq!(rat(7, 2).floor(), 3);
+        assert_eq!(rat(-i128::MAX, 2).floor(), -(i128::MAX / 2) - 1);
     }
 }

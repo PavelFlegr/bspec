@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::smt::{BoolExpr, LinExpr, Model, Solver};
+use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyOptions {
@@ -247,15 +247,19 @@ impl<'a> Verifier<'a> {
             let ex = self.pre[r].exists[0].clone();
             self.solver.assert(ex);
         }
-        if self.solver.check_sat().is_none() {
-            self.report(
+        match self.solver.check_sat() {
+            SatResult::Sat(_) => {}
+            SatResult::Unsat => self.report(
                 "RULE_CONTRADICTION",
                 "Rules",
                 None,
                 SrcLoc { line: 1, col: 1, file: 0 },
                 "Global rules are mutually contradictory: no valid non-empty state exists.",
                 None,
-            );
+            ),
+            SatResult::Unknown => {
+                self.report_inconclusive("Rules", None, SrcLoc { line: 1, col: 1 }, "rule satisfiability")
+            }
         }
         self.solver.pop();
 
@@ -525,9 +529,9 @@ impl<'a> Verifier<'a> {
                         let li = l.into_int();
                         let ri = r.into_int();
                         if li.terms.is_empty() {
-                            Val::Int(ri.scale(li.constant))
+                            Val::Int(ri.scale_by_constant(&li))
                         } else if ri.terms.is_empty() {
-                            Val::Int(li.scale(ri.constant))
+                            Val::Int(li.scale_by_constant(&ri))
                         } else {
                             panic!("non-linear multiplication not supported");
                         }
@@ -732,15 +736,19 @@ impl<'a> Verifier<'a> {
             self.solver.push();
             let actor_v = self.solver.fresh_int();
             Self::assert_domain(&mut self.solver, actor_v, self.actor_count);
-            if !self.check_action_permitted_for(action_idx, LinExpr::var(actor_v)) {
-                self.report(
+            match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v)) {
+                SatResult::Sat(_) => {}
+                SatResult::Unsat => self.report(
                     "DEAD_PERMISSION",
                     &act.name,
                     None,
                     act.loc,
                     "No actor can ever satisfy the permissions for this action under current rules.",
                     None,
-                );
+                ),
+                SatResult::Unknown => {
+                    self.report_inconclusive(&act.name, None, act.loc, "permission satisfiability")
+                }
             }
             self.solver.pop();
         }
@@ -766,9 +774,11 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 self.solver.push();
-                let allowed = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
                 self.solver.pop();
-                if !allowed {
+                if matches!(permitted, SatResult::Unknown) {
+                    self.report_inconclusive(&act_name, None, act_loc, "system call authorization");
+                } else if matches!(permitted, SatResult::Unsat) {
                     self.report(
                         "UNAUTHORIZED_SYSTEM_CALL",
                         &act_name,
@@ -789,7 +799,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> bool {
+    fn check_action_permitted_for(&mut self, action_idx: usize, actor_expr: LinExpr) -> SatResult {
         let act = &self.spec.actions[action_idx];
         let mut param_vals = Vec::with_capacity(act.params.len());
         let mut res_seen = vec![0usize; self.spec.resources.len()];
@@ -820,7 +830,7 @@ impl<'a> Verifier<'a> {
             perm_clauses.push(self.eval_expr(&mut env, &perm.body).into_bool());
         }
         self.solver.assert(BoolExpr::or(perm_clauses));
-        self.solver.check_sat().is_some()
+        self.solver.check_sat()
     }
 
     fn verify_action_call_cycles(&mut self) {
@@ -885,7 +895,11 @@ impl<'a> Verifier<'a> {
             self.solver.assert(ex);
             let st_eq = BoolExpr::eq_lin(&self.pre[ridx].state[0], &LinExpr::constant(sidx as i64));
             self.solver.assert(st_eq);
-            if let Some(m) = self.solver.check_sat() {
+            let reachability = self.solver.check_sat();
+            if matches!(reachability, SatResult::Unknown) {
+                self.report_inconclusive(&ev.name, None, ev.loc, "event state reachability");
+            }
+            if let SatResult::Sat(m) = reachability {
                 let cx = format!(
                     "{{\"resource\":{},\"state\":{},\"example\":{}}}",
                     json_escape_str(&res.name),
@@ -929,9 +943,11 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 self.solver.push();
-                let allowed = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
+                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot));
                 self.solver.pop();
-                if !allowed {
+                if matches!(permitted, SatResult::Unknown) {
+                    self.report_inconclusive(&ev_name, None, ev_loc, "system call authorization");
+                } else if matches!(permitted, SatResult::Unsat) {
                     self.report(
                         "UNAUTHORIZED_SYSTEM_CALL",
                         &ev_name,
@@ -1800,7 +1816,11 @@ impl<'a> Verifier<'a> {
             };
             // Check if there exists an input where running twice differs from running once (x2 != x1)
             s.assert(BoolExpr::not(BoolExpr::eq_lin(&x2, &x1)));
-            if let Some(m) = s.check_sat() {
+            let duplicate_run = s.check_sat();
+            if matches!(duplicate_run, SatResult::Unknown) {
+                self.report_inconclusive(subject, Some(branch), loc, "idempotency");
+            }
+            if let SatResult::Sat(m) = duplicate_run {
                 let v0 = Self::eval_model_lin(&m, &x0);
                 let v1 = Self::eval_model_lin(&m, &x1);
                 let v2 = Self::eval_model_lin(&m, &x2);
@@ -1884,9 +1904,9 @@ impl<'a> Verifier<'a> {
                     BinaryOp::Sub => Some(l.sub(&r)),
                     BinaryOp::Mul => {
                         if l.terms.is_empty() {
-                            Some(r.scale(l.constant))
+                            Some(r.scale_by_constant(&l))
                         } else if r.terms.is_empty() {
-                            Some(l.scale(r.constant))
+                            Some(l.scale_by_constant(&r))
                         } else {
                             None
                         }
@@ -2126,7 +2146,16 @@ impl<'a> Verifier<'a> {
                             continue;
                         };
                         s.assert(BoolExpr::not(post_inv));
-                        if let Some(m) = s.check_sat() {
+                        let violation = s.check_sat();
+                        if matches!(violation, SatResult::Unknown) {
+                            self.report_inconclusive(
+                                &subject,
+                                Some(&branch_label),
+                                last_loc,
+                                &format!("inductive invariant (rule '{}')", rule_name),
+                            );
+                        }
+                        if let SatResult::Sat(m) = violation {
                             let pre_snap =
                                 Self::fmt_skolem_snap(&m, res, &pre_state, &pre_fields);
                             let post_snap =
@@ -2309,9 +2338,9 @@ impl<'a> Verifier<'a> {
                         let li = l.into_int();
                         let ri = r.into_int();
                         if li.terms.is_empty() {
-                            Some(Val::Int(ri.scale(li.constant)))
+                            Some(Val::Int(ri.scale_by_constant(&li)))
                         } else if ri.terms.is_empty() {
-                            Some(Val::Int(li.scale(ri.constant)))
+                            Some(Val::Int(li.scale_by_constant(&ri)))
                         } else {
                             None
                         }
@@ -3858,7 +3887,11 @@ impl<'a> Verifier<'a> {
                     perm_disj.push(b);
                 }
                 self.solver.assert(BoolExpr::or(perm_disj));
-                if self.solver.check_sat().is_some() {
+                let unrelated_access = self.solver.check_sat();
+                if matches!(unrelated_access, SatResult::Unknown) {
+                    self.report_inconclusive(&act_name, None, act_loc, "confused-deputy");
+                }
+                if let SatResult::Sat(_) = unrelated_access {
                     self.report(
                         "CONFUSED_DEPUTY",
                         &act_name,
@@ -3982,7 +4015,7 @@ impl<'a> Verifier<'a> {
                     }
                     if let Some((pname, ridx)) = checked_res {
                         let res = &self.spec.resources[ridx];
-                        let test_sat = |expect_true: bool| -> Option<bool> {
+                        let test_sat = |expect_true: bool| -> Option<SatResult> {
                             let mut s = Solver::new();
                             let pre_state = if !res.states.is_empty() {
                                 let v = s.fresh_int();
@@ -4043,10 +4076,17 @@ impl<'a> Verifier<'a> {
                                 return None;
                             };
                             s.assert(if expect_true { cb } else { BoolExpr::not(cb) });
-                            Some(s.check_sat().is_some())
+                            Some(s.check_sat())
                         };
 
-                        if !then_body.is_empty() && test_sat(true) == Some(false) {
+                        let then_reachable = if then_body.is_empty() { None } else { test_sat(true) };
+                        let else_reachable = if else_body.is_empty() { None } else { test_sat(false) };
+                        if matches!(then_reachable, Some(SatResult::Unknown))
+                            || matches!(else_reachable, Some(SatResult::Unknown))
+                        {
+                            self.report_inconclusive(subject, Some(branch), cond.loc, "dead-branch");
+                        }
+                        if matches!(then_reachable, Some(SatResult::Unsat)) {
                             self.report(
                                 "DEAD_BRANCH",
                                 subject,
@@ -4056,7 +4096,7 @@ impl<'a> Verifier<'a> {
                                 Some("{\"branch\":\"then\",\"reason\":\"condition unsatisfiable\"}".to_string()),
                             );
                         }
-                        if !else_body.is_empty() && test_sat(false) == Some(false) {
+                        if matches!(else_reachable, Some(SatResult::Unsat)) {
                             self.report(
                                 "DEAD_BRANCH",
                                 subject,
@@ -4167,12 +4207,13 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Evaluates in i128 (each term fits) and saturates, so displaying a model never overflows.
     fn eval_model_lin(m: &Model, lin: &LinExpr) -> i64 {
-        let mut sum = lin.constant;
+        let mut sum = lin.constant as i128;
         for &(v, c) in &lin.terms {
-            sum += c * m.ints[v];
+            sum = sum.saturating_add(c as i128 * m.ints[v] as i128);
         }
-        sum
+        sum.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     fn eval_model_bool(m: &Model, b: &BoolExpr) -> bool {
@@ -4214,6 +4255,22 @@ impl<'a> Verifier<'a> {
         }
         out.push('}');
         out
+    }
+
+    /// The solver could neither prove nor refute a check (search budget exhausted or integer
+    /// overflow). Reported as a finding so an undecided spec never verifies cleanly.
+    fn report_inconclusive(&mut self, subject: &str, branch: Option<&str>, loc: SrcLoc, check: &str) {
+        self.report(
+            "INCONCLUSIVE",
+            subject,
+            branch,
+            loc,
+            &format!(
+                "The SMT solver could not decide the {} check (search budget exhausted or integer arithmetic overflow); the result is unknown, not proven.",
+                check
+            ),
+            None,
+        );
     }
 
     fn report(
