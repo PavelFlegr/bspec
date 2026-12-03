@@ -203,14 +203,19 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          version = \"0.1.0\"\n\
          edition = \"2021\"\n\n\
          [dependencies]\n\
-         tokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"time\", \"net\", \"signal\"] }}\n\
+         tokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"time\", \"net\", \"signal\", \"sync\"] }}\n\
          tokio-postgres = \"0.7\"\n\
          deadpool-postgres = \"0.14\"\n\
-         lapin = \"2\"\n\
+         lapin = {{ version = \"2\", default-features = false, features = [\"rustls\"] }}\n\
+         tokio-executor-trait = \"2\"\n\
+         tokio-reactor-trait = \"1\"\n\
          hyper = {{ version = \"1\", features = [\"http1\", \"server\", \"client\"] }}\n\
          hyper-util = {{ version = \"0.1\", features = [\"tokio\", \"client-legacy\", \"http1\"] }}\n\
          http-body-util = \"0.1\"\n\
          bytes = \"1\"\n\
+         jsonwebtoken = \"9\"\n\
+         serde = {{ version = \"1\", features = [\"derive\"] }}\n\
+         serde_json = \"1\"\n\
          tracing = \"0.1\"\n\
          tracing-subscriber = {{ version = \"0.3\", features = [\"env-filter\", \"json\"] }}\n\n\
          [profile.release]\n\
@@ -381,6 +386,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         "// Compiled by bspec-rs (fused native Tokio + hyper + tokio-postgres + lapin + OTel/Prometheus).\n\
          // Machine-generated IR — zero trait indirection, zero vtables, prepared SQL, keep-alive HTTP.\n\
          #![allow(unused_variables, unused_mut, unused_assignments, dead_code, unused_parens, unused_imports, clippy::all)]\n\n\
+         use std::collections::HashMap;\n\
          use std::convert::Infallible;\n\
          use std::fmt;\n\
          use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};\n\
@@ -394,9 +400,12 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          use hyper_util::client::legacy::connect::HttpConnector;\n\
          use hyper_util::client::legacy::Client;\n\
          use hyper_util::rt::TokioExecutor;\n\
+         use jsonwebtoken::jwk::JwkSet;\n\
+         use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};\n\
          use lapin::options::*;\n\
          use lapin::types::FieldTable;\n\
          use lapin::{BasicProperties, Channel, ExchangeKind};\n\
+         use tokio::sync::RwLock;\n\
          use tokio_postgres::types::ToSql;\n\n",
     );
 
@@ -432,7 +441,15 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     } else {
         out.push_str("        false\n");
     }
-    out.push_str("    }\n}\n\n");
+    out.push_str("    }\n\n    #[inline]\n    pub fn from_name(s: &str) -> Option<Self> {\n        match s {\n");
+    for g in &spec.groups {
+        out.push_str(&format!(
+            "            \"{}\" => Some(Self::{}),\n",
+            g.name,
+            to_pascal(&g.name)
+        ));
+    }
+    out.push_str("            _ => None,\n        }\n    }\n}\n\n");
 
     // System constants + flat SystemUrls struct (zero HashMap lookup!)
     for s in &spec.systems {
@@ -663,10 +680,154 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     }
     out.push_str("        s\n    }\n}\n\n");
 
-    // Fast lock-free W3C Trace ID / Span ID generator + task-local traceparent propagation
+    // Fast lock-free W3C Trace ID / Span ID generator + task-local traceparent & verified JWT groups
     out.push_str(&format!(
         "tokio::task_local! {{\n\
          \x20   pub static TRACEPARENT: String;\n\
+         \x20   pub static JWT_GROUPS: Vec<Group>;\n\
+         }}\n\n\
+         /// Flexible OIDC / JWT + JWKS configuration loaded from environment variables.\n\
+         #[derive(Clone, Debug)]\n\
+         pub struct OidcConfig {{\n\
+         \x20   pub enabled: bool,\n\
+         \x20   pub issuer: Option<String>,\n\
+         \x20   pub jwks_uri: Option<String>,\n\
+         \x20   pub audiences: Vec<String>,\n\
+         \x20   pub algorithms: Vec<Algorithm>,\n\
+         \x20   pub actor_claim: String,\n\
+         \x20   pub groups_claim: String,\n\
+         \x20   pub leeway_secs: u64,\n\
+         \x20   pub refresh_secs: u64,\n\
+         \x20   pub dev_allow_x_actor: bool,\n\
+         }}\n\n\
+         impl OidcConfig {{\n\
+         \x20   pub fn from_env() -> Self {{\n\
+         \x20       let issuer = std::env::var(\"OIDC_ISSUER\").ok().filter(|s| !s.is_empty());\n\
+         \x20       let jwks_uri = std::env::var(\"OIDC_JWKS_URI\").ok().filter(|s| !s.is_empty());\n\
+         \x20       let enabled = std::env::var(\"OIDC_ENABLED\")\n\
+         \x20           .map(|v| v == \"true\" || v == \"1\")\n\
+         \x20           .unwrap_or_else(|_| issuer.is_some() || jwks_uri.is_some());\n\
+         \x20       let audiences = std::env::var(\"OIDC_AUDIENCE\")\n\
+         \x20           .unwrap_or_default()\n\
+         \x20           .split(',')\n\
+         \x20           .map(|s| s.trim().to_string())\n\
+         \x20           .filter(|s| !s.is_empty())\n\
+         \x20           .collect();\n\
+         \x20       let algorithms = std::env::var(\"OIDC_ALGORITHMS\")\n\
+         \x20           .unwrap_or_else(|_| \"RS256,ES256\".to_string())\n\
+         \x20           .split(',')\n\
+         \x20           .filter_map(|s| match s.trim() {{\n\
+         \x20               \"RS256\" => Some(Algorithm::RS256),\n\
+         \x20               \"RS384\" => Some(Algorithm::RS384),\n\
+         \x20               \"RS512\" => Some(Algorithm::RS512),\n\
+         \x20               \"ES256\" => Some(Algorithm::ES256),\n\
+         \x20               \"ES384\" => Some(Algorithm::ES384),\n\
+         \x20               \"PS256\" => Some(Algorithm::PS256),\n\
+         \x20               \"EdDSA\" => Some(Algorithm::EdDSA),\n\
+         \x20               \"HS256\" => Some(Algorithm::HS256),\n\
+         \x20               _ => None,\n\
+         \x20           }})\n\
+         \x20           .collect();\n\
+         \x20       Self {{\n\
+         \x20           enabled,\n\
+         \x20           issuer,\n\
+         \x20           jwks_uri,\n\
+         \x20           audiences,\n\
+         \x20           algorithms,\n\
+         \x20           actor_claim: std::env::var(\"OIDC_ACTOR_CLAIM\").unwrap_or_else(|_| \"sub\".to_string()),\n\
+         \x20           groups_claim: std::env::var(\"OIDC_GROUPS_CLAIM\").unwrap_or_else(|_| \"groups\".to_string()),\n\
+         \x20           leeway_secs: std::env::var(\"OIDC_LEEWAY_SECS\").ok().and_then(|s| s.parse().ok()).unwrap_or(30),\n\
+         \x20           refresh_secs: std::env::var(\"OIDC_JWKS_REFRESH_SECS\").ok().and_then(|s| s.parse().ok()).unwrap_or(300),\n\
+         \x20           dev_allow_x_actor: std::env::var(\"OIDC_DEV_ALLOW_X_ACTOR\").map(|v| v == \"true\" || v == \"1\").unwrap_or(!enabled),\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         pub struct OidcVerifier {{\n\
+         \x20   pub cfg: OidcConfig,\n\
+         \x20   keys: RwLock<HashMap<String, DecodingKey>>,\n\
+         \x20   resolved_jwks_uri: RwLock<Option<String>>,\n\
+         \x20   last_refresh_unix: AtomicU64,\n\
+         }}\n\n\
+         impl OidcVerifier {{\n\
+         \x20   pub fn new(cfg: OidcConfig) -> Self {{\n\
+         \x20       let initial_uri = cfg.jwks_uri.clone();\n\
+         \x20       Self {{\n\
+         \x20           cfg,\n\
+         \x20           keys: RwLock::new(HashMap::new()),\n\
+         \x20           resolved_jwks_uri: RwLock::new(initial_uri),\n\
+         \x20           last_refresh_unix: AtomicU64::new(0),\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   pub async fn refresh_jwks(&self, http: &HttpClient) -> Result<usize, String> {{\n\
+         \x20       let mut jwks_uri = self.resolved_jwks_uri.read().await.clone();\n\
+         \x20       if jwks_uri.is_none() {{\n\
+         \x20           if let Some(ref iss) = self.cfg.issuer {{\n\
+         \x20               let disc_url = format!(\"{{}}/.well-known/openid-configuration\", iss.trim_end_matches('/'));\n\
+         \x20               let req = Request::builder().method(Method::GET).uri(&disc_url).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;\n\
+         \x20               let resp = tokio::time::timeout(Duration::from_secs(5), http.request(req)).await.map_err(|_| \"oidc discovery timeout\".to_string())?.map_err(|e| e.to_string())?;\n\
+         \x20               let body = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();\n\
+         \x20               let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;\n\
+         \x20               if let Some(u) = doc.get(\"jwks_uri\").and_then(|v| v.as_str()) {{\n\
+         \x20                   jwks_uri = Some(u.to_string());\n\
+         \x20                   *self.resolved_jwks_uri.write().await = jwks_uri.clone();\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       let uri = jwks_uri.ok_or_else(|| \"no OIDC jwks_uri configured\".to_string())?;\n\
+         \x20       let req = Request::builder().method(Method::GET).uri(&uri).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;\n\
+         \x20       let resp = tokio::time::timeout(Duration::from_secs(5), http.request(req)).await.map_err(|_| \"jwks fetch timeout\".to_string())?.map_err(|e| e.to_string())?;\n\
+         \x20       let body = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();\n\
+         \x20       let jwks: JwkSet = serde_json::from_slice(&body).map_err(|e| e.to_string())?;\n\
+         \x20       let mut map = HashMap::with_capacity(jwks.keys.len());\n\
+         \x20       for jwk in &jwks.keys {{\n\
+         \x20           if let (Some(ref kid), Ok(dk)) = (&jwk.common.key_id, DecodingKey::from_jwk(jwk)) {{\n\
+         \x20               map.insert(kid.clone(), dk);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       let n = map.len();\n\
+         \x20       *self.keys.write().await = map;\n\
+         \x20       let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);\n\
+         \x20       self.last_refresh_unix.store(now, Ordering::Relaxed);\n\
+         \x20       Ok(n)\n\
+         \x20   }}\n\n\
+         \x20   pub async fn verify_bearer(&self, http: &HttpClient, token: &str) -> Result<(String, Vec<Group>), ()> {{\n\
+         \x20       let header = decode_header(token).map_err(|_| ())?;\n\
+         \x20       if !self.cfg.algorithms.contains(&header.alg) {{ return Err(()); }}\n\
+         \x20       let kid = header.kid.as_deref().unwrap_or(\"\");\n\
+         \x20       let mut key = self.keys.read().await.get(kid).cloned();\n\
+         \x20       if key.is_none() {{\n\
+         \x20           // Rate-limited on-demand JWKS refresh on unknown kid (key rotation)\n\
+         \x20           let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);\n\
+         \x20           if now.saturating_sub(self.last_refresh_unix.load(Ordering::Relaxed)) >= 10 {{\n\
+         \x20               let _ = self.refresh_jwks(http).await;\n\
+         \x20               key = self.keys.read().await.get(kid).cloned();\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       let key = key.ok_or(())?;\n\
+         \x20       let mut val = Validation::new(header.alg);\n\
+         \x20       val.leeway = self.cfg.leeway_secs;\n\
+         \x20       if let Some(ref iss) = self.cfg.issuer {{ val.set_issuer(&[iss]); }}\n\
+         \x20       if !self.cfg.audiences.is_empty() {{ val.set_audience(&self.cfg.audiences); }} else {{ val.validate_aud = false; }}\n\
+         \x20       let data = decode::<serde_json::Value>(token, &key, &val).map_err(|_| ())?;\n\
+         \x20       let actor = extract_json_path(&data.claims, &self.cfg.actor_claim).and_then(|v| v.as_str()).ok_or(())?.to_string();\n\
+         \x20       let mut groups = Vec::new();\n\
+         \x20       if let Some(arr) = extract_json_path(&data.claims, &self.cfg.groups_claim).and_then(|v| v.as_array()) {{\n\
+         \x20           for g in arr {{\n\
+         \x20               if let Some(gs) = g.as_str().and_then(Group::from_name) {{\n\
+         \x20                   groups.push(gs);\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       Ok((actor, groups))\n\
+         \x20   }}\n\
+         }}\n\n\
+         #[inline]\n\
+         fn extract_json_path<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {{\n\
+         \x20   let mut cur = v;\n\
+         \x20   for seg in path.split('.') {{\n\
+         \x20       cur = cur.get(seg)?;\n\
+         \x20   }}\n\
+         \x20   Some(cur)\n\
          }}\n\n\
          static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);\n\n\
          #[inline]\n\
@@ -702,12 +863,13 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   pub amqp_exchange: String,\n\
          \x20   pub http: HttpClient,\n\
          \x20   pub urls: SystemUrls,\n\
+         \x20   pub oidc: OidcVerifier,\n\
          \x20   pub metrics: Metrics,\n\
          \x20   pub draining: AtomicBool,\n\
          \x20   pub otlp_endpoint: Option<String>,\n\
          }\n\n\
          impl Runtime {\n\
-         \x20   pub fn new(pg: Pool, amqp: Channel, amqp_exchange: String, urls: SystemUrls) -> Self {\n\
+         \x20   pub fn new(pg: Pool, amqp: Channel, amqp_exchange: String, urls: SystemUrls, oidc_cfg: OidcConfig) -> Self {\n\
          \x20       let mut conn = HttpConnector::new();\n\
          \x20       conn.set_nodelay(true);\n\
          \x20       conn.set_keepalive(Some(Duration::from_secs(60)));\n\
@@ -716,7 +878,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20           .pool_max_idle_per_host(64)\n\
          \x20           .build(conn);\n\
          \x20       let otlp_endpoint = std::env::var(\"OTEL_EXPORTER_OTLP_ENDPOINT\").ok().filter(|s| !s.is_empty());\n\
-         \x20       Self { pg, amqp, amqp_exchange, http, urls, metrics: Metrics::default(), draining: AtomicBool::new(false), otlp_endpoint }\n\
+         \x20       Self { pg, amqp, amqp_exchange, http, urls, oidc: OidcVerifier::new(oidc_cfg), metrics: Metrics::default(), draining: AtomicBool::new(false), otlp_endpoint }\n\
          \x20   }\n\n\
          \x20   /// Non-blocking OTLP HTTP/JSON span export (no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset).\n\
          \x20   #[inline]\n\
@@ -797,10 +959,13 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   }\n\n",
     );
 
-    // Direct auth helpers (inlined PG queries on auth_groups / auth_relations)
+    // Direct auth helpers (checks verified OIDC JWT groups in-memory first, then falls back to PG)
     out.push_str(
         "    #[inline(always)]\n\
          \x20   async fn check_group(&self, actor: &str, group: Group) -> bool {\n\
+         \x20       if JWT_GROUPS.try_with(|gs| gs.iter().any(|g| g.implies(group))).unwrap_or(false) {\n\
+         \x20           return true;\n\
+         \x20       }\n\
          \x20       let Ok(conn) = self.pg.get().await else { return false };\n\
          \x20       let Ok(stmt) = conn.prepare_cached(\"SELECT 1 FROM actor_groups WHERE actor = $1 AND grp = $2\").await else { return false };\n\
          \x20       let g = group as i16;\n\
@@ -1358,7 +1523,17 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   let (trace_id, span_id, out_tp) = next_trace_and_span(incoming_tp.as_deref());\n\
          \x20   let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
          \x20   let t0 = Instant::now();\n\
-         \x20   let actor = req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string();\n\
+         \x20   // OIDC Bearer JWT verification (with optional x-actor fallback when OIDC_DEV_ALLOW_X_ACTOR=true)\n\
+         \x20   let (actor, jwt_groups) = if let Some(bearer) = req.headers().get(\"authorization\").and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix(\"Bearer \")) {\n\
+         \x20       match rt.oidc.verify_bearer(&rt.http, bearer).await {\n\
+         \x20           Ok(pair) => pair,\n\
+         \x20           Err(()) => return Ok(Response::builder().status(StatusCode::UNAUTHORIZED).header(\"www-authenticate\", \"Bearer\").body(Full::new(Bytes::from_static(b\"invalid_token\"))).unwrap()),\n\
+         \x20       }\n\
+         \x20   } else if rt.oidc.cfg.enabled && !rt.oidc.cfg.dev_allow_x_actor {\n\
+         \x20       return Ok(Response::builder().status(StatusCode::UNAUTHORIZED).header(\"www-authenticate\", \"Bearer\").body(Full::new(Bytes::from_static(b\"missing_token\"))).unwrap());\n\
+         \x20   } else {\n\
+         \x20       (req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string(), Vec::new())\n\
+         \x20   };\n\
          \x20   let query = req.uri().query().unwrap_or(\"\").to_string();\n\
          \x20   let body_bytes = req.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();\n\
          \x20   let form = std::str::from_utf8(&body_bytes).unwrap_or(\"\");\n\
@@ -1417,7 +1592,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         }
         let asn_sql = to_sql_ident(&act.name);
         out.push_str(&format!(
-            "            let res = TRACEPARENT.scope(out_tp.clone(), rt.act_{}({})).await;\n\
+            "            let res = TRACEPARENT.scope(out_tp.clone(), JWT_GROUPS.scope(jwt_groups, rt.act_{}({}))).await;\n\
              \x20           let us = t0.elapsed().as_micros() as u64;\n\
              \x20           let st = res.outcome.http_status();\n\
              \x20           rt.metrics.act_{}_us_sum.fetch_add(us, Ordering::Relaxed);\n\
@@ -1487,7 +1662,7 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          use tokio::net::TcpListener;\n\
          use tokio_postgres::NoTls;\n\
          use tracing_subscriber::{{fmt, EnvFilter}};\n\
-         use {}::{{handle_http, Runtime, SystemUrls}};\n\n\
+         use {}::{{handle_http, OidcConfig, Runtime, SystemUrls}};\n\n\
          async fn shutdown_signal() {{\n\
          \x20   let ctrl_c = async {{\n\
          \x20       let _ = tokio::signal::ctrl_c().await;\n\
@@ -1511,10 +1686,29 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   pg_cfg.url = Some(std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"postgres://postgres:postgres@127.0.0.1:5432/postgres\".to_string()));\n\
          \x20   let pg = pg_cfg.create_pool(Some(DpRuntime::Tokio1), NoTls)?;\n\n\
          \x20   let amqp_url = std::env::var(\"RABBITMQ_URL\").unwrap_or_else(|_| \"amqp://guest:guest@127.0.0.1:5672/%2f\".to_string());\n\
-         \x20   let amqp_conn = Connection::connect(&amqp_url, ConnectionProperties::default()).await?;\n\
+         \x20   // Bind lapin directly to THIS Tokio epoll reactor & M:N work-stealing executor (single unified I/O event loop!)\n\
+         \x20   let amqp_props = ConnectionProperties::default()\n\
+         \x20       .with_executor(tokio_executor_trait::Tokio::current())\n\
+         \x20       .with_reactor(tokio_reactor_trait::Tokio);\n\
+         \x20   let amqp_conn = Connection::connect(&amqp_url, amqp_props).await?;\n\
          \x20   let amqp = amqp_conn.create_channel().await?;\n\
          \x20   let exchange = std::env::var(\"RABBITMQ_EXCHANGE\").unwrap_or_else(|_| \"{}\".to_string());\n\n\
-         \x20   let rt = Arc::new(Runtime::new(pg, amqp, exchange, SystemUrls::from_env()));\n\
+         \x20   let oidc_cfg = OidcConfig::from_env();\n\
+         \x20   let rt = Arc::new(Runtime::new(pg, amqp, exchange, SystemUrls::from_env(), oidc_cfg));\n\
+         \x20   if rt.oidc.cfg.enabled {{\n\
+         \x20       match rt.oidc.refresh_jwks(&rt.http).await {{\n\
+         \x20           Ok(n) => tracing::info!(keys = n, \"oidc_jwks_loaded\"),\n\
+         \x20           Err(e) => tracing::warn!(err = %e, \"oidc_jwks_initial_load_failed\"),\n\
+         \x20       }}\n\
+         \x20       let jwks_rt = Arc::clone(&rt);\n\
+         \x20       let refresh_secs = rt.oidc.cfg.refresh_secs.max(15);\n\
+         \x20       tokio::spawn(async move {{\n\
+         \x20           while !jwks_rt.draining.load(Ordering::Relaxed) {{\n\
+         \x20               tokio::time::sleep(Duration::from_secs(refresh_secs)).await;\n\
+         \x20               let _ = jwks_rt.oidc.refresh_jwks(&jwks_rt.http).await;\n\
+         \x20           }}\n\
+         \x20       }});\n\
+         \x20   }}\n\
          \x20   rt.setup_amqp().await?;\n\
          \x20   let prefetch: u16 = std::env::var(\"RABBITMQ_PREFETCH\").ok().and_then(|s| s.parse().ok()).unwrap_or(64);\n\
          \x20   rt.start_event_consumers(&amqp_conn, prefetch).await?;\n\n\
@@ -1605,7 +1799,12 @@ fn gen_k8s_yaml(spec: &Spec, crate_name: &str) -> String {
          \x20           - name: SHUTDOWN_GRACE_SECS\n              value: \"15\"\n\
          \x20           - name: DATABASE_URL\n              valueFrom:\n                secretKeyRef:\n                  name: bspec-secrets\n                  key: database-url\n\
          \x20           - name: RABBITMQ_URL\n              valueFrom:\n                secretKeyRef:\n                  name: bspec-secrets\n                  key: rabbitmq-url\n\
-         \x20           - name: OTEL_EXPORTER_OTLP_ENDPOINT\n              value: \"http://otel-collector.observability.svc.cluster.local:4318\"\n",
+         \x20           - name: OTEL_EXPORTER_OTLP_ENDPOINT\n              value: \"http://otel-collector.observability.svc.cluster.local:4318\"\n\
+         \x20           - name: RABBITMQ_PREFETCH\n              value: \"64\"\n\
+         \x20           - name: OIDC_ISSUER\n              value: \"\"\n\
+         \x20           - name: OIDC_AUDIENCE\n              value: \"\"\n\
+         \x20           - name: OIDC_ACTOR_CLAIM\n              value: \"sub\"\n\
+         \x20           - name: OIDC_GROUPS_CLAIM\n              value: \"groups\"\n",
     );
     for s in &spec.systems {
         env_lines.push_str(&format!(
