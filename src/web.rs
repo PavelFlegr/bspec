@@ -172,6 +172,8 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
     if let Err(e) = begun {
         return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
     }
+    // What clients were told before the task, put back if its transaction is thrown away.
+    let published = state_cache.published();
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         // Inside the transaction: a commit by another connection after this check would have
         // to wait for the transaction to end.
@@ -192,7 +194,7 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
         Ok(reply) => reply,
         Err(_) => {
             db.rollback();
-            state_cache.forget_snapshot();
+            state_cache.discard_task(published);
             return Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"));
         }
     };
@@ -204,9 +206,10 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
     match db.commit() {
         Ok(()) => reply,
         Err(e) => {
-            // Not committed, so the snapshot taken after the write shows a spec that is not stored.
+            // Not committed, so the snapshot taken after the write shows a spec that is not
+            // stored, and the `state_seq` it took must not count as a change.
             db.rollback();
-            state_cache.forget_snapshot();
+            state_cache.discard_task(published);
             Reply::Done(db_error_response("500 Internal Server Error", &e, db))
         }
     }
@@ -1385,9 +1388,32 @@ impl TestHooks {
     }
 }
 
+/// The numbering a `StateCache` gave out: what the next snapshot's `state_seq` and source
+/// generation are counted from.
+struct Published {
+    seq: u64,
+    latest_state: Option<(Arc<Vec<String>>, Arc<String>)>,
+    latest_version: Option<SourceVersion>,
+}
+
 impl StateCache {
     fn forget_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    fn published(&self) -> Published {
+        Published { seq: self.seq, latest_state: self.latest_state.clone(), latest_version: self.latest_version.clone() }
+    }
+
+    /// Forgets what a task whose transaction was rolled back saw, numbering included: a
+    /// snapshot of its write advanced `state_seq` (and the source generation) for a spec
+    /// that was never stored, and the next read, seeing the old spec again, would advance
+    /// it once more, so clients would see a change that did not happen.
+    fn discard_task(&mut self, published: Published) {
+        self.forget_snapshot();
+        self.seq = published.seq;
+        self.latest_state = published.latest_state;
+        self.latest_version = published.latest_version;
     }
 
     /// Drops the snapshot if another process committed to the DB since it was last looked
@@ -2319,6 +2345,38 @@ mod tests {
         let rule = "{\"layer_id\":1,\"name\":\"x [lock contention]\",\"body\":\"no_such_name > 0\"}";
         let reply = run_db_task(http("POST", "/api/rules", rule), &db, &mut cache);
         assert_eq!(status_of(reply), "400 Bad Request");
+    }
+
+    fn state_seq_of(reply: Reply) -> u64 {
+        match reply {
+            Reply::State(state) => state.snapshot.seq,
+            other => panic!("expected a state, got {}", status_of(other)),
+        }
+    }
+
+    /// A write whose COMMIT fails (another process is still reading) changed nothing, so the
+    /// `state_seq` must not move: it used to keep the step the write's snapshot took, and the
+    /// next read stepped again, so clients saw two changes where there was none.
+    #[test]
+    fn a_failed_commit_leaves_the_state_sequence_alone() {
+        let file = TempDb::new("failed-commit");
+        let db = file.open_with(TWO_ACTIONS);
+        db.exec("PRAGMA busy_timeout = 50;").unwrap();
+        let mut cache = StateCache::default();
+        let seq = state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache));
+
+        // A reader's shared lock lets the write begin but not commit.
+        let other = file.other_process();
+        other.begin_read().unwrap();
+        other.layer_count().unwrap();
+        let rule = "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}";
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "503 Service Unavailable");
+        other.rollback();
+
+        assert_eq!(state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), seq);
+        assert!(!db.render_all_bspec().unwrap().contains("Mine"), "the write was not committed");
+        // The next real change is the next step.
+        assert_eq!(state_seq_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), seq + 1);
     }
 
     #[test]
