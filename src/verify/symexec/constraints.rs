@@ -111,6 +111,9 @@ pub(in crate::verify) struct ConstraintStore {
     components: VarComponents,
 }
 
+/// The fewest pins worth a substituted solve before the exact one (see `LinkedQuery`).
+const MIN_SUBSTITUTED_PINS: usize = 3;
+
 /// How many `ite`s deep `offset_range` follows recorded offsets.
 const MAX_OFFSET_DEPTH: usize = 4;
 
@@ -543,7 +546,9 @@ struct LinkedQuery<'s> {
 impl LinkedQuery<'_> {
     fn solve(mut self) -> SatResult {
         loop {
-            if !self.id_pins.is_empty() {
+            // With one or two pins the substituted question is hardly smaller, and an UNSAT
+            // one would be asked twice.
+            if self.id_pins.len() >= MIN_SUBSTITUTED_PINS {
                 let pins = self.id_pins.iter().map(|&(v, value)| BoolExpr::eq_lin(&LinExpr::var(v), &LinExpr::constant(value)));
                 let question: Vec<BoolExpr> = self.formulas.iter().cloned().chain(pins).collect();
                 if let SatResult::Sat(model) = solving::solve(question, self.store.bools, self.store.ints) {
