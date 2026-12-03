@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
@@ -242,15 +243,41 @@ const SEED_EXAMPLE_KEY: &str = "seed_example";
 ///    which made `timeout 0ms` indistinguishable from no timeout).
 /// 2: `distributed_lock` and `action_branches.subcode` are NULL when absent (earlier versions
 ///    stored '', which made `serialized("")` and `on X("")` indistinguishable from none).
-/// 3: the same conversion again, once: the seeded banking example (and `/api/reset`) still
-///    stored '' subcodes in DBs already stamped version 2, so those showed `on X("")`.
-const DATA_VERSION: i64 = 3;
+/// 3: the subcode half of that conversion again, once: the seeded banking example (and
+///    `/api/reset`) still stored '' subcodes in DBs already stamped version 2, so those showed
+///    `on X("")`. Locks are left alone: the seed never stored a '' lock, so in a version-2 DB
+///    '' is a deliberate `serialized("")`. An `on X("")` is kept where the action also has a
+///    plain `on X` (converting it would make two identical branches).
+///
+/// The first release of version 3 converted '' locks too, and also subcodes next to a plain
+/// branch of the same category. DBs it already upgraded cannot be told apart from correct
+/// ones (the '' is gone), so nothing is done about them; only fresh upgrades are correct.
+/// 4: a qualified action or event (`S.H`) is owned by the system its qualifier names.
+///    Earlier versions stored the system of the `system` line before it, so after
+///    `system T` an `action S.H` showed as T's (and kept `DELETE /api/systems/<T>` refused).
+const DATA_VERSION: i64 = 4;
 
-/// Turns the '' that older versions stored for "no lock" / "no subcode" into NULL. These are
-/// the only nullable text columns; every other '' means "empty" and is rendered as nothing.
-const EMPTY_SENTINELS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
-     UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';
-     UPDATE action_branches SET subcode = NULL WHERE subcode = '';";
+/// Sets the stored owner of qualified actions and events to their qualifier (version 4).
+/// Refinements keep '' (they are rendered as `refine action`, never owned).
+const QUALIFIED_OWNERS_FROM_QUALIFIER: &str = "UPDATE actions SET system_name = substr(name, 1, instr(name, '.') - 1)
+     WHERE is_refinement = 0 AND instr(name, '.') > 0;
+     UPDATE events SET system_name = substr(name, 1, instr(name, '.') - 1)
+     WHERE instr(name, '.') > 0;";
+
+/// Before version 2, '' was stored for "no lock"; turns it into NULL.
+const EMPTY_LOCKS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
+     UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';";
+
+/// Turns '' subcodes ("no subcode" in older versions and in the version-2 seed) into NULL,
+/// except where the action already has a branch of that category without a subcode: there
+/// the '' was written as `on X("")` next to `on X`, and NULL would duplicate the branch.
+const EMPTY_SUBCODES_TO_NULL: &str = "UPDATE action_branches SET subcode = NULL
+     WHERE subcode = ''
+       AND NOT EXISTS (
+         SELECT 1 FROM action_branches AS plain
+         WHERE plain.action_id = action_branches.action_id
+           AND plain.category = action_branches.category
+           AND plain.subcode IS NULL);";
 
 fn create_table_sql(table: &str, columns: &str) -> String {
     format!("CREATE TABLE IF NOT EXISTS {} (\n    {}\n);", table, columns)
@@ -379,6 +406,20 @@ impl Db {
         Ok(rows)
     }
 
+    /// Runs `sql`, whose first column is a parent row's id, and groups the rows `f` reads by
+    /// that id, keeping their order. One query for all children instead of one per parent:
+    /// a spec with 19 500 actions made rendering run as many queries for their branches.
+    pub fn query_grouped<T, F>(&self, sql: &str, params: &[BindVal<'_>], mut f: F) -> Result<HashMap<i64, Vec<T>>, String>
+    where
+        F: FnMut(&Row) -> T,
+    {
+        let mut grouped: HashMap<i64, Vec<T>> = HashMap::new();
+        for (parent, item) in self.query(sql, params, |r| (r.int(0), f(r)))? {
+            grouped.entry(parent).or_default().push(item);
+        }
+        Ok(grouped)
+    }
+
     fn prepare_and_bind(&self, sql: &str, params: &[BindVal<'_>]) -> Result<*mut Sqlite3Stmt, String> {
         let csql = CString::new(sql).map_err(|_| "invalid sql".to_string())?;
         let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
@@ -447,11 +488,17 @@ impl Db {
         if data_version < 1 {
             self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
         }
-        // Versions 2 and 3 run the same conversion; a DB older than 2 needs it only once.
-        // Version 3 also rewrites a deliberately imported `on X("")` of a version-2 DB as
-        // `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
+        if data_version < 2 {
+            self.exec(EMPTY_LOCKS_TO_NULL)?;
+        }
+        // Versions 2 and 3 convert subcodes the same way; a DB older than 2 needs it only
+        // once. Version 3 also rewrites a lone deliberately imported `on X("")` of a version-2
+        // DB as `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
         if data_version < 3 {
-            self.exec(EMPTY_SENTINELS_TO_NULL)?;
+            self.exec(EMPTY_SUBCODES_TO_NULL)?;
+        }
+        if data_version < 4 {
+            self.exec(QUALIFIED_OWNERS_FROM_QUALIFIER)?;
         }
         self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
     }
@@ -774,7 +821,7 @@ impl Db {
             "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
             &[BindVal::Int(anal)],
         )?;
-        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    spawn ReconciliationRequired\n}";
+        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    assume amount > 0 and src != dst\n    let t = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }\n    spawn ReconciliationRequired(t)\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', NULL, '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
@@ -904,11 +951,12 @@ impl Db {
     fn replace_from_spec_inner(&self, spec: &Spec) -> Result<(), String> {
         self.exec("DELETE FROM layers;")?;
 
+        let subsystems = layer_subsystems(spec)?;
         let mut layer_ids: Vec<i64> = Vec::new();
         if spec.layers.is_empty() {
             let lid = self.execute(
                 "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES ('default', NULL, ?, 0)",
-                &[BindVal::Text(layer_subsystem(spec, 0))],
+                &[BindVal::Text(&subsystems[0])],
             )?;
             layer_ids.push(lid);
         } else {
@@ -918,7 +966,7 @@ impl Db {
                     &[
                         BindVal::Text(&l.name),
                         BindVal::OptText(l.parent_name.as_deref()),
-                        BindVal::Text(layer_subsystem(spec, i)),
+                        BindVal::Text(&subsystems[i]),
                         BindVal::Int(i as i64),
                     ],
                 )?;
@@ -1059,11 +1107,7 @@ impl Db {
         }
 
         for act in &spec.actions {
-            let sys_name = act
-                .system_idx
-                .and_then(|i| spec.systems.get(i))
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
+            let sys_name = stored_owner(spec, &act.name, act.system_idx);
             let params = format_params(&act.params);
             let ret_ty = act
                 .return_type
@@ -1150,11 +1194,7 @@ impl Db {
         }
 
         for ev in &spec.events {
-            let sys_name = ev
-                .system_idx
-                .and_then(|i| spec.systems.get(i))
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
+            let sys_name = stored_owner(spec, &ev.name, ev.system_idx);
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
             let ikey = ev.idempotency_key.as_deref().unwrap_or("");
@@ -1433,10 +1473,13 @@ impl Db {
             &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
+        let mut branches_of = self.query_grouped(
+            &format!("SELECT b.action_id, b.category, b.subcode, b.spawns_csv, b.body_txt FROM action_branches b JOIN actions a ON a.id = b.action_id WHERE a.layer_id = ? AND {} ORDER BY b.sort_order, b.id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
+            |r| (r.text(1), r.opt_text(2), r.text(3), r.text(4)),
+        )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
-            if !sys_name.trim().is_empty() {
-                out.push_str(&format!("system {}\n", sys_name.trim()));
-            }
+            push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
                 if idem_key.trim().is_empty() {
                     " idempotent".to_string()
@@ -1472,12 +1515,7 @@ impl Db {
             } else {
                 out.push_str(&format!("action {}({}){}{}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
             }
-            let branches = self.query(
-                "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
-                &[BindVal::Int(aid)],
-                |r| (r.text(0), r.opt_text(1), r.text(2), r.text(3)),
-            )?;
-            for (cat, sub, sp, body_txt) in branches {
+            for (cat, sub, sp, body_txt) in branches_of.remove(&aid).unwrap_or_default() {
                 out.push_str(&format!("    on {}", cat));
                 if let Some(sub) = sub {
                     out.push_str(&format!("({})", string_literal(&sub)));
@@ -1509,10 +1547,13 @@ impl Db {
             &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.opt_text(7)),
         )?;
+        let mut handlers_of = self.query_grouped(
+            &format!("SELECT h.event_id, h.state_name, h.calls_csv, h.spawns_csv, h.body_txt FROM event_handlers h JOIN events e ON e.id = h.event_id WHERE e.layer_id = ? AND {} ORDER BY h.sort_order, h.id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
+            |r| (r.text(1), r.text(2), r.text(3), r.text(4)),
+        )?;
         for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
-            if !sys_name.trim().is_empty() {
-                out.push_str(&format!("system {}\n", sys_name.trim()));
-            }
+            push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
                 if idem_key.trim().is_empty() {
                     " idempotent".to_string()
@@ -1529,12 +1570,7 @@ impl Db {
             };
             let ser_clause = serialized_clause(&name, dlock.as_deref());
             out.push_str(&format!("event {}({}){}{}{} {{\n", name, params, idem_clause, ser_clause, calls_clause));
-            let handlers = self.query(
-                "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
-                &[BindVal::Int(eid)],
-                |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
-            )?;
-            for (st, cl, sp, body_txt) in handlers {
+            for (st, cl, sp, body_txt) in handlers_of.remove(&eid).unwrap_or_default() {
                 out.push_str(&format!("    on {}", st));
                 if !cl.trim().is_empty() {
                     out.push_str(&format!(" calls {}", cl.trim()));
@@ -1585,6 +1621,25 @@ impl Ownership {
     }
 }
 
+/// The owner stored for an action or event of `spec`: the system its qualifier names
+/// (`S.H` is owned by `S`, as layer resolution decides, whatever `system` line came before
+/// it), else the system of the `system` line it follows, else none ('').
+fn stored_owner<'s>(spec: &'s Spec, decl_name: &'s str, system_idx: Option<usize>) -> &'s str {
+    if let Some((qualifier, _)) = decl_name.split_once('.') {
+        return qualifier;
+    }
+    system_idx.and_then(|i| spec.systems.get(i)).map_or("", |s| s.name.as_str())
+}
+
+/// The `system` line that gives an unqualified action or event its owner. A qualified one
+/// (`S.H`) names its owner itself and gets none: the line would declare `S` in this layer
+/// even when only an ancestor declares it.
+fn push_owner_line(owner: &str, decl_name: &str, out: &mut String) {
+    if !owner.trim().is_empty() && !decl_name.contains('.') {
+        out.push_str(&format!("system {}\n", owner.trim()));
+    }
+}
+
 /// An error if `spec` has more layers than the studio supports.
 pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
     let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
@@ -1594,15 +1649,88 @@ pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
     Ok(())
 }
 
-/// The subsystem stored for the `layer_index`-th layer of `spec`. The parser keeps
-/// `subsystem` lines as a flat list, without the layer they belong to. A rendered spec (what
-/// `/api/optimize` stores back) has exactly one `subsystem` line per layer, in layer order, so
-/// when the counts match they are paired by position; otherwise every layer gets the first
-/// (or `Main` when there is none).
-fn layer_subsystem(spec: &Spec, layer_index: usize) -> &str {
-    let paired = spec.subsystems.len() == spec.layers.len();
-    let chosen = if paired { spec.subsystems.get(layer_index) } else { spec.subsystems.first() };
-    chosen.map_or("Main", String::as_str)
+/// The subsystem stored for each layer of `spec` (one entry for a spec without layers).
+///
+/// The parser keeps `subsystem` lines as a flat list, without the layer (or position) each
+/// belongs to, so they can only be assigned when that is unambiguous:
+/// - one line per layer (the rendered form: each layer's line comes right before its `layer`
+///   line, so `/api/optimize` stores every layer's own back) is paired by position;
+/// - lines that all name the same subsystem (or no line: `Main`) apply to every layer.
+///
+/// Anything else (e.g. two different lines for three layers) is refused: pairing by position
+/// gave layers the wrong subsystem and dropped the extra lines without a word.
+fn layer_subsystems(spec: &Spec) -> Result<Vec<String>, String> {
+    let layer_count = spec.layers.len().max(1);
+    let lines = &spec.subsystems;
+    if lines.len() == layer_count {
+        return Ok(lines.clone());
+    }
+    let single = lines.first().map_or("Main", String::as_str);
+    if lines.iter().all(|line| line == single) {
+        return Ok(vec![single.to_string(); layer_count]);
+    }
+    Err(format!(
+        "spec rejected: it has {} `subsystem` lines ({}) for {} layer(s), and the studio cannot tell which layer each belongs to; write exactly one `subsystem` line before each `layer` line, or a single one for all layers",
+        lines.len(),
+        lines.join(", "),
+        layer_count
+    ))
+}
+
+/// Checks that the `subsystem` lines of a single-document `source` say which layer each
+/// belongs to, so storing them by position (`layer_subsystems`) gives every layer its own.
+/// Lines that all name the same subsystem apply to every layer and are always fine.
+/// Otherwise each `subsystem` line must come right before a `layer` line, and every layer
+/// must get exactly one. The parser does not record where a `subsystem` line was, so this
+/// looks at the tokens; e.g. lines after the last `layer` line used to be paired with
+/// other layers by position, and extra ones dropped.
+pub fn check_subsystem_lines(source: &str) -> Result<(), String> {
+    use crate::lexer::{Lexer, TokenKind};
+    let mut lexer = Lexer::new(source, 0);
+    let next_ident = |lexer: &mut Lexer| match lexer.next_token().kind {
+        TokenKind::Ident(name) => name,
+        _ => String::new(),
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut seen_layers: Vec<String> = Vec::new();
+    // The `subsystem` line just read (name, line), still waiting for its `layer` line.
+    let mut pending: Option<(String, usize)> = None;
+    let not_before_a_layer = |(name, line): (String, usize)| format!("`subsystem {}` (line {}) is not right before a `layer` line", name, line);
+    loop {
+        let token = lexer.next_token();
+        match token.kind {
+            TokenKind::Subsystem => {
+                problems.extend(pending.take().map(not_before_a_layer));
+                let name = next_ident(&mut lexer);
+                names.push(name.clone());
+                pending = Some((name, token.loc.line));
+            }
+            TokenKind::Layer => {
+                let layer = next_ident(&mut lexer);
+                let reopened = seen_layers.contains(&layer);
+                match (pending.take(), reopened) {
+                    (Some(_), true) => problems.push(format!("layer '{}' gets a second `subsystem` line where it is reopened (line {})", layer, token.loc.line)),
+                    (None, false) => problems.push(format!("layer '{}' (line {}) has no `subsystem` line before it", layer, token.loc.line)),
+                    _ => {}
+                }
+                if !reopened {
+                    seen_layers.push(layer);
+                }
+            }
+            TokenKind::Eof | TokenKind::Error(_) => break,
+            _ => problems.extend(pending.take().map(not_before_a_layer)),
+        }
+    }
+    problems.extend(pending.take().map(not_before_a_layer));
+    let all_agree = names.iter().all(|name| *name == names[0]);
+    if all_agree || problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "spec rejected: the studio stores one subsystem per layer, from the `subsystem` line right before each `layer` line, but {}; write one `subsystem` line before each `layer` line, or a single one for all layers",
+        problems.join("; ")
+    ))
 }
 
 /* ---- Which specs may be stored ---- */
@@ -1658,6 +1786,95 @@ pub fn check_views(label: &str, parsed: &Spec, views: &[Option<String>], depth: 
         }
     }
     Ok(())
+}
+
+/// The layer views of a parsed (unresolved) spec that fail layer resolution, each with its
+/// errors (formatted as `check_views` does), in the order of `views`.
+///
+/// Each view resolves only its own chain's `refine` and `delegate` declarations
+/// (`with_only_chain_refinements`): resolution matches every refinement in the spec
+/// against the actions its layer sees, so on 64 layers × 300 refined actions one view took
+/// 0.15 s however short its chain, and a write to the base layer affects all 64 views. The
+/// declarations left out are those of other layers, whose errors their own views report.
+/// The views are independent and checked on up to `available_parallelism` threads.
+pub fn failing_structure_views(label: &str, parsed: &Spec, views: &[String]) -> Vec<(String, String)> {
+    let check_one = |view: &String| {
+        let view_spec = with_only_chain_refinements(parsed, view);
+        check_views(label, view_spec.as_ref().unwrap_or(parsed), &[Some(view.clone())], ViewCheck::Structure).err()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(views.len());
+    if workers <= 1 {
+        return views.iter().filter_map(|view| check_one(view).map(|error| (view.clone(), error))).collect();
+    }
+    // Deepest views first: resolving one costs about the square of its chain length, so a
+    // deep view started last would finish long after the others.
+    let mut schedule: Vec<usize> = (0..views.len()).collect();
+    schedule.sort_by_key(|&index| std::cmp::Reverse(chain_length(parsed, &views[index])));
+    let next_view = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut failures = Vec::new();
+            loop {
+                let Some(&index) = schedule.get(next_view.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return failures };
+                let view = &views[index];
+                if let Some(error) = check_one(view) {
+                    failures.push((index, error));
+                }
+            }
+        };
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                // Resolution recurses over the spec's nesting: the same deep stack as any pipeline.
+                std::thread::Builder::new()
+                    .name("bspec-view-check".to_string())
+                    .stack_size(crate::deep_stack::PIPELINE_STACK_BYTES)
+                    .spawn_scoped(scope, worker)
+                    .expect("failed to spawn a view-check thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(index, error)| (views[index].clone(), error)).collect()
+}
+
+/// The number of layers in the chain of `view` (it and its ancestors), at most all layers.
+fn chain_length(parsed: &Spec, view: &str) -> usize {
+    let mut length = 0;
+    let mut current = Some(view);
+    while let Some(name) = current.filter(|_| length < parsed.layers.len()) {
+        length += 1;
+        current = parsed.layers.iter().find(|l| l.name == name).and_then(|l| l.parent_name.as_deref());
+    }
+    length
+}
+
+/// `parsed` without the `refine resource`, `refine action` and `delegate` declarations of
+/// layers outside the chain of `view` (the layer and its ancestors), which resolving the
+/// view would match against their own layers' declarations, only to drop them from the
+/// view. `None` if the chain cannot be followed (an unknown layer or a refinement cycle):
+/// resolving the whole spec reports why.
+fn with_only_chain_refinements(parsed: &Spec, view: &str) -> Option<Spec> {
+    let layer_index = |name: &str| parsed.layers.iter().position(|l| l.name == name);
+    let mut in_chain = vec![false; parsed.layers.len()];
+    let mut current = layer_index(view)?;
+    loop {
+        if std::mem::replace(&mut in_chain[current], true) {
+            return None; // a cycle
+        }
+        match &parsed.layers[current].parent_name {
+            None => break,
+            Some(parent) => current = layer_index(parent)?,
+        }
+    }
+    let mut spec = parsed.clone();
+    spec.refine_resources.retain(|r| in_chain[r.layer_idx]);
+    spec.refine_actions.retain(|a| in_chain[a.layer_idx]);
+    spec.delegates.retain(|d| in_chain[d.from_layer]);
+    Some(spec)
 }
 
 /// Parses rendered or imported source text into a fresh spec.
@@ -2187,6 +2404,42 @@ mod round_trip_tests {
         Ok(())
     }
 
+    /// The structure check of writes resolves each view with only its own chain's
+    /// refinements (`failing_structure_views`). Over every spec of the test corpus, a view
+    /// that resolves in full also resolves that way, and a spec with any view failing in
+    /// full has a view failing that way too: no error is lost, only reported by the view of
+    /// the layer it is in.
+    #[test]
+    fn chain_only_resolution_loses_no_structure_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut specs = Vec::new();
+        collect_specs(&root.join("tests/specs"), &mut specs);
+        collect_specs(&root.join("examples"), &mut specs);
+        specs.sort();
+        let mismatches = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                let mut mismatches = Vec::new();
+                for path in &specs {
+                    let Ok(parsed) = parse_source("spec.bspec", &std::fs::read_to_string(path).unwrap()) else { continue };
+                    let views: Vec<String> = layer_views(&parsed).into_iter().flatten().collect();
+                    let full_failing: Vec<&String> = views
+                        .iter()
+                        .filter(|v| check_views("spec.bspec", &parsed, &[Some(v.to_string())], ViewCheck::Structure).is_err())
+                        .collect();
+                    let chain_failing: Vec<String> = failing_structure_views("spec.bspec", &parsed, &views).into_iter().map(|(v, _)| v).collect();
+                    if chain_failing.iter().any(|v| !full_failing.contains(&v)) || (!full_failing.is_empty() && chain_failing.is_empty()) {
+                        mismatches.push(format!("{}: full {:?}, chain-only {:?}", path.display(), full_failing, chain_failing));
+                    }
+                }
+                mismatches
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
     #[test]
     fn stored_specs_check_the_same_as_their_source() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2553,7 +2806,8 @@ mod persistence_tests {
     }
 
     /// A DB created by the buggy seed is already stamped version 2, so the version-2
-    /// conversion never ran on it; version 3 converts its '' subcodes and locks once.
+    /// conversion never ran on it; version 3 converts its '' subcodes once. Its '' locks are
+    /// deliberate `serialized("")` (the seed never stored one) and stay.
     #[test]
     fn version_2_databases_lose_their_empty_subcodes_once() {
         let path = temp_db_path("v2-empty-subcodes");
@@ -2568,7 +2822,8 @@ mod persistence_tests {
             .unwrap();
         }
         let db = Db::open(path.to_str().unwrap()).unwrap();
-        assert!(db.render_all_bspec().unwrap().contains("action Pay(x: int) {\n    on Ok\n}"), "{}", db.render_all_bspec().unwrap());
+        let rendered = db.render_all_bspec().unwrap();
+        assert!(rendered.contains("action Pay(x: int) serialized(\"\") {\n    on Ok\n}"), "{}", rendered);
         assert_eq!(db.query("PRAGMA user_version", &[], |r| r.int(0)).unwrap(), [DATA_VERSION]);
         // Once converted, an `on X("")` stored later is kept on the next start.
         db.exec("UPDATE action_branches SET subcode = '';").unwrap();
@@ -2579,12 +2834,40 @@ mod persistence_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Owner (system name, if any) of every action and event of `source`, by name.
+    /// Upgrading a version-2 DB keeps what a spec imported into it says: a `serialized("")`
+    /// lock (NULL would mean "not serialized") and an `on X("")` next to a plain `on X`
+    /// (NULL would make two identical `on X` branches, a "duplicate branch" error).
+    #[test]
+    fn version_2_upgrade_keeps_imported_empty_locks_and_paired_subcodes() {
+        let source = "layer base\nresource R { states { A } initial A v: int }\n\
+                      action F(r: R) serialized(\"\") {\n\
+                        on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                        on Ok\n\
+                        on Ok(\"\") { tx locks(r) { r.v = 1 } }\n\
+                      }\n";
+        let path = temp_db_path("v2-imported-empties");
+        let imported = {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            db.import_checked("mig.bspec", &parse_source("mig.bspec", source).unwrap(), || parse_source("mig.bspec", source)).unwrap();
+            db.exec("PRAGMA user_version = 2;").unwrap();
+            db.render_all_bspec().unwrap()
+        };
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let upgraded = db.render_all_bspec().unwrap();
+        assert_eq!(upgraded, imported);
+        assert!(upgraded.contains("action F(r: R) serialized(\"\") {"), "{}", upgraded);
+        check_layer_views("db.bspec", || parse_source("db.bspec", &upgraded), ViewCheck::Semantics).unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Owner (system name, if any) of every action and event of `source`, by name: the
+    /// qualifier of a qualified name, else the system of the `system` line before it.
     fn owners(source: &str) -> Vec<(String, Option<String>)> {
         let spec = parse_source("t.bspec", source).unwrap();
-        let system_name = |idx: Option<usize>| idx.map(|i| spec.systems[i].name.clone());
-        let actions = spec.actions.iter().map(|a| (format!("action {}", a.name), system_name(a.system_idx)));
-        let events = spec.events.iter().map(|e| (format!("event {}", e.name), system_name(e.system_idx)));
+        let owner = |name: &str, idx: Option<usize>| Some(stored_owner(&spec, name, idx).to_string()).filter(|o| !o.is_empty());
+        let actions = spec.actions.iter().map(|a| (format!("action {}", a.name), owner(&a.name, a.system_idx)));
+        let events = spec.events.iter().map(|e| (format!("event {}", e.name), owner(&e.name, e.system_idx)));
         actions.chain(events).collect()
     }
 
@@ -2608,6 +2891,41 @@ mod persistence_tests {
         assert!(rendered.contains("system Vendor"), "{}", rendered);
     }
 
+    /// `action S.H` after a `system T` line is S's: layer resolution takes the owner from
+    /// the qualifier. It was stored as T's, so the studio showed it under T and refused to
+    /// delete T. DBs written that way are corrected by the version-4 upgrade.
+    #[test]
+    fn qualified_actions_and_events_are_owned_by_their_qualifier() {
+        let source = "layer base\nresource R { states { A } initial A }\n\
+                      system S\nsystem T\n\
+                      action S.H(r: R) { on Ok }\nevent S.E(r: R) { on A }\naction G(r: R) { on Ok }\n";
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+        let stored = || {
+            db.query("SELECT name, system_name FROM actions UNION ALL SELECT name, system_name FROM events ORDER BY 1", &[], |r| (r.text(0), r.text(1)))
+                .unwrap()
+        };
+        let expected = [("G".to_string(), "T".to_string()), ("S.E".to_string(), "S".to_string()), ("S.H".to_string(), "S".to_string())];
+        assert_eq!(stored(), expected);
+        let rendered = db.render_all_bspec().unwrap();
+        assert_eq!(owners(&rendered), owners(source), "{}", rendered);
+
+        // As an older version stored it: upgraded to the qualifier's system.
+        let path = temp_db_path("v3-qualified-owner");
+        {
+            let old = Db::open(path.to_str().unwrap()).unwrap();
+            old.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+            old.exec("UPDATE actions SET system_name = 'T'; UPDATE events SET system_name = 'T'; PRAGMA user_version = 3;").unwrap();
+        }
+        let upgraded = Db::open(path.to_str().unwrap()).unwrap();
+        let rows = upgraded
+            .query("SELECT name, system_name FROM actions UNION ALL SELECT name, system_name FROM events ORDER BY 1", &[], |r| (r.text(0), r.text(1)))
+            .unwrap();
+        assert_eq!(rows, expected);
+        drop(upgraded);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Each layer keeps its own subsystem when a spec is stored (as `/api/optimize` does with
     /// the rendered spec), instead of every layer getting the first layer's.
     #[test]
@@ -2622,5 +2940,40 @@ mod persistence_tests {
         let rendered = db.render_all_bspec().unwrap();
         db.store_exactly(&parse_source("stored.bspec", &rendered).unwrap()).unwrap();
         assert_eq!(subsystems(), expected);
+    }
+
+    /// `subsystem` lines that cannot be assigned one per layer are refused rather than
+    /// storing some layers with another layer's subsystem and dropping the rest: by count
+    /// when storing a parsed spec, and by position in the source of a single document (the
+    /// parser does not record where they were). Lines that all agree apply to every layer.
+    #[test]
+    fn subsystem_lines_that_cannot_be_assigned_to_layers_are_refused() {
+        let import = |source: &str| {
+            let db = Db::open(":memory:").unwrap();
+            db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source))
+                .map(|()| db.query("SELECT subsystem FROM layers ORDER BY sort_order", &[], |r| r.text(0)).unwrap())
+        };
+        let two_for_three = "subsystem Alpha\nlayer l1\nresource R { states { A } initial A }\n\
+                             layer l2 refines l1\nsubsystem Beta\nlayer l3 refines l2\n";
+        let error = import(two_for_three).unwrap_err();
+        assert!(error.contains("2 `subsystem` lines (Alpha, Beta) for 3 layer(s)"), "{}", error);
+        let trailing = "layer l1\nsubsystem Alpha\nresource R { states { A } initial A }\n\
+                        layer l2 refines l1\nlayer l3 refines l2\nsubsystem Gamma\nsubsystem Beta\n";
+        let error = check_subsystem_lines(trailing).unwrap_err();
+        assert!(error.contains("`subsystem Alpha` (line 2) is not right before a `layer` line"), "{}", error);
+        assert!(error.contains("layer 'l2' (line 4) has no `subsystem` line before it"), "{}", error);
+        assert!(error.contains("`subsystem Beta` (line 7)"), "{}", error);
+        assert!(check_subsystem_lines(two_for_three).is_err());
+        let reopened = "subsystem A\nlayer l1\nsubsystem B\nlayer l2 refines l1\nsubsystem C\nlayer l1\n";
+        assert!(check_subsystem_lines(reopened).unwrap_err().contains("layer 'l1' gets a second `subsystem` line"));
+        let rendered = "subsystem A\nlayer l1\n// comment\nsubsystem B\n// comment\nlayer l2 refines l1\nresource R { states { A } }\n";
+        assert_eq!(check_subsystem_lines(rendered), Ok(()));
+
+        let agreeing = "subsystem Alpha\nlayer l1\nresource R { states { A } initial A }\n\
+                        layer l2 refines l1\nsubsystem Alpha\nlayer l3 refines l2\n";
+        assert_eq!(import(agreeing).unwrap(), ["Alpha", "Alpha", "Alpha"]);
+        assert_eq!(check_subsystem_lines(agreeing), Ok(()));
+        let none = "layer l1\nresource R { states { A } initial A }\nlayer l2 refines l1\n";
+        assert_eq!(import(none).unwrap(), ["Main", "Main"]);
     }
 }

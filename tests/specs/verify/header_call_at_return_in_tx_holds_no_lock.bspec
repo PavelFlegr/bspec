@@ -1,0 +1,35 @@
+// expect: no-finding LOCK_ORDER_DEADLOCK
+// The header `calls Reopen` also runs on the path that returns inside tx F, but after F commits:
+// it locks an order while holding none, so it is no nested lock of a second order.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Reopen(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+action Finish(o: Order) -> int calls Reopen {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            o.count = o.count + 1
+            if o.count > 100 {
+                return 1
+            }
+        }
+    }
+}

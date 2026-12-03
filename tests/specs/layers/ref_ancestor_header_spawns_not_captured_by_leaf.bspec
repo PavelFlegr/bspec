@@ -1,0 +1,9 @@
+// Base's handler header `spawns E` in system Pay means `Pay.E` itself (a cycle). A leaf's
+// unowned `E` used to capture the reference and break the cycle in the leaf view.
+// expect: finding EVENT_SPAWN_CYCLE
+layer base
+system Pay
+resource O { states { P } initial P }
+event Pay.E(o: O) { on P spawns E }
+layer eng refines base
+event E(o: O) { on P }

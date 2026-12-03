@@ -289,3 +289,113 @@ fn write_race_points_at_the_unlocked_write() {
     let race = stdout.lines().find(|l| l.starts_with("[CONCURRENT_WRITE_RACE]")).expect("race reported");
     assert!(race.contains(&format!(".bspec:{}:", unlocked_line)), "{}", race);
 }
+
+/// Each leaf adds its own permission to the base action `Pull`; l2's confused deputy (fixed by
+/// editing l2's permission) used to be counted as already reported for l1.
+#[test]
+fn findings_caused_by_different_leaf_permissions_are_reported_per_view() {
+    let specs = TempSpecs::new("dedupe-permission", &[(
+        "s.bspec",
+        "layer base\n\
+         group Customer\n\
+         resource Account { states { Active } initial Active balance : int }\n\
+         relation owner(Actor, Account)\n\
+         action Pull(src: Account) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+           on Ok { tx \"Pull\" locks(src) { src.balance = src.balance - 100 } } }\n\
+         layer l1 refines base\n\
+         permission P1 on Pull(actor, src) { actor in Customer }\n\
+         layer l2 refines base\n\
+         permission P2 on Pull(actor, src) { actor in Customer }\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[CONFUSED_DEPUTY]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+}
+
+const LIVENESS_BASE: &str = "layer base\n\
+    resource Job { states { Queued, Stuck, Done } initial Queued }\n\
+    liveness L_JOB_FINISHES { Job: Queued ~> Done }\n\
+    action Finish(j: Job) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+      on Ok { tx \"Fin\" locks(j) { assume j.state == Queued  j.state = Done } } }\n";
+
+fn staller(name: &str) -> String {
+    format!(
+        "action {name}(j: Job) {{ on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+           on Ok {{ tx \"S\" locks(j) {{ assume j.state == Queued  j.state = Stuck }} }} }}\n"
+    )
+}
+
+/// Each leaf adds its own action that strands jobs in `Stuck`; removing l1's does not fix l2,
+/// but l2's liveness violation used to be counted as already reported for l1.
+#[test]
+fn liveness_broken_by_different_leaf_flows_is_reported_per_view() {
+    let src = format!("{LIVENESS_BASE}layer l1 refines base\n{}layer l2 refines base\n{}", staller("StallA"), staller("StallB"));
+    let specs = TempSpecs::new("dedupe-liveness", &[("s.bspec", &src)]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[LIVENESS_VIOLATION]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+}
+
+/// A liveness property broken by a base flow alone is still one finding.
+#[test]
+fn liveness_broken_by_a_shared_flow_is_reported_once() {
+    let src = format!("{LIVENESS_BASE}{}layer l1 refines base\nlayer l2 refines base\n", staller("Stall"));
+    let specs = TempSpecs::new("dedupe-liveness-shared", &[("s.bspec", &src)]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[LIVENESS_VIOLATION]").count(), 1, "{stdout}");
+    assert!(stdout.contains("[layer=l2], all already reported for an earlier layer view"), "{stdout}");
+}
+
+/// Finding the minimal contradiction core re-ran the whole verifier once per earlier rule and
+/// per view: 300 rules in 3 leaf views took ~30 s. The core is now computed once per rule list,
+/// with O(k log n) satisfiability checks.
+#[test]
+fn contradiction_core_of_many_rules_is_cheap() {
+    let mut src = String::from("layer base\nresource R { states { A } initial A\n");
+    for i in 1..=300 {
+        src.push_str(&format!("  f{i} : int\n"));
+    }
+    src.push_str("}\n");
+    for i in 1..=300 {
+        src.push_str(&format!("rule Q{i} {{ forall r: R => r.f{i} >= {i} }}\n"));
+    }
+    src.push_str("rule Z1 { forall r: R => r.f1 <= 0 }\n");
+    for leaf in 1..=3 {
+        src.push_str(&format!("layer l{leaf} refines base\nrule L{leaf} {{ forall r: R => r.f2 >= 0 }}\n"));
+    }
+    let specs = TempSpecs::new("contradiction-core-cost", &[("s.bspec", &src)]);
+    let started = std::time::Instant::now();
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    let elapsed = started.elapsed();
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[RULE_CONTRADICTION]").count(), 1, "{stdout}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?}");
+}
+
+/// Each leaf repeats `system Vendor` with groups of its own; making l1's line
+/// `in InternalSystem` would fix only l1's egress, but l2's used to count as already reported.
+#[test]
+fn findings_depending_on_different_leaf_system_lines_are_reported_per_view() {
+    let specs = TempSpecs::new("dedupe-system-line", &[(
+        "s.bspec",
+        "layer base\n\
+         group InternalSystem\n\
+         group Partner\n\
+         system Pay in InternalSystem\n\
+         system Vendor\n\
+         resource A { states { X } ssn : pii int }\n\
+         action Vendor.F(n: int) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+         action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Vendor.F(a.ssn) } }\n\
+         layer l1 refines base\n\
+         system Vendor in Partner\n\
+         layer l2 refines base\n\
+         system Vendor in Partner\n",
+    )]);
+    let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[PII_EGRESS]").count(), 2, "{stdout}");
+    assert!(!stdout.contains("already reported"), "{stdout}");
+}

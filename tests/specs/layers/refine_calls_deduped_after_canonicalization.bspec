@@ -1,0 +1,14 @@
+// `refine action Pay calls Send` names the same `Core.Send` the action already calls; it used
+// to be added again (deduplicated before canonicalization) and counted twice: 120ms > 100ms.
+// expect: ok
+subsystem S
+layer base
+group InternalSystem
+system Core in InternalSystem
+resource Account { states { Active } initial Active balance : int }
+action Core.Send(n: int) timeout 60ms { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Core.Pay(a: Account) timeout 100ms calls Core.Send { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines base
+system Core
+refine action Pay calls Send {
+}

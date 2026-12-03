@@ -695,3 +695,104 @@ fn imports_with_import_lines_are_refused() {
     let (_, state) = server.get_state();
     assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
 }
+
+/// Ids of every JSON object in `section` whose `"name"` member is `name`, in order.
+fn ids_named(state: &str, section: &str, name: &str) -> Vec<i64> {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let pieces: Vec<&str> = tail.split(&format!("\"name\":\"{}\"", name)).collect();
+    pieces[..pieces.len() - 1]
+        .iter()
+        .map(|before| before.rsplit("\"id\":").next().unwrap().split(',').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+fn import_json(source: &str) -> String {
+    format!("{{\"bspec\":\"{}\"}}", source.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+}
+
+/// Actions and events can be deleted (with their outcomes), so a system owning them can be
+/// emptied and deleted too. A delete that breaks resolution (a child still refines the
+/// action) is rolled back. `action S.H` after a `system T` line is S's, not T's: T owns
+/// nothing and can be deleted right away.
+#[test]
+fn actions_and_events_can_be_deleted_and_then_their_system() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\nsystem S\nsystem T\n\
+                  action S.H(r: R) { on Ok }\nevent S.E(r: R) { on A }\n\
+                  layer child refines base\nrefine action S.H { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    assert!(state.contains("\"system_name\":\"S\",\"name\":\"S.H\""), "{}", state);
+
+    let delete = |path: String| server.send_json("DELETE", &path, "{}");
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "T")));
+    assert_eq!(status, 200, "T owns nothing: {}", body);
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "S")));
+    assert_eq!(status, 409, "{}", body);
+
+    let [base_action, refinement] = ids_named(&state, "actions", "S.H")[..] else { panic!("{}", state) };
+    let (status, body) = delete(format!("/api/actions/{}", base_action));
+    assert_eq!(status, 400, "the child still refines it: {}", body);
+    assert_eq!(delete(format!("/api/actions/{}", refinement)).0, 200);
+    let (status, body) = delete(format!("/api/actions/{}", base_action));
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("S.H"), "{}", body);
+    assert_eq!(delete(format!("/api/actions/{}", base_action)).0, 404);
+    assert_eq!(delete("/api/actions/abc".to_string()).0, 404);
+
+    let event = id_named(&state, "events", "S.E");
+    assert_eq!(delete(format!("/api/events/{}", event)).0, 200);
+    assert_eq!(delete(format!("/api/events/{}", event)).0, 404);
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "S")));
+    assert_eq!(status, 200, "{}", body);
+}
+
+/// The studio sends the `state_seq` it filled the import dialog from: an import based on a
+/// spec that was written since is refused (409) instead of discarding that write. Without a
+/// base, the response says how many writes it replaced.
+#[test]
+fn imports_based_on_an_old_spec_are_refused() {
+    let server = Server::start();
+    let member = |state: &str, key: &str| -> u64 {
+        state.split(&format!("\"{}\":", key)).nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+    };
+    let (_, opened) = server.get_state();
+    let layer_id = server.first_layer_id();
+    let (status, _) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer_id));
+    assert_eq!(status, 200);
+
+    let source = "layer base\nresource R { states { A } initial A }\n";
+    let based_on = |state: &str| {
+        let json = import_json(source);
+        format!(
+            "{},\"base_state_seq\":{},\"base_server_id\":{}}}",
+            &json[..json.len() - 1],
+            member(state, "state_seq"),
+            member(state, "server_id")
+        )
+    };
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&opened));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("changed since you opened the import dialog"), "{}", body);
+    assert!(server.get_state().1.contains("\"name\":\"Mine\""), "the refused import replaced the spec");
+
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&server.get_state().1));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+    let (status, body) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+}
+
+/// A refused write changes nothing, so it does not move `state_seq` either: the server keeps
+/// the state it had (and what it knows about it) instead of reading the spec again.
+#[test]
+fn refused_writes_leave_the_state_sequence_alone() {
+    let server = Server::start();
+    let seq = |state: &str| -> u64 { state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap() };
+    let (_, before) = server.get_state();
+    let (status, body) = server.send_json("POST", "/api/layers", "{\"name\":\"selfy\",\"parent_name\":\"selfy\"}");
+    assert_eq!(status, 400, "{}", body);
+    let (_, after) = server.get_state();
+    assert_eq!(seq(&after), seq(&before));
+}

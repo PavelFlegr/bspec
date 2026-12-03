@@ -1,0 +1,29 @@
+// A header-only `spawns Drain` runs the event on any row (no argument), and its handler debits
+// the event's row parameter: the actor has no authority over that row.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+event Drain(b: Account) {
+    on Active {
+        tx "D" locks(b) {
+            b.balance = 0
+        }
+    }
+}
+permission P on Go(actor, a) { actor in Customer and owner(actor, a) }
+action Go(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Drain
+}

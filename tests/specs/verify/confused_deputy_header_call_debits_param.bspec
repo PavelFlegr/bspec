@@ -1,0 +1,34 @@
+// A header-only `calls Drain` runs Drain on any row (no argument), and Drain debits its row
+// parameter: the actor has no authority over that row. Header calls used to drop parameter
+// writes because they pass no arguments.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+action Drain(b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(b) {
+            b.balance = 0
+        }
+    }
+}
+permission P on Go(actor, a) { actor in Customer and owner(actor, a) }
+action Go(a: Account) calls Drain {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}

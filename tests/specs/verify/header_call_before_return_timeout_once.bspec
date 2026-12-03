@@ -1,0 +1,26 @@
+// expect: no-finding TIMEOUT_BUDGET_EXCEEDED
+// The header `calls Slow` runs once per path: before `return 1` on one path, at the end on the
+// other. Its 300ms fit Finish's 500ms budget; counting both copies on one path would not.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Slow() timeout 300ms {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Finish(o: Order) -> int timeout 500ms calls Slow {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if o.count > 100 {
+            return 1
+        }
+    }
+}

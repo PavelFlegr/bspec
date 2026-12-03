@@ -9,7 +9,9 @@
 //! - source locations (the rendering has its own layout);
 //! - the file list, `subsystem` lines and imports, which the DB does not store per declaration;
 //! - the implicit `default` layer, which the DB stores as an explicit layer of that name;
-//! - the order of `delegate` blocks within a layer, which the DB groups by target layer.
+//! - the order of `delegate` blocks within a layer, which the DB groups by target layer;
+//! - the `system` line before a qualified action or event (`S.H`): its owner is the system
+//!   its qualifier names, so the DB stores that and renders no `system` line for it.
 
 use crate::ast::{LayerDecl, Spec, SrcLoc};
 
@@ -55,9 +57,9 @@ fn declarations(spec: &Spec) -> Vec<String> {
     push_all("rule", debug_all(&spec.rules));
     push_all("liveness", debug_all(&spec.liveness));
     push_all("permission", debug_all(&spec.permissions));
-    push_all("action", debug_all(&spec.actions));
+    push_all("action", debug_all(&without_owner_lines_of_qualified(&spec.actions, |a| (&a.name, &mut a.system_idx))));
     push_all("refine action", debug_all(&spec.refine_actions));
-    push_all("event", debug_all(&spec.events));
+    push_all("event", debug_all(&without_owner_lines_of_qualified(&spec.events, |e| (&e.name, &mut e.system_idx))));
     // Delegation items one by one, grouped as the DB renders them: per layer, by target.
     let mut delegations: Vec<_> = spec
         .delegates
@@ -70,6 +72,19 @@ fn declarations(spec: &Spec) -> Vec<String> {
         delegations.into_iter().map(|(from, target, item)| format!("from layer {from} to {target}: {item}")).collect(),
     );
     out
+}
+
+/// `decls` with the parser's owner (the `system` line before it) cleared for every qualified
+/// name: layer resolution takes the owner of `S.H` from its qualifier alone.
+fn without_owner_lines_of_qualified<T: Clone>(decls: &[T], name_and_owner: impl Fn(&mut T) -> (&String, &mut Option<usize>)) -> Vec<T> {
+    let mut decls = decls.to_vec();
+    for decl in &mut decls {
+        let (name, owner) = name_and_owner(decl);
+        if name.contains('.') {
+            *owner = None;
+        }
+    }
+    decls
 }
 
 fn debug_all<T: std::fmt::Debug>(items: &[T]) -> Vec<String> {
