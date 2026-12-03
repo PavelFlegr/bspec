@@ -182,6 +182,11 @@ pub struct SystemDecl {
     pub layer_idx: usize,
     pub groups: Vec<String>,
     pub group_idxs: Vec<usize>,
+    /// In a resolved view: the `system` lines of lower layers merged into this one (they may
+    /// add groups). Two views share the system only if they share these too (see `report`).
+    /// Repeated lines in one layer are merged by the parser without a trace: every view has
+    /// all of them.
+    pub redeclared_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]

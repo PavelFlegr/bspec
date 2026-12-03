@@ -1,0 +1,12 @@
+// A reference is resolved in the layer that wrote it: base's `call F` inside system Pay means
+// `Pay.F` (external: egress). Leaf `eng` adding an unowned `F` used to capture it in eng's view.
+// expect: finding PII_EGRESS
+layer base
+group InternalSystem
+system Pay
+system Vendor
+resource A { states { X } ssn : pii int }
+action Pay.F(n: int) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a.ssn) } }
+layer eng refines base
+action F(n: int) { on NotFound on ResourceUnavailable on Timeout on Ok }

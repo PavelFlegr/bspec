@@ -1,0 +1,12 @@
+// Base's `permission P on F` guards `Pay.F` (the only `F` in base). A leaf's unowned `F` used to
+// take the permission over, leaving `Pay.F` unguarded and its CONFUSED_DEPUTY unreported.
+// expect: finding CONFUSED_DEPUTY
+layer base
+group Customer
+system Pay
+resource A { states { X } bal : int }
+relation owner(Actor, A)
+permission P on F(actor, a) { actor in Customer }
+action Pay.F(a: A) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok { tx "T" locks(a) { a.bal = 0 } } }
+layer eng refines base
+action F(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }

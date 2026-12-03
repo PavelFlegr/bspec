@@ -1,0 +1,10 @@
+// Base's header `calls F` means `Pay.F` (200ms, over G's 100ms budget). A leaf's unowned `F`
+// (no timeout) used to replace it in the leaf view and hide the finding.
+// expect: finding TIMEOUT_BUDGET_EXCEEDED
+layer base
+system Pay
+resource A { states { X } }
+action Pay.F(a: A) timeout 200ms { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Pay.G(a: A) timeout 100ms calls F { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines base
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }

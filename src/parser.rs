@@ -332,6 +332,7 @@ impl<'a, 's> Parser<'a, 's> {
                 layer_idx: self.current_layer,
                 groups,
                 group_idxs: Vec::new(),
+                redeclared_at: Vec::new(),
             });
             self.current_system = Some(idx);
         }
@@ -502,6 +503,14 @@ impl<'a, 's> Parser<'a, 's> {
             self.current_layer = idx;
             if parent_name.is_some() {
                 self.spec.layers[idx].parent_name = parent_name;
+            }
+            // An explicit `layer default` after declarations outside any layer names the layer
+            // those declarations went to; it is a declared layer from now on, so it must not be
+            // rejected as "declaration outside any `layer`" (it is part of every view below it).
+            let layer = &mut self.spec.layers[idx];
+            if layer.is_implicit {
+                layer.is_implicit = false;
+                layer.loc = loc;
             }
         } else {
             self.current_layer = self.spec.layers.len();
@@ -918,7 +927,8 @@ impl<'a, 's> Parser<'a, 's> {
         let mut out = Vec::new();
         if self.eat(&TokenKind::Spawns) {
             loop {
-                out.push(self.expect_ident()?);
+                // `spawns Pay.E` names the event of one system, like `spawn Pay.E(...)`.
+                out.push(self.parse_qualified_name()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
