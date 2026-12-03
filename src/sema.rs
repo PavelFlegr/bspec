@@ -496,7 +496,9 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
         );
     }
     for a in &spec.actions {
-        crate::layers::check_duplicate_branches(names, &format!("action '{}'", a.name), &a.branches, errors);
+        let owner = format!("action '{}'", a.name);
+        crate::layers::check_duplicate_branches(names, &owner, &a.branches, errors);
+        crate::layers::check_fault_list(names, &owner, a.loc, &a.declared_faults, errors);
     }
     for p in &spec.permissions {
         // Parameters carry no individual location; report them at the permission.

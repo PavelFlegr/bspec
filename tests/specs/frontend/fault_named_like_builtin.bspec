@@ -1,0 +1,6 @@
+// A fault named like a built-in category can never get its own `on` branch (`on Timeout`
+// is the built-in one), so it used to produce an unfixable UNHANDLED_EDGE_CASE.
+// expect: error action 'F' declares fault 'Timeout', which is a built-in outcome category
+// expect: error action 'F' declares fault 'Ok', which is a built-in outcome category
+resource A { states { X } }
+action F(a: A) faults { Timeout, Ok } { on NotFound on ResourceUnavailable on Timeout on Ok }

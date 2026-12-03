@@ -192,7 +192,9 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
-            check_duplicate_branches(&names, &format!("refine action '{}'", ra.name), &ra.branches, &mut errors);
+            let owner = format!("refine action '{}'", ra.name);
+            check_duplicate_branches(&names, &owner, &ra.branches, &mut errors);
+            check_fault_list(&names, &owner, ra.loc, &ra.declared_faults, &mut errors);
             if ra.idempotent {
                 spec.actions[aidx].idempotent = true;
             }
@@ -508,6 +510,30 @@ pub fn check_duplicate_branches(names: &SourceNames, owner: &str, branches: &[Br
                 names.at(br.loc),
                 br.category.as_str(),
                 subcode,
+                owner
+            ));
+        }
+    }
+}
+
+/// A declared fault must be a new name: one spelled like a built-in category (`Timeout`)
+/// could never get its own `on` branch, since `on Timeout` means the built-in outcome, so
+/// it would stay unhandled forever. A repeated name is a typo or a merge leftover.
+/// Fault names carry no individual location; errors point at the declaring action.
+pub fn check_fault_list(names: &SourceNames, owner: &str, loc: SrcLoc, faults: &[String], errors: &mut Vec<String>) {
+    for (i, fault) in faults.iter().enumerate() {
+        if ErrorCategory::from_name(fault).fault_name().is_none() {
+            errors.push(format!(
+                "{}: semantic error: {} declares fault '{}', which is a built-in outcome category; give the fault its own name",
+                names.at(loc),
+                owner,
+                fault
+            ));
+        } else if faults[..i].contains(fault) {
+            errors.push(format!(
+                "{}: semantic error: duplicate fault '{}' in {}",
+                names.at(loc),
+                fault,
                 owner
             ));
         }

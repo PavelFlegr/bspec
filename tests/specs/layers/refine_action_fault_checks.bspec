@@ -1,0 +1,8 @@
+// `refine action ... faults { ... }` gets the same checks as an action's own list.
+// expect: error refine action 'F' declares fault 'NotFound', which is a built-in outcome category
+// expect: error duplicate fault 'Boom' in refine action 'F'
+layer root
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }
+layer eng refines root
+refine action F faults { Boom, NotFound, Boom } { on Boom }
