@@ -1,5 +1,6 @@
 mod ast;
 mod codegen_go;
+mod codegen_rust;
 mod db;
 mod deep_stack;
 mod diff;
@@ -24,7 +25,7 @@ use std::process;
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] <file1.bspec> [file2.bspec ...]");
-    eprintln!("  bspec-rs compile  [--target go] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
+    eprintln!("  bspec-rs compile  [--target go|rust] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] <file1.bspec> [...]");
     eprintln!("  bspec-rs optimize [--layer <name>] <file1.bspec> [file2.bspec ...]");
     eprintln!("  bspec-rs diff     <old.bspec> <new.bspec>");
     eprintln!("  bspec-rs migrate  <old.bspec> <new.bspec> [--out <dir>]");
@@ -211,8 +212,8 @@ fn run_command() {
             print_usage();
             process::exit(2);
         }
-        if target != "go" {
-            eprintln!("error: unsupported target '{}' (supported: go)", target);
+        if target != "go" && target != "rust" {
+            eprintln!("error: unsupported target '{}' (supported: go, rust)", target);
             process::exit(2);
         }
         let mut spec = ast::Spec::default();
@@ -251,16 +252,22 @@ fn run_command() {
         let pkg = pkg_name
             .or_else(|| spec.subsystems.first().cloned())
             .unwrap_or_else(|| "bspecgen".to_string());
-        match codegen_go::compile_to_go(&spec, Path::new(&out_dir), &pkg) {
-            Ok(res) => {
+        let compiled_files = if target == "rust" {
+            codegen_rust::compile_to_rust(&spec, Path::new(&out_dir), &pkg).map(|r| r.files)
+        } else {
+            codegen_go::compile_to_go(&spec, Path::new(&out_dir), &pkg).map(|r| r.files)
+        };
+        match compiled_files {
+            Ok(files) => {
                 println!(
-                    "Compiled {} -> {} ({} files, target=go, pkg={})",
+                    "Compiled {} -> {} ({} files, target={}, pkg={})",
                     label,
                     out_dir,
-                    res.files.len(),
+                    files.len(),
+                    target,
                     pkg.to_lowercase()
                 );
-                for f in res.files {
+                for f in files {
                     println!("  {}", f);
                 }
             }
