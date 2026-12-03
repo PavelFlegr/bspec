@@ -2,12 +2,12 @@
 //!
 //! A multi-leaf spec is verified once per leaf view, and every view contains the shared
 //! ancestor layers, so a finding an ancestor causes is found by every view. Each distinct
-//! finding (same kind, source location, subject and message, about the same rule
-//! declarations) is printed and counted once,
-//! in the first view that finds it.
+//! finding (same kind, source location, subject and message, caused by the same source
+//! declarations: see `finding_context`) is printed and counted once, in the first view that
+//! finds it.
 
-use crate::ast::{SrcLoc, Spec};
-use crate::verify::{json_escape_str, VerifyFinding};
+use crate::ast::{ParamDecl, SrcLoc, Spec, ValueType};
+use crate::verify::{json_escape_str, verify_spec_collect, VerifyFinding, VerifyOptions};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -40,9 +40,9 @@ fn source_path<'s>(spec: &'s Spec, loc: SrcLoc) -> &'s str {
 type DeclId<'s> = (&'s str, usize, usize);
 
 /// What makes two views' findings the same finding: the same text at the same place, about
-/// the same declarations. Rules are resolved per view, so `rule 'R'` in two leaf views may
-/// name two different rules, and the same contradiction message may blame a shared rule for
-/// two different rule sets; `context` tells those apart.
+/// the same source declarations. A view composes its declarations from several layers, so the
+/// same message about `F` in two leaf views may be caused by two different `refine action F`
+/// blocks (fixed by two different edits); `context` tells those apart.
 #[derive(PartialEq, Eq, Hash)]
 struct FindingKey<'s> {
     kind: &'s str,
@@ -64,19 +64,25 @@ fn rule_names_in_message(message: &str) -> impl Iterator<Item = &str> {
     message.split("rule '").skip(1).filter_map(|rest| rest.split('\'').next())
 }
 
-/// The view's declarations a finding depends on, beyond its own location.
+/// The view's source declarations a finding depends on, beyond its own location: the
+/// declarations its subject resolves to (with every refinement), and the rules it involves.
 fn finding_context<'s>(spec: &'s Spec, finding: &VerifyFinding) -> Vec<DeclId<'s>> {
-    let mut context: Vec<DeclId> = Vec::new();
+    let mut context: Vec<DeclId> = subject_declarations(spec, &finding.subject)
+        .into_iter()
+        .map(|loc| decl_id(spec, loc))
+        .collect();
     match finding.kind.as_str() {
-        // A contradiction is a property of the rule set up to the blamed rule (or all of it).
         "RULE_CONTRADICTION" => {
-            let blamed = rule_names_in_message(&finding.message).next();
-            for rule in &spec.rules {
-                context.push(decl_id(spec, rule.loc));
-                if Some(rule.name.as_str()) == blamed {
-                    break;
-                }
-            }
+            let blamed = rule_names_in_message(&finding.message)
+                .next()
+                .and_then(|name| spec.rules.iter().position(|r| r.name == name));
+            let rules = match blamed {
+                Some(blamed) => contradiction_core(spec, blamed),
+                // No rule is blamed: the whole rule set is contradictory.
+                None => (0..spec.rules.len()).collect(),
+            };
+            context.extend(rules.into_iter().map(|r| decl_id(spec, spec.rules[r].loc)));
+            return context;
         }
         // Whether a permission is satisfiable depends on the rules and the action's permissions.
         "DEAD_PERMISSION" => {
@@ -96,7 +102,96 @@ fn finding_context<'s>(spec: &'s Spec, finding: &VerifyFinding) -> Vec<DeclId<'s
     context
 }
 
+/// Where the declarations a finding about `subject` depends on come from: the action, event,
+/// resource or liveness property of that name with every `refine` / `delegate` that changed
+/// it in this view, the resources of its parameters (their states decide which outcomes a
+/// flow must handle), and, transitively, the actions it calls and events it spawns.
+fn subject_declarations(spec: &Spec, subject: &str) -> Vec<SrcLoc> {
+    let mut locs: Vec<SrcLoc> = Vec::new();
+    let resource_locs = |res_idx: usize, locs: &mut Vec<SrcLoc>| {
+        let r = &spec.resources[res_idx];
+        locs.push(r.loc);
+        locs.extend(&r.refined_at);
+    };
+    let param_resources = |params: &[ParamDecl], locs: &mut Vec<SrcLoc>| {
+        for p in params {
+            if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
+                resource_locs(r, locs);
+            }
+        }
+    };
+
+    let mut pending: Vec<&str> = vec![subject];
+    let mut visited: Vec<&str> = Vec::new();
+    while let Some(name) = pending.pop() {
+        if visited.contains(&name) {
+            continue;
+        }
+        visited.push(name);
+        if let Some(act) = spec.actions.iter().find(|a| a.name == name) {
+            locs.push(act.loc);
+            locs.extend(&act.refined_at);
+            param_resources(&act.params, &mut locs);
+            pending.extend(act.calls.iter().map(String::as_str));
+            pending.extend(act.branches.iter().flat_map(|b| b.spawns.iter().map(String::as_str)));
+        }
+        if let Some(ev) = spec.events.iter().find(|e| e.name == name) {
+            locs.push(ev.loc);
+            param_resources(&ev.params, &mut locs);
+            pending.extend(ev.calls.iter().map(String::as_str));
+            for h in &ev.handlers {
+                pending.extend(h.calls.iter().chain(&h.spawns).map(String::as_str));
+            }
+        }
+        if let Some(r) = spec.resources.iter().position(|r| r.name == name) {
+            resource_locs(r, &mut locs);
+        }
+        if let Some(lv) = spec.liveness.iter().find(|l| l.name == name) {
+            locs.push(lv.loc);
+            if let Some(r) = lv.res_idx {
+                resource_locs(r, &mut locs);
+            }
+        }
+    }
+    locs
+}
+
+/// The rules a contradiction blamed on rule `blamed` actually needs: a minimal subset of the
+/// rules up to `blamed` that still contradicts, found by dropping each earlier rule in turn
+/// when the rest still conflict. Two leaf views that interleave unrelated rules of their own
+/// (`rule R2` in one leaf) then agree on the same base-layer contradiction. `blamed` itself is
+/// always needed: the rules before it are satisfiable together.
+fn contradiction_core(spec: &Spec, blamed: usize) -> Vec<usize> {
+    let mut core: Vec<usize> = (0..=blamed).collect();
+    for candidate in 0..blamed {
+        let without: Vec<usize> = core.iter().copied().filter(|&r| r != candidate).collect();
+        if rules_contradict(spec, &without) {
+            core = without;
+        }
+    }
+    core
+}
+
+/// Whether the rules `rule_idxs` of `spec` alone are contradictory (an undecided check counts
+/// as not contradictory, which keeps the rule in the core: more context, never a wrong merge).
+fn rules_contradict(spec: &Spec, rule_idxs: &[usize]) -> bool {
+    let mut rules_only = Spec {
+        rules: rule_idxs.iter().map(|&r| spec.rules[r].clone()).collect(),
+        actions: Vec::new(),
+        events: Vec::new(),
+        permissions: Vec::new(),
+        liveness: Vec::new(),
+        ..spec.clone()
+    };
+    rules_only.refine_actions.clear();
+    let opts = VerifyOptions { scope: 3, json_mode: false };
+    verify_spec_collect("", &rules_only, opts).iter().any(|f| f.kind == "RULE_CONTRADICTION")
+}
+
 fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>]) -> Vec<DedupedView<'v, 'a>> {
+    // Contexts only matter when there is another view to compare with; computing one may
+    // re-check rule subsets (`contradiction_core`).
+    let several_views = views.len() > 1;
     let mut seen: HashSet<FindingKey<'v>> = HashSet::new();
     views
         .iter()
@@ -112,7 +207,7 @@ fn dedupe_views<'v, 'a>(views: &'v [ViewResult<'a>]) -> Vec<DedupedView<'v, 'a>>
                     subject: &f.subject,
                     branch: f.branch.as_deref(),
                     message: &f.message,
-                    context: finding_context(view.spec, f),
+                    context: if several_views { finding_context(view.spec, f) } else { Vec::new() },
                 };
                 if seen.insert(key) {
                     new_findings.push(f);

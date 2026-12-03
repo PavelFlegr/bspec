@@ -188,6 +188,7 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
+            spec.actions[aidx].refined_at.push(ra.loc);
             let owner = format!("refine action '{}'", ra.name);
             check_duplicate_branches(&names, &owner, &ra.branches, &mut errors);
             check_fault_list(&names, &owner, ra.loc, &ra.declared_faults, &mut errors);
@@ -256,7 +257,9 @@ pub fn resolve_layers(
     //      this view, so the ancestor's handlers for them are never required here.
     //    - Upper layer: ONLY the faults delegated into `chain` (or handled in `chain`).
     for act in &mut spec.actions {
-        act.delegated_faults = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
+        let (delegated_faults, delegated_at) = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
+        act.delegated_faults = delegated_faults;
+        act.refined_at.extend(delegated_at);
         if is_bottom_layer {
             act.required_faults = act.declared_faults.clone();
         } else {
@@ -533,20 +536,22 @@ fn check_delegated_faults_declared(names: &SourceNames, spec: &Spec, d: &Delegat
 }
 
 /// Fault names that any layer (in this chain or not) delegates for `action_name` to a layer
-/// of `chain`.
-fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> Vec<String> {
+/// of `chain`, and where those delegations are.
+fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> (Vec<String>, Vec<SrcLoc>) {
     let mut faults: Vec<String> = Vec::new();
+    let mut delegated_at: Vec<SrcLoc> = Vec::new();
     for d in delegates {
         if !d.target_layer_idx.is_some_and(|t| chain.contains(&t)) {
             continue;
         }
         for item in &d.items {
-            let DelegateItem::ActionCategories { action_name: name, categories, .. } = item else {
+            let DelegateItem::ActionCategories { action_name: name, categories, loc } = item else {
                 continue;
             };
             if name != action_name {
                 continue;
             }
+            delegated_at.push(*loc);
             for fname in categories.iter().filter_map(|c| c.fault_name()) {
                 if !faults.iter().any(|f| f == fname) {
                     faults.push(fname.to_string());
@@ -554,7 +559,7 @@ fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], acti
             }
         }
     }
-    faults
+    (faults, delegated_at)
 }
 
 /// Declarations outside any `layer` line live in the implicit `default` root layer. When the
@@ -631,6 +636,7 @@ fn apply_refine_resource(
         return;
     };
     check_map_entries(names, &spec.resources[ridx], rr, errors);
+    spec.resources[ridx].refined_at.push(rr.loc);
 
     // A resource declared in this very layer has no parent version, so its extra states
     // need no map: they are plain states of this layer, like those in the declaration.

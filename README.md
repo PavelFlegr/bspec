@@ -35,9 +35,16 @@ of the new one. A change found in several views is listed once.
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
-Findings count as the same only when kind, location and message match and the rules they depend
-on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
-reported in its own view).
+Findings count as the same only when kind, location and message match and they are caused by the
+same source declarations, i.e. one edit would fix both:
+- the action, event, resource or liveness property the finding is about, with every `refine` and
+  `delegate` that changed it in that view, the resources of its parameters (with their
+  refinements), and the actions and events it calls or spawns (transitively). So a
+  `refine action F faults { Boom }` in each of two leaves gives one finding per leaf;
+- the rules it names (a leaf's own rule `R` is a different rule from another leaf's `R`);
+- for `RULE_CONTRADICTION`, a minimal set of rules up to the blamed one that still contradicts
+  (a leaf rule merely declared between two conflicting base rules does not count), so the same
+  base-layer contradiction is reported once, and contradictions of different rule sets per view.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
