@@ -289,6 +289,9 @@ pub struct ResourceDecl {
     pub initial_state_idx: Option<usize>,
     pub fields: Vec<FieldDecl>,
     pub indexes: Vec<IndexDecl>,
+    /// `refine resource` blocks applied to this resource in the resolved view, in order.
+    /// Two views share the resource only if they share these too (see `report`).
+    pub refined_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -465,6 +468,9 @@ pub struct ActionDecl {
     /// Other actions called by this action (from header `calls` or `body` statements).
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
+    /// `refine action` blocks and `delegate` items that changed this action in the resolved
+    /// view, in order. Two views share the action only if they share these too (see `report`).
+    pub refined_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]

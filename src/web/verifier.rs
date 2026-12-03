@@ -91,17 +91,39 @@ const OPTIONS: VerifyOptions = VerifyOptions { scope: 3, json_mode: false };
 /// Runs the checks on `spec` until `deadline` or until `cancel` is set. Returns the findings
 /// and whether every check ran to completion.
 ///
-/// When the solver gave up because of the deadline or cancellation, `INCONCLUSIVE` findings
-/// are dropped: they say "the solver could not decide", which is not true of a query that
-/// was merely cut short, and the report is marked incomplete anyway.
+/// The verifier itself checks `deadline` between checks, including while it sets up (see
+/// `verify_spec_collect_until`); the solver gives up on the query it is running.
 fn run_checks(spec: &Spec, deadline: Instant, cancel: Arc<AtomicBool>) -> (Vec<VerifyFinding>, bool) {
     let ((findings, all_checks_ran), solver_gave_up) =
         cancellation::run_cancellable(deadline, cancel, || verify::verify_spec_collect_until(spec, OPTIONS, deadline));
-    if solver_gave_up {
-        (findings.into_iter().filter(|f| f.kind != "INCONCLUSIVE").collect(), false)
-    } else {
-        (findings, all_checks_ran)
+    let complete = all_checks_ran && !solver_gave_up;
+    (findings_to_keep(findings, complete, solver_gave_up), complete)
+}
+
+/// Findings some check derives from a solver answer of "unknown" taken as "possible", which
+/// is only safe when the run is complete:
+/// - `LIVENESS_VIOLATION`: an undecided state transition is kept as possible (it may open a
+///   way into a trap). A complete run also reports that liveness was undecided, but a run
+///   cut short stops before that note, and a cut-short query is "unknown" too.
+/// - `CONFUSED_DEPUTY`: a write the solver could not prove to be a credit counts as a debit.
+///
+/// Other checks need a "sat" answer (a counterexample) to report, or treat "unknown" as
+/// "no finding" (e.g. dead branches need an "unsat" proof).
+const KINDS_TRUSTING_UNDECIDED_ANSWERS: &[&str] = &["LIVENESS_VIOLATION", "CONFUSED_DEPUTY"];
+
+/// The findings a report keeps. A run cut short drops the kinds that may rest on a query that
+/// was interrupted (`KINDS_TRUSTING_UNDECIDED_ANSWERS`); and when the solver gave up on a
+/// query, also `INCONCLUSIVE`: "the solver could not decide" is not true of a query that was
+/// merely cut short. The report is marked incomplete (budget exceeded) anyway.
+fn findings_to_keep(findings: Vec<VerifyFinding>, complete: bool, solver_gave_up: bool) -> Vec<VerifyFinding> {
+    if complete {
+        return findings;
     }
+    findings
+        .into_iter()
+        .filter(|f| !KINDS_TRUSTING_UNDECIDED_ANSWERS.contains(&f.kind.as_str()))
+        .filter(|f| !(solver_gave_up && f.kind == "INCONCLUSIVE"))
+        .collect()
 }
 
 /// Checks the `layer_name` view of `source` and verifies it until `deadline` (or until
@@ -121,6 +143,17 @@ pub fn verify_layer(source: &str, layer_name: &str, deadline: Instant, cancel: A
             }
         }
     };
+    // Parsing and sema cannot be interrupted; if they used up the budget, do not start
+    // setting up the checks (which for a large spec costs much time and memory of its own).
+    if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+        return LayerReport {
+            status: ReportStatus::BudgetExceeded,
+            elapsed_ms: elapsed_ms(),
+            errors: Vec::new(),
+            findings: Vec::new(),
+            finding_count: 0,
+        };
+    }
     let (all_findings, complete) = run_checks(&spec, deadline, cancel);
     let (findings, finding_count) = distinct_findings(all_findings, MAX_STORED_FINDINGS);
     LayerReport {
@@ -441,17 +474,54 @@ mod tests {
         assert_eq!(report.status, ReportStatus::Verified, "{:?}", report.errors);
     }
 
-    #[test]
-    fn repeated_findings_are_counted_once_and_capped() {
-        let finding = |subject: &str| VerifyFinding {
-            kind: "K".to_string(),
+    fn finding(kind: &str, subject: &str) -> VerifyFinding {
+        VerifyFinding {
+            kind: kind.to_string(),
             subject: subject.to_string(),
             branch: None,
             rule: None,
             loc: crate::ast::SrcLoc { line: 1, col: 1, file: 0 },
             message: "m".to_string(),
             counterexample_json: None,
+        }
+    }
+
+    /// A run cut short keeps only findings that do not rest on "unknown" solver answers: an
+    /// interrupted query answers "unknown", which liveness takes as a possible transition.
+    #[test]
+    fn a_cut_short_run_drops_findings_that_trust_undecided_answers() {
+        let kinds = |findings: Vec<VerifyFinding>| findings.into_iter().map(|f| f.kind).collect::<Vec<_>>();
+        let all = || {
+            ["LIVENESS_VIOLATION", "CONFUSED_DEPUTY", "INCONCLUSIVE", "INVARIANT_VIOLATION"]
+                .iter()
+                .map(|kind| finding(kind, "S"))
+                .collect::<Vec<_>>()
         };
+        assert_eq!(kinds(findings_to_keep(all(), true, false)).len(), 4);
+        assert_eq!(kinds(findings_to_keep(all(), false, false)), ["INCONCLUSIVE", "INVARIANT_VIOLATION"]);
+        assert_eq!(kinds(findings_to_keep(all(), false, true)), ["INVARIANT_VIOLATION"]);
+    }
+
+    /// Sema can use up a view's budget on its own; the checks' setup (quadratic in a chain of
+    /// groups) must then not start at all.
+    #[test]
+    fn no_check_setup_starts_once_the_budget_is_spent() {
+        // A deadline that has already passed by the time sema finishes stands in for a spec
+        // whose parsing and sema used up the whole budget (sema is near-linear now, so no
+        // valid spec is reliably slow enough to exhaust it on its own).
+        let mut source = String::from("layer base\ngroup g0\n");
+        for i in 1..1000 {
+            source.push_str(&format!("group g{} in g{}\n", i, i - 1));
+        }
+        let started = Instant::now();
+        let report = verify_layer(&source, "base", started, Arc::new(AtomicBool::new(false)));
+        assert_eq!(report.status, ReportStatus::BudgetExceeded);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn repeated_findings_are_counted_once_and_capped() {
+        let finding = |subject: &str| finding("K", subject);
         let findings: Vec<_> = (0..10).flat_map(|i| [finding(&i.to_string()), finding(&i.to_string())]).collect();
         let (kept, distinct) = distinct_findings(findings, 3);
         assert_eq!(distinct, 10);

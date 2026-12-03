@@ -780,6 +780,7 @@ impl<'a, 's> Parser<'a, 's> {
             initial_state_idx: None,
             fields,
             indexes,
+            refined_at: Vec::new(),
         })
     }
 
@@ -1323,6 +1324,7 @@ impl<'a, 's> Parser<'a, 's> {
             delegated_faults: Vec::new(),
             calls,
             branches,
+            refined_at: Vec::new(),
         })
     }
 

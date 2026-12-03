@@ -242,7 +242,15 @@ const SEED_EXAMPLE_KEY: &str = "seed_example";
 ///    which made `timeout 0ms` indistinguishable from no timeout).
 /// 2: `distributed_lock` and `action_branches.subcode` are NULL when absent (earlier versions
 ///    stored '', which made `serialized("")` and `on X("")` indistinguishable from none).
-const DATA_VERSION: i64 = 2;
+/// 3: the same conversion again, once: the seeded banking example (and `/api/reset`) still
+///    stored '' subcodes in DBs already stamped version 2, so those showed `on X("")`.
+const DATA_VERSION: i64 = 3;
+
+/// Turns the '' that older versions stored for "no lock" / "no subcode" into NULL. These are
+/// the only nullable text columns; every other '' means "empty" and is rendered as nothing.
+const EMPTY_SENTINELS_TO_NULL: &str = "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
+     UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';
+     UPDATE action_branches SET subcode = NULL WHERE subcode = '';";
 
 fn create_table_sql(table: &str, columns: &str) -> String {
     format!("CREATE TABLE IF NOT EXISTS {} (\n    {}\n);", table, columns)
@@ -439,12 +447,11 @@ impl Db {
         if data_version < 1 {
             self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
         }
-        if data_version < 2 {
-            self.exec(
-                "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
-                 UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';
-                 UPDATE action_branches SET subcode = NULL WHERE subcode = '';",
-            )?;
+        // Versions 2 and 3 run the same conversion; a DB older than 2 needs it only once.
+        // Version 3 also rewrites a deliberately imported `on X("")` of a version-2 DB as
+        // `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
+        if data_version < 3 {
+            self.exec(EMPTY_SENTINELS_TO_NULL)?;
         }
         self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
     }
@@ -661,19 +668,21 @@ impl Db {
             "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, faults_csv, calls_csv) VALUES (?, 'Ledger', 'Ledger.PostTransfer', 0, 1, 'req_id', 'src: Account, dst: Account, amount: int, req_id: key', '', '')",
             &[BindVal::Int(prod)],
         )?;
+        // A branch without a subcode stores NULL: '' would render as `on X("")`, a different
+        // outcome than `on X` (see DATA_VERSION 2 and 3).
         for (ord, cat, sub) in [
-            (0, "Unauthorized", ""),
-            (1, "NotFound", ""),
-            (2, "InvalidState", ""),
-            (3, "RuleViolation", "insufficient_funds"),
-            (4, "DuplicateRequest", ""),
-            (5, "ResourceUnavailable", ""),
-            (6, "Timeout", ""),
-            (7, "Ok", ""),
+            (0, "Unauthorized", None),
+            (1, "NotFound", None),
+            (2, "InvalidState", None),
+            (3, "RuleViolation", Some("insufficient_funds")),
+            (4, "DuplicateRequest", None),
+            (5, "ResourceUnavailable", None),
+            (6, "Timeout", None),
+            (7, "Ok", None),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, ?)",
-                &[BindVal::Int(act_ledger), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub)],
+                &[BindVal::Int(act_ledger), BindVal::Int(ord), BindVal::Text(cat), BindVal::OptText(sub)],
             )?;
         }
 
@@ -684,20 +693,20 @@ impl Db {
         let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    assume src.state == Active and amount > 0 and src.balance >= amount\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
         let prod_timeout_flow = "tx \"RefundOnTimeout\" locks(src) {\n    assume src.state == Active and amount >= 0\n    src.balance = src.balance + amount\n}";
         for (ord, cat, sub, body) in [
-            (0, "Unauthorized", "", ""),
-            (1, "NotFound", "", ""),
-            (2, "InvalidState", "", ""),
-            (3, "RuleViolation", "bad_amount", ""),
-            (4, "RuleViolation", "insufficient_funds", ""),
-            (5, "ConcurrencyConflict", "", ""),
-            (6, "DuplicateRequest", "", ""),
-            (7, "ResourceUnavailable", "", ""),
-            (8, "Timeout", "", prod_timeout_flow),
-            (9, "Ok", "", prod_ok_flow),
+            (0, "Unauthorized", None, ""),
+            (1, "NotFound", None, ""),
+            (2, "InvalidState", None, ""),
+            (3, "RuleViolation", Some("bad_amount"), ""),
+            (4, "RuleViolation", Some("insufficient_funds"), ""),
+            (5, "ConcurrencyConflict", None, ""),
+            (6, "DuplicateRequest", None, ""),
+            (7, "ResourceUnavailable", None, ""),
+            (8, "Timeout", None, prod_timeout_flow),
+            (9, "Ok", None, prod_ok_flow),
         ] {
             self.execute(
                 "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, ?, ?)",
-                &[BindVal::Int(act_p), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(sub), BindVal::Text(body)],
+                &[BindVal::Int(act_p), BindVal::Int(ord), BindVal::Text(cat), BindVal::OptText(sub), BindVal::Text(body)],
             )?;
         }
 
@@ -756,7 +765,7 @@ impl Db {
             (4, "Ok", "return 0"),
         ] {
             self.execute(
-                "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, '', ?)",
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode, body_txt) VALUES (?, ?, ?, NULL, ?)",
                 &[BindVal::Int(act_fraud), BindVal::Int(ord), BindVal::Text(cat), BindVal::Text(body)],
             )?;
         }
@@ -767,12 +776,12 @@ impl Db {
         )?;
         let timeout_flow = "tx \"ScheduleReconciliation\" {\n    spawn ReconciliationRequired\n}";
         self.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', '', '', ?)",
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', NULL, '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
         )?;
         let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance and src != dst\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
         self.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', '', '', ?)",
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', NULL, '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],
         )?;
 
@@ -840,7 +849,7 @@ impl Db {
         )?;
         for (ord, cat) in [(0, "PaymentRailDown"), (1, "PaymentRailRejected")] {
             self.execute(
-                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, '')",
+                "INSERT INTO action_branches (action_id, sort_order, category, subcode) VALUES (?, ?, ?, NULL)",
                 &[BindVal::Int(act_e), BindVal::Int(ord), BindVal::Text(cat)],
             )?;
         }
@@ -874,11 +883,14 @@ impl Db {
         spec: &Spec,
         parse_fresh: impl Fn() -> Result<Spec, String>,
     ) -> Result<(), String> {
-        let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
-        if explicit_layers > MAX_LAYERS {
-            return Err(format!("spec has {} layers; at most {} are supported", explicit_layers, MAX_LAYERS));
-        }
+        check_layer_count(spec)?;
         check_layer_views(label, parse_fresh, ViewCheck::Semantics).map_err(|e| format!("spec rejected: {}", e))?;
+        self.store_exactly(spec)
+    }
+
+    /// Replaces all data with `spec`, but only if the stored copy, rendered and parsed back,
+    /// says exactly what `spec` says (see `stored_copy`). The caller has checked the spec.
+    pub fn store_exactly(&self, spec: &Spec) -> Result<(), String> {
         self.replace_from_spec_if(spec, || {
             let stored = parse_source("stored.bspec", &self.render_all_bspec()?)
                 .map_err(|e| format!("internal error: the stored spec no longer parses: {}", e))?;
@@ -892,17 +904,11 @@ impl Db {
     fn replace_from_spec_inner(&self, spec: &Spec) -> Result<(), String> {
         self.exec("DELETE FROM layers;")?;
 
-        let default_sub = spec
-            .subsystems
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("Main");
-
         let mut layer_ids: Vec<i64> = Vec::new();
         if spec.layers.is_empty() {
             let lid = self.execute(
                 "INSERT INTO layers (name, parent_name, subsystem, sort_order) VALUES ('default', NULL, ?, 0)",
-                &[BindVal::Text(default_sub)],
+                &[BindVal::Text(layer_subsystem(spec, 0))],
             )?;
             layer_ids.push(lid);
         } else {
@@ -912,7 +918,7 @@ impl Db {
                     &[
                         BindVal::Text(&l.name),
                         BindVal::OptText(l.parent_name.as_deref()),
-                        BindVal::Text(default_sub),
+                        BindVal::Text(layer_subsystem(spec, i)),
                         BindVal::Int(i as i64),
                     ],
                 )?;
@@ -1260,19 +1266,6 @@ impl Db {
                 out.push_str(&format!("group {} in {}\n", name, parents));
             }
         }
-        // Systems (also usable as Actors in permissions)
-        let systems = self.query(
-            "SELECT name, groups_csv FROM systems WHERE layer_id = ? ORDER BY id",
-            &[BindVal::Int(layer.id)],
-            |r| (r.text(0), r.text(1)),
-        )?;
-        for (name, grps) in systems {
-            if grps.trim().is_empty() {
-                out.push_str(&format!("system {}\n", name));
-            } else {
-                out.push_str(&format!("system {} in {}\n", name, grps));
-            }
-        }
         out.push('\n');
 
         // Delegations grouped by target_layer
@@ -1399,10 +1392,45 @@ impl Db {
             ));
         }
 
-        // Actions & Refinements
+        // A `system X` line makes X the owner of every action and event after it, up to the
+        // next `layer` line; nothing ends that. So the actions and events no system owns come
+        // first, then every system of the layer is declared, then the owned ones (each after
+        // its own `system X` line). Declaring the systems at the top would hand the unowned
+        // ones to the last system declared.
+        self.render_actions(layer.id, Ownership::Unowned, &mut out)?;
+        self.render_events(layer.id, Ownership::Unowned, &mut out)?;
+        self.render_systems(layer.id, &mut out)?;
+        self.render_actions(layer.id, Ownership::OwnedBySystem, &mut out)?;
+        self.render_events(layer.id, Ownership::OwnedBySystem, &mut out)?;
+
+        Ok(out)
+    }
+
+    /// The `system` lines of a layer (systems also act as actors in permissions).
+    fn render_systems(&self, layer_id: i64, out: &mut String) -> Result<(), String> {
+        let systems = self.query(
+            "SELECT name, groups_csv FROM systems WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer_id)],
+            |r| (r.text(0), r.text(1)),
+        )?;
+        for (name, grps) in &systems {
+            if grps.trim().is_empty() {
+                out.push_str(&format!("system {}\n", name));
+            } else {
+                out.push_str(&format!("system {} in {}\n", name, grps));
+            }
+        }
+        if !systems.is_empty() {
+            out.push('\n');
+        }
+        Ok(())
+    }
+
+    /// The layer's actions and action refinements of the given ownership.
+    fn render_actions(&self, layer_id: i64, ownership: Ownership, out: &mut String) -> Result<(), String> {
         let actions = self.query(
-            "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? ORDER BY id",
-            &[BindVal::Int(layer.id)],
+            &format!("SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? AND {} ORDER BY id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
@@ -1471,10 +1499,14 @@ impl Db {
             out.push_str("}\n\n");
         }
 
-        // Events
+        Ok(())
+    }
+
+    /// The layer's events of the given ownership.
+    fn render_events(&self, layer_id: i64, ownership: Ownership, out: &mut String) -> Result<(), String> {
         let events = self.query(
-            "SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv, distributed_lock FROM events WHERE layer_id = ? ORDER BY id",
-            &[BindVal::Int(layer.id)],
+            &format!("SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv, distributed_lock FROM events WHERE layer_id = ? AND {} ORDER BY id", ownership.sql_condition()),
+            &[BindVal::Int(layer_id)],
             |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.opt_text(7)),
         )?;
         for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
@@ -1524,7 +1556,7 @@ impl Db {
             out.push_str("}\n\n");
         }
 
-        Ok(out)
+        Ok(())
     }
 
     pub fn render_all_bspec(&self) -> Result<String, String> {
@@ -1535,6 +1567,42 @@ impl Db {
         }
         Ok(all)
     }
+}
+
+/// Which actions or events of a layer to render: see `render_layer_bspec`.
+#[derive(Clone, Copy)]
+enum Ownership {
+    Unowned,
+    OwnedBySystem,
+}
+
+impl Ownership {
+    fn sql_condition(self) -> &'static str {
+        match self {
+            Ownership::Unowned => "TRIM(system_name) = ''",
+            Ownership::OwnedBySystem => "TRIM(system_name) <> ''",
+        }
+    }
+}
+
+/// An error if `spec` has more layers than the studio supports.
+pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
+    let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
+    if explicit_layers > MAX_LAYERS {
+        return Err(format!("spec has {} layers; at most {} are supported", explicit_layers, MAX_LAYERS));
+    }
+    Ok(())
+}
+
+/// The subsystem stored for the `layer_index`-th layer of `spec`. The parser keeps
+/// `subsystem` lines as a flat list, without the layer they belong to. A rendered spec (what
+/// `/api/optimize` stores back) has exactly one `subsystem` line per layer, in layer order, so
+/// when the counts match they are paired by position; otherwise every layer gets the first
+/// (or `Main` when there is none).
+fn layer_subsystem(spec: &Spec, layer_index: usize) -> &str {
+    let paired = spec.subsystems.len() == spec.layers.len();
+    let chosen = if paired { spec.subsystems.get(layer_index) } else { spec.subsystems.first() };
+    chosen.map_or("Main", String::as_str)
 }
 
 /* ---- Which specs may be stored ---- */
@@ -2468,5 +2536,91 @@ mod persistence_tests {
         db.query("SELECT distributed_lock FROM events", &[], |r| r.text(0)).unwrap();
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The seeded example (and `/api/reset`) stores "no subcode" as NULL: '' rendered every
+    /// such branch as `on X("")`, a different outcome than the example's `on X`.
+    #[test]
+    fn the_seeded_example_has_no_empty_subcodes() {
+        let db = Db::open(":memory:").unwrap();
+        db.seed_if_new().unwrap();
+        db.reset_to_banking_example().unwrap();
+        let empty = db.query("SELECT COUNT(*) FROM action_branches WHERE subcode = ''", &[], |r| r.int(0)).unwrap();
+        assert_eq!(empty, [0]);
+        let rendered = db.render_all_bspec().unwrap();
+        assert!(!rendered.contains("(\"\")"), "{}", rendered);
+        assert!(rendered.contains("    on RuleViolation(\"insufficient_funds\")\n"), "{}", rendered);
+    }
+
+    /// A DB created by the buggy seed is already stamped version 2, so the version-2
+    /// conversion never ran on it; version 3 converts its '' subcodes and locks once.
+    #[test]
+    fn version_2_databases_lose_their_empty_subcodes_once() {
+        let path = temp_db_path("v2-empty-subcodes");
+        {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            db.exec(
+                "INSERT INTO layers (id, name) VALUES (1, 'base');
+                 INSERT INTO actions (id, layer_id, name, params_decl, distributed_lock) VALUES (1, 1, 'Pay', 'x: int', '');
+                 INSERT INTO action_branches (action_id, category, subcode) VALUES (1, 'Ok', '');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert!(db.render_all_bspec().unwrap().contains("action Pay(x: int) {\n    on Ok\n}"), "{}", db.render_all_bspec().unwrap());
+        assert_eq!(db.query("PRAGMA user_version", &[], |r| r.int(0)).unwrap(), [DATA_VERSION]);
+        // Once converted, an `on X("")` stored later is kept on the next start.
+        db.exec("UPDATE action_branches SET subcode = '';").unwrap();
+        drop(db);
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert!(db.render_all_bspec().unwrap().contains("    on Ok(\"\")\n"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Owner (system name, if any) of every action and event of `source`, by name.
+    fn owners(source: &str) -> Vec<(String, Option<String>)> {
+        let spec = parse_source("t.bspec", source).unwrap();
+        let system_name = |idx: Option<usize>| idx.map(|i| spec.systems[i].name.clone());
+        let actions = spec.actions.iter().map(|a| (format!("action {}", a.name), system_name(a.system_idx)));
+        let events = spec.events.iter().map(|e| (format!("event {}", e.name), system_name(e.system_idx)));
+        actions.chain(events).collect()
+    }
+
+    /// A `system X` line owns every action and event after it in its layer, so the rendering
+    /// must not put one before actions or events no system owns. Adding a system used to hand
+    /// them to it (and e.g. turn a call passing PII into a `PII_EGRESS`).
+    #[test]
+    fn adding_a_system_never_changes_the_owner_of_other_actions() {
+        let source = "layer base\ngroup InternalSystem\nresource C { states { A } initial A ssn: pii int }\n\
+                      action Pay(n: int) { on Ok }\nevent Ping(c: C) { on A }\n\
+                      system Core in InternalSystem\naction Core.Keep(c: C) { on Ok { call Pay(c.ssn) } }\n\
+                      event Tick(c: C) { on A }\n";
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+        let expected = owners(source);
+        assert_eq!(owners(&db.render_all_bspec().unwrap()), expected);
+
+        db.exec("INSERT INTO systems (layer_id, name, groups_csv) SELECT id, 'Vendor', '' FROM layers;").unwrap();
+        let rendered = db.render_all_bspec().unwrap();
+        assert_eq!(owners(&rendered), expected, "{}", rendered);
+        assert!(rendered.contains("system Vendor"), "{}", rendered);
+    }
+
+    /// Each layer keeps its own subsystem when a spec is stored (as `/api/optimize` does with
+    /// the rendered spec), instead of every layer getting the first layer's.
+    #[test]
+    fn each_layer_keeps_its_subsystem() {
+        let source = "subsystem Payments\nlayer base\nresource R { states { A } initial A }\n\
+                      subsystem Ledger\nlayer eng refines base\n";
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("t.bspec", &parse_source("t.bspec", source).unwrap(), || parse_source("t.bspec", source)).unwrap();
+        let subsystems = || db.query("SELECT name, subsystem FROM layers ORDER BY sort_order", &[], |r| (r.text(0), r.text(1))).unwrap();
+        let expected = [("base".to_string(), "Payments".to_string()), ("eng".to_string(), "Ledger".to_string())];
+        assert_eq!(subsystems(), expected);
+        let rendered = db.render_all_bspec().unwrap();
+        db.store_exactly(&parse_source("stored.bspec", &rendered).unwrap()).unwrap();
+        assert_eq!(subsystems(), expected);
     }
 }

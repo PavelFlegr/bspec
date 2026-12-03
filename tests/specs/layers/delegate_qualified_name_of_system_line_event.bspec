@@ -1,0 +1,9 @@
+// `event E` after `system Pay` is `Pay.E`; delegating `event Pay.E` used to be reported as
+// UNHANDLED_DELEGATION because the delegation check compared the names as written.
+// expect: ok
+layer base
+system Pay
+resource A { states { X } }
+event E(a: A) { on X }
+layer eng refines base
+delegate to base { event Pay.E }

@@ -614,3 +614,83 @@ fn state_responses_are_ordered_by_a_sequence_number() {
     let (_, written) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Seq\",\"body\":\"true\"}}", layer_id));
     assert!(seq(&written) > seq(&first), "{}", written);
 }
+
+/// The JSON string starting at `text` (just after its opening quote), decoded; enough for
+/// the escapes the server writes.
+fn decode_json_string(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return out,
+            '\\' => match chars.next().expect("escape") {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).expect("BMP escape"));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    panic!("unterminated JSON string");
+}
+
+/// The whole spec the studio shows: every layer's `"bspec"`, in order.
+fn studio_spec(state: &str) -> String {
+    state.split(",\"bspec\":\"").skip(1).map(decode_json_string).collect()
+}
+
+/// Runs `bspec-rs diff --layer <layer> old new` and returns (exit code, stdout).
+fn run_diff(layer: &str, old: &std::path::Path, new: &std::path::Path) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["diff", "--layer", layer])
+        .arg(old)
+        .arg(new)
+        .output()
+        .expect("run diff");
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The seeded example, and the one `/api/reset` restores, is the banking example of
+/// `examples/layered`: `diff` finds no breaking change either way, for every layer's file.
+/// The seed used to store `on X("")` for every `on X`, which `diff` reported as 43 changes.
+#[test]
+fn the_seeded_and_reset_example_is_the_layered_example() {
+    let server = Server::start();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/layered");
+    let dir = std::env::temp_dir().join(format!("bspec-web-seed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let seeded = server.get_state().1;
+    let (status, reset) = server.send_json("POST", "/api/reset", "{}");
+    assert_eq!(status, 200, "{}", reset);
+    for (name, state) in [("seeded", seeded), ("reset", reset)] {
+        let studio = dir.join(format!("{}.bspec", name));
+        std::fs::write(&studio, studio_spec(&state)).unwrap();
+        for layer in ["product", "analysis", "engineering"] {
+            let example = examples.join(format!("{}.bspec", layer));
+            for (old, new) in [(&example, &studio), (&studio, &example)] {
+                let (code, stdout) = run_diff(layer, old, new);
+                assert_eq!(code, Some(0), "{} vs {}:\n{}", old.display(), new.display(), stdout);
+                assert!(stdout.contains("no breaking changes"), "{}", stdout);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The studio stores a single document and does not read the files an `import` line names,
+/// so such an import is refused with a reason instead of storing the spec without them.
+#[test]
+fn imports_with_import_lines_are_refused() {
+    let server = Server::start();
+    let json = "{\"bspec\":\"import \\\"analysis.bspec\\\"\\nlayer eng refines analysis\\n\"}";
+    let (status, body) = server.send_json("POST", "/api/import", json);
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("import \\\"analysis.bspec\\\"") && body.contains("single document"), "{}", body);
+    let (_, state) = server.get_state();
+    assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
+}

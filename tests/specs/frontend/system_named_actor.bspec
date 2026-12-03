@@ -1,0 +1,6 @@
+// `system actor` was accepted, making `actor == actor` ambiguous.
+// expect: error system cannot be named 'actor'
+// expect: error group cannot be named 'int'
+system actor
+group int
+resource A { states { X } }
