@@ -92,6 +92,9 @@ pub fn resolve_layers(
         }
         d.target_layer_idx = Some(tidx);
     }
+    for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
+        check_delegated_faults_declared(&names, spec, d, &mut errors);
+    }
 
     // 4. Validate delegation completeness (for every delegation whose target is in the active chain).
     //    Also track which EnvFault categories are delegated into `target_idx`.
@@ -279,6 +282,38 @@ pub fn resolve_layers(
         Ok(target_idx)
     } else {
         Err(errors)
+    }
+}
+
+/// A delegated fault must be one the delegating layer can raise: declared with `faults { ... }`
+/// on the action (or a `refine action`) by that layer or an ancestor. Otherwise an ancestor's
+/// handler for a fault nobody raises would be accepted, and a typo would go unnoticed.
+fn check_delegated_faults_declared(names: &SourceNames, spec: &Spec, d: &DelegateDecl, errors: &mut Vec<String>) {
+    let in_delegating_chain = |lidx: usize| is_ancestor_or_same(&spec.layers, d.from_layer, lidx);
+    for item in &d.items {
+        let DelegateItem::ActionCategories { action_name, categories, loc } = item else {
+            continue;
+        };
+        for fault in categories.iter().filter_map(|c| c.fault_name()) {
+            let declared_by_action = spec.actions.iter().any(|a| {
+                &a.name == action_name && in_delegating_chain(a.layer_idx) && a.declared_faults.iter().any(|f| f == fault)
+            });
+            let declared_by_refinement = spec.refine_actions.iter().any(|ra| {
+                &ra.name == action_name && in_delegating_chain(ra.layer_idx) && ra.declared_faults.iter().any(|f| f == fault)
+            });
+            if !declared_by_action && !declared_by_refinement {
+                errors.push(format!(
+                    "{}: delegation error: layer '{}' delegates fault '{}' of action '{}', but neither '{}' nor its ancestors declare it (add `faults {{ {} }}` to the action or a `refine action {}`)",
+                    names.at(*loc),
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name,
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name
+                ));
+            }
+        }
     }
 }
 

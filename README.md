@@ -89,6 +89,7 @@ variable name:
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
 JSON `errors` list), not as findings:
 - `UNHANDLED_DELEGATION`: every fault, event, or state delegated upward must be handled by the target layer.
+- A delegated fault must be declared (`faults { ... }` on the action or a `refine action`) by the delegating layer or one of its ancestors.
 - `UNMAPPED_REFINEMENT_STATE`: every new state a lower layer adds to an ancestor's resource must map to a parent state (`map Child -> Parent`).
 
 ## Locking Semantics
