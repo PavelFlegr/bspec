@@ -150,6 +150,23 @@ pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std:
     }
 }
 
+/// Whether no actor can pass the permissions of action `action_idx` (only permission `only`,
+/// if given) under the rules `rule_idxs` of `spec` alone: the `DEAD_PERMISSION` question,
+/// without the flows or the other checks. `None` when the solver gave up.
+pub fn permission_dead_under(spec: &Spec, action_idx: usize, only: Option<usize>, rule_idxs: &[usize], scope: usize) -> Option<bool> {
+    let mut v = Verifier::without_flows(spec, VerifyOptions { scope, json_mode: false });
+    for &r in rule_idxs {
+        let rule = v.eval_rule(r);
+        v.solver.assert(rule);
+    }
+    let actor = v.fresh_actor();
+    match v.check_action_permitted_for(action_idx, actor, only) {
+        SatResult::Sat(_) => Some(false),
+        SatResult::Unsat => Some(true),
+        SatResult::Unknown => None,
+    }
+}
+
 impl<'a> Verifier<'a> {
     fn new(spec: &'a Spec, opts: VerifyOptions, deadline: Option<std::time::Instant>) -> Self {
         let mut v = Self::with_summary(spec, opts, summary::SpecSummary::build(spec, deadline));
@@ -4752,10 +4769,25 @@ impl<'a> Verifier<'a> {
                     // its body always returns; a returning iteration's writes are over-counted.
                     self.classify_block(body, rows, params, env, &mut loop_path, run, out);
                     path.written = loop_path.written;
+                    path.epochs_used = loop_path.epochs_used;
+                    // A commit in the body makes what the path read before the loop stale.
+                    if loop_path.epoch != path.epoch {
+                        path.start_new_epoch();
+                    }
                 }
                 StmtKind::Tx { body, .. } => {
-                    if !self.classify_block(body, rows, params, env, path, run, out) {
+                    let top_level = path.tx_depth == 0;
+                    if top_level {
+                        path.start_new_epoch();
+                    }
+                    path.tx_depth += 1;
+                    let falls_through = self.classify_block(body, rows, params, env, path, run, out);
+                    path.tx_depth -= 1;
+                    if !falls_through {
                         return false;
+                    }
+                    if top_level {
+                        path.start_new_epoch();
                     }
                 }
                 _ => {}
@@ -4784,14 +4816,18 @@ impl<'a> Verifier<'a> {
         run: &mut ClassifyRun,
         out: &mut Vec<RowWrite>,
     ) -> bool {
-        let (conditions_before, written_before) = (path.conditions.len(), path.written.len());
+        let (conditions_before, written_before, epoch_before) = (path.conditions.len(), path.written.len(), path.epoch);
         path.assume(cond);
         let then_falls_through = self.classify_block(then_body, rows, params, env, path, run, out);
-        path.conditions.truncate(conditions_before);
+        path.truncate_conditions(conditions_before);
         let then_written = path.written.split_off(written_before);
-        path.conditions.push((cond.clone(), false));
+        let then_committed = then_falls_through && path.epoch != epoch_before;
+        path.epoch = epoch_before;
+        path.push_condition(cond, false);
         let else_falls_through = self.classify_block(else_body, rows, params, env, path, run, out);
-        path.conditions.truncate(conditions_before);
+        path.truncate_conditions(conditions_before);
+        let else_committed = else_falls_through && path.epoch != epoch_before;
+        path.epoch = epoch_before;
         if !else_falls_through {
             path.written.truncate(written_before);
         }
@@ -4802,10 +4838,15 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        // The branch condition was read before the `if`; a commit point in an arm that falls
+        // through makes it stale like every earlier condition.
         match (then_falls_through, else_falls_through) {
             (true, false) => path.assume(cond),
-            (false, true) => path.conditions.push((cond.clone(), false)),
+            (false, true) => path.push_condition(cond, false),
             _ => {}
+        }
+        if then_committed || else_committed {
+            path.start_new_epoch();
         }
         then_falls_through || else_falls_through
     }
@@ -4902,8 +4943,9 @@ impl<'a> Verifier<'a> {
             ty: ValueType::Int,
             origin_layer: value.origin_layer,
         };
-        let kept_conditions: Vec<usize> =
-            (0..path.conditions.len()).filter(|&i| !aliasing.reads_written(self.spec, &path.written, &path.conditions[i].0, None)).collect();
+        let kept_conditions: Vec<usize> = (0..path.conditions.len())
+            .filter(|&i| !path.condition_is_stale(i) && !aliasing.reads_written(self.spec, &path.written, &path.conditions[i].0, None))
+            .collect();
         let conditions: Vec<&(Expr, bool)> = kept_conditions.iter().map(|&i| &path.conditions[i]).collect();
         if value_reads_written {
             // The value is not the pre-state's, so nothing bounds it: a debit, unless this
@@ -5535,29 +5577,44 @@ struct WrittenCells<'r> {
 
 /// The `(row, field)` cells `expr` reads as `row.field`. `row` is the row variable read
 /// through, or the name of the row's resource when the row is reached another way (through a
-/// `ref` field, `c.acct.bonus`: some `Account` row): such a read may alias any written row of
-/// that type (see `WrittenCells::alias`).
+/// `ref` field, `c.acct.bonus`, or a quantifier, `exists y: Account => y.bonus == 1`: some
+/// `Account` row): such a read may alias any written row of that type (see
+/// `WrittenCells::alias`).
 fn collect_field_reads<'e>(expr: &'e Expr, out: &mut Vec<(&'e str, &'e str)>) {
+    collect_field_reads_scoped(expr, &mut Vec::new(), out);
+}
+
+/// `collect_field_reads` with the quantifier variables in scope, `(variable, resource)`
+/// innermost last. A quantifier variable ranges over every row of its resource, so a read
+/// through it is recorded under the resource's name; a flow variable it shadows is not meant.
+fn collect_field_reads_scoped<'e>(expr: &'e Expr, quantified: &mut Vec<(&'e str, &'e str)>, out: &mut Vec<(&'e str, &'e str)>) {
     match &expr.kind {
         ExprKind::Field { target, field, .. } => {
             match (&target.kind, &target.ty) {
-                (ExprKind::Ident { name, .. }, _) => out.push((name, field)),
+                (ExprKind::Ident { name, .. }, _) => {
+                    let bound_resource = quantified.iter().rev().find(|(var, _)| var == name).map(|&(_, res)| res);
+                    out.push((bound_resource.unwrap_or(name), field));
+                }
                 (_, ValueType::Resource { name, .. }) => out.push((name, field)),
                 _ => {}
             }
-            collect_field_reads(target, out);
+            collect_field_reads_scoped(target, quantified, out);
         }
-        ExprKind::Unary { operand, .. } => collect_field_reads(operand, out),
+        ExprKind::Unary { operand, .. } => collect_field_reads_scoped(operand, quantified, out),
         ExprKind::Binary { lhs, rhs, .. } => {
-            collect_field_reads(lhs, out);
-            collect_field_reads(rhs, out);
+            collect_field_reads_scoped(lhs, quantified, out);
+            collect_field_reads_scoped(rhs, quantified, out);
         }
         ExprKind::RelCall { arg0, arg1, .. } => {
-            collect_field_reads(arg0, out);
-            collect_field_reads(arg1, out);
+            collect_field_reads_scoped(arg0, quantified, out);
+            collect_field_reads_scoped(arg1, quantified, out);
         }
-        ExprKind::InGroup { actor, .. } => collect_field_reads(actor, out),
-        ExprKind::Quant { body, .. } => collect_field_reads(body, out),
+        ExprKind::InGroup { actor, .. } => collect_field_reads_scoped(actor, quantified, out),
+        ExprKind::Quant { var_name, res_name, body, .. } => {
+            quantified.push((var_name, res_name));
+            collect_field_reads_scoped(body, quantified, out);
+            quantified.pop();
+        }
         _ => {}
     }
 }
@@ -5598,8 +5655,12 @@ impl WrittenCells<'_> {
             return RowAlias::Same;
         }
         let type_of = |name: &str| Verifier::row_var_res(self.rows, name).or_else(|| spec.resources.iter().position(|r| r.name == name));
-        if type_of(x).is_none() || type_of(x) != type_of(y) {
-            return RowAlias::Distinct;
+        match (type_of(x), type_of(y)) {
+            (Some(tx), Some(ty)) if tx != ty => return RowAlias::Distinct,
+            (Some(_), Some(_)) => {}
+            // A name whose row type is unknown may be any row: keeping it apart could evaluate
+            // a read of a written cell on the pre-state.
+            _ => return RowAlias::Maybe,
         }
         match (self.concrete_slot(x), self.concrete_slot(y)) {
             (Some(sx), Some(sy)) if sx == sy => RowAlias::Same,
@@ -5660,12 +5721,23 @@ struct RowWrite {
     loc: SrcLoc,
 }
 
-/// Path facts while classifying writes: dominating conditions (`(cond, holds)`) and the
-/// `(row, field)` pairs already written on the path.
+/// Path facts while classifying writes: dominating conditions (`(cond, holds)`), the
+/// `(row, field)` pairs already written on the path, and which transaction the path is in.
 #[derive(Clone, Default)]
 struct WritePath {
     conditions: Vec<(Expr, bool)>,
+    /// Per condition, the `epoch` it was read in.
+    read_in: Vec<usize>,
     written: Vec<(String, String)>,
+    /// Number of enclosing `tx` blocks.
+    tx_depth: usize,
+    /// Which stretch of the flow between commit points the path is in: entering or leaving a
+    /// top-level `tx` starts a new one, since other flows run in between and every row read
+    /// before holds some other valid values now (see README, "Between transactions").
+    epoch: usize,
+    /// Epochs handed out so far on this path (also by `if` arms whose epoch was undone), so
+    /// a new epoch never equals an older one.
+    epochs_used: usize,
 }
 
 impl WritePath {
@@ -5677,8 +5749,36 @@ impl WritePath {
                 self.assume(lhs);
                 self.assume(rhs);
             }
-            _ => self.conditions.push((cond.clone(), true)),
+            _ => self.push_condition(cond, true),
         }
+    }
+
+    fn push_condition(&mut self, cond: &Expr, holds: bool) {
+        self.conditions.push((cond.clone(), holds));
+        self.read_in.push(self.epoch);
+    }
+
+    fn truncate_conditions(&mut self, len: usize) {
+        self.conditions.truncate(len);
+        self.read_in.truncate(len);
+    }
+
+    /// Moves the path past a commit point.
+    fn start_new_epoch(&mut self) {
+        self.epochs_used += 1;
+        self.epoch = self.epochs_used;
+    }
+
+    /// Whether condition `i` was read before the last commit point and reads rows: those rows
+    /// may hold other values now, so the condition proves nothing about them ("check
+    /// conditions inside the `tx` that writes"). Conditions on parameters stay true.
+    fn condition_is_stale(&self, i: usize) -> bool {
+        if self.read_in[i] == self.epoch {
+            return false;
+        }
+        let mut reads = Vec::new();
+        collect_field_reads(&self.conditions[i].0, &mut reads);
+        !reads.is_empty()
     }
 }
 

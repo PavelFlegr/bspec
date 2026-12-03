@@ -169,6 +169,22 @@ fn layers_for_pairing(spec: &ast::Spec) -> Vec<String> {
     }
 }
 
+/// Whether a spec composes like an unlayered one (see `layers_for_pairing`).
+fn is_unlayered(spec: &ast::Spec) -> bool {
+    layers_for_pairing(spec).is_empty()
+}
+
+/// The layers a spec has, for telling which layers a diff removed: an unlayered spec has its
+/// implicit `default` layer, so a layered old spec's parentless `layer default` is not removed
+/// by dropping the layer lines.
+fn layers_present(spec: &ast::Spec) -> Vec<String> {
+    if is_unlayered(spec) {
+        vec!["default".to_string()]
+    } else {
+        explicit_layer_names(spec)
+    }
+}
+
 /// One comparison `diff` makes: a view of the old spec against a view of the new one. `None`
 /// is the whole spec (an unlayered spec, or one with a single leaf).
 struct ViewPair {
@@ -216,7 +232,8 @@ fn diff_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: Option<&st
         let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
         return Ok((pairs, Vec::new()));
     }
-    let removed_layers: Vec<String> = old_layers.iter().filter(|l| !new_layers.contains(l)).cloned().collect();
+    let new_present = layers_present(new_spec);
+    let removed_layers: Vec<String> = old_layers.iter().filter(|l| !new_present.contains(l)).cloned().collect();
     if new_layers.is_empty() {
         let pairs = leaf_views(old_spec).into_iter().map(|old| ViewPair { old, new: None }).collect();
         return Ok((pairs, removed_layers));
@@ -247,29 +264,36 @@ fn leaf_views(spec: &ast::Spec) -> Vec<Option<String>> {
     }
 }
 
-/// `diff_view_pairs` for `diff --layer <layer>`.
+/// `diff_view_pairs` for `diff --layer <layer>`. A spec that composes like an unlayered one
+/// (`is_unlayered`, also with an explicit parentless `layer default`) is compared as a whole
+/// and declares only its `default` layer, so writing or dropping that line changes nothing.
 fn single_layer_view_pairs(old_spec: &ast::Spec, new_spec: &ast::Spec, layer: &str) -> Result<(Vec<ViewPair>, Vec<String>), String> {
-    let old_layers = explicit_layer_names(old_spec);
-    let new_layers = explicit_layer_names(new_spec);
-    let in_old = old_layers.iter().any(|l| l == layer);
-    let in_new = new_layers.iter().any(|l| l == layer);
+    let (old_unlayered, new_unlayered) = (is_unlayered(old_spec), is_unlayered(new_spec));
+    let in_old = layers_present(old_spec).iter().any(|l| l == layer);
+    let in_new = layers_present(new_spec).iter().any(|l| l == layer);
     // Like `check --layer`: a layer neither spec declares is an error, also when both specs
     // are unlayered.
     if !in_old && !in_new {
         return Err(format!("layer error: unknown layer '{}'", layer));
     }
     // An unlayered side has a view of every layer: the whole spec.
-    let view_of = |layers: &[String]| (!layers.is_empty()).then(|| layer.to_string());
-    let old_has_view = in_old || old_layers.is_empty();
-    let new_has_view = in_new || new_layers.is_empty();
+    let view_of = |unlayered: bool| (!unlayered).then(|| layer.to_string());
+    let old_has_view = in_old || old_unlayered;
+    let new_has_view = in_new || new_unlayered;
     match (old_has_view, new_has_view) {
-        (true, true) => Ok((vec![ViewPair { old: view_of(&old_layers), new: view_of(&new_layers) }], Vec::new())),
+        (true, true) => Ok((vec![ViewPair { old: view_of(old_unlayered), new: view_of(new_unlayered) }], Vec::new())),
+        // An unlayered old spec's `default` layer: as without `--layer`, an unlayered spec has
+        // no layers to remove, and is compared against every leaf view of the new spec.
+        (true, false) if old_unlayered => {
+            let pairs = leaf_views(new_spec).into_iter().map(|new| ViewPair { old: None, new }).collect();
+            Ok((pairs, Vec::new()))
+        }
         // Only the old spec declares it: the layer and everything only it declared is gone.
         (true, false) => Ok((Vec::new(), vec![layer.to_string()])),
         // Only the new spec declares it: what it adds is checked against what the old spec
         // promised at its nearest ancestor, as for a new leaf without `--layer`.
         (false, _) => {
-            let old_view = match nearest_ancestor_in(new_spec, layer, &old_layers) {
+            let old_view = match nearest_ancestor_in(new_spec, layer, &layers_for_pairing(old_spec)) {
                 Some(ancestor) => Some(Some(ancestor)),
                 None => match leaf_views(old_spec).as_slice() {
                     [whole] => Some(whole.clone()),
@@ -737,8 +761,7 @@ fn inner_layer_names(spec: &ast::Spec) -> Vec<String> {
 }
 
 /// Resolves and sema-checks the views of the `inner_layers` (checked only) and each of
-/// `views` (returned for verification); on any error prints all of them (once each, since
-/// ancestor-layer errors repeat in every descendant view) and exits.
+/// `views` (returned for verification); on any error prints them (see `ViewErrors`) and exits.
 fn resolve_views_or_exit(
     path: &str,
     spec: &ast::Spec,
@@ -748,13 +771,11 @@ fn resolve_views_or_exit(
     opts: verify::VerifyOptions,
 ) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors = ViewErrors::default();
+    let mut view_idx = 0;
     let mut add_errors = |view_errors: Vec<String>| {
-        for e in view_errors {
-            if !errors.contains(&e) {
-                errors.push(e);
-            }
-        }
+        errors.add_view(view_idx, view_errors);
+        view_idx += 1;
     };
     for layer in inner_layers {
         let display_name = format!("{} [layer={}]", path, layer);
@@ -773,8 +794,67 @@ fn resolve_views_or_exit(
             Err(view_errors) => add_errors(view_errors),
         }
     }
+    let errors = errors.into_messages();
     if !errors.is_empty() {
         exit_with_check_errors(path, target_layer, opts, &errors);
     }
     resolved
+}
+
+/// What a writer-layer error says (see `layers::check_references_visible_to_writer`): the
+/// reference names something only a lower layer declares.
+const WRITER_LAYER_HINT: &str = "only a lower layer declares it";
+
+/// The semantic errors of several views of one spec, each reported once. Errors of an
+/// ancestor layer repeat in every view that contains it, and the same reference may fail
+/// differently per view: in the writer's own view a name only a lower layer declares is
+/// simply unknown ("undefined identifier 'Closed'"), in a lower view it is the writer-layer
+/// error. So per source location only one view's errors are kept, preferring a view that
+/// gives the writer-layer error, which says what is actually wrong.
+#[derive(Default)]
+struct ViewErrors {
+    /// `(view, message)` in report order.
+    kept: Vec<(usize, String)>,
+}
+
+impl ViewErrors {
+    /// The `file:line:col` a semantic error is reported at.
+    fn location(error: &str) -> Option<&str> {
+        error.split_once(": semantic error: ").map(|(loc, _)| loc)
+    }
+
+    fn add_view(&mut self, view: usize, errors: Vec<String>) {
+        for error in errors {
+            self.add(view, error);
+        }
+    }
+
+    fn add(&mut self, view: usize, error: String) {
+        if self.kept.iter().any(|(_, kept)| *kept == error) {
+            return;
+        }
+        let Some(loc) = Self::location(&error) else {
+            self.kept.push((view, error));
+            return;
+        };
+        let at_loc_from_other_views: Vec<usize> =
+            (0..self.kept.len()).filter(|&i| self.kept[i].0 != view && Self::location(&self.kept[i].1) == Some(loc)).collect();
+        let Some(&first) = at_loc_from_other_views.first() else {
+            self.kept.push((view, error));
+            return;
+        };
+        let is_writer_error = |e: &str| e.contains(WRITER_LAYER_HINT);
+        if !is_writer_error(&error) || at_loc_from_other_views.iter().any(|&i| is_writer_error(&self.kept[i].1)) {
+            return;
+        }
+        // The writer-layer error replaces the other views' generic errors at its location.
+        self.kept[first] = (view, error);
+        for &i in at_loc_from_other_views[1..].iter().rev() {
+            self.kept.remove(i);
+        }
+    }
+
+    fn into_messages(self) -> Vec<String> {
+        self.kept.into_iter().map(|(_, e)| e).collect()
+    }
 }

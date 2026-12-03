@@ -17,12 +17,19 @@ const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_TRANSIENT: isize = -1;
 const SQLITE_NULL: c_int = 5;
+/// Primary result codes of lock contention: another connection holds a lock this statement
+/// needs (`BUSY`), or a shared-cache table lock (`LOCKED`).
+const SQLITE_BUSY: c_int = 5;
+const SQLITE_LOCKED: c_int = 6;
+/// Appended to the message of an error caused by lock contention (see `is_contention`).
+const CONTENTION_TAG: &str = " [lock contention]";
 
 #[link(name = "sqlite3")]
 extern "C" {
     fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
     fn sqlite3_close(db: *mut Sqlite3) -> c_int;
     fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
+    fn sqlite3_errcode(db: *mut Sqlite3) -> c_int;
     fn sqlite3_exec(
         db: *mut Sqlite3,
         sql: *const c_char,
@@ -364,7 +371,7 @@ impl Db {
             } else {
                 let s = unsafe { CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
                 unsafe { sqlite3_free(errmsg as *mut c_void) };
-                s
+                tag_contention(s, rc)
             };
             return Err(msg);
         }
@@ -372,9 +379,8 @@ impl Db {
     }
 
     fn last_error(&self) -> String {
-        unsafe { CStr::from_ptr(sqlite3_errmsg(self.handle)) }
-            .to_string_lossy()
-            .into_owned()
+        let message = unsafe { CStr::from_ptr(sqlite3_errmsg(self.handle)) }.to_string_lossy().into_owned();
+        tag_contention(message, unsafe { sqlite3_errcode(self.handle) })
     }
 
     pub fn execute(&self, sql: &str, params: &[BindVal<'_>]) -> Result<i64, String> {
@@ -638,8 +644,9 @@ impl Db {
 
     /// Runs `body` in a transaction; any error, including a failed commit, rolls back
     /// so the connection is never left inside an open transaction. Uses a savepoint so
-    /// calls nest: the web server wraps each write request in one, and an import inside
-    /// it opens another.
+    /// calls nest: inside the web server's `begin_write` transaction it undoes just the
+    /// failed part (a write that broke a layer view), and an import nested in it opens
+    /// another.
     pub fn in_transaction<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.exec("SAVEPOINT bspec_tx;")?;
         let result = body().and_then(|value| self.exec("RELEASE bspec_tx;").map(|_| value));
@@ -647,6 +654,34 @@ impl Db {
             let _ = self.exec("ROLLBACK TO bspec_tx; RELEASE bspec_tx;");
         }
         result
+    }
+
+    /// Starts the outermost transaction of a request that writes. `BEGIN IMMEDIATE` takes the
+    /// write lock now, so from here until `commit` no other connection can commit: what the
+    /// request reads (and checks its write against) is what it writes over. A plain
+    /// `SAVEPOINT` only locks at its first read, and a check made before that could be
+    /// overtaken by another process's commit. `in_transaction` savepoints nest inside.
+    pub fn begin_write(&self) -> Result<(), String> {
+        self.exec("BEGIN IMMEDIATE;")
+    }
+
+    /// Starts the outermost transaction of a request that only reads. Its first read fixes
+    /// the DB version it sees until `commit`, so a response built from several queries
+    /// never mixes two versions.
+    pub fn begin_read(&self) -> Result<(), String> {
+        self.exec("BEGIN DEFERRED;")
+    }
+
+    /// Commits the transaction `begin_write`/`begin_read` started. On an error (e.g. the
+    /// commit waited too long for another process's readers) the transaction is still open:
+    /// the caller must `rollback`.
+    pub fn commit(&self) -> Result<(), String> {
+        self.exec("COMMIT;")
+    }
+
+    /// Rolls back the open transaction, if any; there is nothing to report if none is open.
+    pub fn rollback(&self) {
+        let _ = self.exec("ROLLBACK;");
     }
 
     /// SQLite's `PRAGMA data_version`: it differs from the value this connection read last
@@ -1673,6 +1708,22 @@ fn push_owner_line(owner: &str, decl_name: &str, out: &mut String) {
 }
 
 /// An error if `spec` has more layers than the studio supports.
+/// Marks the message of an error with result code `code` if lock contention caused it.
+fn tag_contention(message: String, code: c_int) -> String {
+    if matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED) {
+        message + CONTENTION_TAG
+    } else {
+        message
+    }
+}
+
+/// Whether a DB error message says another connection held a lock the statement needed
+/// (it gave up after `busy_timeout`). Such a statement changed nothing, and the request it
+/// belongs to is rolled back, so retrying it later is safe.
+pub fn is_contention(message: &str) -> bool {
+    message.contains(CONTENTION_TAG)
+}
+
 pub fn check_layer_count(spec: &Spec) -> Result<(), String> {
     let explicit_layers = spec.layers.iter().filter(|l| !l.is_implicit).count();
     if explicit_layers > MAX_LAYERS {

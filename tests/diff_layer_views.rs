@@ -211,3 +211,38 @@ fn layer_flag_naming_a_new_layer_diffs_it_against_its_old_ancestor() {
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     assert!(stdout.contains("[BREAKING_ADDED_RULE] (R)"), "{stdout}");
 }
+
+const DEFAULT_AND_LEAF: &str = "layer default\n\
+    resource A { states { X } v: int }\n\
+    layer leaf refines default\n\
+    resource Card { k: int }\n";
+
+/// A spec whose only layer is an explicit parentless `layer default` is an unlayered spec in
+/// every mode: dropping all layer lines (or all but `layer default`) removes only `leaf`, and
+/// `--layer leaf` compares the leaf view against the whole new spec either way. With the
+/// explicit line, `default` used to be reported removed and `--layer leaf` reported `leaf`
+/// removed instead of comparing.
+#[test]
+fn explicit_lone_default_layer_is_unlayered_in_every_mode() {
+    let lone_default = format!("layer default\n{UNLAYERED}");
+    let plain_new = "resource A { states { X } v: int }\n";
+    let lone_default_new = format!("layer default\n{plain_new}");
+    for (case, new) in [("plain", plain_new), ("lone-default", lone_default_new.as_str())] {
+        let (code, stdout, stderr) = diff(&format!("lone-default-whole-{case}"), &[], DEFAULT_AND_LEAF, new);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(stdout.contains("[BREAKING_REMOVED_LAYER] (leaf)"), "{stdout}");
+        assert!(stdout.contains("[BREAKING_REMOVED_RESOURCE] (Card)"), "{stdout}");
+        assert!(!stdout.contains("(default)"), "{stdout}");
+        let (code, stdout, stderr) = diff(&format!("lone-default-leaf-{case}"), &["--layer", "leaf"], DEFAULT_AND_LEAF, new);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(stdout.contains("[BREAKING_REMOVED_RESOURCE] (Card)") && !stdout.contains("REMOVED_LAYER"), "{stdout}");
+    }
+    // `--layer default` from an unlayered spec (with or without the line) to a layered one
+    // compares it against the new leaf view, like `diff` without `--layer`; it used to report
+    // `default` removed (with the line) or exit 2 (without).
+    let layered = "layer x\nresource A { states { X } v: int }\naction F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n";
+    for (case, old) in [("plain", UNLAYERED), ("lone-default", lone_default.as_str())] {
+        let (code, stdout, stderr) = diff(&format!("lone-default-flag-{case}"), &["--layer", "default"], old, layered);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+    }
+}

@@ -39,7 +39,11 @@ whole old spec if it has none and is a single view). Without it: each layer of t
 layer against the old view of its nearest ancestor the old spec has; when one spec has no
 layers, it is compared as a whole against every leaf view of the other (plus
 `BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A spec whose only layer is
-an explicit `layer default` counts as unlayered: adding or dropping that line removes no layer. A
+an explicit `layer default` (with no parent) counts as unlayered, with and without `--layer`:
+adding or dropping that line changes nothing. An unlayered spec has the layer `default`: it is
+not removed from a layered old spec by a new unlayered one, and `--layer default` from an
+unlayered old spec to a layered one compares it against every new leaf view (as without
+`--layer`). A
 change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
 about different declarations (each leaf removing its own `T`, tightening its own permission on a
@@ -48,7 +52,9 @@ view, tagged with the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view, and resolves and sema-checks the
 view of every other layer too (without verifying it), so it rejects a spec for the same errors as
-`load`. A finding in a shared ancestor layer
+`load`. An error is reported once per source location, from one view: where a lower view
+reports a reference as one "only a lower layer declares", that message replaces the writer
+view's plain "unknown" error there. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
@@ -77,8 +83,15 @@ same source declarations, i.e. one edit would fix both:
 - for `DEAD_PERMISSION`, a minimal set of rules under which the permission is still dead (none
   if it can never hold on its own), so a leaf's unrelated rule does not split the base finding.
 
-  Both rule sets are computed once per distinct set of declarations, within a 3 s budget for
-  the whole check; past it, each view's finding is reported in that view.
+  A minimal set found in one view is reused by every later view that has all its rules (so the
+  views agree on it). They are computed within a budget of 4000 satisfiability checks for the
+  whole check (a count, not a time limit, so the output does not depend on timing); past it,
+  each view's finding is reported in that view.
+- for `DEAD_BRANCH`, `LIVENESS_VIOLATION`, `CONFUSED_DEPUTY`, `INVARIANT_VIOLATION`,
+  `NON_IDEMPOTENT_MUTATION` and `INCONCLUSIVE` (questions decided under the rules), every rule
+  that reads rows of a resource the finding involves (for a liveness property, also of the
+  resources the flows changing its state touch): a leaf's own rule that makes a base `if` dead
+  gives that leaf its own finding.
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -136,7 +149,11 @@ Every state response carries `server_id` and `state_seq`; `state_seq` grows when
 changes (a write that changes nothing, such as a `404` delete, keeps it), so a client can drop a
 response overtaken by a later one (same `server_id`, lower `state_seq`). The studio notices writes
 other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
-the next request sees the new spec and a new `state_seq`.
+the next request sees the new spec and a new `state_seq`. Each request is one SQLite transaction:
+a write takes the DB's write lock (`BEGIN IMMEDIATE`) before it looks for such commits, so its
+checks (references, layer structure, an import's `base_state_seq`, the spec an optimization was
+prepared from) and the write itself see the same spec, and another process's commit waits until
+the request ends; a read sees one DB version for its whole response.
 
 Each action, `refine action` and event in the state carries `"resolved":{"canonical_name","calls"}`,
 and each branch and state handler `"resolved":{"calls","spawns"}` (header lists and body
@@ -146,14 +163,17 @@ that adds declarations does not change them; references that do not resolve are 
 `resolved` is `null` for a layer whose rendering does not parse. For a `refine action`,
 `canonical_name` is the refined action's.
 
-Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
-retry; `422` means an import was refused because checking it exceeded its time budget (nothing
+Status codes for writes: `503` means the request was **not applied** (server busy, or another
+process held the DB's lock for more than 5 s) and is safe to retry; `422` means an import was refused because checking it exceeded its time budget (nothing
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
 first); `DELETE /api/actions/<id>` or `DELETE /api/events/<id>` of an action or event that is still
 referenced: a call, spawn, header `calls`/`spawns` list, permission, `refine action` or delegation
-that resolves to it (in the layer that wrote it) and that no other declaration would answer. The
+that resolves to it (in the layer that wrote it), unless another declaration with the same
+canonical name that the reference's layer sees still answers it. References are not re-resolved:
+deleting `Pay.F` is refused while `Pay.G` calls `F`, even if `Vendor.F` would answer that call once
+`Pay.F` is gone, because the delete would silently redirect it. The
 error lists them; change or delete those first. Otherwise these delete the action (or `refine action`)
 or event with all its outcomes or handlers; like every write, a delete is rolled back (`400`) if it
 leaves a layer unresolvable. An action or event
@@ -284,6 +304,6 @@ every path (e.g. as the cascade covering a `delete`).
 - `TIMEOUT_BUDGET_EXCEEDED`: an action's `timeout` is not longer than the downstream time its slowest path can wait: per call (header `calls` included), the callee's timeout times its attempts (`retries` + 1); a callee without a timeout costs its own critical path (it waits for its callees). `if` arms take the longer arm.
 - `N_PLUS_ONE_LOOP`: a call, `query`, nested `for ... in query`, or `tx` inside a `for ... in query` loop runs once per row.
 - `CONFUSED_DEPUTY`: a non-staff, non-`InternalSystem` actor that passes an action's permission must have authority over the rows the action debits (or, when it only credits, over some row it writes). Authority means: some `Actor -> R` relation holds between the actor and the row (**every** such relation in the spec counts as ownership, e.g. `watcher(Actor, Account)` too), a `ref Actor` field of the row is the actor, or an `Actor -> Actor` relation links the actor to that field's actor.
-  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`. Conditions and values reading a cell the path already wrote — itself, through a call that may write it, through an `upsert` (which may update any row of its type), or as the same field of another row of the type that may be the same row (`c.bonus = 0 - 5` then reading `a.bonus`, unless `assume a != c`, or reading `x.acct.bonus` through a `ref` field) — are not the pre-state's: such conditions (per `and`-conjunct of an `assume`) do not count and such a value is a debit. A path ends at a `return`: what an `if` arm that returns wrote (header calls before the `return` included) does not affect the statements after the `if`, where the arm's condition is known not to hold. A called action's writes are classified without the caller's permission (it acts for whoever calls it).
+  - `x.f = v` is a credit only when `v >= x.f` is provable from the rules, the permission and the conditions that dominate the write; anything else (including a state change, a delete, or an undecided proof) is a debit. So `x.f = x.f + n` needs e.g. `assume n > 0`. Conditions and values reading a cell the path already wrote — itself, through a call that may write it, through an `upsert` (which may update any row of its type), or as the same field of another row of the type that may be the same row (`c.bonus = 0 - 5` then reading `a.bonus`, unless `assume a != c`, reading `x.acct.bonus` through a `ref` field, or `y.bonus` through a quantifier variable `y`, which ranges over every row) — are not the pre-state's: such conditions (per `and`-conjunct of an `assume`) do not count and such a value is a debit. Conditions that read rows count only in the stretch of the flow they were read in: an `assume` or `if` read before a top-level `tx`, or in an earlier one, proves nothing inside it (other flows may have changed those rows in between; check them inside the `tx` that writes); conditions on parameters stay. A path ends at a `return`: what an `if` arm that returns wrote (header calls before the `return` included) does not affect the statements after the `if`, where the arm's condition is known not to hold. A called action's writes are classified without the caller's permission (it acts for whoever calls it).
   - A row passed to a `call` or `spawn` is debited when the callee or event (transitively, through its own calls and spawns) debits that parameter. Passing `c.acct` (a `ref` field of a row parameter) makes the row it points at an argument too: the actor needs authority over that row (e.g. `owner(actor, c.acct)` in the permission).
   - Rows the caller selects by value (`query`, `for ... in query`, `let x = call`, `delete R by(key)`, a `ref` field of such a row) cannot be related to the actor by a permission, so debiting such rows of an owned resource is reported whenever a non-staff actor passes the permission. This includes rows a called action or spawned event selects and debits itself, and the row parameters a header `calls X` / `spawns X` (no arguments: any rows) leaves for the target to debit. Take the row as a parameter instead. Created and upserted rows do not count.

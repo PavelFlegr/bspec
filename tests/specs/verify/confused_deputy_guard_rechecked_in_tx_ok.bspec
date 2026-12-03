@@ -1,0 +1,37 @@
+// The guard is re-checked inside the tx that writes (and a guard on a parameter, read before
+// the tx, stays true), so the credit is proved.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if n < 0 {
+            return 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        tx "Move" locks(a, b) {
+            if a.bonus < 0 {
+                return 0
+            }
+            a.balance = 0
+            b.balance = b.balance + a.bonus + n
+        }
+    }
+}

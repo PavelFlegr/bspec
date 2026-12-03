@@ -523,3 +523,91 @@ fn dead_permission_caused_by_different_leaf_rules_is_reported_per_view() {
     );
     assert_dedupe("dedupe-dead-leaf-rules", &src, "DEAD_PERMISSION", true);
 }
+
+const DEAD_BRANCH_BASE: &str = "layer base\n\
+    group Staff\n\
+    resource A { states { X } initial X n : int t : int }\n\
+    permission P on F(actor, a) { actor in Staff }\n\
+    action F(a: A) { on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+      on Ok { tx \"F\" locks(a) { if a.n < 0 { a.t = 0 } } } }\n";
+
+/// Each leaf's own rule makes the base `if` dead: one fix per leaf. l2's finding used to be
+/// counted as already reported for l1.
+#[test]
+fn dead_branch_caused_by_different_leaf_rules_is_reported_per_view() {
+    let src = format!(
+        "{DEAD_BRANCH_BASE}layer l1 refines base\nrule R1 {{ forall x: A => x.n >= 0 }}\n\
+         layer l2 refines base\nrule R2 {{ forall x: A => x.n >= 5 }}\n"
+    );
+    assert_dedupe("dedupe-dead-branch", &src, "DEAD_BRANCH", true);
+}
+
+#[test]
+fn dead_branch_caused_by_a_base_rule_is_reported_once() {
+    let src = format!("{DEAD_BRANCH_BASE}rule R {{ forall x: A => x.n >= 0 }}\nlayer l1 refines base\nlayer l2 refines base\n");
+    assert_dedupe("dedupe-dead-branch-shared", &src, "DEAD_BRANCH", false);
+}
+
+/// Each leaf's own rule makes `Close` unable to fire, breaking the base liveness property.
+#[test]
+fn liveness_broken_by_different_leaf_rules_is_reported_per_view() {
+    let src = "layer base\n\
+        resource A { states { Open, Done } initial Open n : int }\n\
+        liveness L { A: Open ~> Done }\n\
+        event Close(a: A) { on Open { tx \"C\" locks(a) { assume a.n > 0  a.state = Done } } on Done }\n\
+        layer l1 refines base\nrule R1 { forall x: A => x.n <= 0 }\n\
+        layer l2 refines base\nrule R2 { forall x: A => x.n < 0 - 7 }\n";
+    assert_dedupe("dedupe-liveness-rules", src, "LIVENESS_VIOLATION", true);
+}
+
+/// 30 base permissions killed by one of 21 base rules, in 60 leaf views with rules of their own:
+/// each finding is listed once. The rule cores used to share a 3 s wall-clock budget, so how
+/// many findings were merged (and the output) changed from run to run.
+#[test]
+fn dead_permission_cores_are_deterministic_across_many_views() {
+    let mut src = String::from("layer base\ngroup Staff\nresource A { states { X } n : int t : int }\n");
+    for i in 0..20 {
+        src.push_str(&format!("rule B{i} {{ forall x: A => x.n >= {i} or x.t != {i} }}\n"));
+    }
+    src.push_str("rule Core { forall x: A => x.n >= 0 }\n");
+    for i in 0..30 {
+        src.push_str(&format!(
+            "permission P{i} on F{i}(actor, a) {{ actor in Staff and a.n < 0 - {i} }}\n\
+             action F{i}(a: A) {{ on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }}\n"
+        ));
+    }
+    for leaf in 0..60 {
+        src.push_str(&format!("layer l{leaf} refines base\n"));
+        for r in 0..25 {
+            src.push_str(&format!("rule L{leaf}_{r} {{ forall x: A => x.t >= {r} - 100 or x.n > {} }}\n", r + leaf));
+        }
+    }
+    let specs = TempSpecs::new("dead-permission-many-views", &[("s.bspec", &src)]);
+    let mut outputs = Vec::new();
+    for _ in 0..2 {
+        let (code, stdout, _) = check(&[], &specs.path("s.bspec"));
+        assert_eq!(code, Some(1), "{stdout}");
+        assert_eq!(stdout.matches("[DEAD_PERMISSION]").count(), 30, "{stdout}");
+        outputs.push(stdout);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+/// A base `spawn E` of an event only the leaf declares fails in both views: plainly unknown in
+/// the base view, a writer-layer error in the leaf view. It used to be reported twice at one
+/// location, the less helpful message first.
+#[test]
+fn reference_error_is_reported_once_with_the_writer_layer_message() {
+    let specs = TempSpecs::new("writer-layer-error", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } }\n\
+         action F() { on Ok { spawn E() } }\n\
+         layer leaf refines base\n\
+         event E() { }\n",
+    )]);
+    let (code, stdout, stderr) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert_eq!(stderr.lines().filter(|l| l.contains("semantic error")).count(), 1, "{stderr}");
+    assert!(stderr.contains("unknown event 'E': only a lower layer declares it"), "{stderr}");
+}

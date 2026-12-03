@@ -155,24 +155,94 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs one task on the DB thread. A panic in it must not take the server down: it is
-/// answered 500, and a transaction it may have left open is rolled back.
+/// Runs one task on the DB thread, as one transaction: a task that writes holds the write
+/// lock from before it looks at the DB until it commits, and one that reads sees a single
+/// DB version. Writes of other processes (`bspec-rs load`) are therefore either seen by the
+/// whole task or wait until it ends; none can slip in between a write's checks and the
+/// write itself.
+///
+/// A panic must not take the server down: it is answered 500, and the transaction rolled back.
 fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
-    if let Err(e) = state_cache.notice_external_writes(db) {
-        return Reply::Done(Response::error("500 Internal Server Error", &e));
+    #[cfg(test)]
+    state_cache.test_hooks.run_before_transaction();
+    let writes = task.writes();
+    let begun = if writes { db.begin_write() } else { db.begin_read() };
+    if let Err(e) = begun {
+        return Reply::Done(db_error_response("500 Internal Server Error", &e));
     }
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| match task {
-        DbTask::Http(request) => execute_request(&request, db, state_cache),
-        DbTask::CurrentVersion => current_version(db, state_cache),
-        DbTask::CurrentStateSeq => current_state_seq(db, state_cache),
-        DbTask::ApplyOptimization { prepared, shown_layer } => apply_optimization(&prepared, shown_layer.as_deref(), db, state_cache),
-        DbTask::ApplyImport { prepared, shown_layer, base } => apply_import(&prepared, shown_layer.as_deref(), base, db, state_cache),
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        // Inside the transaction: a commit by another connection after this check would have
+        // to wait for the transaction to end.
+        if let Err(e) = state_cache.notice_external_writes(db) {
+            return Reply::Done(db_error_response("500 Internal Server Error", &e));
+        }
+        #[cfg(test)]
+        state_cache.test_hooks.run_inside_transaction();
+        match task {
+            DbTask::Http(request) => execute_request(&request, db, state_cache),
+            DbTask::CurrentVersion => current_version(db, state_cache),
+            DbTask::CurrentStateSeq => current_state_seq(db, state_cache),
+            DbTask::ApplyOptimization { prepared, shown_layer } => apply_optimization(&prepared, shown_layer.as_deref(), db, state_cache),
+            DbTask::ApplyImport { prepared, shown_layer, base } => apply_import(&prepared, shown_layer.as_deref(), base, db, state_cache),
+        }
     }));
-    outcome.unwrap_or_else(|_| {
-        let _ = db.exec("ROLLBACK;");
-        state_cache.forget_snapshot();
-        Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"))
-    })
+    let reply = match outcome {
+        Ok(reply) => reply,
+        Err(_) => {
+            db.rollback();
+            state_cache.forget_snapshot();
+            return Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"));
+        }
+    };
+    if !reply.succeeded() {
+        // A refused write rolled its changes back already; this only ends the transaction.
+        db.rollback();
+        return reply;
+    }
+    match db.commit() {
+        Ok(()) => reply,
+        Err(e) => {
+            // Not committed, so the snapshot taken after the write shows a spec that is not stored.
+            db.rollback();
+            state_cache.forget_snapshot();
+            Reply::Done(db_error_response("500 Internal Server Error", &e))
+        }
+    }
+}
+
+/// An error response for a DB failure; `status` unless another connection held a lock the
+/// request needed. Then the whole request was rolled back (or never started), so it is a
+/// 503: "not applied, retry", as for a request the server was too busy to start.
+fn db_error_response(status: &'static str, message: &str) -> Response {
+    if db::is_contention(message) {
+        Response::error(
+            "503 Service Unavailable",
+            &format!("the database is locked by another process; the request was not applied, try again later ({})", message),
+        )
+    } else {
+        Response::error(status, message)
+    }
+}
+
+impl DbTask {
+    /// Whether the task may write to the DB (and so needs the write lock for its whole run).
+    fn writes(&self) -> bool {
+        match self {
+            DbTask::Http(request) => !matches!(request.method.as_str(), "GET" | "HEAD"),
+            DbTask::CurrentVersion | DbTask::CurrentStateSeq => false,
+            DbTask::ApplyOptimization { .. } | DbTask::ApplyImport { .. } => true,
+        }
+    }
+}
+
+impl Reply {
+    /// Whether the task did what it was asked; anything else is rolled back.
+    fn succeeded(&self) -> bool {
+        match self {
+            Reply::Done(response) => response.status.starts_with('2'),
+            Reply::State(_) | Reply::Version(_) | Reply::StateSeq(_) => true,
+        }
+    }
 }
 
 /// Host header values a browser sends for this server; anything else (e.g. a
@@ -390,9 +460,9 @@ fn run_on_db_thread(task: DbTask, jobs: &mpsc::Sender<DbJob>, queue_wait: Durati
     }
 }
 
-/// Runs one request against the DB; a panic in a handler must not take the server down.
+/// Runs one request against the DB (in the transaction `run_db_task` opened for it).
 fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> Reply {
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+    let outcome = (|| {
         let routed = if request.method == "GET" || request.method == "HEAD" {
             // HEAD is answered like GET; the connection thread leaves the body out.
             route("GET", &request.path, &request.body, db, None)?
@@ -405,16 +475,8 @@ fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> 
             Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
             Routed::Conflict(msg) => Reply::Done(Response::error("409 Conflict", &msg)),
         })
-    }));
-    match outcome {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(msg)) => Reply::Done(Response::error("400 Bad Request", &msg)),
-        Err(_) => {
-            // The panic may have interrupted a transaction; never leave one open.
-            let _ = db.exec("ROLLBACK;");
-            Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"))
-        }
-    }
+    })();
+    outcome.unwrap_or_else(|msg| Reply::Done(db_error_response("400 Bad Request", &msg)))
 }
 
 /// Runs a state-changing request in a transaction that is rolled back if the change breaks
@@ -1167,12 +1229,13 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
 fn current_version(db: &Db, state_cache: &mut StateCache) -> Reply {
     match state_cache.snapshot(db) {
         Ok(snapshot) => Reply::Version(snapshot.version),
-        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
     }
 }
 
 /// Stores a prepared optimization (see `optimization::apply`) and answers with the state
-/// plus `"opt_changes"`.
+/// plus `"opt_changes"`. Runs in the task's write transaction, so the spec the optimization
+/// is compared with is the one it replaces.
 fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer: Option<&str>, db: &Db, state_cache: &mut StateCache) -> Reply {
     let changes: &[OptChange] = match prepared {
         None => &[],
@@ -1186,30 +1249,31 @@ fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer:
                         "the spec changed while it was being optimized; nothing was changed, optimize again",
                     ))
                 }
-                Err(NotApplied::Failed(e)) => return Reply::Done(Response::error("500 Internal Server Error", &e)),
+                Err(NotApplied::Failed(e)) => return Reply::Done(db_error_response("500 Internal Server Error", &e)),
             }
         }
     };
     match state_cache.state(db, shown_layer, opt_changes_json(changes)) {
         Ok(state) => Reply::State(state),
-        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
     }
 }
 
 fn current_state_seq(db: &Db, state_cache: &mut StateCache) -> Reply {
     match state_cache.snapshot(db) {
         Ok(snapshot) => Reply::StateSeq(snapshot.seq),
-        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
     }
 }
 
 /// Stores an import checked off the DB thread (see `import::apply`) unless its client based
 /// it on a spec that has been written since, and answers with the state plus
-/// `"overwritten_writes"` (writes made while it was checked, now replaced).
+/// `"overwritten_writes"` (writes made while it was checked, now replaced). Runs in the
+/// task's write transaction, so no write can land between the base check and the store.
 fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: ImportBase, db: &Db, state_cache: &mut StateCache) -> Reply {
     let current_seq = match state_cache.snapshot(db) {
         Ok(snapshot) => snapshot.seq,
-        Err(e) => return Reply::Done(Response::error("500 Internal Server Error", &e)),
+        Err(e) => return Reply::Done(db_error_response("500 Internal Server Error", &e)),
     };
     let overwritten_writes = match base {
         ImportBase::ClientSaw { state_seq, server_id } => {
@@ -1226,11 +1290,11 @@ fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: Impo
     };
     state_cache.forget_snapshot();
     if let Err(e) = import::apply(db, prepared) {
-        return Reply::Done(Response::error("500 Internal Server Error", &e));
+        return Reply::Done(db_error_response("500 Internal Server Error", &e));
     }
     match state_cache.state(db, shown_layer, format!("\"overwritten_writes\":{}", overwritten_writes)) {
         Ok(state) => Reply::State(state),
-        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e)),
     }
 }
 
@@ -1286,6 +1350,34 @@ struct StateCache {
     /// `PRAGMA data_version` when the DB was last looked at; it changes when another
     /// connection commits.
     seen_data_version: Option<i64>,
+    #[cfg(test)]
+    test_hooks: TestHooks,
+}
+
+/// Code a test runs at the points of a DB task where another connection's commit used to
+/// slip in unnoticed, each once.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    /// After the task was started, before its transaction.
+    before_transaction: Option<Box<dyn FnOnce()>>,
+    /// After the task's transaction began and the DB was checked for external writes.
+    inside_transaction: Option<Box<dyn FnOnce()>>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn run_before_transaction(&mut self) {
+        if let Some(hook) = self.before_transaction.take() {
+            hook();
+        }
+    }
+
+    fn run_inside_transaction(&mut self) {
+        if let Some(hook) = self.inside_transaction.take() {
+            hook();
+        }
+    }
 }
 
 impl StateCache {
@@ -1295,7 +1387,8 @@ impl StateCache {
 
     /// Drops the snapshot if another process committed to the DB since it was last looked
     /// at: serving it would show a spec that is gone, check writes against it, and let an
-    /// import based on it pass the `base_state_seq` check.
+    /// import based on it pass the `base_state_seq` check. Must run inside the task's
+    /// transaction (see `run_db_task`): a commit after an earlier check went unnoticed.
     fn notice_external_writes(&mut self, db: &Db) -> Result<(), String> {
         let version = db.data_version()?;
         if self.seen_data_version.is_some_and(|seen| seen != version) {
@@ -2092,6 +2185,122 @@ mod tests {
 
         let current = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: None };
         assert_eq!(status_of(apply_import(&prepared, None, current, &db, &mut cache)), "state");
+    }
+
+    /// A DB file (two connections cannot share an in-memory DB), removed when dropped.
+    struct TempDb {
+        path: String,
+    }
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("bspec-web-unit-{}-{}.db", std::process::id(), tag));
+            let _ = std::fs::remove_file(&path);
+            TempDb { path: path.to_str().unwrap().to_string() }
+        }
+
+        /// A connection like the studio's, holding `source`.
+        fn open_with(&self, source: &str) -> Db {
+            let db = Db::open(&self.path).unwrap();
+            db.store_exactly(&db::parse_source("t.bspec", source).unwrap()).unwrap();
+            db
+        }
+
+        /// Another process's connection that gives up at once on a lock instead of waiting.
+        fn other_process(&self) -> Db {
+            let db = Db::open(&self.path).unwrap();
+            db.exec("PRAGMA busy_timeout = 0;").unwrap();
+            db
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-journal", self.path));
+        }
+    }
+
+    fn http(method: &str, path: &str, body: &str) -> DbTask {
+        DbTask::Http(Request { method: method.to_string(), path: path.to_string(), body: body.to_string(), ..request() })
+    }
+
+    const TWO_ACTIONS: &str = "layer base\nresource R { states { A } initial A }\nsystem Pay\n\
+                               action F(r: R) { on Ok }\naction G(r: R) { on Ok }\n";
+
+    /// Another process makes `G` call `F` after a delete of `F` was started but before it
+    /// took the write lock. The delete must see that call and refuse (409): it used to check
+    /// for external writes first and then write over a spec it had not seen, leaving `calls F`
+    /// dangling.
+    #[test]
+    fn a_write_never_applies_over_an_external_commit_it_did_not_see() {
+        let file = TempDb::new("unseen-commit");
+        let db = file.open_with(TWO_ACTIONS);
+        // Opened first: opening a connection may write to the DB (schema upgrades).
+        let other = file.other_process();
+        let mut cache = StateCache::default();
+        assert_eq!(status_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), "state");
+        assert!(cache.snapshot.is_some(), "the delete below must start from a cached snapshot");
+
+        let f = db.query("SELECT id FROM actions WHERE name = 'F'", &[], |r| r.int(0)).unwrap()[0];
+        cache.test_hooks.before_transaction = Some(Box::new(move || {
+            other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]).unwrap();
+        }));
+        let reply = run_db_task(http("DELETE", &format!("/api/actions/{}", f), ""), &db, &mut cache);
+        assert_eq!(status_of(reply), "409 Conflict");
+        assert!(db.render_all_bspec().unwrap().contains("action F("), "F was deleted while G calls it");
+    }
+
+    /// While a task runs, from the check for external writes until it ends, no other process
+    /// can commit: neither during a write (whose checks would be stale) nor during a read
+    /// (whose response would mix two DB versions).
+    #[test]
+    fn other_processes_cannot_commit_while_a_task_runs() {
+        let file = TempDb::new("no-commit-inside");
+        let db = file.open_with(TWO_ACTIONS);
+        let mut cache = StateCache::default();
+        let tasks = [
+            ("GET", "/api/state", String::new()),
+            ("POST", "/api/rules", "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}".to_string()),
+        ];
+        for (method, path, body) in tasks {
+            let other = file.other_process();
+            let attempt = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let record = std::rc::Rc::clone(&attempt);
+            cache.test_hooks.inside_transaction = Some(Box::new(move || {
+                *record.borrow_mut() = Some(other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]));
+            }));
+            assert_eq!(status_of(run_db_task(http(method, path, &body), &db, &mut cache)), "state", "{} {}", method, path);
+            let outcome = attempt.borrow_mut().take().expect("hook ran");
+            assert!(outcome.as_ref().is_err_and(|e| db::is_contention(e)), "{} {}: {:?}", method, path, outcome);
+        }
+        assert!(!db.render_all_bspec().unwrap().contains("calls F"));
+        file.other_process().execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]).expect("unlocked after the tasks");
+    }
+
+    /// A write that cannot get the DB's lock because another process holds it is answered
+    /// 503 ("not applied, retry"), not 400 as if the request were wrong; reads still work.
+    #[test]
+    fn writes_blocked_by_another_process_are_answered_not_applied() {
+        let file = TempDb::new("blocked-write");
+        let db = file.open_with(TWO_ACTIONS);
+        db.exec("PRAGMA busy_timeout = 50;").unwrap();
+        let mut cache = StateCache::default();
+        let other = file.other_process();
+        other.begin_write().unwrap();
+
+        let rule = "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}";
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "503 Service Unavailable");
+        let spec = db::parse_source("t.bspec", "layer base\n").unwrap();
+        let scratch = Db::open(":memory:").unwrap();
+        scratch.store_exactly(&spec).unwrap();
+        let prepared = Box::new(PreparedImport { spec, stored_source: scratch.render_all_bspec().unwrap() });
+        let import = DbTask::ApplyImport { prepared, shown_layer: None, base: ImportBase::CheckStartedAt(0) };
+        assert_eq!(status_of(run_db_task(import, &db, &mut cache)), "503 Service Unavailable");
+        assert_eq!(status_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), "state");
+
+        other.rollback();
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "state");
     }
 
     #[test]
