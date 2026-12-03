@@ -1037,3 +1037,29 @@ for (const view of ['base', 'leaf']) {
     assert!(!printed.contains("leaf edge act:Pay.G act:Vendor.F\n"), "{}", printed);
     assert!(printed.contains("leaf edge act:Vendor.F act:Pay.G\n"), "{}", printed);
 }
+
+/// Inline handlers (`onclick="..."`) of the studio may only interpolate row ids and numbers:
+/// HTML entities are decoded before the handler's JS runs, so `esc(name)` inside one does not
+/// stop a name from breaking out of its string literal. Names go through `data-*` attributes
+/// and the delegated click handler instead (the Delete buttons of actions and events did not).
+#[test]
+fn studio_inline_handlers_interpolate_no_names() {
+    let html = include_str!("../src/ui.html");
+    // Locals that hold numbers computed by the studio itself.
+    const NUMERIC_LOCALS: [&str; 2] = ["canvasW", "canvasH"];
+    let mut offenders = Vec::new();
+    for attribute in html.split("onclick=\"").skip(1) {
+        let handler = &attribute[..attribute.find('"').unwrap_or(attribute.len())];
+        for interpolation in handler.split("${").skip(1) {
+            let expr = interpolation.split('}').next().unwrap_or("").trim();
+            let is_id = expr.split_once('.').is_some_and(|(row, field)| field == "id" && row.chars().all(|c| c.is_ascii_alphanumeric()));
+            if !is_id && !NUMERIC_LOCALS.contains(&expr) {
+                offenders.push(handler.to_string());
+            }
+        }
+    }
+    // The comment that states the rule quotes a bad example.
+    offenders.retain(|handler| !handler.starts_with("...'"));
+    assert!(offenders.is_empty(), "inline handlers interpolating non-ids: {:#?}", offenders);
+    assert!(html.contains("case 'delete-declaration': deleteDeclaration(d.path, d.what)"));
+}

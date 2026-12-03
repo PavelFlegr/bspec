@@ -347,6 +347,7 @@ document.addEventListener('click', ev => {
     case 'flow-diagram': openFlowDiagramFor(d.key); break;
     case 'flow-modal': openFlowModal(d.kind, Number(d.id), d.title); break;
     case 'flow-item': ACTIVE_FLOW_ITEM = d.key; render(); break;
+    case 'delete-declaration': deleteDeclaration(d.path, d.what); break;
   }
 });
 
@@ -538,7 +539,7 @@ function render() {
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
-          <button class="btn small danger" onclick="deleteDeclaration('/api/actions/${a.id}', '${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}')">Delete</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/actions/${a.id}" data-what="${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -580,7 +581,7 @@ function render() {
         <div>
           <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(memberKey(e))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
-          <button class="btn small danger" onclick="deleteDeclaration('/api/events/${e.id}', 'event ${esc(e.name)}')">Delete</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/events/${e.id}" data-what="event ${esc(e.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
