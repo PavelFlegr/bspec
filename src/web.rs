@@ -91,6 +91,8 @@ enum Reply {
     State(StateReply),
     /// The current spec version (for `DbTask::CurrentVersion`).
     Version(SourceVersion),
+    /// The current `state_seq` (for `DbTask::CurrentStateSeq`).
+    StateSeq(u64),
 }
 
 /// Work for the DB thread.
@@ -99,12 +101,15 @@ enum DbTask {
     Http(Request),
     /// Read-only: the current rendered spec.
     CurrentVersion,
+    /// Read-only: the `state_seq` of the current spec.
+    CurrentStateSeq,
     /// Store an optimization prepared off the DB thread (`None`: nothing to change), if the
     /// spec is still the one it was prepared from; answered with the state (`shown_layer` as
     /// for a request) and the changes made.
     ApplyOptimization { prepared: Option<Box<PreparedOptimization>>, shown_layer: Option<String> },
-    /// Store an import checked off the DB thread; answered with the state.
-    ApplyImport { prepared: Box<PreparedImport>, shown_layer: Option<String> },
+    /// Store an import checked off the DB thread (unless `base` says it must not overwrite
+    /// writes made since); answered with the state.
+    ApplyImport { prepared: Box<PreparedImport>, shown_layer: Option<String>, base: ImportBase },
 }
 
 /// Lifecycle of a queued request, shared by its connection and the DB thread. Exactly one
@@ -154,8 +159,9 @@ fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| match task {
         DbTask::Http(request) => execute_request(&request, db, state_cache),
         DbTask::CurrentVersion => current_version(db, state_cache),
+        DbTask::CurrentStateSeq => current_state_seq(db, state_cache),
         DbTask::ApplyOptimization { prepared, shown_layer } => apply_optimization(&prepared, shown_layer.as_deref(), db, state_cache),
-        DbTask::ApplyImport { prepared, shown_layer } => apply_import(&prepared, shown_layer.as_deref(), db, state_cache),
+        DbTask::ApplyImport { prepared, shown_layer, base } => apply_import(&prepared, shown_layer.as_deref(), base, db, state_cache),
     }));
     outcome.unwrap_or_else(|_| {
         let _ = db.exec("ROLLBACK;");
@@ -254,7 +260,7 @@ fn finish(reply: Reply, verifier: &VerifyService) -> Response {
     match reply {
         Reply::Done(response) => response,
         Reply::State(state) => state.finish(verifier),
-        Reply::Version(_) => Response::error("500 Internal Server Error", "unexpected reply"),
+        Reply::Version(_) | Reply::StateSeq(_) => Response::error("500 Internal Server Error", "unexpected reply"),
     }
 }
 
@@ -282,11 +288,19 @@ fn optimize(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyServi
 
 /// `/api/import`: checked on a worker within `import::IMPORT_CHECK_BUDGET` (see `import`),
 /// then stored by the DB thread, so a huge import neither holds up other requests nor
-/// runs without a deadline.
+/// runs without a deadline. Other writes are served while it is checked; see `ImportBase`
+/// for what becomes of them.
 fn import_spec(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyService) -> Response {
-    let source = match import_source(&request.body) {
-        Ok(source) => source,
+    let (source, client_base) = match import_request(&request.body) {
+        Ok(parts) => parts,
         Err(message) => return Response::error("400 Bad Request", &message),
+    };
+    let base = match client_base {
+        Some(base) => base,
+        None => match run_on_db_thread(DbTask::CurrentStateSeq, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
+            Reply::StateSeq(seq) => ImportBase::CheckStartedAt(seq),
+            other => return finish(other, verifier),
+        },
     };
     let prepared = match import::prepare(source, import::IMPORT_CHECK_BUDGET) {
         Ok(prepared) => Box::new(prepared),
@@ -296,17 +310,42 @@ fn import_spec(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifySe
         Err(import::NotPrepared::Rejected(message)) => return Response::error("400 Bad Request", &message),
         Err(import::NotPrepared::OverBudget(message)) => return Response::error("422 Unprocessable Entity", &message),
     };
-    let task = DbTask::ApplyImport { prepared, shown_layer: request.shown_layer };
+    let task = DbTask::ApplyImport { prepared, shown_layer: request.shown_layer, base };
     finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
 }
 
-/// The `.bspec` source of an import request body (`{"bspec": "..."}`).
-fn import_source(body: &str) -> Result<String, String> {
-    let source = req_str(&parse_json_object(body)?, "bspec")?;
+/// What an import replaces. Checking it takes a while, and writes made meanwhile are
+/// acknowledged with 200, so replacing them silently would lose edits their authors saw
+/// succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportBase {
+    /// The client sent the `state_seq` (and `server_id`) of the spec it based the import on
+    /// (the studio: the one it pre-filled the import dialog from). If any write happened
+    /// since, the import is refused (409) rather than overwriting it.
+    ClientSaw { state_seq: u64, server_id: Option<u64> },
+    /// The client sent no base (an API client replacing the spec): the import replaces the
+    /// spec whatever was written meanwhile, and the response counts those writes
+    /// (`"overwritten_writes"`), the `state_seq` steps since checking started.
+    CheckStartedAt(u64),
+}
+
+/// The `.bspec` source of an import request body (`{"bspec": "...", "base_state_seq": n,
+/// "base_server_id": n}`, the last two optional) and the client's base, if it sent one.
+fn import_request(body: &str) -> Result<(String, Option<ImportBase>), String> {
+    let members = parse_json_object(body)?;
+    let source = req_str(&members, "bspec")?;
     if source.len() > MAX_IMPORT_SOURCE_BYTES {
         return Err(format!("spec source is {} bytes; at most {} are accepted", source.len(), MAX_IMPORT_SOURCE_BYTES));
     }
-    Ok(source)
+    let optional_count = |key: &str| match members.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Num(n)) if *n >= 0 => Ok(Some(*n as u64)),
+        Some(_) => Err(format!("'{}' must be a non-negative integer", key)),
+    };
+    let base = optional_count("base_state_seq")?
+        .map(|state_seq| Ok::<_, String>(ImportBase::ClientSaw { state_seq, server_id: optional_count("base_server_id")? }))
+        .transpose()?;
+    Ok((source, base))
 }
 
 /// Queues `request` for the DB thread and waits for its reply, keeping the contract that a
@@ -1103,13 +1142,39 @@ fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer:
     }
 }
 
-/// Stores an import checked off the DB thread (see `import::apply`) and answers with the state.
-fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, db: &Db, state_cache: &mut StateCache) -> Reply {
+fn current_state_seq(db: &Db, state_cache: &mut StateCache) -> Reply {
+    match state_cache.snapshot(db) {
+        Ok(snapshot) => Reply::StateSeq(snapshot.seq),
+        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+    }
+}
+
+/// Stores an import checked off the DB thread (see `import::apply`) unless its client based
+/// it on a spec that has been written since, and answers with the state plus
+/// `"overwritten_writes"` (writes made while it was checked, now replaced).
+fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: ImportBase, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let current_seq = match state_cache.snapshot(db) {
+        Ok(snapshot) => snapshot.seq,
+        Err(e) => return Reply::Done(Response::error("500 Internal Server Error", &e)),
+    };
+    let overwritten_writes = match base {
+        ImportBase::ClientSaw { state_seq, server_id } => {
+            let same_server = server_id.is_none_or(|id| id == server_instance_id());
+            if !same_server || state_seq != current_seq {
+                return Reply::Done(Response::error(
+                    "409 Conflict",
+                    "the spec changed since you opened the import dialog; nothing was imported, reload and import again",
+                ));
+            }
+            0
+        }
+        ImportBase::CheckStartedAt(seq) => current_seq.saturating_sub(seq),
+    };
     state_cache.forget_snapshot();
     if let Err(e) = import::apply(db, prepared) {
         return Reply::Done(Response::error("500 Internal Server Error", &e));
     }
-    match state_cache.state(db, shown_layer, String::new()) {
+    match state_cache.state(db, shown_layer, format!("\"overwritten_writes\":{}", overwritten_writes)) {
         Ok(state) => Reply::State(state),
         Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
     }
@@ -1776,6 +1841,7 @@ mod tests {
             Reply::Done(response) => response.status,
             Reply::State(_) => "state",
             Reply::Version(_) => "version",
+            Reply::StateSeq(_) => "state_seq",
         }
     }
 
@@ -1889,5 +1955,53 @@ mod tests {
         let body = state.finish(&VerifyService::start()).body;
         assert!(body.contains("\"status\":\"errors\",\"ok\":false"), "{}", body);
         assert!(body.contains("Missing"), "{}", body);
+    }
+
+    /// An import is stored over writes made while it was checked only when its client did
+    /// not base it on a spec version, and then the response counts them; one based on an
+    /// older version is refused (409) and changes nothing.
+    #[test]
+    fn an_import_never_silently_overwrites_writes_made_while_it_was_checked() {
+        let db = Db::open(":memory:").unwrap();
+        db.exec("INSERT INTO layers (id, name) VALUES (1, 'base');").unwrap();
+        let mut cache = StateCache::default();
+        let seq_at_check_start = cache.snapshot(&db).unwrap().seq;
+        // Prepared by hand: `import::prepare` checks one import at a time, and its own tests
+        // hold that slot.
+        let spec = db::parse_source("t.bspec", "layer base\nresource R { states { A } initial A }\n").unwrap();
+        let scratch = Db::open(":memory:").unwrap();
+        scratch.store_exactly(&spec).unwrap();
+        let prepared = PreparedImport { spec, stored_source: scratch.render_all_bspec().unwrap() };
+
+        // A write acknowledged while the import was being checked.
+        let mut edit = request();
+        edit.body = "{\"layer_id\":1,\"name\":\"Concurrent\",\"body\":\"true\"}".to_string();
+        assert_eq!(status_of(execute_request(&edit, &db, &mut cache)), "state");
+        let has_edit = |db: &Db| db.render_all_bspec().unwrap().contains("Concurrent");
+
+        let stale = ImportBase::ClientSaw { state_seq: seq_at_check_start, server_id: Some(server_instance_id()) };
+        assert_eq!(status_of(apply_import(&prepared, None, stale, &db, &mut cache)), "409 Conflict");
+        assert!(has_edit(&db), "a refused import changed the spec");
+        let other_server = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: Some(server_instance_id() ^ 1) };
+        assert_eq!(status_of(apply_import(&prepared, None, other_server, &db, &mut cache)), "409 Conflict");
+
+        let Reply::State(state) = apply_import(&prepared, None, ImportBase::CheckStartedAt(seq_at_check_start), &db, &mut cache) else {
+            panic!("import without a base was not stored");
+        };
+        assert_eq!(state.extra_members, "\"overwritten_writes\":1");
+        assert!(!has_edit(&db));
+
+        let current = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: None };
+        assert_eq!(status_of(apply_import(&prepared, None, current, &db, &mut cache)), "state");
+    }
+
+    #[test]
+    fn import_bases_are_read_from_the_request() {
+        assert_eq!(import_request("{\"bspec\":\"x\"}").unwrap(), ("x".to_string(), None));
+        assert_eq!(
+            import_request("{\"bspec\":\"x\",\"base_state_seq\":7,\"base_server_id\":9}").unwrap().1,
+            Some(ImportBase::ClientSaw { state_seq: 7, server_id: Some(9) })
+        );
+        assert!(import_request("{\"bspec\":\"x\",\"base_state_seq\":\"7\"}").is_err());
     }
 }

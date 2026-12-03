@@ -77,7 +77,11 @@ lines is refused (`400`; use `load` for multi-file specs). It is checked off the
 requests are served meanwhile) within a 15 s wall-clock budget; a spec that takes longer is
 refused with `422` (too large or complex for the studio) and nothing is changed. `503` means
 another import is being checked; nothing was changed, retry later. An import replaces the whole
-spec, including edits made while it was being checked.
+spec. Other writes are served (and acknowledged) while it is checked, so a client can add
+`"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
+import on. If the spec was written since, the import is refused with `409` and nothing is changed;
+the studio sends the state it filled the import dialog from. Without a base, the import replaces
+edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
 
 A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
 first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store

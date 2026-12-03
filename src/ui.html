@@ -2122,7 +2122,11 @@ function deleteDeclaration(path, what) {
   if (confirm(`Delete ${what} with all its outcomes?`)) delItem(path);
 }
 
+// The spec version the import dialog was opened on. The import is refused (409) if the spec
+// was written since, instead of silently discarding those edits.
+let IMPORT_BASE = {};
 function openImportModal() {
+  IMPORT_BASE = STATE ? { base_state_seq: STATE.state_seq, base_server_id: STATE.server_id } : {};
   const fullSrc = STATE ? STATE.layers.map(l => l.bspec).join('\n') : '';
   document.getElementById('importText').value = fullSrc;
   document.getElementById('importModal').style.display = 'flex';
@@ -2141,7 +2145,7 @@ async function submitImport() {
   const bspec = document.getElementById('importText').value;
   if (!bspec.trim()) return;
   if (!confirm('Replace the entire database with this spec? All current layers and edits are discarded.')) return;
-  if (!await api('POST', '/api/import', { bspec })) return;
+  if (!await api('POST', '/api/import', { bspec, ...IMPORT_BASE })) return;
   ACTIVE_LAYER = STATE?.layers?.[0]?.name || null;
   GRAPH_SIM.nodes = new Map();
   GRAPH_SIM.layerKey = '';

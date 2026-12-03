@@ -745,3 +745,40 @@ fn actions_and_events_can_be_deleted_and_then_their_system() {
     let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "S")));
     assert_eq!(status, 200, "{}", body);
 }
+
+/// The studio sends the `state_seq` it filled the import dialog from: an import based on a
+/// spec that was written since is refused (409) instead of discarding that write. Without a
+/// base, the response says how many writes it replaced.
+#[test]
+fn imports_based_on_an_old_spec_are_refused() {
+    let server = Server::start();
+    let member = |state: &str, key: &str| -> u64 {
+        state.split(&format!("\"{}\":", key)).nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+    };
+    let (_, opened) = server.get_state();
+    let layer_id = server.first_layer_id();
+    let (status, _) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer_id));
+    assert_eq!(status, 200);
+
+    let source = "layer base\nresource R { states { A } initial A }\n";
+    let based_on = |state: &str| {
+        let json = import_json(source);
+        format!(
+            "{},\"base_state_seq\":{},\"base_server_id\":{}}}",
+            &json[..json.len() - 1],
+            member(state, "state_seq"),
+            member(state, "server_id")
+        )
+    };
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&opened));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("changed since you opened the import dialog"), "{}", body);
+    assert!(server.get_state().1.contains("\"name\":\"Mine\""), "the refused import replaced the spec");
+
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&server.get_state().1));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+    let (status, body) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+}
