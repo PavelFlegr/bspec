@@ -1,0 +1,56 @@
+// expect: finding LIVENESS_VIOLATION
+// Like rule_assumed_on_row_read_three_references_deep_dead_branch: without RC on the D row
+// read three references deep, F's Off -> On transition looked possible and the trap was missed.
+subsystem S
+layer test
+resource D {
+    states { On, Off }
+    initial On
+    v : int
+}
+resource C {
+    states { On }
+    initial On
+    w : int
+    d : ref D
+}
+resource B {
+    states { On }
+    initial On
+    w : int
+    c : ref C
+}
+resource A {
+    states { On }
+    initial On
+    b : ref B
+}
+rule RA { forall a: A => a.b.w >= 0 }
+rule RB { forall b: B => b.c.w >= 0 }
+rule RC { forall c: C => c.d.v >= 0 }
+liveness L { D: Off ~> On }
+action F(a: A, x: D) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(x) {
+            assume x.state == Off
+            if a.b.c.d.v < 0 {
+                x.state = On
+            }
+        }
+    }
+}
+action G(x: D) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(x) {
+            x.state = Off
+        }
+    }
+}

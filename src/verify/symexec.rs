@@ -46,8 +46,9 @@ use effects::{field_cell_of, resource_type};
 use write_steps::WriteStep;
 
 /// Rules that read other rows are only assumed on rows reached this many references deep
-/// while assuming the rules of other rows (each assumption may reach further rows). Row-local
-/// rules are assumed on every row; see `assume_rules_on_pre`.
+/// while assuming the rules of other rows (each assumption may reach further rows), unless the
+/// flow reads the row itself. Row-local rules are assumed on every row; see
+/// `assume_rules_on_pre` and `assume_rules_on_rows_read`.
 const MAX_ASSUMPTION_DEPTH: usize = 2;
 
 /// A `forall v: R => body(v)` conjunct of a rule. The body may read other rows through `ref`
@@ -163,7 +164,8 @@ struct RowSlot {
     /// type with an equal id are copies of the same row (see `bind_reference`).
     by_reference: bool,
     /// The rules that read other rows were assumed on `pre` too (not only the row-local
-    /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH`.
+    /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH` until the flow reads them
+    /// (`assume_rules_on_rows_read`).
     pre_fully_assumed: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
@@ -1892,16 +1894,41 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// they are only assumed up to `MAX_ASSUMPTION_DEPTH`; a rule check on a row beyond it
     /// assumes the checked rule first (`assume_checked_rule_on_pre`).
     fn assume_rules_on_pre(&mut self, slot: usize) {
+        let follow_references = self.assumption_depth < MAX_ASSUMPTION_DEPTH;
+        self.assume_rules_on_pre_where(slot, |rule| rule.row_local || follow_references);
+        self.slots[slot].pre_fully_assumed = follow_references;
+    }
+
+    /// Assumes the rules of the slot's type that `which` selects on its pre-state.
+    fn assume_rules_on_pre_where(&mut self, slot: usize, which: impl Fn(&InvariantRule) -> bool) {
         let rules = self.rules;
         let ridx = self.slots[slot].ridx;
-        let follow_references = self.assumption_depth < MAX_ASSUMPTION_DEPTH;
         self.assumption_depth += 1;
-        for rule in rules.iter().filter(|r| r.ridx == ridx && (r.row_local || follow_references)) {
+        for rule in rules.iter().filter(|r| r.ridx == ridx && which(r)) {
             let holds = self.rule_holds_on(rule, slot, true);
             self.store.constrain(holds);
         }
         self.assumption_depth -= 1;
-        self.slots[slot].pre_fully_assumed = follow_references;
+    }
+
+    /// The flow reads a row bound too deep for its reference-following rules to be assumed
+    /// (`a.b.c.d.v`, three references from the parameter `a`): assume them now, as if the row
+    /// were a parameter. Otherwise the read could see values no valid state has: a dead branch
+    /// or liveness trap would look reachable, and a copied value could look like a violation.
+    /// Reads made while assuming rules do not count (each assumption reaches further rows, and
+    /// rules that follow their own type's references would never stop).
+    fn assume_rules_on_rows_read(&mut self, handle: usize) {
+        let slots: Vec<usize> = self.handles[handle].options.iter().map(|(slot, _)| *slot).collect();
+        for slot in slots {
+            let s = &self.slots[slot];
+            if s.pre_fully_assumed || s.created {
+                continue;
+            }
+            self.slots[slot].pre_fully_assumed = true;
+            let depth = std::mem::replace(&mut self.assumption_depth, 0);
+            self.assume_rules_on_pre_where(slot, |rule| !rule.row_local);
+            self.assumption_depth = depth;
+        }
     }
 
     /// Before checking `rule` on `slot`: the row's pre-state satisfies the rule, even if the
@@ -2193,6 +2220,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn read_cell(&mut self, handle: usize, cell: Cell) -> Option<Val> {
         if self.tracking_reads {
             self.observed_since_rebase = true;
+            self.assume_rules_on_rows_read(handle);
         }
         if let Some(handles) = &mut self.handles_read {
             push_unique(handles, handle);
