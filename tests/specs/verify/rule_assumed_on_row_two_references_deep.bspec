@@ -1,0 +1,42 @@
+// expect: ok
+// An Owner reached two references deep (Transfer -> src Account -> owner) did not get its own
+// row-local rule OwnerPos assumed, yet was checked: reported with a "valid" pre-state
+// limit of -1. Raising a queried limit by k >= 0 keeps every rule.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+    index (note)
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+rule OwnerPos { forall o: Owner => o.limit >= 0 }
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule Cover { forall t: Transfer => t.state != Pending or t.src.balance >= t.amount }
+action W(t: Transfer, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Owner, Transfer) {
+            assume k >= 0
+            let y = query Owner by(limit == 3)
+            y.limit = y.limit + k
+        }
+    }
+}

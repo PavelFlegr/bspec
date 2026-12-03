@@ -45,8 +45,9 @@ pub(super) use effects::BodyEffects;
 use effects::{field_cell_of, resource_type};
 use write_steps::WriteStep;
 
-/// Rule assumptions on rows reached through references are only made this many references
-/// deep (dropping an assumption is sound; it only weakens the pre-state).
+/// Rules that read other rows are only assumed on rows reached this many references deep
+/// while assuming the rules of other rows (each assumption may reach further rows). Row-local
+/// rules are assumed on every row; see `assume_rules_on_pre`.
 const MAX_ASSUMPTION_DEPTH: usize = 2;
 
 /// A `forall v: R => body(v)` conjunct of a rule. The body may read other rows through `ref`
@@ -159,6 +160,9 @@ struct RowSlot {
     stamp: u64,
     created: bool,
     by_reference: bool,
+    /// The rules that read other rows were assumed on `pre` too (not only the row-local
+    /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH`.
+    pre_fully_assumed: bool,
     /// A write or havoc through a handle may have changed the row (see `bind_reference`).
     written_through_handle: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
@@ -1653,6 +1657,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             stamp,
             created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
+            pre_fully_assumed: false,
             written_through_handle: false,
             initial: (pre, stamp),
             last_writes: Vec::new(),
@@ -1732,19 +1737,34 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// Rows are valid at the start of their transaction window: assume every rule of the type
-    /// on the pre-state values.
+    /// on the pre-state values. Row-local rules are cheap (they bind no further rows) and
+    /// always assumed: a row without them could be blamed for a violation it started with.
+    /// Rules that follow references bind the rows they reach, whose rules bind more rows, so
+    /// they are only assumed up to `MAX_ASSUMPTION_DEPTH`; a rule check on a row beyond it
+    /// assumes the checked rule first (`assume_checked_rule_on_pre`).
     fn assume_rules_on_pre(&mut self, slot: usize) {
-        if self.assumption_depth >= MAX_ASSUMPTION_DEPTH {
-            return;
-        }
-        self.assumption_depth += 1;
         let rules = self.rules;
         let ridx = self.slots[slot].ridx;
-        for rule in rules.iter().filter(|r| r.ridx == ridx) {
+        let follow_references = self.assumption_depth < MAX_ASSUMPTION_DEPTH;
+        self.assumption_depth += 1;
+        for rule in rules.iter().filter(|r| r.ridx == ridx && (r.row_local || follow_references)) {
             let holds = self.rule_holds_on(rule, slot, true);
             self.store.constrain(holds);
         }
         self.assumption_depth -= 1;
+        self.slots[slot].pre_fully_assumed = follow_references;
+    }
+
+    /// Before checking `rule` on `slot`: the row's pre-state satisfies the rule, even if the
+    /// row was bound too deep for its reference-following rules to be assumed. Without this
+    /// the check could report a row that broke the rule before the flow ran.
+    fn assume_checked_rule_on_pre(&mut self, rule: &InvariantRule, slot: usize) {
+        let s = &self.slots[slot];
+        if rule.row_local || s.pre_fully_assumed || s.created {
+            return;
+        }
+        let holds = self.rule_holds_on(rule, slot, true);
+        self.store.constrain(holds);
     }
 
     /// `when && alive -> rules(row)` for the rules that only read the row itself.
@@ -1870,6 +1890,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.new_slot(rule.ridx, &name, SlotKind::Existing)
             }
         };
+        self.assume_checked_rule_on_pre(rule, checked);
         let holds = self.rule_holds_on(rule, checked, false);
         let s = &self.slots[checked];
         let goal = BoolExpr::and(vec![guard.clone(), s.cur.alive.clone(), BoolExpr::not(holds)]);
