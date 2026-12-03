@@ -681,3 +681,16 @@ fn the_seeded_and_reset_example_is_the_layered_example() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The studio stores a single document and does not read the files an `import` line names,
+/// so such an import is refused with a reason instead of storing the spec without them.
+#[test]
+fn imports_with_import_lines_are_refused() {
+    let server = Server::start();
+    let json = "{\"bspec\":\"import \\\"analysis.bspec\\\"\\nlayer eng refines analysis\\n\"}";
+    let (status, body) = server.send_json("POST", "/api/import", json);
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("import \\\"analysis.bspec\\\"") && body.contains("single document"), "{}", body);
+    let (_, state) = server.get_state();
+    assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
+}

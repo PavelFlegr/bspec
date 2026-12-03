@@ -57,15 +57,24 @@ findings already listed for an earlier view. When the check could not run, the r
 checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
 they would leave the spec unparsable or its layers unresolvable.
 
+`/api/import` takes `{"bspec": "<source>"}`: a single document, so a spec with `import "..."`
+lines is refused (`400`; use `load` for multi-file specs). It is checked off the DB thread (other
+requests are served meanwhile) within a 15 s wall-clock budget; a spec that takes longer is
+refused with `422` (too large or complex for the studio) and nothing is changed. `503` means
+another import is being checked; nothing was changed, retry later. An import replaces the whole
+spec, including edits made while it was being checked.
+
 A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
 first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store
 exactly: the stored copy, rendered back, must parse to the same declarations as the import.
 
 Verification runs off the request path, one layer view at a time with a 10 s budget per view. The
 budget is enforced inside the SMT solver too, so a single slow check cannot overrun it; a view
-whose checks were cut short is `budget_exceeded` (its `INCONCLUSIVE` findings are dropped, since
-those queries were interrupted rather than undecided). A write cancels verification of the
-previous version at once.
+whose checks were cut short is `budget_exceeded`. Its findings are those found so far, minus the
+ones that can rest on an interrupted query: `INCONCLUSIVE` (the query was cut short rather than
+undecided), `LIVENESS_VIOLATION` (an undecided transition counts as possible) and
+`CONFUSED_DEPUTY` (an unproven credit counts as a debit). If parsing and sema alone use up the
+budget, the checks are not started. A write cancels verification of the previous version at once.
 `GET /api/state?layer=<name>` returns full errors and findings (at most 50 listed;
 `finding_count` is the total) only for the requested layer; every layer carries a `verify`
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
@@ -75,14 +84,15 @@ Every state response carries `server_id` and `state_seq`; `state_seq` grows with
 client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
 
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
-retry; `504` means it was accepted but its result is unknown — reload the state before repeating
+retry; `422` means an import was refused because checking it exceeded its time budget (nothing
+was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
 first). A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
-its own thread, so other requests are served meanwhile. The rewrite is refused (`400`) if it changes
+its own thread, so other requests are served meanwhile. Each layer keeps its subsystem. The rewrite is refused (`400`) if it changes
 what a flow does (`optimize::rewrite_problems`), breaks a layer, or adds a finding; `503` if another
 optimization is running; `409` if the spec was edited while it was being optimized.
 

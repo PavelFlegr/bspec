@@ -13,9 +13,11 @@ use crate::optimize::OptChange;
 use crate::validate;
 use crate::verify::{json_escape_str, VerifyFinding};
 
+mod import;
 mod optimization;
 mod structure;
 mod verifier;
+use import::PreparedImport;
 use optimization::{NotApplied, NotPrepared, PreparedOptimization};
 use structure::RenderedLayers;
 use verifier::{LayerReport, SourceVersion, VerifyService};
@@ -101,6 +103,8 @@ enum DbTask {
     /// spec is still the one it was prepared from; answered with the state (`shown_layer` as
     /// for a request) and the changes made.
     ApplyOptimization { prepared: Option<Box<PreparedOptimization>>, shown_layer: Option<String> },
+    /// Store an import checked off the DB thread; answered with the state.
+    ApplyImport { prepared: Box<PreparedImport>, shown_layer: Option<String> },
 }
 
 /// Lifecycle of a queued request, shared by its connection and the DB thread. Exactly one
@@ -138,16 +142,26 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
         if job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             continue; // withdrawn: its client was told it did not run
         }
-        let reply = match job.task {
-            DbTask::Http(request) => execute_request(&request, &db, &mut state_cache),
-            DbTask::CurrentVersion => current_version(&db, &mut state_cache),
-            DbTask::ApplyOptimization { prepared, shown_layer } => {
-                apply_optimization(&prepared, shown_layer.as_deref(), &db, &mut state_cache)
-            }
-        };
+        let reply = run_db_task(job.task, &db, &mut state_cache);
         let _ = job.reply.send(reply);
     }
     Ok(())
+}
+
+/// Runs one task on the DB thread. A panic in it must not take the server down: it is
+/// answered 500, and a transaction it may have left open is rolled back.
+fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| match task {
+        DbTask::Http(request) => execute_request(&request, db, state_cache),
+        DbTask::CurrentVersion => current_version(db, state_cache),
+        DbTask::ApplyOptimization { prepared, shown_layer } => apply_optimization(&prepared, shown_layer.as_deref(), db, state_cache),
+        DbTask::ApplyImport { prepared, shown_layer } => apply_import(&prepared, shown_layer.as_deref(), db, state_cache),
+    }));
+    outcome.unwrap_or_else(|_| {
+        let _ = db.exec("ROLLBACK;");
+        state_cache.forget_snapshot();
+        Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"))
+    })
 }
 
 /// Host header values a browser sends for this server; anything else (e.g. a
@@ -230,6 +244,7 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
         None if request.method == "POST" && request.path == "/api/optimize" => optimize(request, jobs, verifier),
+        None if request.method == "POST" && request.path == "/api/import" => import_spec(request, jobs, verifier),
         None => finish(run_on_db_thread(DbTask::Http(request), jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier),
     };
     write_response_by(&mut stream, &response, !is_head, Instant::now() + RESPONSE_DEADLINE);
@@ -263,6 +278,35 @@ fn optimize(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyServi
     };
     let task = DbTask::ApplyOptimization { prepared, shown_layer: request.shown_layer };
     finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
+}
+
+/// `/api/import`: checked on a worker within `import::IMPORT_CHECK_BUDGET` (see `import`),
+/// then stored by the DB thread, so a huge import neither holds up other requests nor
+/// runs without a deadline.
+fn import_spec(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyService) -> Response {
+    let source = match import_source(&request.body) {
+        Ok(source) => source,
+        Err(message) => return Response::error("400 Bad Request", &message),
+    };
+    let prepared = match import::prepare(source, import::IMPORT_CHECK_BUDGET) {
+        Ok(prepared) => Box::new(prepared),
+        Err(import::NotPrepared::Busy) => {
+            return Response::error("503 Service Unavailable", "another import is being checked; nothing was changed, try again later")
+        }
+        Err(import::NotPrepared::Rejected(message)) => return Response::error("400 Bad Request", &message),
+        Err(import::NotPrepared::OverBudget(message)) => return Response::error("422 Unprocessable Entity", &message),
+    };
+    let task = DbTask::ApplyImport { prepared, shown_layer: request.shown_layer };
+    finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
+}
+
+/// The `.bspec` source of an import request body (`{"bspec": "..."}`).
+fn import_source(body: &str) -> Result<String, String> {
+    let source = req_str(&parse_json_object(body)?, "bspec")?;
+    if source.len() > MAX_IMPORT_SOURCE_BYTES {
+        return Err(format!("spec source is {} bytes; at most {} are accepted", source.len(), MAX_IMPORT_SOURCE_BYTES));
+    }
+    Ok(source)
 }
 
 /// Queues `request` for the DB thread and waits for its reply, keeping the contract that a
@@ -334,10 +378,7 @@ fn apply_write(request: &Request, db: &Db, state_cache: &mut StateCache) -> Resu
     let (routed, after) = db.in_transaction(|| {
         let routed = route(&request.method, &request.path, &request.body, db)?;
         let after = RenderedLayers::read(db)?;
-        // An import was already checked more thoroughly (every view through sema).
-        if request.path != "/api/import" {
-            structure::check_write(&before.rendered, &after)?;
-        }
+        structure::check_write(&before.rendered, &after)?;
         Ok((routed, after))
     })?;
     state_cache.snapshot = Some(state_cache.snapshot_of(db, after)?);
@@ -633,16 +674,6 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     }
     if method == "POST" && path == "/api/reset" {
         db.reset_to_banking_example()?;
-        return Ok(Routed::State);
-    }
-    if method == "POST" && path == "/api/import" {
-        let obj = parse_json_object(body)?;
-        let bspec_src = req_str(&obj, "bspec")?;
-        if bspec_src.len() > MAX_IMPORT_SOURCE_BYTES {
-            return Err(format!("spec source is {} bytes; at most {} are accepted", bspec_src.len(), MAX_IMPORT_SOURCE_BYTES));
-        }
-        let spec = db::parse_source("import.bspec", &bspec_src)?;
-        db.import_checked("import.bspec", &spec, || db::parse_source("import.bspec", &bspec_src))?;
         return Ok(Routed::State);
     }
 
@@ -1054,6 +1085,18 @@ fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer:
         }
     };
     match state_cache.state(db, shown_layer, opt_changes_json(changes)) {
+        Ok(state) => Reply::State(state),
+        Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
+    }
+}
+
+/// Stores an import checked off the DB thread (see `import::apply`) and answers with the state.
+fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, db: &Db, state_cache: &mut StateCache) -> Reply {
+    state_cache.forget_snapshot();
+    if let Err(e) = import::apply(db, prepared) {
+        return Reply::Done(Response::error("500 Internal Server Error", &e));
+    }
+    match state_cache.state(db, shown_layer, String::new()) {
         Ok(state) => Reply::State(state),
         Err(e) => Reply::Done(Response::error("500 Internal Server Error", &e)),
     }
