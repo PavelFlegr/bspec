@@ -38,7 +38,7 @@ use std::rc::Rc;
 use super::{Val, Verifier};
 use crate::ast::*;
 use crate::smt::{BoolExpr, LinExpr, Model, SatResult};
-use constraints::{same_val, ConstraintStore, StoreMark};
+use constraints::{same_bool, same_val, ConstraintStore, StoreMark};
 pub(super) use constraints::iff;
 pub(super) use effects::Cell;
 use effects::{field_cell_of, resource_type, BodyEffects};
@@ -162,9 +162,10 @@ struct RowSlot {
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
     last_writes: Vec<(Cell, SrcLoc)>,
-    /// Formulas known to hold on the row's values (the filter that selected it), wherever the
-    /// row is used: for ruling out aliases cheaply (`select_row`).
-    facts: Vec<BoolExpr>,
+    /// `(guard, formula)`: formulas known to hold on the row's values (the filter that selected
+    /// it) wherever the row is used, provided the selecting statement ran (`guard`): for ruling
+    /// out aliases cheaply (`select_row`).
+    facts: Vec<(BoolExpr, BoolExpr)>,
     /// For a handle's own row when the handle may also be an earlier row: "the handle chose
     /// this row". Other handles may only be this row where it holds; otherwise it would be a
     /// row nobody selected, a duplicate of their own.
@@ -427,6 +428,9 @@ pub(super) struct SymExec<'v, 'a> {
     distinct_rows: Vec<BoolExpr>,
     /// Set while executing a duplicate run (`run_again`).
     duplicate_run: Option<DuplicateRun>,
+    /// Path guards of the statements enclosing the current one, outermost first: whatever
+    /// holds where one of them ran holds where the current statement runs.
+    enclosing_guards: Vec<BoolExpr>,
     /// Record the events the run spawns in `spawned`.
     pub record_spawns: bool,
     pub spawned: Vec<SpawnedEvent>,
@@ -481,6 +485,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             next_step_id: 0,
             distinct_rows: Vec::new(),
             duplicate_run: None,
+            enclosing_guards: Vec::new(),
             record_spawns: false,
             spawned: Vec::new(),
         }
@@ -510,7 +515,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         for p in &flow.params {
             let binding = match resource_type(&p.ty) {
-                Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p._name, true)),
+                Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p._name, true, &BoolExpr::True)),
                 None => Binding::Scalar(self.fresh_value(&p.ty)),
             };
             self.bindings.push((p._name.clone(), binding));
@@ -668,7 +673,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     fn exec_stmt(&mut self, st: &Stmt, guard: &BoolExpr) {
-        let guard = &self.path_guard(guard);
+        let guard = self.path_guard(guard);
+        self.enclosing_guards.push(guard.clone());
+        self.exec_stmt_under(st, &guard);
+        self.enclosing_guards.pop();
+    }
+
+    fn exec_stmt_under(&mut self, st: &Stmt, guard: &BoolExpr) {
         match &st.kind {
             StmtKind::Assume { cond } if self.duplicate_run.is_some() => {
                 // A failed `assume` stops the duplicate run; its earlier commits stay.
@@ -711,7 +722,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
                 let name = var_name.clone().unwrap_or_else(|| format!("upserted {}", res_name));
                 let Binding::Row(handle) =
-                    self.environment(st.loc, "upsert", |ex| Binding::Row(ex.bind_existing_row(ridx, &name, false)))
+                    self.environment(st.loc, "upsert", |ex| Binding::Row(ex.bind_existing_row(ridx, &name, false, guard)))
                 else {
                     return;
                 };
@@ -735,9 +746,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let binding = if self.replaying {
                     // A duplicate run selects again: the first run may have changed which rows
                     // match (`claim the next free job` claims another one).
-                    Binding::Row(self.select_row(ridx, v, true, &filters))
+                    Binding::Row(self.select_row(ridx, v, true, &filters, guard))
                 } else {
-                    self.environment(st.loc, "query", |ex| Binding::Row(ex.select_row(ridx, v, true, &filters)))
+                    self.environment(st.loc, "query", |ex| Binding::Row(ex.select_row(ridx, v, true, &filters, guard)))
                 };
                 self.bindings.push((v.clone(), binding));
             }
@@ -746,7 +757,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.apply_call_effects(callee, args, guard, st.loc);
                 let return_type = self.call_return_type(callee);
                 let binding = self.environment(st.loc, "call result", |ex| match resource_type(&return_type) {
-                    Some(ridx) => Binding::Row(ex.bind_existing_row(ridx, var_name, true)),
+                    Some(ridx) => Binding::Row(ex.bind_existing_row(ridx, var_name, true, guard)),
                     None => Binding::Scalar(ex.fresh_value(&return_type)),
                 });
                 self.bindings.push((var_name.clone(), binding));
@@ -1032,7 +1043,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             let outer_pending = std::mem::take(&mut ex.pending);
             let filters = ex.query_filters(ridx, filter_cols, filter_values);
-            let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.select_row(ridx, var_name, true, &filters)));
+            let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.select_row(ridx, var_name, true, &filters, body_guard)));
             ex.bindings.push((var_name.to_string(), row));
             ex.exec_block(body, body_guard);
             if ex.check_rules {
@@ -1309,28 +1320,36 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// A row that exists before the flow runs (or, for `upsert`, may not): any row of R, so
-    /// either one of the rows bound so far or a new one.
-    fn bind_existing_row(&mut self, ridx: usize, name: &str, require_alive: bool) -> usize {
-        self.select_row(ridx, name, require_alive, &[])
+    /// either one of the rows bound so far or a new one. `guard`: where the statement runs.
+    fn bind_existing_row(&mut self, ridx: usize, name: &str, require_alive: bool, guard: &BoolExpr) -> usize {
+        self.select_row(ridx, name, require_alive, &[], guard)
     }
 
     /// Like `bind_existing_row`, for a row that satisfied `filters` when it was selected (a
     /// query or loop `by(col == value)`). An earlier row whose known values contradict the
     /// filters is not offered at all: two queries for `note == 0` and `note == 1` cannot
     /// return the same unchanged row.
-    fn select_row(&mut self, ridx: usize, name: &str, require_alive: bool, filters: &[QueryFilter]) -> usize {
+    ///
+    /// Every constraint of the selection (the filter matches, exactly one row is chosen, it
+    /// exists) only holds where the statement runs (`guard`): a query in an `if` arm, in a loop
+    /// that may run zero times, or one that finds no row on other paths must not restrict the
+    /// paths that never ran it (`query Account by(tier == 99)` would otherwise rule out every
+    /// path where an argument is 99).
+    fn select_row(&mut self, ridx: usize, name: &str, require_alive: bool, filters: &[QueryFilter], guard: &BoolExpr) -> usize {
         let mut earlier = Vec::new();
         for slot in self.slots_of_type(ridx) {
             let matches = self.filters_hold(slot, filters);
-            if !self.contradicts_known_facts(slot, &matches) {
+            if !self.contradicts_known_facts(slot, &matches, guard) {
                 earlier.push((slot, matches));
             }
         }
         let own = self.new_slot(ridx, name, SlotKind::Existing);
         let own_matches = self.filters_hold(own, filters);
+        // Facts of a handle's own row hold wherever the row is used (see `introduced_by`),
+        // provided the selection ran.
+        self.slots[own].facts.push((guard.clone(), own_matches.clone()));
         if earlier.is_empty() {
-            self.store.constrain(own_matches.clone());
-            self.slots[own].facts.push(own_matches);
+            self.store.constrain(BoolExpr::implies(guard.clone(), own_matches));
             return self.certain_handle(own);
         }
         let mut options = Vec::new();
@@ -1344,14 +1363,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
             options.push((slot, chosen));
         }
         let own_chosen = self.store.fresh_bool();
-        self.store.constrain(BoolExpr::implies(own_chosen.clone(), own_matches.clone()));
-        // Facts of a handle's own row hold wherever the row is used (see `introduced_by`).
-        self.slots[own].facts.push(own_matches);
+        self.store.constrain(BoolExpr::implies(own_chosen.clone(), own_matches));
         self.slots[own].introduced_by = Some(own_chosen.clone());
         options.push((own, own_chosen.clone()));
         let chosen: Vec<BoolExpr> = options.iter().map(|(_, c)| c.clone()).collect();
-        self.constrain_exactly_one(&chosen);
-        self.distinct_rows.push(own_chosen);
+        // Where the statement does not run, no choice holds: the handle denotes no row, so it
+        // neither forces filters on earlier rows nor makes its own row a row of the flow.
+        let ran = self.store.named(guard.clone());
+        self.constrain_exactly_one_where(&chosen, &ran);
+        self.distinct_rows.push(BoolExpr::implies(ran, own_chosen));
         if require_alive {
             for (slot, chosen) in &options {
                 let alive = self.slots[*slot].cur.alive.clone();
@@ -1396,27 +1416,40 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// Is `condition` on the row impossible given what is known about its values for sure (a
-    /// cheap check on a handful of formulas, not the whole flow)?
-    fn contradicts_known_facts(&self, slot: usize, condition: &BoolExpr) -> bool {
-        if matches!(condition, BoolExpr::True) || self.slots[slot].facts.is_empty() {
+    /// cheap check on a handful of formulas, not the whole flow)? Only facts of selections that
+    /// ran wherever a statement under `guard` runs count: those made unconditionally, under
+    /// `guard` itself, or under a guard of an enclosing statement.
+    fn contradicts_known_facts(&self, slot: usize, condition: &BoolExpr, guard: &BoolExpr) -> bool {
+        if matches!(condition, BoolExpr::True | BoolExpr::False) {
             return matches!(condition, BoolExpr::False);
         }
-        let mut formulas = self.slots[slot].facts.clone();
+        let applies = |fact_guard: &BoolExpr| {
+            matches!(fact_guard, BoolExpr::True)
+                || same_bool(fact_guard, guard)
+                || self.enclosing_guards.iter().any(|g| same_bool(fact_guard, g))
+        };
+        let mut formulas: Vec<BoolExpr> =
+            self.slots[slot].facts.iter().filter(|(g, _)| applies(g)).map(|(_, fact)| fact.clone()).collect();
+        if formulas.is_empty() {
+            return false;
+        }
         formulas.push(condition.clone());
         matches!(self.store.solve_alone(formulas), SatResult::Unsat)
     }
 
-    /// Exactly one of `choices` holds. Sequential encoding: `seen_i` = "one of the first i
-    /// holds", and a choice may only hold if none before it does (linear, not quadratic, in
-    /// the number of rows a handle may be: deeply nested loops bind hundreds of rows).
-    fn constrain_exactly_one(&mut self, choices: &[BoolExpr]) {
+    /// Exactly one of `choices` holds where `ran` does, none elsewhere. Sequential encoding:
+    /// `seen_i` = "one of the first i holds", and a choice may only hold if none before it
+    /// does (linear, not quadratic, in the number of rows a handle may be: deeply nested loops
+    /// bind hundreds of rows).
+    fn constrain_exactly_one_where(&mut self, choices: &[BoolExpr], ran: &BoolExpr) {
         let mut seen_before = BoolExpr::False;
         for choice in choices {
-            self.store.constrain(BoolExpr::implies(choice.clone(), BoolExpr::not(seen_before.clone())));
+            let allowed = BoolExpr::and(vec![ran.clone(), BoolExpr::not(seen_before.clone())]);
+            self.store.constrain(BoolExpr::implies(choice.clone(), allowed));
             let seen = BoolExpr::or(vec![seen_before, choice.clone()]);
             seen_before = self.store.named(seen);
         }
-        self.store.constrain(seen_before);
+        self.store.constrain(BoolExpr::implies(ran.clone(), seen_before));
     }
 
     /// The row whose id is `id` (a reference value): one of the rows bound so far with that id,

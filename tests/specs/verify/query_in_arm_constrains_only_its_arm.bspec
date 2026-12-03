@@ -1,0 +1,28 @@
+// expect: finding INVARIANT_VIOLATION
+// A query in an `if` arm only constrains the paths that run it: with copy = false nothing
+// selects a row with tier == 99, so a.tier = 99 breaks TierRange.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    tier : int
+    index (tier)
+}
+rule TierRange { forall a: Account => a.tier >= 0 and a.tier <= 3 }
+action Promote(a: Account, tier: int, copy: bool) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            if copy {
+                let peer = query Account by(tier == tier)
+                a.balance = peer.balance
+            }
+            a.tier = tier
+        }
+    }
+}

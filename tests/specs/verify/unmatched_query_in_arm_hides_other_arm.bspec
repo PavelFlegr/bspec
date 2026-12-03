@@ -1,0 +1,34 @@
+// expect: finding INVARIANT_VIOLATION
+// A query that cannot match (rule NoSeven) in the then-arm must not hide the else-arm violation.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+resource Owner {
+    states { Live }
+    initial Live
+    limit : int
+    index (limit)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule NoSeven { forall o: Owner => o.limit != 7 }
+action W(a: Account, c: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a, Owner) {
+            if c > 0 {
+                let q = query Owner by(limit == 7)
+                q.limit = 1
+            } else {
+                a.balance = -1
+            }
+        }
+    }
+}
