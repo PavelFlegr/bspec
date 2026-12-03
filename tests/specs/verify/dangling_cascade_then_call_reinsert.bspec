@@ -1,0 +1,41 @@
+// expect: finding DANGLING_REFERENCE
+// After the cascade, the call to Issue creates a card pointing at a again: the cascade no
+// longer covers the delete.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action Issue(x: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "I" {
+            create Card { acct: x }
+        }
+    }
+}
+action CloseDirect(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C2" locks(a) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            call Issue(a)
+            delete a
+        }
+    }
+}

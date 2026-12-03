@@ -246,8 +246,13 @@ impl SpecSummary {
     /// Cascades a branch makes on every path that completes it, in terms of the flow's
     /// parameters. Header-only calls have no position in the branch, so they guarantee nothing.
     fn unconditional_cascades(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> Vec<Cascade> {
+        // Header effects run after the body: rows they insert come after every cascade in it.
+        let header_inserts: Vec<usize> = self.insert_sites(spec, branch.header_effects()).into_iter().map(|(t, _)| t).collect();
         let mut out = Vec::new();
         for site in self.cascade_sites(spec, branch.body()).into_iter().filter(|c| c.at.always_runs()) {
+            if header_inserts.contains(&site.referencing) {
+                continue;
+            }
             let param = match &site.target {
                 None => None,
                 Some(name) => match params.iter().position(|p| p._name == *name && resource_type(&p.ty).is_some()) {
@@ -264,8 +269,36 @@ impl SpecSummary {
     /// (`loop_cascade`), and calls to actions whose every `on Ok` branch cascades
     /// unconditionally. A `try call` or a call to a `best_effort` action may fail without
     /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
-    /// parameter the caller passes something other than a row name for.
+    /// parameter the caller passes something other than a row name for, nor one followed (in
+    /// `stmts`) by a create or upsert of the referencing type, directly or in a callee: the new
+    /// row may point at the deleted one again.
     pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
+        let inserts = self.insert_sites(spec, stmts);
+        let mut sites = self.cascade_sites_ignoring_inserts(spec, stmts);
+        sites.retain(|site| !inserts.iter().any(|(t, at)| *t == site.referencing && at.comes_after(&site.at)));
+        sites
+    }
+
+    /// Where `stmts` may insert rows, by type: `create`, `upsert`, and calls to actions that
+    /// create rows (`FlowSummary::creates`).
+    fn insert_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<(usize, PathPosition)> {
+        let resource_named = |name: &str| spec.resources.iter().position(|r| r.name == name);
+        let mut sites = Vec::new();
+        walk_positions(stmts, &mut |st, at| match &st.kind {
+            StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
+                sites.extend(resource_named(res_name).map(|t| (t, at.clone())));
+            }
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                if let Some(callee) = self.action_named(spec, callee) {
+                    sites.extend(callee.creates.iter().map(|&t| (t, at.clone())));
+                }
+            }
+            _ => {}
+        });
+        sites
+    }
+
+    fn cascade_sites_ignoring_inserts(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
         let mut sites = Vec::new();
         walk_positions(stmts, &mut |st, at| match &st.kind {
             StmtKind::ForQuery { .. } => {
@@ -339,6 +372,11 @@ impl BranchEffects {
     /// not rely on them.
     pub fn body(&self) -> &[Stmt] {
         &self.body
+    }
+
+    /// The header effects alone (the statements `new` appends to the body).
+    fn header_effects(&self) -> &[Stmt] {
+        &self.effects_last[self.body.len()..]
     }
 
     /// The body, then the header effects once at its end, outside every `tx`: for walkers that
@@ -458,6 +496,12 @@ impl PathPosition {
     /// between them.
     pub fn runs_whenever(&self, other: &PathPosition) -> bool {
         other.guards.starts_with(&self.guards) && (self.order < other.order || self.returns_before == other.returns_before)
+    }
+
+    /// Whether the statement here comes after the one at `other` in program order (both from
+    /// the same walk).
+    pub fn comes_after(&self, other: &PathPosition) -> bool {
+        self.order > other.order
     }
 
     /// Whether the statement runs on every path through the walked block.
