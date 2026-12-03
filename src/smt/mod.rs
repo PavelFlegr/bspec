@@ -74,8 +74,50 @@ pub mod cancellation {
     }
 }
 
-use std::collections::HashMap;
 use simplex::LinConstraint;
+
+/// Hash maps keyed by small integers and expressions, hashed with a fast non-cryptographic
+/// hash (FxHash's multiply-rotate). The solver's maps never see untrusted keys chosen to
+/// collide, and SipHash showed up in profiles of every query.
+pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+pub type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
+
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.write_u64(n as u64);
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+}
 
 /// Linear expression over integer variables: `sum(coeff_i * x_i) + constant`.
 ///
@@ -418,7 +460,7 @@ struct CnfBuilder {
     /// Map from `orig_bool_var` -> SAT var (1-indexed)
     bool_to_sat: Vec<i32>,
     /// Map from canonical `LinExpr` (`e <= 0`) -> signed SAT literal
-    lin_to_lit: HashMap<LinExpr, i32>,
+    lin_to_lit: FastMap<LinExpr, i32>,
     /// Theory atom attached to a SAT var: `theory[sat_var] = Some((pos_constraint, neg_constraint))`
     theory: Vec<Option<(LinConstraint, LinConstraint)>>,
     /// Some atom's arithmetic overflowed, so the formula cannot be decided.
@@ -438,7 +480,7 @@ impl CnfBuilder {
             num_sat_vars: num_orig_bools,
             clauses: Vec::new(),
             bool_to_sat,
-            lin_to_lit: HashMap::new(),
+            lin_to_lit: FastMap::default(),
             theory,
             saw_overflow: false,
         }

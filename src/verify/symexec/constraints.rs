@@ -29,11 +29,10 @@
 //! long `if`/`else` chains take minutes.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
 use super::super::{Val, Verifier};
 use super::solving;
-use crate::smt::{cancellation, BoolExpr, LinExpr, Model, SatResult};
+use crate::smt::{cancellation, BoolExpr, FastMap as HashMap, FastSet as HashSet, LinExpr, Model, SatResult};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Var {
@@ -326,7 +325,7 @@ impl ConstraintStore {
     /// Only the answer counts: a model has no values (sizing one to the whole store would
     /// make every call as expensive as the store is large).
     pub fn solve_alone(&self, formulas: Vec<BoolExpr>) -> SatResult {
-        solving::solve(formulas, 0, 0)
+        solving::solve(formulas.iter().collect(), 0, 0)
     }
 
     fn solve(&self, assumptions: &[BoolExpr], goals: &[BoolExpr], mentioned: &[&Val], slice: Slice) -> SatResult {
@@ -345,7 +344,7 @@ impl ConstraintStore {
         }
         let (keep, kept_vars) = self.relevant_items_with_links(seeds, slice);
         let kept_formulas = self.items.iter().zip(&keep).filter(|(_, &k)| k).map(|(item, _)| &item.formula);
-        let mut formulas: Vec<BoolExpr> = kept_formulas.chain(mandatory.iter().copied()).cloned().collect();
+        let mut formulas: Vec<&BoolExpr> = kept_formulas.chain(mandatory.iter().copied()).collect();
         if slice != Slice::Connected {
             // `Conditions` slices only ever prove UNSAT, which needs no link.
             return solving::solve(formulas, self.bools, self.ints);
@@ -364,7 +363,7 @@ impl ConstraintStore {
             let needed = self.needed_links.borrow();
             open_links.into_iter().partition(|(idx, _)| needed.contains(idx))
         };
-        formulas.extend(needed_before.into_iter().map(|(_, link)| link.formula.clone()));
+        formulas.extend(needed_before.into_iter().map(|(_, link)| &link.formula));
         let unpinned = self.unpinned_ids.borrow();
         let mut id_pins = self.distinct_id_pins(&open_links, &mandatory);
         id_pins.retain(|(v, _)| !unpinned.contains(v));
@@ -424,7 +423,7 @@ impl ConstraintStore {
                 return (keep, kept_vars);
             }
             let before = seeds.len();
-            let mut reaches_kept = HashMap::new();
+            let mut reaches_kept = HashMap::default();
             for link in &self.links {
                 let vars = || link.id_vars.iter().chain(&link.value_vars).copied();
                 if vars().any(|v| kept_vars.contains(&v)) {
@@ -497,7 +496,7 @@ impl ConstraintStore {
         };
         // The fewest integer definitions followed to reach each visited variable: one reached
         // again more directly may now have its definition in range.
-        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut seen: HashMap<usize, usize> = HashMap::default();
         while let Some((v, depth)) = needed.pop() {
             if seen.get(&v).is_some_and(|&d| d <= depth) {
                 continue;
@@ -534,7 +533,7 @@ impl ConstraintStore {
 /// pins: pins only narrow the question.
 struct LinkedQuery<'s> {
     store: &'s ConstraintStore,
-    formulas: Vec<BoolExpr>,
+    formulas: Vec<&'s BoolExpr>,
     /// Links not stated yet, with their index in `ConstraintStore::links`.
     open_links: Vec<(usize, &'s Link)>,
     /// `(id variable, value)` substituted.
@@ -549,8 +548,9 @@ impl LinkedQuery<'_> {
             // With few pins the substituted question is hardly smaller, and an UNSAT one
             // would be asked twice.
             if self.id_pins.len() >= MIN_SUBSTITUTED_PINS {
-                let pins = self.id_pins.iter().map(|&(v, value)| BoolExpr::eq_lin(&LinExpr::var(v), &LinExpr::constant(value)));
-                let question: Vec<BoolExpr> = self.formulas.iter().cloned().chain(pins).collect();
+                let pins: Vec<BoolExpr> =
+                    self.id_pins.iter().map(|&(v, value)| BoolExpr::eq_lin(&LinExpr::var(v), &LinExpr::constant(value))).collect();
+                let question: Vec<&BoolExpr> = self.formulas.iter().copied().chain(&pins).collect();
                 if let SatResult::Sat(model) = solving::solve(question, self.store.bools, self.store.ints) {
                     if !self.state_broken_links(&model) {
                         return SatResult::Sat(model);
@@ -610,7 +610,7 @@ impl LinkedQuery<'_> {
         let mut needed = self.store.needed_links.borrow_mut();
         needed.extend(stated.iter().filter(|(_, link)| direct.iter().any(|ids| same_bool(ids, &link.same_id))).map(|(idx, _)| *idx));
         drop(needed);
-        self.formulas.extend(stated.into_iter().map(|(_, link)| link.formula.clone()));
+        self.formulas.extend(stated.into_iter().map(|(_, link)| &link.formula));
         self.open_links = holding;
         true
     }

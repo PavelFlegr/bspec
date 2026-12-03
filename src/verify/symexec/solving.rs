@@ -13,9 +13,10 @@
 //! pinned ids then is `true` or `false` before the search starts, instead of a disjunction the
 //! search has to refute.
 
-use std::collections::HashMap;
 
-use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
+use std::borrow::Cow;
+
+use crate::smt::{BoolExpr, FastMap as HashMap, LinExpr, Model, SatResult, Solver};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Var {
@@ -26,13 +27,13 @@ enum Var {
 /// Is the conjunction of `formulas` satisfiable? Variables are numbered as in the caller's
 /// store (`bools` and `ints` of them); a model covers all of them (unused ones are 0/false;
 /// with fewer, it covers only those).
-pub(super) fn solve(formulas: Vec<BoolExpr>, bools: usize, ints: usize) -> SatResult {
+pub(super) fn solve(formulas: Vec<&BoolExpr>, bools: usize, ints: usize) -> SatResult {
     solve_preferring(formulas, bools, ints, &[])
 }
 
 /// `solve`, with the search trying `var == value` for each of `preferred` first (see
 /// `Solver::prefer_value`): the same answer, but a model takes those values where it can.
-pub(super) fn solve_preferring(formulas: Vec<BoolExpr>, bools: usize, ints: usize, preferred: &[(usize, i64)]) -> SatResult {
+pub(super) fn solve_preferring(formulas: Vec<&BoolExpr>, bools: usize, ints: usize, preferred: &[(usize, i64)]) -> SatResult {
     let mut known = Facts::default();
     let Some(formulas) = substitute_facts(formulas, &mut known) else { return SatResult::Unsat };
     let mut model = Model { bools: vec![false; bools], ints: vec![0; ints] };
@@ -121,26 +122,28 @@ fn single_variable_bound(f: &BoolExpr) -> Option<(usize, Option<i64>, Option<i64
 /// Splits top-level conjunctions, records the facts the formulas assert (boolean literals,
 /// integers pinned by a lower and an upper bound) and substitutes them into the formulas
 /// mentioning them, until no new fact appears. `None` when a formula becomes `false`.
-fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut Facts) -> Option<Vec<BoolExpr>> {
+fn substitute_facts(formulas: Vec<&BoolExpr>, known: &mut Facts) -> Option<Vec<BoolExpr>> {
     let mut flat = Vec::with_capacity(formulas.len());
     for f in formulas {
-        flatten_and(f, &mut flat);
+        flatten_and_borrowed(f, &mut flat);
     }
     let mut slots: Vec<Option<BoolExpr>> = Vec::with_capacity(flat.len());
-    let mut mentions: HashMap<Var, Vec<usize>> = HashMap::new();
+    let mut mentions: HashMap<Var, Vec<usize>> = HashMap::default();
     let mut learned: Vec<Var> = Vec::new();
     // Files a formula with the facts known so far substituted: facts are recorded, the rest
     // waits for its variables (a fact learned later is substituted when it is learned). A
     // bound is also kept as a formula: it alone does not fix the variable.
     fn file(
-        f: BoolExpr,
+        f: Cow<BoolExpr>,
         slots: &mut Vec<Option<BoolExpr>>,
         mentions: &mut HashMap<Var, Vec<usize>>,
         known: &mut Facts,
         learned: &mut Vec<Var>,
     ) -> Option<()> {
         let mut parts = Vec::new();
-        flatten_and(substitute(&f, known), &mut parts);
+        // Most formulas mention no known variable: copied as they are, not rebuilt.
+        let substituted = if mentions_known(&f, known) { substitute(&f, known) } else { f.into_owned() };
+        flatten_and(substituted, &mut parts);
         for part in parts {
             if matches!(part, BoolExpr::False) {
                 return None;
@@ -167,7 +170,7 @@ fn substitute_facts(formulas: Vec<BoolExpr>, known: &mut Facts) -> Option<Vec<Bo
     while let Some(v) = learned.pop() {
         for idx in mentions.get(&v).cloned().unwrap_or_default() {
             let Some(f) = slots[idx].take() else { continue };
-            file(f, &mut slots, &mut mentions, known, &mut learned)?;
+            file(Cow::Owned(f), &mut slots, &mut mentions, known, &mut learned)?;
         }
     }
     Some(slots.into_iter().flatten().collect())
@@ -228,6 +231,32 @@ fn flatten_to_clauses(f: BoolExpr, out: &mut Vec<BoolExpr>) {
     match clauses_of(&f, false) {
         Some(clauses) => out.extend(clauses.into_iter().map(BoolExpr::or)),
         None => out.push(f),
+    }
+}
+
+/// `flatten_and` without copying the formulas that need no change.
+fn flatten_and_borrowed<'a>(f: &'a BoolExpr, out: &mut Vec<Cow<'a, BoolExpr>>) {
+    match f {
+        BoolExpr::And(items) => items.iter().for_each(|i| flatten_and_borrowed(i, out)),
+        BoolExpr::Not(inner) if matches!(**inner, BoolExpr::Or(_)) => {
+            let BoolExpr::Or(items) = &**inner else { unreachable!() };
+            let mut owned = Vec::new();
+            items.iter().for_each(|i| flatten_and(BoolExpr::not(i.clone()), &mut owned));
+            out.extend(owned.into_iter().map(Cow::Owned));
+        }
+        BoolExpr::True => {}
+        other => out.push(Cow::Borrowed(other)),
+    }
+}
+
+/// Does `f` mention a variable `known` has a value for?
+fn mentions_known(f: &BoolExpr, known: &Facts) -> bool {
+    match f {
+        BoolExpr::True | BoolExpr::False => false,
+        BoolExpr::Var(v) => known.bools.contains_key(v),
+        BoolExpr::LeZero(l) => !known.ints.is_empty() && l.terms.iter().any(|(v, _)| known.ints.contains_key(v)),
+        BoolExpr::Not(inner) => mentions_known(inner, known),
+        BoolExpr::And(items) | BoolExpr::Or(items) => items.iter().any(|i| mentions_known(i, known)),
     }
 }
 
@@ -293,7 +322,7 @@ fn substitute_ints(l: &LinExpr, ints: &HashMap<usize, i64>) -> BoolExpr {
 
 /// Groups the formulas into sets that share no variable.
 fn connected_parts(formulas: Vec<BoolExpr>) -> Vec<Vec<BoolExpr>> {
-    let mut index_of: HashMap<Var, usize> = HashMap::new();
+    let mut index_of: HashMap<Var, usize> = HashMap::default();
     let mut parent: Vec<usize> = Vec::new();
     fn root(parent: &mut [usize], mut v: usize) -> usize {
         while parent[v] != v {
@@ -326,7 +355,7 @@ fn connected_parts(formulas: Vec<BoolExpr>) -> Vec<Vec<BoolExpr>> {
         }
         first_var.push(ids.first().copied());
     }
-    let mut part_of_root: HashMap<usize, usize> = HashMap::new();
+    let mut part_of_root: HashMap<usize, usize> = HashMap::default();
     let mut parts: Vec<Vec<BoolExpr>> = Vec::new();
     for (f, first) in formulas.into_iter().zip(first_var) {
         // A formula without variables is constant; one that is not `true` decides the query.
