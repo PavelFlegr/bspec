@@ -60,3 +60,4 @@ they would leave the spec unparsable or its layers unresolvable.
 
 ## Reliability Checks
 - `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path commits a `tx` write and then calls an action of another system (directly or through its own callees). Some `on Timeout` / fault branch must compensate: write a row the success path wrote, pass one of those rows to a call or `spawn`, or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
+- `DUAL_WRITE_HAZARD`: a flow that commits `tx` writes publishes an event outside a `tx`. A branch header `on Ok spawns X` is published when the branch completes, after its transactions commit, so it counts as a spawn outside the `tx`; write `spawn X(...)` inside the `tx` body instead (transactional outbox).

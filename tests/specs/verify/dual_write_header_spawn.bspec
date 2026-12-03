@@ -1,0 +1,24 @@
+// A header `on Ok spawns Notify` is published after the branch's tx commits, like a body spawn after it.
+// expect: finding DUAL_WRITE_HAZARD
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Notify(o: Order) {
+    on Pending
+    on Done
+}
+action Finish(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Notify {
+        tx "F" locks(o) {
+            o.state = Done
+        }
+    }
+}

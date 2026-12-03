@@ -2563,15 +2563,15 @@ impl<'a> Verifier<'a> {
         };
         let mut lock_walk = LockWalk::default();
 
-        // Collect all flows (actions + events)
-        let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>)> = Vec::new();
+        // Collect all flows (actions + events) with the events their header `spawns` names.
+        let mut all_flows: Vec<(String, String, Vec<ParamDecl>, Vec<Stmt>, Vec<String>, SrcLoc)> = Vec::new();
         for act in &self.spec.actions {
             for br in &act.branches {
                 if br.body.is_empty() {
                     continue;
                 }
                 let bl = format!("on {}", br.category.as_str());
-                all_flows.push((act.name.clone(), bl, act.params.clone(), br.body.clone()));
+                all_flows.push((act.name.clone(), bl, act.params.clone(), br.body.clone(), br.spawns.clone(), br.loc));
             }
         }
         for ev in &self.spec.events {
@@ -2584,11 +2584,13 @@ impl<'a> Verifier<'a> {
                     format!("on {}", h.state_name),
                     ev.params.clone(),
                     h.body.clone(),
+                    h.spawns.clone(),
+                    h.loc,
                 ));
             }
         }
 
-        for (subject, branch_label, params, body) in &all_flows {
+        for (subject, branch_label, params, body, declared_spawns, branch_loc) in &all_flows {
             let flow_label = format!("{} :: {}", subject, branch_label);
 
             // 8a. Lock-ordering edges (both multi-arg `locks(a, b)` and nested `tx locks(a) { tx locks(b) }`)
@@ -2617,6 +2619,18 @@ impl<'a> Verifier<'a> {
             if has_tx_write {
                 let mut outside_spawns: Vec<(String, SrcLoc)> = Vec::new();
                 Self::collect_spawns_outside_tx(body, false, &mut outside_spawns);
+                // A header `on Ok spawns X` is published when the branch completes, i.e. after
+                // its transactions commit, exactly like a body `spawn X` after the last `tx`.
+                // (Sema also lists body spawns in the header list; those are placed by the body.)
+                let mut body_spawns: Vec<String> = Vec::new();
+                walk_stmts(body, &mut |st| {
+                    if let StmtKind::Spawn { event_name, .. } = &st.kind {
+                        body_spawns.push(event_name.clone());
+                    }
+                });
+                for ev_name in declared_spawns.iter().filter(|e| !body_spawns.contains(e)) {
+                    outside_spawns.push((ev_name.clone(), *branch_loc));
+                }
                 for (ev_name, sloc) in outside_spawns {
                     self.report(
                         "DUAL_WRITE_HAZARD",
@@ -2624,7 +2638,7 @@ impl<'a> Verifier<'a> {
                         Some(branch_label),
                         sloc,
                         &format!(
-                            "Dual-write hazard: '{}' is spawned outside the transaction that mutates DB state. A crash between DB commit and broker publish will drop the event; move `spawn {}` inside `tx` (transactional outbox).",
+                            "Dual-write hazard: '{}' is spawned outside the transaction that mutates DB state. A crash between DB commit and broker publish will drop the event; move `spawn {}` into the `tx` body (transactional outbox).",
                             ev_name, ev_name
                         ),
                         Some(format!(
