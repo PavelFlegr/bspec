@@ -1,0 +1,9 @@
+// `delegate to base { event Pay.E }` used to be a parse error ("expected 'action', 'event',
+// or 'state' inside delegate block"): only unqualified event names were accepted.
+// expect: ok
+layer base
+system Pay
+resource A { states { X } }
+event Pay.E(a: A) { on X }
+layer eng refines base
+delegate to base { event Pay.E }
