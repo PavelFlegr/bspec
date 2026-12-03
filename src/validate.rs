@@ -147,7 +147,7 @@ fn is_identifier(value: &str) -> bool {
         return false;
     }
     // Keywords lex as their own tokens, so they cannot be used as names.
-    matches!(Lexer::new(value).next_token().kind, TokenKind::Ident(_))
+    matches!(Lexer::new(value, 0).next_token().kind, TokenKind::Ident(_))
 }
 
 #[cfg(test)]

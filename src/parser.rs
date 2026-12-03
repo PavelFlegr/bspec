@@ -17,7 +17,7 @@ pub fn parse_into_spec(filename: &str, src: &str, spec: &mut Spec) -> Result<(),
 pub fn check_expr_fragment(src: &str) -> Result<(), String> {
     let wrapped = format!("{{\n{}\n}}", src);
     let mut scratch = Spec::default();
-    let mut p = Parser::new("expression", &wrapped, &mut scratch);
+    let mut p = Parser::new("expression", &wrapped, 0, &mut scratch);
     p.expect(&TokenKind::LBrace)?;
     p.parse_expr()?;
     p.expect(&TokenKind::RBrace)?;
@@ -28,7 +28,7 @@ pub fn check_expr_fragment(src: &str) -> Result<(), String> {
 pub fn check_stmts_fragment(src: &str) -> Result<(), String> {
     let wrapped = format!("{{\n{}\n}}", src);
     let mut scratch = Spec::default();
-    let mut p = Parser::new("flow", &wrapped, &mut scratch);
+    let mut p = Parser::new("flow", &wrapped, 0, &mut scratch);
     p.parse_stmt_block()?;
     p.expect(&TokenKind::Eof)
 }
