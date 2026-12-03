@@ -256,6 +256,7 @@ async function apiData(method, path, body) {
     if (r.status === 504) refreshState();
     return null;
   }
+  if (isOutdated(data)) return data; // a later response already showed newer state
   STATE = data;
   if (!getLayerByName(ACTIVE_LAYER) && STATE.layers.length) {
     ACTIVE_LAYER = STATE.layers[0].name;
@@ -263,6 +264,18 @@ async function apiData(method, path, body) {
   render();
   pollWhilePending();
   return data;
+}
+
+// Responses may arrive out of order (a pending-poll GET sent before a write can be answered
+// after it). Every state response carries the server's snapshot sequence number, which
+// grows with every write; a response older than the state shown is dropped. A restarted
+// server (new server_id) starts its sequence over.
+let SHOWN_STATE_VERSION = null;
+function isOutdated(data) {
+  const shown = SHOWN_STATE_VERSION;
+  if (shown && data.server_id === shown.server_id && data.state_seq < shown.state_seq) return true;
+  SHOWN_STATE_VERSION = { server_id: data.server_id, state_seq: data.state_seq };
+  return false;
 }
 
 async function api(method, path, body) {
@@ -527,7 +540,7 @@ function render() {
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
         ${a.branches.map(b => `<div style="display:flex;flex-direction:column;gap:3px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
+            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode != null ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
               <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>
             <button class="btn small" style="padding:1px 7px;font-size:11px;" data-click="flow-modal" data-kind="branch" data-id="${b.id}" data-title="${esc(a.name)} :: on ${esc(b.category)}">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
           </div>
@@ -1768,11 +1781,11 @@ function renderFlowDiagram(cur, container) {
       for (const b of a.branches || []) {
         const bObj = {
           id: b.id, layer: lname,
-          label: b.subcode ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
-          category: b.category, subcode: b.subcode || '',
+          label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
+          category: b.category, subcode: b.subcode ?? '',
           body_txt: b.body_txt || (b.spawns_csv ? b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).map(x => `spawn ${x}`).join('\n') : ''),
         };
-        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode || ''));
+        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode ?? ''));
         if (pos >= 0) entry.branches[pos] = bObj;
         else {
           const okPos = entry.branches.findIndex(eb => eb.category === 'Ok');

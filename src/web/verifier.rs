@@ -8,7 +8,11 @@
 //!   otherwise gets "pending" and asks again;
 //! - the other views in the background, but only while the source version's total
 //!   background time stays small, so a huge spec does not keep a core busy after every edit;
-//! - each view within a time budget, reporting "budget exceeded" instead of running on.
+//! - each view within a time budget, reporting "budget exceeded" instead of running on. The
+//!   solver itself watches the budget (`smt::cancellation`), so even one slow check stops on
+//!   time;
+//! - a job for an outdated version is cancelled as soon as a newer version arrives, and a
+//!   background job as soon as a client asks for another view, so neither waits behind it.
 //!
 //! Reports are cached per rendered source version and keep at most
 //! `MAX_STORED_FINDINGS` distinct findings, so memory stays bounded however many a spec
@@ -16,14 +20,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ast::Spec;
+use crate::deep_stack::PIPELINE_STACK_BYTES;
 use crate::layers;
 use crate::parser;
 use crate::sema;
+use crate::smt::cancellation;
 use crate::verify::{self, VerifyFinding, VerifyOptions};
 
 /// Time budget of one view's checks (parsing and sema are not interruptible).
@@ -81,8 +88,25 @@ fn checked_view(source: &str, layer_name: &str) -> Result<Spec, Vec<String>> {
 
 const OPTIONS: VerifyOptions = VerifyOptions { scope: 3, json_mode: false };
 
-/// Checks the `layer_name` view of `source` and verifies it until `deadline`.
-pub fn verify_layer(source: &str, layer_name: &str, deadline: Instant) -> LayerReport {
+/// Runs the checks on `spec` until `deadline` or until `cancel` is set. Returns the findings
+/// and whether every check ran to completion.
+///
+/// When the solver gave up because of the deadline or cancellation, `INCONCLUSIVE` findings
+/// are dropped: they say "the solver could not decide", which is not true of a query that
+/// was merely cut short, and the report is marked incomplete anyway.
+fn run_checks(spec: &Spec, deadline: Instant, cancel: Arc<AtomicBool>) -> (Vec<VerifyFinding>, bool) {
+    let ((findings, all_checks_ran), solver_gave_up) =
+        cancellation::run_cancellable(deadline, cancel, || verify::verify_spec_collect_until(spec, OPTIONS, deadline));
+    if solver_gave_up {
+        (findings.into_iter().filter(|f| f.kind != "INCONCLUSIVE").collect(), false)
+    } else {
+        (findings, all_checks_ran)
+    }
+}
+
+/// Checks the `layer_name` view of `source` and verifies it until `deadline` (or until
+/// `cancel` is set, which also reports the budget as exceeded).
+pub fn verify_layer(source: &str, layer_name: &str, deadline: Instant, cancel: Arc<AtomicBool>) -> LayerReport {
     let start = Instant::now();
     let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
     let spec = match checked_view(source, layer_name) {
@@ -97,7 +121,7 @@ pub fn verify_layer(source: &str, layer_name: &str, deadline: Instant) -> LayerR
             }
         }
     };
-    let (all_findings, complete) = verify::verify_spec_collect_until(&spec, OPTIONS, deadline);
+    let (all_findings, complete) = run_checks(&spec, deadline, cancel);
     let (findings, finding_count) = distinct_findings(all_findings, MAX_STORED_FINDINGS);
     LayerReport {
         status: if complete { ReportStatus::Verified } else { ReportStatus::BudgetExceeded },
@@ -113,7 +137,7 @@ pub fn verify_layer(source: &str, layer_name: &str, deadline: Instant) -> LayerR
 /// verification does not finish by `deadline`.
 pub fn all_findings_by(source: &str, layer_name: &str, deadline: Instant) -> Result<Vec<VerifyFinding>, String> {
     let spec = checked_view(source, layer_name).map_err(|errors| format!("layer '{}' has errors: {}", layer_name, errors.join("; ")))?;
-    match verify::verify_spec_collect_until(&spec, OPTIONS, deadline) {
+    match run_checks(&spec, deadline, Arc::new(AtomicBool::new(false))) {
         (findings, true) => Ok(findings),
         (_, false) => Err(format!("verifying layer '{}' exceeded the time budget", layer_name)),
     }
@@ -146,6 +170,14 @@ pub struct SourceVersion {
     pub layer_names: Arc<Vec<String>>,
 }
 
+/// The view the worker is verifying right now.
+struct RunningJob {
+    layer: String,
+    requested: bool,
+    /// Set to make the solver give up, when nobody wants the result any more.
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct Queue {
     current: Option<SourceVersion>,
@@ -153,18 +185,34 @@ struct Queue {
     /// Requested views of `current`, most recently requested first.
     requested: Vec<String>,
     background_time: Duration,
+    running: Option<RunningJob>,
 }
 
 impl Queue {
-    /// Switches to `version` if it is newer; returns false if `version` is stale.
+    /// Switches to `version` if it is newer; returns false if `version` is stale. A job still
+    /// verifying an older version is cancelled: its report could never be served.
     fn adopt(&mut self, version: &SourceVersion) -> bool {
         let current_generation = self.current.as_ref().map(|c| c.generation);
         match current_generation {
             Some(g) if g > version.generation => false,
             Some(g) if g == version.generation => true,
             _ => {
-                *self = Queue { current: Some(version.clone()), ..Queue::default() };
+                let running = self.running.take();
+                if let Some(job) = &running {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                *self = Queue { current: Some(version.clone()), running, ..Queue::default() };
                 true
+            }
+        }
+    }
+
+    /// Cancels a background job of another view so the requested `layer` is verified next;
+    /// the cancelled view is verified again later.
+    fn preempt_background_job_for(&mut self, layer: &str) {
+        if let Some(job) = &self.running {
+            if !job.requested && job.layer != layer {
+                job.cancel.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -194,7 +242,13 @@ impl VerifyService {
     pub fn start() -> Self {
         let service = VerifyService { shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())) };
         let worker = service.clone();
-        thread::spawn(move || worker.run_worker());
+        // Parsing, sema and the checks recurse over the spec's nesting; a default 2 MB thread
+        // stack overflows (an uncatchable abort of the whole server) on deeply nested specs.
+        thread::Builder::new()
+            .name("bspec-verifier".to_string())
+            .stack_size(PIPELINE_STACK_BYTES)
+            .spawn(move || worker.run_worker())
+            .expect("failed to spawn the verifier thread");
         service
     }
 
@@ -217,6 +271,7 @@ impl VerifyService {
         }
         queue.requested.retain(|name| name != layer);
         queue.requested.insert(0, layer.to_string());
+        queue.preempt_background_job_for(layer);
         self.shared.1.notify_all();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -250,10 +305,16 @@ impl VerifyService {
                 queue = self.shared.1.wait(queue).unwrap_or_else(|p| p.into_inner());
                 continue;
             };
+            let cancel = Arc::new(AtomicBool::new(false));
+            queue.running = Some(RunningJob {
+                layer: layer.clone(),
+                requested,
+                cancel: Arc::clone(&cancel),
+            });
             drop(queue);
             let started = Instant::now();
             let report = panic::catch_unwind(AssertUnwindSafe(|| {
-                verify_layer(&version.source, &layer, started + VIEW_VERIFY_BUDGET)
+                verify_layer(&version.source, &layer, started + VIEW_VERIFY_BUDGET, Arc::clone(&cancel))
             }))
             .unwrap_or_else(|_| LayerReport {
                 status: ReportStatus::SpecErrors,
@@ -263,11 +324,15 @@ impl VerifyService {
                 finding_count: 0,
             });
             queue = self.lock();
+            queue.running = None;
             if queue.current.as_ref().map(|c| c.generation) == Some(version.generation) {
                 if !requested {
                     queue.background_time += started.elapsed();
                 }
-                queue.reports.insert(layer, Arc::new(report));
+                // A cancelled job's report reflects the cancellation, not the view's budget.
+                if !cancel.load(Ordering::Relaxed) {
+                    queue.reports.insert(layer, Arc::new(report));
+                }
             }
             self.shared.1.notify_all();
         }
@@ -284,12 +349,98 @@ mod tests {
 
     #[test]
     fn a_spent_budget_is_reported_instead_of_running_on() {
-        let report = verify_layer(SPEC, "base", Instant::now());
+        let never = || Arc::new(AtomicBool::new(false));
+        let report = verify_layer(SPEC, "base", Instant::now(), never());
         assert_eq!(report.status, ReportStatus::BudgetExceeded);
         assert!(!report.ok());
-        let report = verify_layer(SPEC, "base", Instant::now() + VIEW_VERIFY_BUDGET);
+        let report = verify_layer(SPEC, "base", Instant::now() + VIEW_VERIFY_BUDGET, never());
         assert_eq!(report.status, ReportStatus::Verified);
         assert!(report.finding_count > 0);
+    }
+
+    /// A spec whose one action has `transactions` sequential transactions on two rows whose
+    /// rule reads a referenced row; with 20 the checks run for minutes (release build), most
+    /// of it inside single solver queries.
+    pub fn slow_spec(transactions: usize) -> String {
+        let mut source = String::from(
+            "layer base\nresource Account { states { Active } initial Active balance: int note: int owner: ref Owner }\n\
+             resource Owner { states { Live } initial Live limit: int }\n\
+             rule NonNeg { forall a: Account => a.balance >= 0 }\n\
+             rule Lim { forall a: Account => a.owner.limit >= a.note }\n\
+             action W(a: Account, c: Account) {\n on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n on Ok {\n",
+        );
+        for i in 0..transactions {
+            source.push_str(&format!(
+                "  tx \"T{}\" locks(a, c) {{ assume a.balance >= 1 a.balance = a.balance - 1 c.balance = c.balance + 1 }}\n",
+                i
+            ));
+        }
+        source.push_str(" }\n}\n");
+        source
+    }
+
+    /// The budget holds even while one solver query is running, and so does cancellation.
+    #[test]
+    fn slow_checks_stop_at_the_deadline_or_when_cancelled() {
+        let source = slow_spec(20);
+        let started = Instant::now();
+        let report = verify_layer(&source, "base", started + Duration::from_millis(500), Arc::new(AtomicBool::new(false)));
+        assert_eq!(report.status, ReportStatus::BudgetExceeded);
+        assert!(started.elapsed() < Duration::from_secs(5), "ran {:?} past a 0.5 s budget", started.elapsed());
+        assert!(report.findings.iter().all(|f| f.kind != "INCONCLUSIVE"), "cut-short queries are not inconclusive");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let canceller = {
+            let cancel = Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(500));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let report = verify_layer(&source, "base", started + Duration::from_secs(3600), cancel);
+        canceller.join().unwrap();
+        assert_eq!(report.status, ReportStatus::BudgetExceeded);
+        assert!(started.elapsed() < Duration::from_secs(5), "ran {:?} after being cancelled", started.elapsed());
+    }
+
+    /// A newer version cancels the job verifying an older one, so it is verified promptly.
+    #[test]
+    fn a_newer_version_does_not_wait_for_a_slow_older_one() {
+        let service = VerifyService::start();
+        let version = |generation: u64, source: String| SourceVersion {
+            generation,
+            source: Arc::from(source),
+            layer_names: Arc::new(vec!["base".to_string()]),
+        };
+        let slow = version(1, slow_spec(20));
+        assert!(service.report_within(&slow, "base", Duration::from_millis(300)).is_none(), "the slow view is still running");
+        let started = Instant::now();
+        let quick = version(2, "layer base\nresource R { states { A } initial A }\n".to_string());
+        let report = service.report_within(&quick, "base", Duration::from_secs(30)).expect("verified");
+        assert!(report.ok());
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?} for the outdated job", started.elapsed());
+    }
+
+    /// The worker has the deep pipeline stack: a spec nested just below the parser's limit
+    /// used to overflow its 2 MB stack and abort the whole (debug-built) server.
+    #[test]
+    fn deeply_nested_specs_do_not_overflow_the_worker_stack() {
+        let depth = 180;
+        let mut flow = "assume true".to_string();
+        for _ in 0..depth {
+            flow = format!("if a.v > 0 {{ {} }}", flow);
+        }
+        let parens = format!("{}a.v > 0{}", "(".repeat(depth), ")".repeat(depth));
+        let source = format!(
+            "layer base\nresource A {{ states {{ X }} initial X v: int }}\nrule R {{ forall a: A => {} or true }}\n\
+             action F(a: A) {{ on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok {{ tx locks(a) {{ {} }} }} }}\n",
+            parens, flow
+        );
+        let service = VerifyService::start();
+        let version = SourceVersion { generation: 1, source: Arc::from(source), layer_names: Arc::new(vec!["base".to_string()]) };
+        let report = service.report_within(&version, "base", Duration::from_secs(60)).expect("verified");
+        assert_eq!(report.status, ReportStatus::Verified, "{:?}", report.errors);
     }
 
     #[test]

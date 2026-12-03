@@ -479,3 +479,143 @@ fn responses_forbid_framing() {
     assert!(head.contains("X-Frame-Options: DENY"), "{}", head);
     assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'"), "{}", head);
 }
+
+/// An import request for a spec whose one action has `transactions` sequential transactions
+/// on two rows whose rule reads a referenced row; with 20 its checks run for minutes.
+fn slow_spec_json(transactions: usize) -> String {
+    let mut source = String::from(
+        "layer base\\nresource Account { states { Active } initial Active balance: int note: int owner: ref Owner }\\n\
+         resource Owner { states { Live } initial Live limit: int }\\n\
+         rule NonNeg { forall a: Account => a.balance >= 0 }\\n\
+         rule Lim { forall a: Account => a.owner.limit >= a.note }\\n\
+         action W(a: Account, c: Account) {\\n on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\\n on Ok {\\n",
+    );
+    for i in 0..transactions {
+        source.push_str(&format!(
+            "  tx \\\"T{}\\\" locks(a, c) {{ assume a.balance >= 1 a.balance = a.balance - 1 c.balance = c.balance + 1 }}\\n",
+            i
+        ));
+    }
+    source.push_str(" }\\n}\\n");
+    format!("{{\"bspec\":\"{}\"}}", source)
+}
+
+/// The first layer's `"status"`.
+fn first_layer_status(state: &str) -> String {
+    state.split("\"verify\":{\"status\":\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+}
+
+/// A view whose checks would run for minutes is reported as `budget_exceeded` once its 10 s
+/// budget is spent, and a newer version of the spec does not wait for the old one.
+#[test]
+fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
+    let server = Server::start();
+    let started = std::time::Instant::now();
+    let (status, body) = server.send_json("POST", "/api/import", &slow_spec_json(20));
+    assert_eq!(status, 200, "{}", body);
+    let state = loop {
+        let (_, state) = server.get_state();
+        if first_layer_status(&state) != "pending" {
+            break state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "still pending after {:?}", started.elapsed());
+    };
+    assert_eq!(first_layer_status(&state), "budget_exceeded");
+    assert!(started.elapsed() < Duration::from_secs(20), "budget overrun: {:?}", started.elapsed());
+
+    // A new slow version starts verifying; the trivial one right after it must not wait.
+    let (status, _) = server.send_json("POST", "/api/import", &slow_spec_json(21));
+    assert_eq!(status, 200);
+    let started = std::time::Instant::now();
+    let (status, state) = server.send_json("POST", "/api/import", "{\"bspec\":\"layer base\\nresource R { states { A } initial A }\\n\"}");
+    assert_eq!(status, 200, "{}", state);
+    let state = if first_layer_status(&state) == "pending" { state_when_all_verified(&server, "/api/state") } else { state };
+    assert_eq!(first_layer_status(&state), "verified");
+    assert!(started.elapsed() < Duration::from_secs(5), "the new version waited {:?}", started.elapsed());
+}
+
+/// `/api/optimize` verifies off the DB thread: while it works on a slow spec, other requests
+/// are served, and it gives up after its budget without changing anything.
+#[test]
+fn optimizing_does_not_hold_up_other_requests() {
+    let server = Server::start();
+    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(20)).0, 200);
+    let port = server.port;
+    let optimizer = std::thread::spawn(move || {
+        let request = format!(
+            "POST /api/optimize HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            port
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let (status, _) = server.send_raw(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+        assert_eq!(status, 200);
+        assert!(started.elapsed() < Duration::from_secs(2), "a GET waited {:?} for the optimizer", started.elapsed());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let response = optimizer.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{}", response);
+    assert!(response.contains("time budget"), "{}", response);
+}
+
+#[test]
+fn optimizing_the_example_reports_its_changes() {
+    let server = Server::start();
+    let (status, body) = server.send_json("POST", "/api/optimize", "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("\"opt_changes\":["), "{}", body);
+}
+
+/// A system that still owns actions cannot be deleted: its `system X` line before them would
+/// declare it again, so the delete would "succeed" while the system stayed.
+#[test]
+fn systems_that_own_flows_cannot_be_deleted() {
+    let server = Server::start();
+    let (_, state) = server.get_state();
+    let ledger = id_named(&state, "systems", "Ledger");
+    let (status, body) = server.send_json("DELETE", &format!("/api/systems/{}", ledger), "{}");
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("still owns"), "{}", body);
+
+    let layer_id = server.first_layer_id();
+    let (_, state) = server.send_json("POST", "/api/systems", &format!("{{\"layer_id\":{},\"name\":\"Idle\"}}", layer_id));
+    let idle = id_named(&state, "systems", "Idle");
+    let (status, body) = server.send_json("DELETE", &format!("/api/systems/{}", idle), "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("Idle"), "{}", body);
+}
+
+#[test]
+fn head_responses_have_no_body_and_bad_ids_are_not_found() {
+    let server = Server::start();
+    let response = server.send_raw_full(format!("HEAD /api/state HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
+    assert!(!head.contains("Content-Length: 0\r"), "the length of the GET body is announced: {}", head);
+    assert!(body.is_empty(), "HEAD response has a body of {} bytes", body.len());
+
+    assert_eq!(server.send_raw(format!("GET /api/layers/abc HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes()).0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/rules/abc", "{}").0, 404);
+}
+
+/// Every state response carries a sequence number that grows with every write, so a client
+/// can drop a response overtaken by a later one.
+#[test]
+fn state_responses_are_ordered_by_a_sequence_number() {
+    let server = Server::start();
+    let seq = |state: &str| -> u64 { state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap() };
+    let (_, first) = server.get_state();
+    let (_, again) = server.get_state();
+    assert_eq!(seq(&first), seq(&again));
+    let layer_id = server.first_layer_id();
+    let (_, written) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Seq\",\"body\":\"true\"}}", layer_id));
+    assert!(seq(&written) > seq(&first), "{}", written);
+}

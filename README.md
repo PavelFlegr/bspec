@@ -28,8 +28,16 @@ Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec n
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
 
+`diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
+unlayered side is compared as a whole); without it, each layer of the old spec against the same
+layer of the new one, or, when the old spec has no layers, the old spec against every leaf view
+of the new one. A change found in several views is listed once.
+
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
+Findings count as the same only when kind, location and message match and the rules they depend
+on are the same declarations (a leaf's own rule `R`, or a contradiction of a different rule set, is
+reported in its own view).
 
 `check --json` prints one report per view (an array of them when there are several leaf views):
 `{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
@@ -49,15 +57,34 @@ findings already listed for an earlier view. When the check could not run, the r
 checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API are rolled back if
 they would leave the spec unparsable or its layers unresolvable.
 
-Verification runs off the request path, one layer view at a time with a 10 s budget per view.
+A new DB is seeded with the banking example on the studio's first start (unless `load` filled it
+first); an emptied DB stays empty. `load` and `/api/import` also refuse a spec the DB cannot store
+exactly: the stored copy, rendered back, must parse to the same declarations as the import.
+
+Verification runs off the request path, one layer view at a time with a 10 s budget per view. The
+budget is enforced inside the SMT solver too, so a single slow check cannot overrun it; a view
+whose checks were cut short is `budget_exceeded` (its `INCONCLUSIVE` findings are dropped, since
+those queries were interrupted rather than undecided). A write cancels verification of the
+previous version at once.
 `GET /api/state?layer=<name>` returns full errors and findings (at most 50 listed;
 `finding_count` is the total) only for the requested layer; every layer carries a `verify`
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
 — poll again).
 
+Every state response carries `server_id` and `state_seq`; `state_seq` grows with every write, so a
+client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
+
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `504` means it was accepted but its result is unknown — reload the state before repeating
-it, or you may apply it twice.
+it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
+`DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
+first). A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+without the body.
+
+`POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on
+its own thread, so other requests are served meanwhile. The rewrite is refused (`400`) if it changes
+what a flow does (`optimize::rewrite_problems`), breaks a layer, or adds a finding; `503` if another
+optimization is running; `409` if the spec was edited while it was being optimized.
 
 ## Verification Checks
 - `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable; reported at the first rule that cannot hold together with the rules declared before it.
@@ -76,10 +103,42 @@ it, or you may apply it twice.
   - Relations, group membership and quantifiers in conditions are unknown but fixed while the rows (and cells) they read are unchanged.
 - `NON_IDEMPOTENT_MUTATION` (natural idempotency): the flow runs twice back to back on the same inputs; a field, state or row existence (`delete`) that can differ after the second run is reported. A redelivered event runs the handler for the state the first delivery left its primary row in.
 
+## Naming Rules
+Checked as semantic errors (exit `2`), because the verifier tracks rows, locks and writes by
+variable name:
+- Within one action branch or event handler, every binding (parameter, `actor`, `let`, `create`/`upsert`/`query` variable, `for` variable, quantifier variable) needs its own name, also across sibling blocks (`if`/`else` arms) and after the block that bound it ended. Rules and permissions may reuse quantifier names.
+- Parameters and variables cannot be named like a system, a resource type, or `actor`; only a permission's first (actor) parameter may be called `actor`.
+
+## Spec Diff
+`bspec-rs diff old.bspec new.bspec` reports changes that break existing data, callers or
+guarantees, per layer view (exit `1` if any; see `diff --layer` above):
+- **Rules and permissions are constraints.** A change is breaking when it rejects something the
+  old spec accepted: a new or tightened rule that existing data may violate
+  (`BREAKING_ADDED_RULE` / `BREAKING_TIGHTENED_RULE`), or permissions of an action that reject a
+  caller the old ones admitted (`BREAKING_TIGHTENED_PERMISSION`; an action's permissions are
+  compared as a whole). Removing a rule or permission is the same as loosening it to `true`, so
+  neither loosening nor removal is breaking — but removing one of several alternative permissions
+  can be a tightening. Names are not part of the contract: a renamed rule or permission with the
+  same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
+  matches the child states a lower layer maps to it).
+- **Signatures**: removed resources, states, fields, actions, events, relations, groups and
+  systems; changed parameter or field types; parameters that kept their names but moved
+  (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
+  dropped or newly unique indexes.
+- **Behavioural guarantees** callers rely on: lost idempotency (or idempotency key) on actions and
+  events, lost or renamed `serialized` locks, tighter timeouts, removed outcomes and new error
+  outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
+  `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
+  fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
 JSON `errors` list), not as findings:
 - `UNHANDLED_DELEGATION`: every fault, event, or state delegated upward must be handled by the target layer.
+  A delegated state must be declared by the target layer or its ancestors. A state a lower layer
+  adds with `refine resource` needs no delegation (its `map Child -> Parent` already names the
+  ancestor's state) and delegating it is an error.
+- A delegated fault must be declared (`faults { ... }` on the action or a `refine action`) by the delegating layer or one of its ancestors.
 - `UNMAPPED_REFINEMENT_STATE`: every new state a lower layer adds to an ancestor's resource must map to a parent state (`map Child -> Parent`).
 
 ## Locking Semantics

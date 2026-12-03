@@ -1,0 +1,7 @@
+// Quantifier variables inside a flow follow the same one-name-per-flow rule.
+// expect: error 'r' is already bound earlier in this flow
+resource A { states { X } v: int k: int index(k) }
+action F(x: A) { on NotFound on ResourceUnavailable on Timeout on Ok {
+  assume forall r: A => r.v >= 0
+  assume forall r: A => r.v <= 9
+} }

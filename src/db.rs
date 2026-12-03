@@ -4,6 +4,8 @@ use std::ptr;
 
 use crate::ast::*;
 
+mod stored_copy;
+
 /* ---- Minimal FFI to system libsqlite3.so (zero external crates) ---- */
 
 enum Sqlite3 {}
@@ -154,7 +156,7 @@ const SCHEMA: &[(&str, &str)] = &[
          is_refinement    INTEGER NOT NULL DEFAULT 0, \
          idempotent       INTEGER NOT NULL DEFAULT 0, \
          idempotency_key  TEXT NOT NULL DEFAULT '', \
-         distributed_lock TEXT NOT NULL DEFAULT '', \
+         distributed_lock TEXT, \
          timeout_ms       INTEGER, \
          best_effort      INTEGER NOT NULL DEFAULT 0, \
          params_decl      TEXT NOT NULL DEFAULT '', \
@@ -168,7 +170,7 @@ const SCHEMA: &[(&str, &str)] = &[
          action_id   INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE, \
          sort_order  INTEGER NOT NULL DEFAULT 0, \
          category    TEXT NOT NULL, \
-         subcode     TEXT NOT NULL DEFAULT '', \
+         subcode     TEXT, \
          spawns_csv  TEXT NOT NULL DEFAULT '', \
          body_txt    TEXT NOT NULL DEFAULT ''",
     ),
@@ -180,7 +182,7 @@ const SCHEMA: &[(&str, &str)] = &[
          name            TEXT NOT NULL, \
          idempotent      INTEGER NOT NULL DEFAULT 0, \
          idempotency_key TEXT NOT NULL DEFAULT '', \
-         distributed_lock TEXT NOT NULL DEFAULT '', \
+         distributed_lock TEXT, \
          params_decl     TEXT NOT NULL, \
          calls_csv       TEXT NOT NULL DEFAULT ''",
     ),
@@ -203,12 +205,44 @@ const SCHEMA: &[(&str, &str)] = &[
          item_name     TEXT NOT NULL, \
          categories    TEXT NOT NULL DEFAULT ''",
     ),
+    (
+        "meta",
+        "key   TEXT PRIMARY KEY, \
+         value TEXT NOT NULL",
+    ),
 ];
+
+/// Indexes on the columns rendering and cascading deletes look rows up by. Without them every
+/// per-resource or per-action query scans its whole table, and rendering a large spec (2560
+/// resources) took a second instead of a few milliseconds.
+const INDEXES: &[(&str, &str, &str)] = &[
+    ("systems_by_layer", "systems", "layer_id"),
+    ("groups_by_layer", "groups", "layer_id"),
+    ("resources_by_layer", "resources", "layer_id"),
+    ("resource_states_by_resource", "resource_states", "resource_id"),
+    ("resource_fields_by_resource", "resource_fields", "resource_id"),
+    ("resource_indexes_by_resource", "resource_indexes", "resource_id"),
+    ("relations_by_layer", "relations", "layer_id"),
+    ("rules_by_layer", "rules", "layer_id"),
+    ("liveness_rules_by_layer", "liveness_rules", "layer_id"),
+    ("permissions_by_layer", "permissions", "layer_id"),
+    ("actions_by_layer", "actions", "layer_id"),
+    ("action_branches_by_action", "action_branches", "action_id"),
+    ("events_by_layer", "events", "layer_id"),
+    ("event_handlers_by_event", "event_handlers", "event_id"),
+    ("delegations_by_layer", "delegations", "from_layer_id"),
+];
+
+/// `meta` key whose value is `pending` from the creation of a DB until the studio first
+/// starts on it (see `Db::seed_if_new`).
+const SEED_EXAMPLE_KEY: &str = "seed_example";
 
 /// Stored-data format version, kept in `PRAGMA user_version`.
 /// 1: `actions.timeout_ms` is NULL when no timeout is declared (earlier versions stored 0,
 ///    which made `timeout 0ms` indistinguishable from no timeout).
-const DATA_VERSION: i64 = 1;
+/// 2: `distributed_lock` and `action_branches.subcode` are NULL when absent (earlier versions
+///    stored '', which made `serialized("")` and `on X("")` indistinguishable from none).
+const DATA_VERSION: i64 = 2;
 
 fn create_table_sql(table: &str, columns: &str) -> String {
     format!("CREATE TABLE IF NOT EXISTS {} (\n    {}\n);", table, columns)
@@ -395,9 +429,22 @@ impl Db {
                 self.exec(&create_table_sql(table, columns))?;
             }
         }
+        for (index, table, column) in INDEXES {
+            self.exec(&format!("CREATE INDEX IF NOT EXISTS {} ON {} ({});", index, table, column))?;
+        }
+        if is_new_db {
+            self.execute("INSERT INTO meta (key, value) VALUES (?, 'pending')", &[BindVal::Text(SEED_EXAMPLE_KEY)])?;
+        }
         let data_version = if is_new_db { DATA_VERSION } else { self.query("PRAGMA user_version", &[], |r| r.int(0))?[0] };
         if data_version < 1 {
             self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
+        }
+        if data_version < 2 {
+            self.exec(
+                "UPDATE actions SET distributed_lock = NULL WHERE distributed_lock = '';
+                 UPDATE events SET distributed_lock = NULL WHERE distributed_lock = '';
+                 UPDATE action_branches SET subcode = NULL WHERE subcode = '';",
+            )?;
         }
         self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
     }
@@ -464,29 +511,69 @@ impl Db {
     /// Recreates `table` with the current definition, keeping its rows and ids (SQLite's
     /// documented procedure for schema changes ALTER TABLE cannot make). Foreign keys are
     /// off meanwhile so dropping the old table does not cascade into its child tables.
+    ///
+    /// The AUTOINCREMENT counter (`sqlite_sequence`) is carried over too: the copy would
+    /// otherwise restart it at the largest id still present, and ids of deleted rows would be
+    /// handed out again (a client holding an old id could then edit an unrelated row).
     fn rebuild_table(&self, table: &str, columns: &str, expected: &[ColumnInfo]) -> Result<(), String> {
         let column_list = expected.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
         let staging = format!("{}__upgrade", table);
         self.exec("PRAGMA foreign_keys = OFF;")?;
         let result = self.in_transaction(|| {
+            let sequence = self.autoincrement_sequence(table)?;
             self.exec(&create_table_sql(&staging, columns))?;
             self.exec(&format!(
                 "INSERT INTO {staging} ({cols}) SELECT {cols} FROM {table}; DROP TABLE {table}; ALTER TABLE {staging} RENAME TO {table};",
                 staging = staging,
                 cols = column_list,
                 table = table
-            ))
+            ))?;
+            if let Some(sequence) = sequence {
+                self.execute(
+                    "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?",
+                    &[BindVal::Int(sequence), BindVal::Text(table)],
+                )?;
+                if self.changes() == 0 {
+                    self.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                        &[BindVal::Text(table), BindVal::Int(sequence)],
+                    )?;
+                }
+            }
+            Ok(())
         });
         self.exec("PRAGMA foreign_keys = ON;")?;
         result
     }
 
-    pub fn seed_if_empty(&self) -> Result<(), String> {
-        let count = self.query("SELECT COUNT(*) FROM layers", &[], |r| r.int(0))?[0];
-        if count == 0 {
-            self.reset_to_banking_example()?;
+    /// The last id AUTOINCREMENT handed out for `table`, if it ever handed one out.
+    fn autoincrement_sequence(&self, table: &str) -> Result<Option<i64>, String> {
+        if !self.table_exists("sqlite_sequence")? {
+            return Ok(None);
         }
-        Ok(())
+        Ok(self
+            .query("SELECT seq FROM sqlite_sequence WHERE name = ?", &[BindVal::Text(table)], |r| r.int(0))?
+            .into_iter()
+            .next())
+    }
+
+    /// Stores the banking example in a DB the studio starts on for the first time, unless
+    /// something was already stored in it (e.g. by `load`). Only once per DB: a user who
+    /// deleted every layer gets an empty spec after a restart, not the example back.
+    pub fn seed_if_new(&self) -> Result<(), String> {
+        self.in_transaction(|| {
+            let pending = self.query("SELECT value FROM meta WHERE key = ?", &[BindVal::Text(SEED_EXAMPLE_KEY)], |r| r.text(0))?
+                .first()
+                .is_some_and(|value| value == "pending");
+            if !pending {
+                return Ok(());
+            }
+            if self.layer_count()? == 0 {
+                self.insert_banking_example()?;
+            }
+            self.execute("UPDATE meta SET value = 'done' WHERE key = ?", &[BindVal::Text(SEED_EXAMPLE_KEY)])?;
+            Ok(())
+        })
     }
 
     pub fn reset_to_banking_example(&self) -> Result<(), String> {
@@ -774,10 +861,13 @@ impl Db {
         })
     }
 
-    /// Imports a parsed spec, replacing all data, but only if it is valid: every layer view
-    /// of the input must pass layer resolution and sema (`parse_fresh` re-parses the same
-    /// input), and the stored copy must render back into a spec that passes them too.
-    /// Storing an invalid spec would silently "fix" it, e.g. by dropping a `map` of a typo.
+    /// Imports a parsed spec, replacing all data, but only if it is valid and stored exactly:
+    /// every layer view of the input must pass layer resolution and sema (`parse_fresh`
+    /// re-parses the same input), and the stored copy, rendered and parsed back, must have
+    /// the same syntax tree as the input (see `stored_copy`). Storing an invalid spec would
+    /// silently "fix" it (e.g. drop a `map` of a typo), and a stored copy that differs would
+    /// silently change what is verified. Since the copy equals the input, it needs no second
+    /// sema pass.
     pub fn import_checked(
         &self,
         label: &str,
@@ -790,9 +880,12 @@ impl Db {
         }
         check_layer_views(label, parse_fresh, ViewCheck::Semantics).map_err(|e| format!("spec rejected: {}", e))?;
         self.replace_from_spec_if(spec, || {
-            let stored = self.render_all_bspec()?;
-            check_layer_views("stored spec", || parse_source("stored.bspec", &stored), ViewCheck::Semantics)
-                .map_err(|e| format!("internal error: the stored spec no longer checks: {}", e))
+            let stored = parse_source("stored.bspec", &self.render_all_bspec()?)
+                .map_err(|e| format!("internal error: the stored spec no longer parses: {}", e))?;
+            match stored_copy::first_difference(spec, &stored) {
+                None => Ok(()),
+                Some(difference) => Err(format!("spec rejected: the database cannot store it exactly: {}", difference)),
+            }
         })
     }
 
@@ -974,7 +1067,7 @@ impl Db {
             let fcsv = act.declared_faults.join(", ");
             let ccsv = act.calls.join(", ");
             let ikey = act.idempotency_key.as_deref().unwrap_or("");
-            let dlock = act.distributed_lock.as_deref().unwrap_or("");
+            let dlock = act.distributed_lock.as_deref();
             // NULL means "no timeout declared"; `timeout 0ms` is stored as 0.
             let timeout_ms = act.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
@@ -985,7 +1078,7 @@ impl Db {
                     BindVal::Text(&act.name),
                     BindVal::Int(if act.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
-                    BindVal::Text(dlock),
+                    BindVal::OptText(dlock),
                     BindVal::OptInt(timeout_ms),
                     BindVal::Int(if act.best_effort { 1 } else { 0 }),
                     BindVal::Text(&params),
@@ -995,7 +1088,7 @@ impl Db {
                 ],
             )?;
             for (ord, br) in act.branches.iter().enumerate() {
-                let sub = br.subcode.as_deref().unwrap_or("");
+                let sub = br.subcode.as_deref();
                 let sp = br.spawns.join(", ");
                 let body = format_stmts(&br.body, 0);
                 self.execute(
@@ -1004,7 +1097,7 @@ impl Db {
                         BindVal::Int(aid),
                         BindVal::Int(ord as i64),
                         BindVal::Text(br.category.as_str()),
-                        BindVal::Text(sub),
+                        BindVal::OptText(sub),
                         BindVal::Text(&sp),
                         BindVal::Text(&body),
                     ],
@@ -1016,7 +1109,7 @@ impl Db {
             let fcsv = ra.declared_faults.join(", ");
             let ccsv = ra.calls.join(", ");
             let ikey = ra.idempotency_key.as_deref().unwrap_or("");
-            let dlock = ra.distributed_lock.as_deref().unwrap_or("");
+            let dlock = ra.distributed_lock.as_deref();
             let timeout_ms = ra.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
                 "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, ?, '', '', ?, ?)",
@@ -1025,7 +1118,7 @@ impl Db {
                     BindVal::Text(&ra.name),
                     BindVal::Int(if ra.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
-                    BindVal::Text(dlock),
+                    BindVal::OptText(dlock),
                     BindVal::OptInt(timeout_ms),
                     BindVal::Int(if ra.best_effort { 1 } else { 0 }),
                     BindVal::Text(&fcsv),
@@ -1033,7 +1126,7 @@ impl Db {
                 ],
             )?;
             for (ord, br) in ra.branches.iter().enumerate() {
-                let sub = br.subcode.as_deref().unwrap_or("");
+                let sub = br.subcode.as_deref();
                 let sp = br.spawns.join(", ");
                 let body = format_stmts(&br.body, 0);
                 self.execute(
@@ -1042,7 +1135,7 @@ impl Db {
                         BindVal::Int(aid),
                         BindVal::Int(ord as i64),
                         BindVal::Text(br.category.as_str()),
-                        BindVal::Text(sub),
+                        BindVal::OptText(sub),
                         BindVal::Text(&sp),
                         BindVal::Text(&body),
                     ],
@@ -1059,7 +1152,7 @@ impl Db {
             let params = format_params(&ev.params);
             let ccsv = ev.calls.join(", ");
             let ikey = ev.idempotency_key.as_deref().unwrap_or("");
-            let dlock = ev.distributed_lock.as_deref().unwrap_or("");
+            let dlock = ev.distributed_lock.as_deref();
             let eid = self.execute(
                 "INSERT INTO events (layer_id, system_name, name, idempotent, idempotency_key, distributed_lock, params_decl, calls_csv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
@@ -1068,7 +1161,7 @@ impl Db {
                     BindVal::Text(&ev.name),
                     BindVal::Int(if ev.idempotent { 1 } else { 0 }),
                     BindVal::Text(ikey),
-                    BindVal::Text(dlock),
+                    BindVal::OptText(dlock),
                     BindVal::Text(&params),
                     BindVal::Text(&ccsv),
                 ],
@@ -1310,7 +1403,7 @@ impl Db {
         let actions = self.query(
             "SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
         )?;
         for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
             if !sys_name.trim().is_empty() {
@@ -1325,7 +1418,7 @@ impl Db {
             } else {
                 String::new()
             };
-            let ser_clause = serialized_clause(&name, &dlock);
+            let ser_clause = serialized_clause(&name, dlock.as_deref());
             let best_effort_clause = if best_effort { " best_effort" } else { "" };
             let to_clause = match timeout_ms {
                 Some(ms) => format!(" timeout {}ms", ms),
@@ -1354,12 +1447,12 @@ impl Db {
             let branches = self.query(
                 "SELECT category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
                 &[BindVal::Int(aid)],
-                |r| (r.text(0), r.text(1), r.text(2), r.text(3)),
+                |r| (r.text(0), r.opt_text(1), r.text(2), r.text(3)),
             )?;
             for (cat, sub, sp, body_txt) in branches {
                 out.push_str(&format!("    on {}", cat));
-                if !sub.trim().is_empty() {
-                    out.push_str(&format!("(\"{}\")", sub));
+                if let Some(sub) = sub {
+                    out.push_str(&format!("({})", string_literal(&sub)));
                 }
                 if !sp.trim().is_empty() {
                     out.push_str(&format!(" spawns {}", sp.trim()));
@@ -1382,7 +1475,7 @@ impl Db {
         let events = self.query(
             "SELECT id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv, distributed_lock FROM events WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.text(7)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.text(4), r.text(5), r.text(6), r.opt_text(7)),
         )?;
         for (eid, sys_name, name, is_idem, idem_key, params, calls_csv, dlock) in events {
             if !sys_name.trim().is_empty() {
@@ -1402,7 +1495,7 @@ impl Db {
             } else {
                 format!(" calls {}", calls_csv.trim())
             };
-            let ser_clause = serialized_clause(&name, &dlock);
+            let ser_clause = serialized_clause(&name, dlock.as_deref());
             out.push_str(&format!("event {}({}){}{}{} {{\n", name, params, idem_clause, ser_clause, calls_clause));
             let handlers = self.query(
                 "SELECT state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
@@ -1471,16 +1564,22 @@ pub enum ViewCheck {
     Semantics,
 }
 
-/// Checks every layer view of a spec. `parse_fresh` must return a newly parsed spec on
-/// each call because layer resolution rewrites the spec it is given.
+/// Checks every layer view of a spec. `parse_fresh` returns the parsed spec.
 pub fn check_layer_views(
     label: &str,
     parse_fresh: impl Fn() -> Result<Spec, String>,
     depth: ViewCheck,
 ) -> Result<(), String> {
-    let views = layer_views(&parse_fresh()?);
+    let parsed = parse_fresh()?;
+    check_views(label, &parsed, &layer_views(&parsed), depth)
+}
+
+/// Checks the given views of a parsed (unresolved) spec; the first failing view's errors.
+/// Each view resolves its own copy, because layer resolution rewrites the spec it is given
+/// (copying is much cheaper than parsing again).
+pub fn check_views(label: &str, parsed: &Spec, views: &[Option<String>], depth: ViewCheck) -> Result<(), String> {
     for view in views {
-        let mut spec = parse_fresh()?;
+        let mut spec = parsed.clone();
         let mut errors = crate::layers::resolve_layers(label, &mut spec, view.as_deref()).err().unwrap_or_default();
         if errors.is_empty() && depth == ViewCheck::Semantics {
             errors = crate::sema::sema_check(label, &mut spec).err().unwrap_or_default();
@@ -1546,17 +1645,25 @@ pub struct LayerRow {
     pub _sort_order: i64,
 }
 
-/// Renders a stored `distributed_lock`. The parser stores a bare `serialized` as
-/// `self:<name>`, so only that exact value may be written back in the bare form.
-fn serialized_clause(decl_name: &str, distributed_lock: &str) -> String {
-    let lock = distributed_lock.trim();
-    if lock.is_empty() {
-        String::new()
-    } else if lock == format!("self:{}", decl_name) {
-        " serialized".to_string()
-    } else {
-        format!(" serialized(\"{}\")", lock)
+/// Renders a stored `distributed_lock` (NULL: none). The parser stores a bare `serialized`
+/// as `self:<name>`, so only that exact value may be written back in the bare form. Any
+/// other name is written verbatim: `"k "` and `"k"` are different locks, and `""` is a lock.
+fn serialized_clause(decl_name: &str, distributed_lock: Option<&str>) -> String {
+    match distributed_lock {
+        None => String::new(),
+        Some(lock) if lock == format!("self:{}", decl_name) => " serialized".to_string(),
+        Some(lock) => format!(" serialized({})", string_literal(lock)),
     }
+}
+
+/// A string as a `.bspec` string literal. The lexer has no escape sequences: a literal is
+/// everything between two quotes on one line, so every string the parser produced (no `"`,
+/// no line break) is written back exactly. Others cannot come from a parsed spec; their
+/// offending characters are replaced so the rendered spec still parses (and the stored-copy
+/// comparison of `import_checked` reports the difference).
+fn string_literal(text: &str) -> String {
+    let body: String = text.chars().map(|c| if c == '"' || c == '\n' || c == '\r' { '?' } else { c }).collect();
+    format!("\"{}\"", body)
 }
 
 fn format_value_type(ty: &ValueType) -> String {
@@ -1681,7 +1788,7 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     format!(" locks({})", locks.join(", "))
                 };
                 let hdr = match label {
-                    Some(lbl) => format!("{}tx \"{}\"{} {{\n", pad, lbl, lock_clause),
+                    Some(lbl) => format!("{}tx {}{} {{\n", pad, string_literal(lbl), lock_clause),
                     None => format!("{}tx{} {{\n", pad, lock_clause),
                 };
                 let mut block = hdr;
@@ -2194,6 +2301,7 @@ mod persistence_tests {
         for (commit, old_schema) in [
             ("76fcec8", include_str!("../tests/db_schemas/76fcec8.sql")),
             ("585be2b", include_str!("../tests/db_schemas/585be2b.sql")),
+            ("9e681a3", include_str!("../tests/db_schemas/9e681a3.sql")),
         ] {
             let path = temp_db_path(&format!("old-{}", commit));
             {
@@ -2253,6 +2361,95 @@ mod persistence_tests {
         // Upgraded once: a later open keeps a real `timeout 0ms`.
         let db = Db::open(path.to_str().unwrap()).unwrap();
         assert!(db.render_all_bspec().unwrap().contains("action Plain(x: int) timeout 0ms {"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Upgrading a 9e681a3 DB rebuilds `actions` (its `timeout_ms` became nullable). The
+    /// AUTOINCREMENT counter must survive, or ids of deleted rows are handed out again.
+    #[test]
+    fn rebuilt_tables_keep_their_id_sequence() {
+        let path = temp_db_path("old-sequence");
+        {
+            let old = Db::connect(path.to_str().unwrap()).unwrap();
+            old.exec(include_str!("../tests/db_schemas/9e681a3.sql")).unwrap();
+            old.exec("INSERT INTO layers (id, name) VALUES (1, 'base');").unwrap();
+            for id in 1..=9 {
+                old.exec(&format!("INSERT INTO actions (id, layer_id, name, params_decl) VALUES ({id}, 1, 'A{id}', '');")).unwrap();
+            }
+            old.exec("DELETE FROM actions WHERE id > 5;").unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(db.autoincrement_sequence("actions").unwrap(), Some(9));
+        let new_id = db.execute("INSERT INTO actions (layer_id, name) VALUES (1, 'New')", &[]).unwrap();
+        assert_eq!(new_id, 10, "a deleted action's id was reused");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Lock names and subcodes are stored verbatim: `"k "` is not `"k"`, and `""` is a lock
+    /// (or subcode), not the absence of one. Older DBs stored absence as '', which the
+    /// upgrade turns into NULL.
+    #[test]
+    fn lock_names_and_subcodes_are_stored_verbatim() {
+        let source = "resource R { states { S } initial S v: int }\n\
+                      action A(r: R) serialized(\"k \") faults { Busy } { on Ok { r.v = 1 } on Busy(\" \") on Busy(\"\") }\n\
+                      action B(r: R) serialized(\"k\") { on Ok { r.v = 2 } }\n\
+                      action C(r: R) serialized(\"\") { on Ok { r.v = 3 } }\n\
+                      event E(r: R) serialized(\" \") { on S }\n";
+        let spec = parse_source("lock.bspec", source).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("lock.bspec", &spec, || parse_source("lock.bspec", source)).unwrap();
+        let rendered = db.render_all_bspec().unwrap();
+        for expected in [
+            "action A(r: R) serialized(\"k \") faults { Busy } {",
+            "    on Busy(\" \")\n    on Busy(\"\")\n",
+            "action B(r: R) serialized(\"k\") {",
+            "action C(r: R) serialized(\"\") {",
+            "event E(r: R) serialized(\" \") {",
+        ] {
+            assert!(rendered.contains(expected), "missing `{}` in:\n{}", expected, rendered);
+        }
+
+        let path = temp_db_path("old-empty-locks");
+        {
+            let old = Db::connect(path.to_str().unwrap()).unwrap();
+            old.exec(include_str!("../tests/db_schemas/9e681a3.sql")).unwrap();
+            old.exec(
+                "INSERT INTO layers (id, name) VALUES (1, 'base');
+                 INSERT INTO actions (id, layer_id, name, params_decl) VALUES (1, 1, 'Pay', 'x: int');
+                 INSERT INTO action_branches (action_id, category, subcode) VALUES (1, 'Ok', '');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert!(db.render_all_bspec().unwrap().contains("action Pay(x: int) {\n    on Ok\n}"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The example is stored only in a DB the studio starts on for the first time, so a
+    /// user who deleted every layer does not get it back on the next start; a DB `load`
+    /// filled first is left as it is.
+    #[test]
+    fn the_example_is_seeded_only_into_new_databases() {
+        let path = temp_db_path("seed");
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        db.seed_if_new().unwrap();
+        assert!(db.layer_count().unwrap() > 0);
+        db.exec("DELETE FROM layers;").unwrap();
+        drop(db);
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        db.seed_if_new().unwrap();
+        assert_eq!(db.layer_count().unwrap(), 0, "the example came back after deleting every layer");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let source = "resource R { states { S } }\n";
+        db.import_checked("x.bspec", &parse_source("x.bspec", source).unwrap(), || parse_source("x.bspec", source)).unwrap();
+        db.seed_if_new().unwrap();
+        assert!(!db.render_all_bspec().unwrap().contains("layer product"), "a loaded spec was replaced by the example");
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

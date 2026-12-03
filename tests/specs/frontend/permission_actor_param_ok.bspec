@@ -1,0 +1,7 @@
+// The permission's first parameter is the acting party and may be called `actor`.
+// expect: no-finding DEAD_PERMISSION
+group Staff
+system Pay in Staff
+resource A { states { X } v: int }
+permission P on F(actor, a) { actor == Pay and actor in Staff }
+action F(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }

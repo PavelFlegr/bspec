@@ -124,6 +124,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
 
     /* Build read-only lookup table for expression checking */
     let ctx = LookupCtx::from_spec(spec);
+    check_parameter_names(names, &ctx, spec, &mut errors);
 
     /* Check rules */
     for rule in &mut spec.rules {
@@ -214,9 +215,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             continue;
         }
         let mut sc = Scope::new();
-        sc.push(&perm.param_names[0], ValueType::Actor);
+        // Parameters carry no individual location; they are reported at the permission.
+        sc.push(&perm.param_names[0], ValueType::Actor, perm.loc);
         for (i, ty) in expected_params.iter().enumerate() {
-            sc.push(&perm.param_names[i + 1], ty.clone());
+            sc.push(&perm.param_names[i + 1], ty.clone(), perm.loc);
         }
         let ty = check_expr(names, &ctx, &mut sc, &mut perm.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
@@ -287,10 +289,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !br.body.is_empty() {
-                let mut sc = Scope::new();
-                sc.push("actor", ValueType::Actor);
+                let mut sc = Scope::for_flow();
+                sc.push("actor", ValueType::Actor, act.loc);
                 for p in &act.params {
-                    sc.push(&p._name, p.ty.clone());
+                    sc.push(&p._name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -383,9 +385,9 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !h.body.is_empty() {
-                let mut sc = Scope::new();
+                let mut sc = Scope::for_flow();
                 for p in &ev.params {
-                    sc.push(&p._name, p.ty.clone());
+                    sc.push(&p._name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -447,6 +449,45 @@ fn report_duplicates<'a>(
     }
 }
 
+/// `action F` after `system Pay` and `action Pay.F` both declare F of system Pay, with
+/// differently spelled names, so the plain duplicate-name check misses them. Exact duplicates
+/// are left to that check.
+fn report_same_system_member<'a>(
+    names: &SourceNames,
+    spec: &Spec,
+    what: &str,
+    members: impl IntoIterator<Item = (&'a str, Option<usize>, SrcLoc)>,
+    errors: &mut Vec<String>,
+) {
+    let mut seen: std::collections::HashMap<(String, &str), (&str, SrcLoc)> = std::collections::HashMap::new();
+    for (name, system_idx, loc) in members {
+        let Some(system) = system_idx.and_then(|idx| spec.systems.get(idx)) else {
+            continue;
+        };
+        let local_name = name.rsplit_once('.').map_or(name, |(_, local)| local);
+        match seen.get(&(system.name.clone(), local_name)) {
+            Some(&(first_name, first_loc)) if first_name != name => errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "duplicate {}: '{}' is {} '{}' of system '{}', already declared as '{}' at {}",
+                    what,
+                    name,
+                    what,
+                    local_name,
+                    system.name,
+                    first_name,
+                    names.at(first_loc)
+                ),
+            )),
+            Some(_) => {}
+            None => {
+                seen.insert((system.name.clone(), local_name), (name, loc));
+            }
+        }
+    }
+}
+
 fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
     report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     for r in &spec.resources {
@@ -471,6 +512,8 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
     report_duplicates(names, "permission", spec.permissions.iter().map(|p| (p.name.as_str(), p.loc)), errors);
     report_duplicates(names, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.loc)), errors);
     report_duplicates(names, "event", spec.events.iter().map(|e| (e.name.as_str(), e.loc)), errors);
+    report_same_system_member(names, spec, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.system_idx, a.loc)), errors);
+    report_same_system_member(names, spec, "event", spec.events.iter().map(|e| (e.name.as_str(), e.system_idx, e.loc)), errors);
     for a in &spec.actions {
         report_duplicates(
             names,
@@ -507,6 +550,38 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
             p.param_names.iter().map(|n| (n.as_str(), p.loc)),
             errors,
         );
+    }
+}
+
+/// Parameters must not hide a system, a resource type or `actor` (see `reserved_name_error`).
+/// A permission's first parameter is the acting party, so it alone may be called `actor`.
+fn check_parameter_names(names: &SourceNames, ctx: &LookupCtx, spec: &Spec, errors: &mut Vec<String>) {
+    for act in &spec.actions {
+        for p in &act.params {
+            let what = format!("parameter of action '{}'", act.name);
+            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+                errors.push(fmt_err(names, p.loc, err));
+            }
+        }
+    }
+    for ev in &spec.events {
+        for p in &ev.params {
+            let what = format!("parameter of event '{}'", ev.name);
+            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+                errors.push(fmt_err(names, p.loc, err));
+            }
+        }
+    }
+    for perm in &spec.permissions {
+        for (position, param) in perm.param_names.iter().enumerate() {
+            if position == 0 && param == "actor" {
+                continue;
+            }
+            let what = format!("parameter of permission '{}'", perm.name);
+            if let Some(err) = reserved_name_error(ctx, param, &what) {
+                errors.push(fmt_err(names, perm.loc, err));
+            }
+        }
     }
 }
 
@@ -659,45 +734,119 @@ impl LookupCtx {
 /// deeper nesting makes verification take minutes instead of failing fast.
 const MAX_QUANTIFIER_DEPTH: usize = 4;
 
+struct ScopeItem {
+    name: String,
+    ty: ValueType,
+    /// Where the name was bound, for errors that point at both bindings.
+    loc: SrcLoc,
+}
+
 struct Scope {
-    items: Vec<(String, ValueType)>,
+    items: Vec<ScopeItem>,
     /// Number of quantifiers enclosing the expression being checked.
     quantifier_depth: usize,
+    /// Inside an action branch or event handler: every name bound anywhere in the flow so
+    /// far, including bindings whose block has ended. The verifier resolves a flow's
+    /// variables through one flat per-flow list, so a `t` reused in a sibling block would be
+    /// taken for the first `t` (hiding deadlocks and races on the second one).
+    flow_bindings: Option<Vec<(String, SrcLoc)>>,
 }
 
 impl Scope {
+    /// A scope for a rule or permission body.
     fn new() -> Self {
         Self {
             items: Vec::new(),
             quantifier_depth: 0,
+            flow_bindings: None,
         }
     }
 
-    fn push(&mut self, name: &str, ty: ValueType) {
-        self.items.push((name.to_string(), ty));
+    /// A scope for one action branch or event handler body.
+    fn for_flow() -> Self {
+        Self {
+            flow_bindings: Some(Vec::new()),
+            ..Self::new()
+        }
+    }
+
+    /// Adds a name the language itself provides (parameters, `actor`); their names were
+    /// checked where they are declared.
+    fn push(&mut self, name: &str, ty: ValueType, loc: SrcLoc) {
+        if let Some(flow) = &mut self.flow_bindings {
+            flow.push((name.to_string(), loc));
+        }
+        self.items.push(ScopeItem {
+            name: name.to_string(),
+            ty,
+            loc,
+        });
     }
 
     /// Binds a variable introduced by a statement or quantifier. Rebinding a name already in
-    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable) is an
-    /// error: the verifier tracks rows, locks and writes by variable name, so a shadowed
-    /// `a` inside `tx locks(a)` would pass for the locked row while naming another one.
-    fn bind(&mut self, names: &SourceNames, loc: SrcLoc, name: &str, ty: ValueType, errors: &mut Vec<String>) {
-        if self.lookup(name).is_some() {
+    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable), reusing
+    /// a name bound earlier in the same flow, or naming a variable like a system or resource
+    /// type is an error: the verifier tracks rows, locks and writes by variable name, so a
+    /// shadowed `a` inside `tx locks(a)` would pass for the locked row while naming another one.
+    fn bind(
+        &mut self,
+        names: &SourceNames,
+        ctx: &LookupCtx,
+        loc: SrcLoc,
+        name: &str,
+        ty: ValueType,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(first) = self.items.iter().rev().find(|item| item.name == name) {
             errors.push(fmt_err(
                 names,
                 loc,
-                format!("'{}' is already defined in this scope; use a different name instead of shadowing it", name),
+                format!(
+                    "'{}' is already defined in this scope (at {}); use a different name instead of shadowing it",
+                    name,
+                    names.at(first.loc)
+                ),
             ));
+        } else if let Some((_, first_loc)) =
+            self.flow_bindings.as_ref().and_then(|flow| flow.iter().find(|(n, _)| n == name))
+        {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "'{}' is already bound earlier in this flow (at {}); every variable in an action branch or event handler needs its own name",
+                    name,
+                    names.at(*first_loc)
+                ),
+            ));
+        } else if let Some(err) = reserved_name_error(ctx, name, "variable") {
+            errors.push(fmt_err(names, loc, err));
         }
-        self.push(name, ty);
+        self.push(name, ty, loc);
     }
 
     fn lookup(&self, name: &str) -> Option<&ValueType> {
-        self.items
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| t)
+        self.items.iter().rev().find(|item| item.name == name).map(|item| &item.ty)
+    }
+
+    /// Ends the scopes opened since `len` items were bound.
+    fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+}
+
+/// Why `name` cannot name a variable or parameter (`what`), if it can't: a system or resource
+/// type name would be shadowed by the variable (`actor == Pay`, `tx locks(A)` would silently
+/// mean the variable), and `actor` is the acting party of every action.
+fn reserved_name_error(ctx: &LookupCtx, name: &str, what: &str) -> Option<String> {
+    if name == "actor" {
+        Some(format!("{} cannot be named 'actor': it is reserved for the acting party", what))
+    } else if ctx.systems.iter().any(|s| s == name) {
+        Some(format!("{} '{}' has the name of system '{}'; rename it", what, name, name))
+    } else if ctx.resources.iter().any(|r| r.name == name) {
+        Some(format!("{} '{}' has the name of resource type '{}'; rename it", what, name, name))
+    } else {
+        None
     }
 }
 
@@ -979,6 +1128,7 @@ fn check_expr(
                 let saved = sc.items.len();
                 sc.bind(
                     names,
+                    ctx,
                     loc,
                     var_name,
                     ValueType::Resource {
@@ -990,7 +1140,7 @@ fn check_expr(
                 sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
                 sc.quantifier_depth -= 1;
-                sc.items.truncate(saved);
+                sc.truncate(saved);
                 if bt != ValueType::Unknown && bt != ValueType::Bool {
                     errors.push(fmt_err(
                         names,
@@ -1141,7 +1291,7 @@ fn check_stmt_block(
         names, ctx, actions, events, expected_return, sc, stmts,
         out_calls, out_spawns, errors,
     );
-    sc.items.truncate(saved);
+    sc.truncate(saved);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,14 +1321,14 @@ fn check_stmt_list(
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                     match ret_ty {
-                        Some(rt) => sc.bind(names, loc, var_name, rt.clone(), errors),
+                        Some(rt) => sc.bind(names, ctx, loc, var_name, rt.clone(), errors),
                         None => {
                             errors.push(fmt_err(
                                 names,
                                 loc,
                                 format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
                             ));
-                            sc.bind(names, loc, var_name, ValueType::Unknown, errors);
+                            sc.bind(names, ctx, loc, var_name, ValueType::Unknown, errors);
                         }
                     }
                 } else {
@@ -1187,7 +1337,7 @@ fn check_stmt_list(
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
-                    sc.bind(names, loc, var_name, ValueType::Unknown, errors);
+                    sc.bind(names, ctx, loc, var_name, ValueType::Unknown, errors);
                 }
             }
             StmtKind::Call { callee, args, has_arg_list, .. } => {
@@ -1307,6 +1457,7 @@ fn check_stmt_list(
                     if let Some(v) = var_name {
                         sc.bind(
                             names,
+                            ctx,
                             loc,
                             v,
                             ValueType::Resource {
@@ -1323,7 +1474,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in create statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.bind(names, loc, v, ValueType::Unknown, errors);
+                        sc.bind(names, ctx, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1364,6 +1515,7 @@ fn check_stmt_list(
                     if let Some(v) = var_name {
                         sc.bind(
                             names,
+                            ctx,
                             loc,
                             v,
                             ValueType::Resource {
@@ -1380,7 +1532,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in query statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.bind(names, loc, v, ValueType::Unknown, errors);
+                        sc.bind(names, ctx, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1469,6 +1621,7 @@ fn check_stmt_list(
                     let saved = sc.items.len();
                     sc.bind(
                         names,
+                        ctx,
                         loc,
                         var_name,
                         ValueType::Resource {
@@ -1481,7 +1634,7 @@ fn check_stmt_list(
                         names, ctx, actions, events, expected_return, sc, body,
                         out_calls, out_spawns, errors,
                     );
-                    sc.items.truncate(saved);
+                    sc.truncate(saved);
                 } else {
                     errors.push(fmt_err(
                         names,

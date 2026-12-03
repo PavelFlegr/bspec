@@ -1,0 +1,12 @@
+// A permission parameter named `Pay` made `actor == Pay` compare with the parameter, not the
+// system, hiding the DEAD_PERMISSION; action parameters named like a system did the same.
+// expect: error parameter of permission 'P' 'Pay' has the name of system 'Pay'
+// expect: error parameter of action 'G' 'Pay' has the name of system 'Pay'
+// expect: error parameter of event 'E' 'Pay' has the name of system 'Pay'
+group Staff
+system Pay
+resource A { states { X } v: int }
+permission P on F(actor, Pay) { actor == Pay and actor in Staff }
+action F(who: Actor) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+action G(Pay: Actor) { on NotFound on ResourceUnavailable on Timeout on Ok }
+event E(a: A, Pay: int) { on X }

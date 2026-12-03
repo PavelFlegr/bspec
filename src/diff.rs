@@ -19,6 +19,7 @@ pub fn diff_specs(old: &Spec, new: &Spec) -> Vec<BreakingChange> {
     diff_events(old, new, &mut out);
     diff_access_hierarchy(old, new, &mut out);
     diff_named_declarations(old, new, &mut out);
+    diff_liveness(old, new, &mut out);
     out
 }
 
@@ -40,6 +41,36 @@ fn same_type(a: &ValueType, b: &ValueType) -> bool {
 
 fn same_param_types(old: &[ParamDecl], new: &[ParamDecl]) -> bool {
     old.len() == new.len() && old.iter().zip(new).all(|(a, b)| same_type(&a.ty, &b.ty))
+}
+
+/// Calls pass arguments by position, so a parameter that kept its name but moved (`src, dst`
+/// -> `dst, src`) silently swaps what existing callers pass, even when the types still match.
+/// Only checked when the types match position by position; otherwise the signature change is
+/// reported instead.
+fn diff_param_order(what: &str, name: &str, old: &[ParamDecl], new: &[ParamDecl], out: &mut Vec<BreakingChange>) {
+    if !same_param_types(old, new) {
+        return;
+    }
+    let moved: Vec<String> = old
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let j = new.iter().position(|q| q._name == p._name)?;
+            (j != i).then(|| format!("'{}' {} -> {}", p._name, i + 1, j + 1))
+        })
+        .collect();
+    if !moved.is_empty() {
+        out.push(change(
+            "BREAKING_REORDERED_PARAMS",
+            name,
+            format!(
+                "{} '{}' reordered its parameters ({}); existing callers pass arguments by position.",
+                what,
+                name,
+                moved.join(", ")
+            ),
+        ));
+    }
 }
 
 /// The state a new record starts in: the explicit `initial`, else the first declared state.
@@ -113,6 +144,15 @@ fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                     "BREAKING_FIELD_TYPE_CHANGED",
                     format!("{}.{}", or.name, of.name),
                     format!("Field '{}.{}' changed type.", or.name, of.name),
+                )),
+                // Unmarking turns off the PII egress checks for the field: a privacy regression.
+                Some(nf) if of.is_pii && !nf.is_pii => out.push(change(
+                    "BREAKING_REMOVED_PII",
+                    format!("{}.{}", or.name, of.name),
+                    format!(
+                        "Field '{}.{}' is no longer marked `pii`; PII egress checks no longer cover it.",
+                        or.name, of.name
+                    ),
                 )),
                 _ => {}
             }
@@ -244,6 +284,7 @@ fn diff_actions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                 format!("Action '{}' parameter list or return type changed.", oa.name),
             ));
         }
+        diff_param_order("Action", &oa.name, &oa.params, &na.params, out);
         if oa.idempotent && !na.idempotent {
             out.push(change(
                 "BREAKING_WEAKENED_IDEMPOTENCY",
@@ -275,6 +316,35 @@ fn diff_actions(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
             _ => {}
         }
         diff_outcomes(oa, na, out);
+        diff_caller_faults(oa, na, out);
+    }
+}
+
+/// Faults a caller of `action` must handle: those it can raise in this view, unless it is
+/// `best_effort` (its failures never reach callers). Mirrors UNHANDLED_CALLEE_FAULT.
+fn faults_callers_handle(action: &ActionDecl) -> &[String] {
+    if action.best_effort {
+        &[]
+    } else {
+        &action.required_faults
+    }
+}
+
+/// A fault callers did not have to handle before (the action dropped `best_effort`, or a
+/// layer made it raise a new fault) breaks every caller without an `on <Fault>` branch.
+fn diff_caller_faults(oa: &ActionDecl, na: &ActionDecl, out: &mut Vec<BreakingChange>) {
+    let old_faults = faults_callers_handle(oa);
+    for fault in faults_callers_handle(na).iter().filter(|f| !old_faults.contains(f)) {
+        let cause = if oa.best_effort && !na.best_effort && oa.required_faults.contains(fault) {
+            "is no longer `best_effort`".to_string()
+        } else {
+            format!("now raises fault '{}'", fault)
+        };
+        out.push(change(
+            "BREAKING_ADDED_CALLER_FAULT",
+            &oa.name,
+            format!("Action '{}' {}; its callers must now handle `on {}`.", oa.name, cause, fault),
+        ));
     }
 }
 
@@ -332,6 +402,28 @@ fn diff_serialization(
     out.push(change("BREAKING_WEAKENED_SERIALIZATION", name, message));
 }
 
+/// A liveness declaration promises that rows leave a state. It is kept when some new
+/// declaration (of any name) promises the same or more: same resource and source state, and
+/// only targets the old one allowed.
+fn diff_liveness(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
+    for ol in &old.liveness {
+        let kept = new.liveness.iter().any(|nl| {
+            nl.res_name == ol.res_name
+                && nl.from_state == ol.from_state
+                && nl.target_states.iter().all(|t| ol.target_states.contains(t))
+        });
+        if kept {
+            continue;
+        }
+        let promise = format!("{}: {} ~> {}", ol.res_name, ol.from_state, ol.target_states.join(" | "));
+        let (kind, message) = match new.liveness.iter().any(|nl| nl.name == ol.name) {
+            true => ("BREAKING_WEAKENED_LIVENESS", format!("Liveness '{}' no longer guarantees `{}`.", ol.name, promise)),
+            false => ("BREAKING_REMOVED_LIVENESS", format!("Liveness '{}' (`{}`) was removed.", ol.name, promise)),
+        };
+        out.push(change(kind, &ol.name, message));
+    }
+}
+
 fn diff_events(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     for oe in &old.events {
         let Some(ne) = new.events.iter().find(|e| e.name == oe.name) else {
@@ -345,40 +437,36 @@ fn diff_events(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
                 format!("Event '{}' parameter list changed.", oe.name),
             ));
         }
+        diff_param_order("Event", &oe.name, &oe.params, &ne.params, out);
         if oe.idempotent && !ne.idempotent {
             out.push(change(
                 "BREAKING_WEAKENED_IDEMPOTENCY",
                 &oe.name,
                 format!("Event '{}' lost its `idempotent` guarantee.", oe.name),
             ));
+        } else if oe.idempotency_key.is_some() && ne.idempotency_key != oe.idempotency_key {
+            out.push(change(
+                "BREAKING_WEAKENED_IDEMPOTENCY",
+                &oe.name,
+                format!(
+                    "Event '{}' changed or removed its idempotency key ({:?} -> {:?}).",
+                    oe.name, oe.idempotency_key, ne.idempotency_key
+                ),
+            ));
         }
         diff_serialization("Event", &oe.name, &oe.distributed_lock, &ne.distributed_lock, out);
     }
 }
 
-/// Removing a rule or permission silently drops a guarantee or an access check;
-/// removing or retyping a relation breaks every expression using it.
+/// Rules and permissions are constraints: a change breaks compatibility when it rejects data or
+/// callers the old spec accepted. Removing one is the same as loosening it to `true` (accepts
+/// more), so it is never breaking by itself; for permissions the remaining alternatives of the
+/// action are compared as a whole, so removing one of several can still be a tightening.
+/// Rule and permission names are not part of the contract (renames are not reported).
+/// Removing or retyping a relation breaks every expression using it.
 fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     diff_tightened_rules(old, new, out);
     diff_tightened_permissions(old, new, out);
-    for rule in &old.rules {
-        if !new.rules.iter().any(|r| r.name == rule.name) {
-            out.push(change(
-                "BREAKING_REMOVED_RULE",
-                &rule.name,
-                format!("Business rule '{}' was removed.", rule.name),
-            ));
-        }
-    }
-    for perm in &old.permissions {
-        if !new.permissions.iter().any(|p| p.name == perm.name) {
-            out.push(change(
-                "BREAKING_REMOVED_PERMISSION",
-                &perm.name,
-                format!("Permission '{}' on action '{}' was removed.", perm.name, perm.action_name),
-            ));
-        }
-    }
     for rel in &old.relations {
         match new.relations.iter().find(|r| r.name == rel.name) {
             None => out.push(change(
@@ -399,18 +487,19 @@ fn diff_named_declarations(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>
 }
 
 /// A new or changed rule may reject data that the old rules accepted. It is safe only when the
-/// old rules imply it; an unchanged rule (same text up to bound-variable names, and nothing the
-/// text refers to changed meaning) is skipped.
+/// old rules imply it; an unchanged rule (same text up to bound-variable names as some old rule
+/// of any name, so renames count, and nothing the text refers to changed meaning) is skipped.
 fn diff_tightened_rules(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
     for rule in &new.rules {
         let old_rule = old.rules.iter().find(|r| r.name == rule.name);
-        let same_text = old_rule.is_some_and(|o| canonical_text(&o.body, &[]) == canonical_text(&rule.body, &[]));
+        let text = canonical_text(&rule.body, &[]);
+        let same_text = old.rules.iter().any(|o| canonical_text(&o.body, &[]) == text);
         if same_text && referenced_names_unchanged(old, new, &[&rule.body]) {
             continue;
         }
         let (kind, what) = match old_rule {
+            _ if same_text => ("BREAKING_TIGHTENED_RULE", "means something else (a state, group or system it uses changed)"),
             None => ("BREAKING_ADDED_RULE", "is new"),
-            Some(_) if same_text => ("BREAKING_TIGHTENED_RULE", "means something else (a state, group or system it uses changed)"),
             Some(_) => ("BREAKING_TIGHTENED_RULE", "changed"),
         };
         let reason = match rules_imply(old, new, &rule.body) {

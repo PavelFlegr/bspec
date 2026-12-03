@@ -1,0 +1,8 @@
+// Delegating a fault no layer of the delegating chain declares was accepted, so an
+// ancestor's handler for a fault nobody raises (or a typo) went unnoticed.
+// expect: error layer 'eng' delegates fault 'Bogus' of action 'F', but neither 'eng' nor its ancestors declare it
+layer analysis
+resource A { states { X } }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok on Bogus }
+layer eng refines analysis
+delegate to analysis { action F { Bogus } }
