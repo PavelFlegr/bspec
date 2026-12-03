@@ -761,8 +761,7 @@ fn inner_layer_names(spec: &ast::Spec) -> Vec<String> {
 }
 
 /// Resolves and sema-checks the views of the `inner_layers` (checked only) and each of
-/// `views` (returned for verification); on any error prints all of them (once each, since
-/// ancestor-layer errors repeat in every descendant view) and exits.
+/// `views` (returned for verification); on any error prints them (see `ViewErrors`) and exits.
 fn resolve_views_or_exit(
     path: &str,
     spec: &ast::Spec,
@@ -772,13 +771,11 @@ fn resolve_views_or_exit(
     opts: verify::VerifyOptions,
 ) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors = ViewErrors::default();
+    let mut view_idx = 0;
     let mut add_errors = |view_errors: Vec<String>| {
-        for e in view_errors {
-            if !errors.contains(&e) {
-                errors.push(e);
-            }
-        }
+        errors.add_view(view_idx, view_errors);
+        view_idx += 1;
     };
     for layer in inner_layers {
         let display_name = format!("{} [layer={}]", path, layer);
@@ -797,8 +794,67 @@ fn resolve_views_or_exit(
             Err(view_errors) => add_errors(view_errors),
         }
     }
+    let errors = errors.into_messages();
     if !errors.is_empty() {
         exit_with_check_errors(path, target_layer, opts, &errors);
     }
     resolved
+}
+
+/// What a writer-layer error says (see `layers::check_references_visible_to_writer`): the
+/// reference names something only a lower layer declares.
+const WRITER_LAYER_HINT: &str = "only a lower layer declares it";
+
+/// The semantic errors of several views of one spec, each reported once. Errors of an
+/// ancestor layer repeat in every view that contains it, and the same reference may fail
+/// differently per view: in the writer's own view a name only a lower layer declares is
+/// simply unknown ("undefined identifier 'Closed'"), in a lower view it is the writer-layer
+/// error. So per source location only one view's errors are kept, preferring a view that
+/// gives the writer-layer error, which says what is actually wrong.
+#[derive(Default)]
+struct ViewErrors {
+    /// `(view, message)` in report order.
+    kept: Vec<(usize, String)>,
+}
+
+impl ViewErrors {
+    /// The `file:line:col` a semantic error is reported at.
+    fn location(error: &str) -> Option<&str> {
+        error.split_once(": semantic error: ").map(|(loc, _)| loc)
+    }
+
+    fn add_view(&mut self, view: usize, errors: Vec<String>) {
+        for error in errors {
+            self.add(view, error);
+        }
+    }
+
+    fn add(&mut self, view: usize, error: String) {
+        if self.kept.iter().any(|(_, kept)| *kept == error) {
+            return;
+        }
+        let Some(loc) = Self::location(&error) else {
+            self.kept.push((view, error));
+            return;
+        };
+        let at_loc_from_other_views: Vec<usize> =
+            (0..self.kept.len()).filter(|&i| self.kept[i].0 != view && Self::location(&self.kept[i].1) == Some(loc)).collect();
+        let Some(&first) = at_loc_from_other_views.first() else {
+            self.kept.push((view, error));
+            return;
+        };
+        let is_writer_error = |e: &str| e.contains(WRITER_LAYER_HINT);
+        if !is_writer_error(&error) || at_loc_from_other_views.iter().any(|&i| is_writer_error(&self.kept[i].1)) {
+            return;
+        }
+        // The writer-layer error replaces the other views' generic errors at its location.
+        self.kept[first] = (view, error);
+        for &i in at_loc_from_other_views[1..].iter().rev() {
+            self.kept.remove(i);
+        }
+    }
+
+    fn into_messages(self) -> Vec<String> {
+        self.kept.into_iter().map(|(_, e)| e).collect()
+    }
 }

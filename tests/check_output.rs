@@ -592,3 +592,22 @@ fn dead_permission_cores_are_deterministic_across_many_views() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+/// A base `spawn E` of an event only the leaf declares fails in both views: plainly unknown in
+/// the base view, a writer-layer error in the leaf view. It used to be reported twice at one
+/// location, the less helpful message first.
+#[test]
+fn reference_error_is_reported_once_with_the_writer_layer_message() {
+    let specs = TempSpecs::new("writer-layer-error", &[(
+        "s.bspec",
+        "layer base\n\
+         resource A { states { X } }\n\
+         action F() { on Ok { spawn E() } }\n\
+         layer leaf refines base\n\
+         event E() { }\n",
+    )]);
+    let (code, stdout, stderr) = check(&[], &specs.path("s.bspec"));
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert_eq!(stderr.lines().filter(|l| l.contains("semantic error")).count(), 1, "{stderr}");
+    assert!(stderr.contains("unknown event 'E': only a lower layer declares it"), "{stderr}");
+}

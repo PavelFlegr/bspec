@@ -52,7 +52,9 @@ view, tagged with the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view, and resolves and sema-checks the
 view of every other layer too (without verifying it), so it rejects a spec for the same errors as
-`load`. A finding in a shared ancestor layer
+`load`. An error is reported once per source location, from one view: where a lower view
+reports a reference as one "only a lower layer declares", that message replaces the writer
+view's plain "unknown" error there. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.
 Findings count as the same only when kind, location and message match and they are caused by the
 same source declarations, i.e. one edit would fix both:
