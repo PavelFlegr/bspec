@@ -1,4 +1,4 @@
-// Intentional layering/delegation bugs:
+// Intentional layering/delegation bugs (layer-resolution errors: `check` exits with status 2):
 //  1. Engineering delegates `PaymentRailRejected` to `analysis`, which never handles it (UNHANDLED_DELEGATION).
 //  2. Engineering adds state `Account.Suspended` without a `map` (UNMAPPED_REFINEMENT_STATE).
 

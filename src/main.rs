@@ -6,6 +6,7 @@ mod layers;
 mod lexer;
 mod optimize;
 mod parser;
+mod report;
 mod sema;
 mod smt;
 mod validate;
@@ -14,6 +15,7 @@ mod web;
 
 use std::collections::HashSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -42,18 +44,12 @@ fn usage_error(msg: &str) -> ! {
 /// Reports errors that stopped `check` and exits with `EXIT_ERROR`. In `--json` mode they
 /// are also printed as a JSON report on stdout, so a tool reading stdout sees why there
 /// are no findings instead of empty output.
-fn exit_with_check_errors(file: &str, opts: verify::VerifyOptions, errors: &[String]) -> ! {
+fn exit_with_check_errors(file: &str, layer: Option<&str>, opts: verify::VerifyOptions, errors: &[String]) -> ! {
     for e in errors {
         eprintln!("{}", e);
     }
     if opts.json_mode {
-        let errors_json: Vec<String> = errors.iter().map(|e| verify::json_escape_str(e)).collect();
-        println!(
-            "{{\"file\":{},\"scope\":{},\"errors\":[{}],\"findings\":[],\"finding_count\":0}}",
-            verify::json_escape_str(file),
-            opts.scope,
-            errors_json.join(",")
-        );
+        report::write_stdout_or_exit(&report::json_error_report(file, layer, opts.scope, errors), EXIT_ERROR);
     }
     process::exit(EXIT_ERROR);
 }
@@ -177,13 +173,15 @@ fn run_command() {
         }
         let changes = diff_all_layers(&args[2], &args[3]);
         if changes.is_empty() {
-            println!("OK: no breaking changes between '{}' and '{}'", args[2], args[3]);
+            report::write_stdout_or_exit(&format!("OK: no breaking changes between '{}' and '{}'\n", args[2], args[3]), 0);
             return;
         }
+        let mut out = String::new();
         for c in &changes {
-            println!("[{}] ({}) {}", c.kind, c.subject, c.message);
+            let _ = writeln!(out, "[{}] ({}) {}", c.kind, c.subject, c.message);
         }
-        println!("\nBREAKING: {} breaking change(s) detected.", changes.len());
+        let _ = writeln!(out, "\nBREAKING: {} breaking change(s) detected.", changes.len());
+        report::write_stdout_or_exit(&out, 1);
         process::exit(1);
     }
 
@@ -252,24 +250,25 @@ fn run_command() {
             }
             process::exit(1);
         }
-        println!(
-            "Optimized {}: {} change(s), findings {} -> {}",
+        let status = if after.is_empty() { 0 } else { 1 };
+        let mut out = format!(
+            "Optimized {}: {} change(s), findings {} -> {}\n",
             label,
             changes.len(),
             before.len(),
             after.len()
         );
         for c in &changes {
-            println!("  [{}] {} — {}", c.pass, c.target, c.description);
+            let _ = writeln!(out, "  [{}] {} — {}", c.pass, c.target, c.description);
         }
         if !after.is_empty() {
-            println!("\nRemaining findings ({}):", after.len());
+            let _ = writeln!(out, "\nRemaining findings ({}):", after.len());
             for f in &after {
-                println!("  [{}] {}: {}", f.kind, f.subject, f.message);
+                let _ = writeln!(out, "  [{}] {}: {}", f.kind, f.subject, f.message);
             }
-            process::exit(1);
         }
-        return;
+        report::write_stdout_or_exit(&out, status);
+        process::exit(status);
     }
 
     if args[1] == "load" {
@@ -324,8 +323,8 @@ fn run_command() {
                 process::exit(EXIT_ERROR);
             }
         };
-        println!(
-            "Loaded {} layer(s), {} system(s), {} resource(s), {} action(s), {} event(s) into {}",
+        let summary = format!(
+            "Loaded {} layer(s), {} system(s), {} resource(s), {} action(s), {} event(s) into {}\n",
             layer_count,
             spec.systems.len(),
             spec.resources.len(),
@@ -333,6 +332,7 @@ fn run_command() {
             spec.events.len(),
             db_path
         );
+        report::write_stdout_or_exit(&summary, 0);
         return;
     }
 
@@ -399,31 +399,24 @@ fn run_command() {
     let mut visited = HashSet::new();
     for p in &paths {
         if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
-            exit_with_check_errors(&paths[0], opts, &[e]);
+            exit_with_check_errors(&paths[0], target_layer.as_deref(), opts, &[e]);
         }
     }
 
     let views = check_views(&spec, target_layer.as_deref());
-    let resolved = resolve_views_or_exit(&paths[0], &spec, &views, opts);
-
-    // Several views (one per leaf layer) in JSON mode form one array of per-view reports.
-    let as_json_array = opts.json_mode && resolved.len() > 1;
-    if as_json_array {
-        println!("[");
-    }
-    let mut total_findings = 0;
-    for (i, (display_name, view_spec)) in resolved.iter().enumerate() {
-        if as_json_array && i > 0 {
-            println!(",");
-        }
-        total_findings += verify::verify_spec(display_name, view_spec, opts);
-    }
-    if as_json_array {
-        println!("]");
-    }
-    if total_findings > 0 {
-        process::exit(1);
-    }
+    let resolved = resolve_views_or_exit(&paths[0], &spec, &views, target_layer.as_deref(), opts);
+    let results: Vec<report::ViewResult> = views
+        .iter()
+        .zip(&resolved)
+        .map(|(layer, (display_name, view_spec))| report::ViewResult {
+            layer: layer.as_deref(),
+            display_name,
+            spec: view_spec,
+            findings: verify::verify_spec_collect(display_name, view_spec, opts),
+        })
+        .collect();
+    let status = report::print_check_results(&paths[0], &results, opts.scope.clamp(2, 8), opts.json_mode);
+    process::exit(status);
 }
 
 /// The layer views `check` verifies: the requested layer, or else every leaf layer, since
@@ -446,6 +439,7 @@ fn resolve_views_or_exit(
     path: &str,
     spec: &ast::Spec,
     views: &[Option<String>],
+    target_layer: Option<&str>,
     opts: verify::VerifyOptions,
 ) -> Vec<(String, ast::Spec)> {
     let mut resolved = Vec::new();
@@ -471,7 +465,7 @@ fn resolve_views_or_exit(
         }
     }
     if !errors.is_empty() {
-        exit_with_check_errors(path, opts, &errors);
+        exit_with_check_errors(path, target_layer, opts, &errors);
     }
     resolved
 }

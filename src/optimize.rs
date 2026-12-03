@@ -947,8 +947,7 @@ system Payments
             subject: subject.to_string(),
             branch: None,
             rule: None,
-            _line: 0,
-            _col: 0,
+            loc: crate::ast::SrcLoc { line: 0, col: 0, file: 0 },
             message: String::new(),
             counterexample_json: None,
         };

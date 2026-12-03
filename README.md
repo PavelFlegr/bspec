@@ -26,8 +26,18 @@ cargo build --release
 
 Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
-I/O, parse or semantic errors). With `check --json`, such errors are also printed on stdout as
-`{"file":...,"scope":...,"errors":[...],"findings":[],"finding_count":0}`.
+I/O, parse, layer-resolution or semantic errors).
+
+Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
+is found by each of those views but printed and counted once, in the first view that finds it.
+
+`check --json` prints one report per view (an array of them when there are several leaf views):
+`{"file":<entry file>,"layer":<view layer or null>,"scope":N,"findings":[...],"finding_count":N,"already_reported":N}`.
+Each finding is `{"kind","subject","file","line","col","message"[,"counterexample"]}`; its `file`
+is the file the line and column refer to (an imported file, if the finding is located there).
+`finding_count` counts the findings listed in that report; `already_reported` counts this view's
+findings already listed for an earlier view. When the check could not run, the report is
+`{"file":...,"layer":...,"scope":...,"errors":[...],"findings":[],"finding_count":0}` (exit 2).
 
 ### Web Studio (SQLite + Live Verification)
 ```bash
@@ -40,18 +50,22 @@ checks (at most 64 layers; imports up to 1 MiB of source). Edits through the API
 they would leave the spec unparsable or its layers unresolvable.
 
 ## Verification Checks
-- `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable.
+- `RULE_CONTRADICTION`: checks that global business rules are mutually satisfiable; reported at the first rule that cannot hold together with the rules declared before it.
 - `DEAD_PERMISSION`: checks that action permissions are satisfiable under global rules.
 - `INCONCLUSIVE`: the SMT solver could not decide a check (search budget exhausted or integer arithmetic beyond 64-bit coefficients / 128-bit rationals); the spec is not reported as verified.
 - `UNHANDLED_EDGE_CASE`: checks that every action covers `Ok`, `Unauthorized` (when permissions exist), and every declared/delegated fault, and that every system event covers all reachable states of its target resource.
-- `UNHANDLED_DELEGATION`: checks that every fault, event, or state delegated upward is handled by the target layer.
-- `UNMAPPED_REFINEMENT_STATE`: checks that every new state a lower layer adds to an ancestor's resource maps to a parent state (`map Child -> Parent`).
 - `EVENT_SPAWN_CYCLE`: detects cyclic event-spawning loops across events.
 - `INVARIANT_VIOLATION`: unbounded check that every action branch and event handler, started from any state satisfying the rules, leaves every row satisfying them. Every `forall v: R => ...` conjunct of a rule is checked, including bodies that read other rows through `ref` fields; rules with `exists` or nested quantifiers are reported as `INCONCLUSIVE` when a flow changes their rows. The flow model:
   - Parameters and other rows of the same type may be the same row (`f(a, a)`); exclude it with `assume a != b` where that matters.
   - `for x in query R { ... }` runs any number of times: one iteration from any valid state must preserve the rules on its own.
   - Values read before a row is locked are stale inside `tx locks(row)`: another flow may have changed the row in between (it still satisfies the rules). Check conditions inside the `tx` that writes, not before it.
   - Relations, group membership and quantifiers in conditions are unknown but fixed within one state, so a duplicate run (idempotency) takes the same branch.
+
+## Layer-Resolution Errors
+These are reported while composing a layer view, before verification, as errors (exit `2`; the
+JSON `errors` list), not as findings:
+- `UNHANDLED_DELEGATION`: every fault, event, or state delegated upward must be handled by the target layer.
+- `UNMAPPED_REFINEMENT_STATE`: every new state a lower layer adds to an ancestor's resource must map to a parent state (`map Child -> Parent`).
 
 ## Locking Semantics
 - `tx locks(a, b, ...)` acquires all listed rows atomically **in primary-key order** (an implementation of the spec must sort the rows by key before locking). Concurrent calls with swapped arguments therefore cannot deadlock against each other.
