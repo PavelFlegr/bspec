@@ -1,0 +1,39 @@
+// A Timeout branch that only writes a row the success path never touched compensates nothing.
+// expect: finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+system Core
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Rail.Send(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Forward(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Rail.Send(n)
+    }
+}
+action Core.Pay(a: Account, other: Account, n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "Unrelated" locks(other) {
+            other.balance = other.balance + 0
+        }
+    }
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = a.balance - n
+        }
+        call Rail.Send(n)
+    }
+}

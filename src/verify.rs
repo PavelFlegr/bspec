@@ -3327,9 +3327,10 @@ impl<'a> Verifier<'a> {
                 continue;
             };
             if let Some(remote_callee) = self.find_cross_call_after_tx_write(&ok_br.body, owner_sys) {
+                let written_rows = Self::rows_written(&ok_br.body);
                 let has_compensation = act.branches.iter().any(|b| {
                     matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
-                        && (!b.body.is_empty() || !b.spawns.is_empty())
+                        && Self::compensates(b, &written_rows)
                 });
                 if !has_compensation {
                     let act_name = act.name.clone();
@@ -3340,7 +3341,7 @@ impl<'a> Verifier<'a> {
                         Some("on Timeout"),
                         act_loc,
                         &format!(
-                            "Saga hazard: '{}' commits a local `tx` mutation before calling external '{}', but neither `on Timeout` nor any fault branch defines a compensation or recovery `spawn`.",
+                            "Saga hazard: '{}' commits a local `tx` mutation before calling external '{}', but neither `on Timeout` nor any fault branch compensates it (writes a row the success path wrote, passes one to a call or spawn, or spawns a recovery event).",
                             act_name, remote_callee
                         ),
                         Some(format!(
@@ -3388,7 +3389,8 @@ impl<'a> Verifier<'a> {
         self.find_cross_call_after(stmts, owner_sys, &mut seen_tx_write)
     }
 
-    /// Program-order scan: the first strict cross-system call made after a committed tx write.
+    /// Program-order scan: the first strict cross-system call made after a committed tx write,
+    /// directly or inside a (non-best-effort) callee, as a call path (`Core.Forward -> Rail.Send`).
     fn find_cross_call_after(&self, stmts: &[Stmt], owner_sys: Option<usize>, seen_tx_write: &mut bool) -> Option<String> {
         for st in stmts {
             match &st.kind {
@@ -3399,14 +3401,8 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Call { callee, best_effort, .. } | StmtKind::LetCall { callee, best_effort, .. } => {
                     if *seen_tx_write && !*best_effort {
-                        if let Some(target) = self.spec.actions.iter().find(|a| a.name == *callee) {
-                            if !target.best_effort
-                                && owner_sys.is_some()
-                                && target.system_idx.is_some()
-                                && owner_sys != target.system_idx
-                            {
-                                return Some(callee.clone());
-                            }
+                        if let Some(path) = self.reaches_cross_system_call(callee, owner_sys, &mut Vec::new()) {
+                            return Some(path);
                         }
                     }
                 }
@@ -3430,6 +3426,64 @@ impl<'a> Verifier<'a> {
             }
         }
         None
+    }
+
+    /// Whether calling `callee` from a flow of `owner_sys` reaches a strict (not best-effort)
+    /// action of another system, directly or through the callee's own calls.
+    fn reaches_cross_system_call(&self, callee: &str, owner_sys: Option<usize>, visited: &mut Vec<String>) -> Option<String> {
+        let target = self.spec.actions.iter().find(|a| a.name == callee)?;
+        if target.best_effort || visited.iter().any(|v| v == callee) {
+            return None;
+        }
+        if owner_sys.is_some() && target.system_idx.is_some() && owner_sys != target.system_idx {
+            return Some(callee.to_string());
+        }
+        visited.push(callee.to_string());
+        let mut found = None;
+        for br in &target.branches {
+            walk_stmts(&br.body, &mut |st| {
+                if found.is_some() {
+                    return;
+                }
+                if let StmtKind::Call { callee: inner, best_effort: false, .. } | StmtKind::LetCall { callee: inner, best_effort: false, .. } = &st.kind {
+                    found = self.reaches_cross_system_call(inner, owner_sys, visited).map(|path| format!("{} -> {}", callee, path));
+                }
+            });
+        }
+        found
+    }
+
+    /// Row variables assigned or deleted anywhere in `stmts`.
+    fn rows_written(stmts: &[Stmt]) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
+        walk_stmts(stmts, &mut |st| {
+            if let StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } = &st.kind {
+                if !rows.contains(target_name) {
+                    rows.push(target_name.clone());
+                }
+            }
+        });
+        rows
+    }
+
+    /// A failure branch compensates a partial commit when it writes one of the rows the success
+    /// path wrote, passes one of them to a call or spawn, or spawns an event (header or body;
+    /// a spawned event is trusted to reconcile). Unrelated writes or calls do not count.
+    fn compensates(branch: &Branch, written_rows: &[String]) -> bool {
+        if !branch.spawns.is_empty() {
+            return true;
+        }
+        let names_written_row = |args: &[Expr]| args.iter().any(|a| written_rows.iter().any(|r| Self::expr_mentions_ident(a, r)));
+        let mut found = false;
+        walk_stmts(&branch.body, &mut |st| {
+            found |= match &st.kind {
+                StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => written_rows.contains(target_name),
+                StmtKind::Call { args, .. } | StmtKind::LetCall { args, .. } => names_written_row(args),
+                StmtKind::Spawn { .. } => true,
+                _ => false,
+            }
+        });
+        found
     }
 
     fn check_pii_egress(

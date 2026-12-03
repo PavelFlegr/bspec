@@ -57,3 +57,6 @@ they would leave the spec unparsable or its layers unresolvable.
 - `tx locks(a, b, ...)` acquires all listed rows atomically **in primary-key order** (an implementation of the spec must sort the rows by key before locking). Concurrent calls with swapped arguments therefore cannot deadlock against each other.
 - Nested `tx locks(...)` blocks acquire their rows in nesting order. Locking a row while holding another row of the same type is reported as `LOCK_ORDER_DEADLOCK`, because callers choose the row order; merge them into one `locks(a, b)`.
 - Rows of different types must be locked in one global type order across all flows (also `LOCK_ORDER_DEADLOCK`); `bspec-rs optimize` canonicalizes that order.
+
+## Reliability Checks
+- `UNCOMPENSATED_PARTIAL_FAILURE`: an `on Ok` path commits a `tx` write and then calls an action of another system (directly or through its own callees). Some `on Timeout` / fault branch must compensate: write a row the success path wrote, pass one of those rows to a call or `spawn`, or spawn an event (a spawned event is trusted to reconcile). Writes or calls that touch only unrelated rows do not count.
