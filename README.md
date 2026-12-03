@@ -38,8 +38,9 @@ layer against the old view of its nearest ancestor the old spec has; when one sp
 layers, it is compared as a whole against every leaf view of the other (plus
 `BREAKING_REMOVED_LAYER` for each layer a now unlayered spec dropped). A change found in several
 views is listed once if it is about the same declarations (an ancestor's change); equal changes
-about different declarations (each leaf removing its own `T`) are listed per view, tagged with
-the view (`[layer l1]`).
+about different declarations (each leaf removing its own `T`, tightening its own permission on a
+shared action, or adding a shared system to a group with its own `system` line) are listed per
+view, tagged with the view (`[layer l1]`).
 
 Without `--layer`, `check` verifies every leaf layer's view. A finding in a shared ancestor layer
 is found by each of those views but printed and counted once, in the first view that finds it.

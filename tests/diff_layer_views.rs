@@ -118,3 +118,48 @@ fn new_leaf_layer_is_diffed_against_its_nearest_old_ancestor() {
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     assert!(stdout.contains("[BREAKING_ADDED_RULE] (R_POS)"), "{stdout}");
 }
+
+/// Each leaf tightens its own permission on the shared action `F`: two edits, so two changes.
+/// They used to be merged into one untagged line because the action (the subject) is shared.
+#[test]
+fn permission_changes_of_different_leaves_are_listed_per_view() {
+    let spec = |l1_body: &str, l2_body: &str| {
+        format!(
+            "layer base\n\
+             group Customer\n\
+             resource R {{ states {{ A }} initial A }}\n\
+             action F(r: R) {{ on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }}\n\
+             layer l1 refines base\n\
+             permission P1 on F(actor, r) {{ {l1_body} }}\n\
+             layer l2 refines base\n\
+             permission P2 on F(actor, r) {{ {l2_body} }}\n"
+        )
+    };
+    let old = spec("true", "true");
+    let (code, stdout, stderr) = diff("perm-per-leaf", &[], &old, &spec("actor in Customer", "actor in Customer"));
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert_eq!(stdout.matches("[BREAKING_TIGHTENED_PERMISSION] (F)").count(), 2, "{stdout}");
+    assert!(stdout.contains("[layer l1]") && stdout.contains("[layer l2]"), "{stdout}");
+    // Only l1's permission tightened: one change.
+    let (code, stdout, stderr) = diff("perm-one-leaf", &[], &old, &spec("actor in Customer", "true"));
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert_eq!(stdout.matches("[BREAKING_TIGHTENED_PERMISSION] (F)").count(), 1, "{stdout}");
+}
+
+/// Each leaf adds its own `system Vendor in InternalSystem` line: two edits, so two changes.
+/// They used to be merged because the system (the subject) is declared in the shared base.
+#[test]
+fn system_line_changes_of_different_leaves_are_listed_per_view() {
+    let base = "layer base\n\
+        group InternalSystem\n\
+        system Vendor\n\
+        resource R { states { A } initial A }\n";
+    let old = format!("{base}layer l1 refines base\nlayer l2 refines base\n");
+    let new = format!(
+        "{base}layer l1 refines base\nsystem Vendor in InternalSystem\nlayer l2 refines base\nsystem Vendor in InternalSystem\n"
+    );
+    let (code, stdout, stderr) = diff("system-line-per-leaf", &[], &old, &new);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert_eq!(stdout.matches("[BREAKING_WEAKENED_PII_EGRESS] (Vendor)").count(), 2, "{stdout}");
+    assert!(stdout.contains("[layer l1]") && stdout.contains("[layer l2]"), "{stdout}");
+}
