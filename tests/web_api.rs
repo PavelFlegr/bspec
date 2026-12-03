@@ -535,7 +535,10 @@ fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
 #[test]
 fn optimizing_does_not_hold_up_other_requests() {
     let server = Server::start();
-    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(160)).0, 200);
+    // The optimizer verifies the spec twice within its 20 s budget: at size 160 one release
+    // verification takes about 10 s, so both can finish in time on a quiet machine and the
+    // optimization succeeds. At 240 one verification alone outlasts the budget.
+    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(240)).0, 200);
     let port = server.port;
     let optimizer = std::thread::spawn(move || {
         let request = format!(
