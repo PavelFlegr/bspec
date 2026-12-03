@@ -109,32 +109,57 @@ fn dispatch_check(resources: &[ResourceDecl], ev: &EventDecl, handler: &EventHan
 }
 
 /// Findings present after an optimization that were not present before it. Findings are
-/// compared as a multiset keyed by kind, flow (action or event), branch or handler, and rule,
-/// but not by location or message: rewrites move lines and rename calls in messages. A second
-/// finding of a kind in the same branch counts as new even if one already existed there.
+/// compared as a multiset keyed by kind, flow (action or event), branch or handler, rule, and
+/// what the finding is about: its message (which names the rows, fields, calls and rules
+/// involved), but not its location, since rewrites move lines. A rewrite that fixes one finding
+/// and introduces another of the same kind in the same branch (another row, another field) is
+/// therefore rejected, and so is a second finding of a kind where one already existed.
 /// A non-empty result means the rewrite must be rejected.
 pub fn findings_introduced<'a>(before: &[VerifyFinding], after: &'a [VerifyFinding]) -> Vec<&'a VerifyFinding> {
     let key = |f: &VerifyFinding| (f.kind.clone(), f.subject.clone(), f.branch.clone(), f.rule.clone());
-    let mut unmatched_before: HashMap<_, usize> = HashMap::new();
+    let mut unmatched_before: HashMap<_, Vec<&str>> = HashMap::new();
     for f in before {
-        *unmatched_before.entry(key(f)).or_default() += 1;
+        unmatched_before.entry(key(f)).or_default().push(&f.message);
     }
     after
         .iter()
-        .filter(|a| match unmatched_before.get_mut(&key(a)) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                false
+        .filter(|a| {
+            let Some(messages) = unmatched_before.get_mut(&key(a)) else { return true };
+            // Prefer an identical message, so a renamed transaction does not take another
+            // finding's counterpart.
+            let counterpart = messages
+                .iter()
+                .position(|m| *m == a.message)
+                .or_else(|| messages.iter().position(|m| same_finding_message(m, &a.message)));
+            match counterpart {
+                Some(i) => {
+                    messages.swap_remove(i);
+                    false
+                }
+                None => true,
             }
-            _ => true,
         })
         .collect()
 }
 
+/// Do two finding messages describe the same thing? They must be equal except that a quoted
+/// name may have become a merged transaction label that contains it (`'T'` -> `'T+U'`: the
+/// coalescing pass merges adjacent `tx` blocks and joins their labels).
+fn same_finding_message(before: &str, after: &str) -> bool {
+    let (before_parts, after_parts): (Vec<&str>, Vec<&str>) = (before.split('\'').collect(), after.split('\'').collect());
+    before_parts.len() == after_parts.len()
+        && before_parts.iter().zip(&after_parts).enumerate().all(|(i, (b, a))| {
+            // Odd parts are the quoted ones.
+            b == a || (i % 2 == 1 && a.split('+').any(|label| label == *b))
+        })
+}
+
 /// Explains every flow of `optimized` (the result of `optimize_spec` on a copy of `original`)
-/// whose rewrite is not one the passes are allowed to make: an effect dropped, reordered or
-/// moved to another row, a call that lost a lock on a row it touches, or an added re-check
-/// that this flow itself may have made false. Empty when the rewrite keeps every flow's
+/// whose rewrite is not one the passes are allowed to make: an effect (including a header
+/// spawn) dropped, reordered or moved to another row, a query that selects other rows, a
+/// transaction split or a write moved out of one, a call that lost a lock on a row it touches,
+/// a check or query that lost a lock, or an added re-check that this flow itself may have made
+/// false. Empty when the rewrite keeps every flow's
 /// meaning. Cheap (linear in the flows); a stricter gate than `findings_introduced`, which only
 /// sees what the verifier reports.
 pub fn rewrite_problems(original: &Spec, optimized: &Spec) -> Vec<String> {
@@ -1652,6 +1677,101 @@ event Tick(j: Job) {
         assert_eq!(rewrite_problems(&original, &spec).len(), 1);
     }
 
+    /// The prelude of the hand-built rewrites from the fourth review (`rewrite_problems` is the
+    /// safety gate, so it must reject them even though no pass produces them today).
+    const REWRITE_CASE_PRELUDE: &str = r#"subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    k : int
+    balance : int
+}
+event Notify(a: Account) {
+    on Active
+    on Frozen
+}
+system Core
+"#;
+
+    /// `rewrite_problems` between two versions of the action `action` (statements must stay on
+    /// the same lines for the bindings to line up).
+    fn hand_rewrite_problems(action: &str, rewritten: &str) -> Vec<String> {
+        let parse = |action: &str| {
+            let src = format!("{REWRITE_CASE_PRELUDE}{action}");
+            resolved_spec("case.bspec", &src).unwrap_or_else(|| panic!("spec is valid:\n{src}"))
+        };
+        rewrite_problems(&parse(action), &parse(rewritten))
+    }
+
+    #[test]
+    fn effect_trace_rejects_a_changed_query_filter() {
+        let pay = |key: &str, extra: &str| {
+            format!(
+                "action Pay(x: int, y: int) {{\n    on Ok {{\n        let a = query Account by(k == {key})\n{extra}\n        tx \"T\" locks(a) {{\n            a.balance = 0\n        }}\n    }}\n}}\n"
+            )
+        };
+        assert_eq!(hand_rewrite_problems(&pay("x", ""), &pay("y", "")).len(), 1);
+        // Removing a query nothing uses is still fine.
+        assert!(hand_rewrite_problems(&pay("x", "        let b = query Account by(k == y)"), &pay("x", "")).is_empty());
+    }
+
+    #[test]
+    fn effect_trace_rejects_dropped_header_spawns() {
+        let pay = |header: &str, body_spawn: &str| {
+            format!(
+                "action Pay(a: Account) {{\n    on Ok{header} {{\n        tx \"T\" locks(a) {{\n            a.balance = 0\n{body_spawn}\n        }}\n    }}\n}}\n"
+            )
+        };
+        // `on Ok spawns Notify` publishes Notify when the branch completes.
+        let problems = hand_rewrite_problems(&pay(" spawns Notify", ""), &pay("", ""));
+        assert!(problems.len() == 1 && problems[0].contains("Header"), "{problems:?}");
+        // A header spawn the body makes itself is published there (sema lists body spawns in
+        // the header too), so the header adds nothing to drop.
+        let spawn = "            spawn Notify(a)";
+        assert!(hand_rewrite_problems(&pay(" spawns Notify", spawn), &pay("", spawn)).is_empty());
+    }
+
+    #[test]
+    fn effect_trace_rejects_split_transactions() {
+        let one_tx = "action Move(a: Account, b: Account, n: int) {\n    on Ok {\n        tx \"T\" locks(a, b) {\n            a.balance = a.balance - n\n            b.balance = b.balance + n\n        }\n    }\n}\n";
+        let two_txs = "action Move(a: Account, b: Account, n: int) {\n    on Ok {\n        tx \"T\" locks(a, b) {\n            a.balance = a.balance - n\n        } tx \"U\" locks(a, b) {\n            b.balance = b.balance + n\n        }\n    }\n}\n";
+        let problems = hand_rewrite_problems(one_tx, two_txs);
+        assert!(problems.len() == 1 && problems[0].contains("not split"), "{problems:?}");
+        // Merging them (coalescing) is allowed.
+        assert!(hand_rewrite_problems(two_txs, one_tx).is_empty());
+        // A write may not leave an (unlocked) transaction, nor enter one.
+        let in_tx = "action W(a: Account) {\n    on Ok {\n        tx {\n            a.balance = 1\n        }\n    }\n}\n";
+        let no_tx = "action W(a: Account) {\n    on Ok {\n        \n            a.balance = 1\n        \n    }\n}\n";
+        assert_eq!(hand_rewrite_problems(in_tx, no_tx).len(), 1);
+        assert_eq!(hand_rewrite_problems(no_tx, in_tx).len(), 1);
+    }
+
+    #[test]
+    fn effect_trace_rejects_an_assume_moved_out_of_its_lock() {
+        let locked = "action Debit(a: Account, n: int) {\n    on Ok {\n        tx \"T\" locks(a) {\n            assume a.balance >= n\n            a.balance = a.balance - n\n        }\n    }\n}\n";
+        let unlocked = "action Debit(a: Account, n: int) {\n    on Ok {\n        assume a.balance >= n\n        tx \"T\" locks(a) {\n            a.balance = a.balance - n\n        }\n    }\n}\n";
+        assert_eq!(hand_rewrite_problems(locked, unlocked).len(), 1);
+        // Moving it under the lock only makes the check stronger.
+        assert!(hand_rewrite_problems(unlocked, locked).is_empty());
+    }
+
+    #[test]
+    fn effect_trace_rejects_recheck_made_false_by_an_upsert() {
+        let fix = |upserted: &str, recheck: &str| {
+            format!(
+                "action Fix(a: Account) {{\n    on Ok {{\n        assume a.balance > 0\n        tx \"U\" {{\n            upsert Account {{ {upserted} }}\n        }}\n        tx \"T\" locks(a) {{\n{recheck}\n            a.state = Frozen\n        }}\n    }}\n}}\n"
+            )
+        };
+        let recheck = "            assume a.balance > 0";
+        let problems = hand_rewrite_problems(&fix("k: 1, balance: 0", ""), &fix("k: 1, balance: 0", recheck));
+        assert!(problems.len() == 1 && problems[0].contains("balance > 0"), "{problems:?}");
+        // An upsert that does not set the field leaves the re-check valid.
+        assert!(hand_rewrite_problems(&fix("k: 1", ""), &fix("k: 1", recheck)).is_empty());
+    }
+
     /// Whole specs from the third review: a call that writes or reads the locked row
     /// (rc1, rc2, lu) and event dispatch as the only state check (ev1, ev2).
     const REVIEWER_SPECS: &[(&str, &str)] = &[
@@ -1765,11 +1885,31 @@ event Tick(j: Job) {
         assert_eq!(introduced[0].branch.as_deref(), Some("on Open"));
         // Nor is a second finding in the same branch.
         assert_eq!(findings_introduced(&before, &[finding("on Closed"), finding("on Closed")]).len(), 1);
-        // Moved findings (other line, other message) are not new.
+        // Moved findings (other line) are not new.
         let mut moved = finding("on Closed");
         moved.loc.line = 9;
-        moved.message = "other call".to_string();
         assert!(findings_introduced(&before, &[moved]).is_empty());
+    }
+
+    #[test]
+    fn introduced_findings_compare_what_the_finding_is_about() {
+        let finding = |message: &str| VerifyFinding {
+            kind: "TOCTOU_INTERLEAVING_BUG".to_string(),
+            subject: "Sweep".to_string(),
+            branch: Some("on Ok".to_string()),
+            rule: None,
+            loc: crate::ast::SrcLoc { line: 0, col: 0, file: 0 },
+            message: message.to_string(),
+            counterexample_json: None,
+        };
+        // A rewrite that fixes the finding on row 'a' but introduces one on row 'b' is rejected.
+        let before = vec![finding("Stale state check on 'a' (Account) before the write.")];
+        let after = vec![finding("Stale state check on 'b' (Account) before the write.")];
+        assert_eq!(findings_introduced(&before, &after).len(), 1);
+        // A finding that now names a merged transaction ('T' coalesced with 'U') is the same one.
+        let before = vec![finding("Call 'Post' inside transaction 'T'.")];
+        assert!(findings_introduced(&before, &[finding("Call 'Post' inside transaction 'T+U'.")]).is_empty());
+        assert_eq!(findings_introduced(&before, &[finding("Call 'Post' inside transaction 'V+U'.")]).len(), 1);
     }
 
     #[test]

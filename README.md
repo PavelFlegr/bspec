@@ -139,7 +139,9 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   neither loosening nor removal is breaking — but removing one of several alternative permissions
   can be a tightening. Names are not part of the contract: a renamed rule or permission with the
   same body is not reported. Refinement maps are taken into account (`x.state == Parent` also
-  matches the child states a lower layer maps to it).
+  matches the child states that layers strictly below the comparison's layer map to it), so
+  moving an unchanged rule or permission to another layer, or a refined state to a deeper or
+  shallower layer, is compared like an edit of its text.
 - **Signatures**: removed resources, states, fields, actions, events, relations, groups and
   systems; changed parameter or field types; parameters that kept their names but moved
   (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
@@ -149,6 +151,11 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
   outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped
   `best_effort`, or a layer made it raise a new fault), removed or weakened liveness promises, and
   fields no longer marked `pii` (`BREAKING_REMOVED_PII`: PII egress checks no longer cover them).
+- **Trusted groups**: gaining a group membership only widens access, except for the groups checks
+  trust by name. A system that joins `InternalSystem` (also when the group is new: without it
+  every system is external) is no longer covered by `PII_EGRESS` (`BREAKING_WEAKENED_PII_EGRESS`),
+  and a group placed under the staff group (`Staff`, else `Admin`) or `InternalSystem` exempts its
+  members from `CONFUSED_DEPUTY` (`BREAKING_WEAKENED_CONFUSED_DEPUTY`).
 
 ## Layer-Resolution Errors
 These are reported while composing a layer view, before verification, as errors (exit `2`; the
