@@ -1,0 +1,65 @@
+// expect: finding DEAD_BRANCH
+// expect: finding LIVENESS_VIOLATION
+// Like link_partner_constrained_by_dropped_constraint_dead_branch, where the dead branch is
+// the only way out of a state.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen, Closed }
+    initial Active
+    note : int
+    owner : ref Owner
+}
+resource Card {
+    states { On, Off }
+    initial On
+    holder : ref Owner
+}
+rule CardLim { forall c: Card => c.holder.limit >= 5 }
+liveness L_CLOSE {
+    Account: Active ~> Closed
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            assume a.state == Active
+            a.state = Frozen
+        }
+    }
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            assume a.state == Active
+            a.state = Closed
+        }
+    }
+}
+action Thaw(a: Account, c: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account, Owner, Card) {
+            assume a.state == Frozen
+            assume a.owner == c.holder
+            if a.owner.limit < 5 {
+                a.state = Closed
+            }
+        }
+    }
+}

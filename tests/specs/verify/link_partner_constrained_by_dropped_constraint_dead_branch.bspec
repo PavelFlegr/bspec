@@ -1,0 +1,37 @@
+// expect: finding DEAD_BRANCH
+// a.owner and c.holder are one row (two reference copies, linked lazily). The rule on c pins
+// the row's limit; a query about a.owner.limit must keep that constraint, or a model breaks
+// the link unnoticed and the branch looks reachable.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    note : int
+    owner : ref Owner
+}
+resource Card {
+    states { Active, Frozen }
+    initial Active
+    holder : ref Owner
+}
+rule CardLim { forall c: Card => c.holder.limit >= 5 }
+action W(a: Account, c: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account, Owner, Card) {
+            assume a.owner == c.holder
+            if a.owner.limit < 5 {
+                a.note = 1
+            }
+        }
+    }
+}

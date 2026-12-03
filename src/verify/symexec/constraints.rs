@@ -16,10 +16,13 @@
 //! "two rows with equal ids hold equal values", for every pair of reference rows (quadratic in
 //! their number, and most pairs are distinct rows in the models the solver finds). Leaving a
 //! constraint out only adds models, so an UNSAT answer stands. A model is only returned once
-//! every link touching the query's variables holds: the query is widened to the dropped
-//! variables of such links that are defined by others (an id that is an `ite` of reference
-//! values), a link over kept variables is added when a model breaks it, and the other links can
-//! be made to hold by choosing dropped free variables (a distinct id, an equal value). A link
+//! every link touching the query's variables holds. Links connect their variables like
+//! constraints do, so every constraint on a linked value is kept with the query (otherwise a
+//! dropped constraint could pin the other row's value, and the model break the link
+//! unnoticed). The query is also widened to the dropped variables of such links that are
+//! defined by others (an id that is an `ite` of reference values); a link over kept variables
+//! is added when a model breaks it, and the other links can be made to hold by choosing dropped
+//! variables, which no kept constraint mentions (a distinct id, an equal value). A link
 //! touching no kept variable is part of what the query dropped, satisfiable on its own.
 //!
 //! Without this, every query re-solved the whole flow (every write of every branch), which made
@@ -126,8 +129,10 @@ impl ConstraintStore {
         v
     }
 
-    /// `same_id -> a == b`, included in a query only once a model needs it (see the module doc).
-    pub fn link(&mut self, same_id: BoolExpr, a: &Val, b: &Val) {
+    /// `ids[0] == ids[1] -> a == b`, included in a query only once a model needs it (see the
+    /// module doc).
+    pub fn link(&mut self, ids: &[LinExpr; 2], a: &Val, b: &Val) {
+        let same_id = BoolExpr::eq_lin(&ids[0], &ids[1]);
         if matches!(same_id, BoolExpr::False) || same_val(a, b) {
             return;
         }
@@ -142,7 +147,13 @@ impl ConstraintStore {
             (x, y) => iff(x.clone().into_bool(), y.clone().into_bool()),
         };
         let formula = BoolExpr::implies(same_id.clone(), equal);
-        self.links.push(Link { same_id, formula, id_vars: indices(id_vars), value_vars: indices(value_vars) });
+        let (id_vars, value_vars) = (indices(id_vars), indices(value_vars));
+        // A link relates its variables like any constraint: a query about one of the values
+        // keeps the constraints on the other (which may pin it), so a model can only break
+        // the link where the link's pair really may differ (see the module doc).
+        let all_vars: Vec<usize> = id_vars.iter().chain(&value_vars).copied().collect();
+        self.components.connect(&all_vars);
+        self.links.push(Link { same_id, formula, id_vars, value_vars });
     }
 
     pub fn constrain(&mut self, formula: BoolExpr) {

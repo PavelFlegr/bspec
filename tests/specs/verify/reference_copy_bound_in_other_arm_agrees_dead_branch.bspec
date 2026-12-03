@@ -1,0 +1,47 @@
+// expect: finding DEAD_BRANCH
+// a.owner and b.owner are one row. The then arm changes it through a.owner (callee havoc);
+// b.owner is bound in the else arm. On the then path b.owner must still read a.owner's
+// row as changed, so the later comparison of their limits can never differ.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    note : int
+    owner : ref Owner
+}
+action SetLim(o: Owner, v: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" locks(o) {
+            o.limit = v
+        }
+    }
+}
+action W(a: Account, b: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account, Owner) {
+            assume a.owner == b.owner
+            if k > 0 {
+                call SetLim(a.owner, k)
+            } else {
+                a.note = b.owner.limit
+            }
+            if a.owner.limit != b.owner.limit {
+                a.note = 5
+            }
+        }
+    }
+}

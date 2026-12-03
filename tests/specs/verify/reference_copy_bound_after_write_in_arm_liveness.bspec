@@ -1,0 +1,62 @@
+// expect: finding DEAD_BRANCH
+// expect: finding LIVENESS_VIOLATION
+// One arm writes a.owner (callee havoc) and then binds b.owner, a copy of it. On the path
+// that skips the arm the copy must hold the row's unwritten values, not the arm's.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen, Closed }
+    initial Active
+    note : int
+    owner : ref Owner
+}
+liveness L_CLOSE {
+    Account: Active ~> Closed
+}
+action SetLim(o: Owner, v: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" locks(o) {
+            o.limit = v
+        }
+    }
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            assume a.state == Active
+            a.state = Frozen
+        }
+    }
+}
+action Thaw(a: Account, b: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account, Owner) {
+            assume a.state == Frozen
+            assume a.owner == b.owner
+            if k > 0 {
+                call SetLim(a.owner, k)
+                a.note = b.owner.limit
+            }
+            if a.owner.limit != b.owner.limit {
+                a.state = Closed
+            }
+        }
+    }
+}

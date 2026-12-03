@@ -188,6 +188,12 @@ struct RowSlot {
     /// kept apart so the common keyed query is ruled out without a solver call (a flow with
     /// thousands of `by(k == N)` queries compares every pair).
     known_constants: Vec<(BoolExpr, LinExpr, i64)>,
+    /// For a reference row that took over the values of earlier copies written through a
+    /// handle when it was bound (`match_earlier_copies_now`): its values before that, and each
+    /// such copy with the values it had then. A path that never bound the row (another `if`
+    /// arm, a loop that did not run) takes the copies' values on that path instead
+    /// (`values_where_unbound`).
+    took_over: Option<(RowValues, Vec<(usize, RowValues)>)>,
     /// Where the slot is a row of its own (`None`: always). For a handle's own row when the
     /// handle may also be an earlier row: "the handle chose this row"; for a reference row:
     /// "the id is none of the rows the reference was compared with". Elsewhere the slot is a
@@ -951,10 +957,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     fn restore_branch_state(&mut self, state: &BranchState) {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let (values, stamp) = state.cells.get(idx).unwrap_or(&slot.initial);
-            slot.cur = values.clone();
-            slot.stamp = *stamp;
+        let cells = self.complete_branch_cells(&state.cells);
+        for (slot, (values, stamp)) in self.slots.iter_mut().zip(cells) {
+            slot.cur = values;
+            slot.stamp = stamp;
         }
         self.live = state.live.clone();
         self.pending = state.pending.clone();
@@ -964,10 +970,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// `cond ? then_state : else_state`, cell by cell (unchanged slots share their stamp).
     fn merge_branch_states(&mut self, cond: &BoolExpr, then_state: BranchState, else_state: BranchState) -> BranchState {
         let mut cells = Vec::with_capacity(self.slots.len());
-        for idx in 0..self.slots.len() {
-            let initial = &self.slots[idx].initial;
-            let (then_values, then_stamp) = then_state.cells.get(idx).unwrap_or(initial).clone();
-            let (else_values, else_stamp) = else_state.cells.get(idx).unwrap_or(initial).clone();
+        let then_cells = self.complete_branch_cells(&then_state.cells);
+        let else_cells = self.complete_branch_cells(&else_state.cells);
+        for ((then_values, then_stamp), (else_values, else_stamp)) in then_cells.into_iter().zip(else_cells) {
             if then_stamp == else_stamp {
                 cells.push((then_values, then_stamp));
                 continue;
@@ -1461,9 +1466,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             (&self.slots[slot].cur, &self.slots[other].cur)
         };
         let pairs: Vec<(Val, Val)> = cells.iter().filter_map(|&cell| Some((mine.get(cell)?, theirs.get(cell)?))).collect();
-        let same_id = BoolExpr::eq_lin(&self.slots[slot].id, &self.slots[other].id);
+        let ids = [self.slots[slot].id.clone(), self.slots[other].id.clone()];
         for (a, b) in pairs {
-            self.store.link(same_id.clone(), &a, &b);
+            self.store.link(&ids, &a, &b);
         }
     }
 
@@ -1475,23 +1480,93 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// broken. Rows changed by type-wide changes only (the same ones, from equal values) are
     /// linked.
     fn match_earlier_copies_now(&mut self, slot: usize) {
-        let cells = self.slots[slot].cur.cells();
-        for other in self.possible_copies(slot).into_iter().filter(|&other| other < slot) {
+        let earlier: Vec<usize> = self.possible_copies(slot).into_iter().filter(|&other| other < slot).collect();
+        let (unwritten, written): (Vec<usize>, Vec<usize>) =
+            earlier.into_iter().partition(|&other| self.slots[other].handle_written.is_empty());
+        if !written.is_empty() {
+            let own = self.slots[slot].cur.clone();
+            let copies: Vec<(usize, RowValues)> = written.into_iter().map(|other| (other, self.slots[other].cur.clone())).collect();
+            self.slots[slot].cur = self.take_over_copies(slot, own.clone(), &copies);
+            self.slots[slot].took_over = Some((own, copies));
+        }
+        // Linked with the values taken over: those are the row's current values.
+        for other in unwritten {
+            let cells = self.slots[slot].cur.cells();
             let changed: Vec<Cell> =
-                cells.iter().copied().filter(|&c| self.changed_since_pre(slot, c) || self.changed_since_pre(other, c)).collect();
-            if self.slots[other].handle_written.is_empty() {
-                self.link_to_earlier_copy(slot, other, &changed, false);
+                cells.into_iter().filter(|&c| self.changed_since_pre(slot, c) || self.changed_since_pre(other, c)).collect();
+            self.link_to_earlier_copy(slot, other, &changed, false);
+        }
+    }
+
+    /// `own` (values of reference row `slot`), where its id equals that of an earlier copy in
+    /// `copies` (with the copy's values), replaced by the copy's values: in every cell either
+    /// changed since the window start.
+    ///
+    /// Per cell, one value `taken` stands for "the copy's value": `ite(same as some copy,
+    /// taken, own)`, with `taken` linked to each copy's value (`ConstraintStore::link`, only
+    /// stated where a model makes the rows one row). Picking among the copies with an `ite`
+    /// per copy instead made every new reference row's values a chain as long as the copies
+    /// before it, quadratic in the reference rows of a type.
+    fn take_over_copies(&mut self, slot: usize, mut own: RowValues, copies: &[(usize, RowValues)]) -> RowValues {
+        let own_pre = self.slots[slot].pre.clone();
+        let unchanged = |value: &Val, pre: &RowValues, cell: Cell| pre.get(cell).is_some_and(|p| same_val(value, &p));
+        for cell in own.cells() {
+            let Some(my_value) = own.get(cell) else { continue };
+            let changed: Vec<(usize, Val)> = copies
+                .iter()
+                .filter_map(|(other, theirs)| Some((*other, theirs.get(cell)?)))
+                .filter(|(other, their_value)| {
+                    !unchanged(&my_value, &own_pre, cell) || !unchanged(their_value, &self.slots[*other].pre, cell)
+                })
+                .collect();
+            if changed.is_empty() {
                 continue;
             }
-            let same = self.same_reference_id(other, slot);
-            for cell in changed {
-                let (Some(theirs), Some(mine)) = (self.slots[other].cur.get(cell), self.slots[slot].cur.get(cell)) else {
-                    continue;
-                };
-                let value = self.store.ite(&same, theirs, mine);
-                self.slots[slot].cur.set(cell, value);
+            let taken = self.store.fresh_like(&my_value);
+            let mut same_as_some = Vec::new();
+            for (other, their_value) in changed {
+                let ids = [self.slots[slot].id.clone(), self.slots[other].id.clone()];
+                self.store.link(&ids, &taken, &their_value);
+                same_as_some.push(self.same_reference_id(other, slot));
             }
+            let same_as_some = self.store.named(BoolExpr::or(same_as_some));
+            let value = self.store.ite(&same_as_some, taken, my_value);
+            own.set(cell, value);
         }
+        own
+    }
+
+    /// The values of `slot` on a path that never bound it, given the values `earlier` has
+    /// there for every lower slot. A row bound by one `if` arm is still a row on the other
+    /// arm's paths; a reference row that took over the writes of earlier copies must agree
+    /// with what those copies hold on that path, not with what they held in the binding arm.
+    fn values_where_unbound(&mut self, slot: usize, earlier: &[(RowValues, u64)]) -> (RowValues, u64) {
+        let initial = self.slots[slot].initial.clone();
+        let Some((own, copies_then)) = self.slots[slot].took_over.clone() else { return initial };
+        let copies_here: Vec<(usize, RowValues)> =
+            copies_then.iter().map(|(other, _)| (*other, earlier[*other].0.clone())).collect();
+        let same_as_when_bound = copies_then.iter().zip(&copies_here).all(|((_, then), (_, here))| {
+            then.cells().into_iter().all(|c| match (then.get(c), here.get(c)) {
+                (Some(a), Some(b)) => same_val(&a, &b),
+                (a, b) => a.is_none() && b.is_none(),
+            })
+        });
+        if same_as_when_bound {
+            return initial;
+        }
+        let values = self.take_over_copies(slot, own, &copies_here);
+        (values, self.new_stamp())
+    }
+
+    /// The values of every slot in a saved branch state, including slots allocated after it
+    /// was saved (`values_where_unbound`).
+    fn complete_branch_cells(&mut self, cells: &[(RowValues, u64)]) -> Vec<(RowValues, u64)> {
+        let mut complete = cells.to_vec();
+        for slot in cells.len()..self.slots.len() {
+            let values = self.values_where_unbound(slot, &complete);
+            complete.push(values);
+        }
+        complete
     }
 
     fn set_cell(&mut self, slot: usize, cell: Cell, value: Val, dirty: bool) {
@@ -1836,6 +1911,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             may_break_rules: false,
             facts: Vec::new(),
             known_constants: Vec::new(),
+            took_over: None,
             introduced_by: None,
         });
         match kind {
