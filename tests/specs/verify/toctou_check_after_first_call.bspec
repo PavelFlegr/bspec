@@ -1,0 +1,39 @@
+// The check made between two remote calls is stale after the second one.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Sweep(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Ping()
+        assume a.state == Active
+        call Ping()
+        tx "S" locks(a) {
+            a.balance = 0
+        }
+    }
+}

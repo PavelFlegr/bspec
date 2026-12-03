@@ -1,0 +1,44 @@
+// An `if a.state == ...` after the write inside the tx is no re-check of that write.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    k : int
+    index (state)
+    index (k)
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Sweep(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.state == Active
+        call Ping()
+        tx "S" locks(a) {
+            a.balance = 0
+            if a.state == Frozen {
+                a.k = 1
+            }
+        }
+    }
+}

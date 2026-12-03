@@ -93,6 +93,9 @@ struct Verifier<'a> {
     liveness_undecided: std::cell::Cell<bool>,
     collect_only: bool,
     collected: Vec<VerifyFinding>,
+    /// `param_writes[action][param]`: fields the action may write (directly or through calls)
+    /// on that row parameter; a state change or delete is recorded as `state`.
+    param_writes: Vec<Vec<Vec<String>>>,
 }
 
 pub fn verify_spec(filename: &str, spec: &Spec, mut opts: VerifyOptions) -> usize {
@@ -184,6 +187,7 @@ impl<'a> Verifier<'a> {
             liveness_undecided: std::cell::Cell::new(false),
             collect_only: false,
             collected: Vec::new(),
+            param_writes: param_field_writes(spec),
         }
     }
 
@@ -1761,6 +1765,16 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Fields `call callee(...)` may write on the row passed as argument `param_idx`.
+    fn param_fields_written(&self, callee: &str, param_idx: usize) -> &[String] {
+        self.spec
+            .actions
+            .iter()
+            .position(|a| a.name == callee)
+            .and_then(|a| self.param_writes[a].get(param_idx))
+            .map_or(&[], |fields| fields.as_slice())
+    }
+
     /// The resource name of a row variable, or the name itself when it is not a row (a
     /// resource type in `locks(Account)`/`delete Account by(k)`).
     fn row_var_res_name(&self, rows: &[(String, usize)], name: &str) -> String {
@@ -1960,23 +1974,38 @@ impl<'a> Verifier<'a> {
         }
         let transition_edges = self.liveness_transition_edges();
 
-        // 6b. Multi-step TOCTOU Interleaving check:
-        // If Flow A checks/assumes `p.state` BEFORE a remote `call` yield point, and then mutates `p`
-        // AFTER the yield point without re-checking `p.state` inside the post-yield `tx`,
-        // AND some Flow B can mutate/delete resource `R` during the yield -> TOCTOU_INTERLEAVING_BUG!
+        // 6b. Multi-step TOCTOU Interleaving check: a row's state checked (assume, guard, query
+        // filter, event dispatch) and then written after a remote call without a re-check that
+        // dominates the write, while some other flow can change that resource's state.
         for Flow { label, params, body, dispatch_var } in &flows {
             let (subject, branch) = label.split_once(" :: ").unwrap_or((label.as_str(), ""));
             let row_vars = self.row_var_bindings(params, body);
+            let mut checks = StateChecks::default();
+            if let Some(var) = dispatch_var {
+                checks.check(var);
+            }
             let mut stale = Vec::new();
-            let mut scan = YieldScan { checked: dispatch_var.iter().cloned().collect(), yield_call: None };
-            Self::scan_stale_state_checks(body, &mut scan, &mut stale);
-            for (mv, ycallee, loc) in stale {
-                let Some(&(_, ridx)) = row_vars.iter().find(|(v, _)| *v == mv) else {
+            self.scan_stale_state_checks(body, false, &mut checks, &mut stale);
+            // Loop bodies are scanned twice; report each write once.
+            let mut seen: Vec<(String, SrcLoc)> = Vec::new();
+            stale.retain(|w| {
+                let key = (w.var.clone(), w.loc);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    true
+                }
+            });
+            for StaleWrite { var, yield_call, via_call, loc } in stale {
+                let Some(ridx) = Self::row_var_res(&row_vars, &var) else {
                     continue;
                 };
                 let rname = &self.spec.resources[ridx].name;
                 let Some((_, other_flow, eff)) = res_mutators.iter().find(|(rr, _, _)| *rr == ridx) else {
                     continue;
+                };
+                let write = match &via_call {
+                    Some(callee) => format!("call {} writes {}", callee, var),
+                    None => format!("mutates {}", var),
                 };
                 self.report(
                     "TOCTOU_INTERLEAVING_BUG",
@@ -1984,16 +2013,16 @@ impl<'a> Verifier<'a> {
                     Some(branch),
                     loc,
                     &format!(
-                        "Stale state check on '{}' ({}) across remote call '{}': '{}' can interleave ({}) before this `tx` runs. Re-check '{}.state' inside the `tx`.",
-                        mv, rname, ycallee, other_flow, eff, mv
+                        "Stale state check on '{}' ({}) across remote call '{}': '{}' can interleave ({}) before the write ({}). Re-check '{}.state' inside the `tx` that writes it, before the write.",
+                        var, rname, yield_call, other_flow, eff, write, var
                     ),
                     Some(format!(
-                        "{{\"resource\":{},\"trace\":[\"1. {} checks {}.state\",\"2. {} yields at call {}\",\"3. {} interleaves ({})\",\"4. {} mutates {} under stale state\"]}}",
+                        "{{\"resource\":{},\"trace\":[\"1. {} checks {}.state\",\"2. {} yields at call {}\",\"3. {} interleaves ({})\",\"4. {} {} under stale state\"]}}",
                         json_escape_str(rname),
-                        subject, mv,
-                        subject, ycallee,
+                        subject, var,
+                        subject, yield_call,
                         other_flow, eff,
-                        subject, mv
+                        subject, write
                     )),
                 );
             }
@@ -2165,59 +2194,75 @@ impl<'a> Verifier<'a> {
         bindings
     }
 
-    /// Finds `(var, yield_callee, loc)` where `var.state` was checked (`assume` / `if`) before a
-    /// remote call and `var` is then mutated in a later `tx` that does not re-check it.
-    fn scan_stale_state_checks(stmts: &[Stmt], scan: &mut YieldScan, out: &mut Vec<(String, String, SrcLoc)>) {
+    /// Program-order scan for writes to a row whose latest state check was made before a
+    /// remote call. A check is an `assume` or an `if` guard over `row.state` (for the
+    /// statements it dominates), a `state` filter of the query that bound the row, or event
+    /// dispatch. Calls inside a `tx` run within its atomic section and do not yield. A write is
+    /// an assignment, a `delete`, or passing the row to a call that (transitively) writes it.
+    fn scan_stale_state_checks(&self, stmts: &[Stmt], in_tx: bool, checks: &mut StateChecks, out: &mut Vec<StaleWrite>) {
         for st in stmts {
             match &st.kind {
                 StmtKind::Assume { cond } => {
-                    if scan.yield_call.is_none() {
-                        Self::collect_checked_state_vars(cond, &mut scan.checked);
-                    }
-                }
-                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                    if scan.yield_call.is_none() {
-                        scan.yield_call = Some(callee.clone());
-                    }
+                    let mut vars = Vec::new();
+                    Self::collect_checked_state_vars(cond, &mut vars);
+                    vars.iter().for_each(|v| checks.check(v));
                 }
                 StmtKind::If { cond, then_body, else_body } => {
-                    if scan.yield_call.is_none() {
-                        Self::collect_checked_state_vars(cond, &mut scan.checked);
+                    let mut vars = Vec::new();
+                    Self::collect_checked_state_vars(cond, &mut vars);
+                    let mut arms = Vec::new();
+                    for arm in [then_body, else_body] {
+                        let mut arm_checks = checks.clone();
+                        vars.iter().for_each(|v| arm_checks.check(v));
+                        self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, out);
+                        arms.push(arm_checks);
                     }
-                    let mut then_scan = scan.clone();
-                    Self::scan_stale_state_checks(then_body, &mut then_scan, out);
-                    let mut else_scan = scan.clone();
-                    Self::scan_stale_state_checks(else_body, &mut else_scan, out);
-                    // After the `if`, either arm may have run.
-                    for v in then_scan.checked.into_iter().chain(else_scan.checked) {
-                        if !scan.checked.contains(&v) {
-                            scan.checked.push(v);
-                        }
-                    }
-                    scan.yield_call = scan.yield_call.take().or(then_scan.yield_call).or(else_scan.yield_call);
+                    let else_checks = arms.pop().unwrap_or_default();
+                    *checks = arms.pop().unwrap_or_default();
+                    checks.merge(&else_checks);
                 }
-                StmtKind::Tx { body, .. } => match scan.yield_call.clone() {
-                    Some(callee) => {
-                        let mut rechecked = Vec::new();
-                        let mut mutated: Vec<(String, SrcLoc)> = Vec::new();
-                        walk_stmts(body, &mut |inner| match &inner.kind {
-                            StmtKind::Assume { cond } | StmtKind::If { cond, .. } => {
-                                Self::collect_checked_state_vars(cond, &mut rechecked)
-                            }
-                            StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
-                                mutated.push((target_name.clone(), inner.loc))
-                            }
-                            _ => {}
-                        });
-                        for (var, loc) in mutated {
-                            if scan.checked.contains(&var) && !rechecked.contains(&var) {
-                                out.push((var, callee.clone(), loc));
+                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                    for (arg, param_idx) in args.iter().zip(0..) {
+                        let ExprKind::Ident { name, .. } = &arg.kind else { continue };
+                        if let Some(yield_call) = checks.stale_since(name) {
+                            if !self.param_fields_written(callee, param_idx).is_empty() {
+                                out.push(StaleWrite { var: name.clone(), yield_call, via_call: Some(callee.clone()), loc: st.loc });
                             }
                         }
                     }
-                    None => Self::scan_stale_state_checks(body, scan, out),
-                },
-                StmtKind::ForQuery { body, .. } => Self::scan_stale_state_checks(body, scan, out),
+                    if !in_tx {
+                        checks.yield_at(callee);
+                    }
+                    if let StmtKind::LetCall { var_name, .. } = &st.kind {
+                        checks.forget(var_name);
+                    }
+                }
+                StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
+                    if let Some(yield_call) = checks.stale_since(target_name) {
+                        out.push(StaleWrite { var: target_name.clone(), yield_call, via_call: None, loc: st.loc });
+                    }
+                }
+                StmtKind::Query { var_name: Some(var), filter_cols, .. } => {
+                    checks.forget(var);
+                    if filter_cols.iter().any(|c| c == "state") {
+                        checks.check(var);
+                    }
+                }
+                StmtKind::Create { var_name: Some(var), .. } | StmtKind::Upsert { var_name: Some(var), .. } => checks.forget(var),
+                StmtKind::Tx { body, .. } => self.scan_stale_state_checks(body, true, checks, out),
+                StmtKind::ForQuery { var_name, filter_cols, body, .. } => {
+                    // Two iterations: a call in one makes checks stale for the next.
+                    let mut looped = checks.clone();
+                    for _ in 0..2 {
+                        looped.forget(var_name);
+                        if filter_cols.iter().any(|c| c == "state") {
+                            looped.check(var_name);
+                        }
+                        self.scan_stale_state_checks(body, in_tx, &mut looped, out);
+                    }
+                    looped.forget(var_name);
+                    checks.merge(&looped);
+                }
                 _ => {}
             }
         }
@@ -3914,11 +3959,118 @@ struct LockWalk {
     cut_by_cycle: bool,
 }
 
-/// Program-order state for the TOCTOU scan: state checks made before the first remote call.
+/// Program-order state for the TOCTOU scan: every row whose state the flow has checked, with
+/// the first remote call made since its latest check (`None` while the check is fresh).
 #[derive(Clone, Default)]
-struct YieldScan {
-    checked: Vec<String>,
-    yield_call: Option<String>,
+struct StateChecks {
+    rows: Vec<(String, Option<String>)>,
+}
+
+impl StateChecks {
+    fn check(&mut self, var: &str) {
+        self.forget(var);
+        self.rows.push((var.to_string(), None));
+    }
+
+    /// The variable is bound to a new row: earlier checks were about another row.
+    fn forget(&mut self, var: &str) {
+        self.rows.retain(|(v, _)| v != var);
+    }
+
+    fn yield_at(&mut self, callee: &str) {
+        for (_, stale) in &mut self.rows {
+            stale.get_or_insert_with(|| callee.to_string());
+        }
+    }
+
+    fn stale_since(&self, var: &str) -> Option<String> {
+        self.rows.iter().find(|(v, _)| v == var).and_then(|(_, stale)| stale.clone())
+    }
+
+    /// Joins the state of another path: a check is stale if it is stale (or only made) on either.
+    fn merge(&mut self, other: &StateChecks) {
+        for (var, stale) in &other.rows {
+            match self.rows.iter_mut().find(|(v, _)| v == var) {
+                Some((_, mine)) => {
+                    if mine.is_none() {
+                        *mine = stale.clone();
+                    }
+                }
+                None => self.rows.push((var.clone(), stale.clone())),
+            }
+        }
+    }
+}
+
+/// A write to `var` after `yield_call` made its state check stale; `via_call` when the write
+/// happens inside a callee the row is passed to.
+struct StaleWrite {
+    var: String,
+    yield_call: String,
+    via_call: Option<String>,
+    loc: SrcLoc,
+}
+
+/// Propagates a per-parameter summary of every action through its calls until nothing
+/// changes: when action A passes its parameter `p` as argument `i` of `call B(...)`, B's summary
+/// for its parameter `i` is joined into A's summary for `p`. `join` returns whether it changed
+/// the target. Terminates for call cycles because summaries only grow.
+fn propagate_param_summaries<T: Clone>(spec: &Spec, summaries: &mut [Vec<T>], join: impl Fn(&mut T, &T) -> bool) {
+    let action_idx = |name: &str| spec.actions.iter().position(|a| a.name == name);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (caller, act) in spec.actions.iter().enumerate() {
+            for br in &act.branches {
+                walk_stmts(&br.body, &mut |st| {
+                    let (StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. }) = &st.kind else { return };
+                    let Some(callee) = action_idx(callee) else { return };
+                    for (i, arg) in args.iter().enumerate() {
+                        let ExprKind::Ident { name, .. } = &arg.kind else { continue };
+                        let Some(p) = act.params.iter().position(|p| p._name == *name) else { continue };
+                        let Some(from) = summaries[callee].get(i).cloned() else { continue };
+                        changed |= join(&mut summaries[caller][p], &from);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// See `Verifier::param_writes`.
+fn param_field_writes(spec: &Spec) -> Vec<Vec<Vec<String>>> {
+    let mut writes: Vec<Vec<Vec<String>>> = spec
+        .actions
+        .iter()
+        .map(|act| {
+            let mut per_param = vec![Vec::new(); act.params.len()];
+            for br in &act.branches {
+                walk_stmts(&br.body, &mut |st| {
+                    let (target, field) = match &st.kind {
+                        StmtKind::Assign { target_name, field_name, .. } => (target_name, field_name.as_str()),
+                        StmtKind::Delete { target_name, by_key: None } => (target_name, "state"),
+                        _ => return,
+                    };
+                    if let Some(p) = act.params.iter().position(|p| p._name == *target) {
+                        if !per_param[p].iter().any(|f| f == field) {
+                            per_param[p].push(field.to_string());
+                        }
+                    }
+                });
+            }
+            per_param
+        })
+        .collect();
+    propagate_param_summaries(spec, &mut writes, |into, from| {
+        let before = into.len();
+        for f in from {
+            if !into.contains(f) {
+                into.push(f.clone());
+            }
+        }
+        into.len() != before
+    });
+    writes
 }
 
 /// The statement blocks nested directly in `st` (if/else arms, tx and for-loop bodies).

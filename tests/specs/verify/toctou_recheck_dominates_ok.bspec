@@ -1,0 +1,46 @@
+// Re-checks that dominate the write (assume, or an if guarding it) inside the tx are fresh.
+// expect: no-finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    k : int
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Sweep(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.state == Active
+        call Ping()
+        tx "S" locks(a) {
+            assume a.state == Active
+            a.balance = 0
+        }
+        call Ping()
+        tx "T" locks(a) {
+            if a.state == Active {
+                a.k = 1
+            }
+        }
+    }
+}
