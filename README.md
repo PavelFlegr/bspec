@@ -105,7 +105,8 @@ refused with `422` (too large or complex for the studio) and nothing is changed.
 another import is being checked; nothing was changed, retry later. An import replaces the whole
 spec. Other writes are served (and acknowledged) while it is checked, so a client can add
 `"base_state_seq"` (and `"base_server_id"`): the `state_seq` and `server_id` of the state it based the
-import on. If the spec was written since, the import is refused with `409` and nothing is changed;
+import on (`"base_server_id"` alone is a `400`). If the spec was written since (also by another
+process, e.g. `load`), the import is refused with `409` and nothing is changed;
 the studio sends the state it filled the import dialog from. Without a base, the import replaces
 edits made while it was being checked, and the response's `"overwritten_writes"` counts them.
 
@@ -130,19 +131,35 @@ budget, the checks are not started. A write cancels verification of the previous
 summary whose `status` is `verified`, `errors`, `budget_exceeded`, or `pending` (not verified yet
 — poll again).
 
-Every state response carries `server_id` and `state_seq`; `state_seq` grows with every write, so a
-client can drop a response overtaken by a later one (same `server_id`, lower `state_seq`).
+Every state response carries `server_id` and `state_seq`; `state_seq` grows whenever the state
+changes (a write that changes nothing, such as a `404` delete, keeps it), so a client can drop a
+response overtaken by a later one (same `server_id`, lower `state_seq`). The studio notices writes
+other processes commit to its DB (`bspec-rs load` while it runs, via SQLite's `data_version`):
+the next request sees the new spec and a new `state_seq`.
+
+Each action, `refine action` and event in the state carries `"resolved":{"canonical_name","calls"}`,
+and each branch and state handler `"resolved":{"calls","spawns"}` (header lists and body
+statements); permissions carry `"resolved_action"`. These are the canonical names
+(`Pay.F`) the references resolve to in the layer that wrote them (see Naming Rules), so a view
+that adds declarations does not change them; references that do not resolve are left out, and
+`resolved` is `null` for a layer whose rendering does not parse. For a `refine action`,
+`canonical_name` is the refined action's.
 
 Status codes for writes: `503` means the request was **not applied** (server busy) and is safe to
 retry; `422` means an import was refused because checking it exceeded its time budget (nothing
 was changed); `504` means it was accepted but its result is unknown — reload the state before repeating
 it, or you may apply it twice. `409` means it conflicts with the current spec and changed nothing:
 `DELETE /api/systems/<id>` of a system that still owns actions or events in its layer (delete those
-first). `DELETE /api/actions/<id>` and `DELETE /api/events/<id>` delete an action (or `refine action`)
-or event with all its outcomes or handlers; like every write, the delete is rolled back (`400`) if it
-leaves a layer unresolvable, e.g. while a child layer still refines the action. An action or event
+first); `DELETE /api/actions/<id>` or `DELETE /api/events/<id>` of an action or event that is still
+referenced: a call, spawn, header `calls`/`spawns` list, permission, `refine action` or delegation
+that resolves to it (in the layer that wrote it) and that no other declaration would answer. The
+error lists them; change or delete those first. Otherwise these delete the action (or `refine action`)
+or event with all its outcomes or handlers; like every write, a delete is rolled back (`400`) if it
+leaves a layer unresolvable. An action or event
 with a qualified name (`S.H`) is owned by the system its qualifier names, whatever `system` line
-precedes it. A path id that is not a number is `404`, like an unknown one. `HEAD` is answered like `GET`
+precedes it. A path id that is not a number is `404`, like an unknown one. `spawns_csv` (branches,
+state handlers) and `calls_csv` accept qualified names (`Pay.E`).
+`PUT /api/actions/<id>/return_type` of a `refine action` is a `400`: refinements have no return type. `HEAD` is answered like `GET`
 without the body.
 
 `POST /api/optimize` verifies every layer before and after the rewrite (20 s budget in total) on

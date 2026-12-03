@@ -1280,6 +1280,56 @@ fn layer_or_ancestor_has_state(
     false
 }
 
+/// Where action and event references point, resolved exactly as `resolve_layers` resolves
+/// them (each in the layer that wrote it, see `LayerMembers`) but without composing a view:
+/// for tools that show or check every layer's references at once (the web studio's graphs
+/// and its refusal to delete a declaration that is still referenced).
+pub struct MemberReferences {
+    tree: LayerTree,
+    actions: DeclaredMembers,
+    events: DeclaredMembers,
+}
+
+impl MemberReferences {
+    /// `layers` with their `parent_idx` links set; `actions` and `events` are the declarations
+    /// as (layer index, canonical name), e.g. `Pay.F` for `action F` after `system Pay`.
+    pub fn new<'d>(
+        layers: &[LayerDecl],
+        actions: impl Iterator<Item = (usize, &'d str)>,
+        events: impl Iterator<Item = (usize, &'d str)>,
+    ) -> Self {
+        MemberReferences { tree: LayerTree::new(layers), actions: DeclaredMembers::new(actions), events: DeclaredMembers::new(events) }
+    }
+
+    /// The canonical name of the action that `name`, written in layer `written_in` (inside a
+    /// declaration of `referrer_system`, if any), refers to; `None` if it is unknown or
+    /// ambiguous there.
+    pub fn action(&self, written_in: usize, referrer_system: Option<&str>, name: &str) -> Option<String> {
+        let visible = VisibleMembers { members: &self.actions, tree: &self.tree, layer: written_in };
+        Self::canonical(name, resolve_member_reference(name, referrer_system, visible))
+    }
+
+    /// Like `action`, for an event reference.
+    pub fn event(&self, written_in: usize, referrer_system: Option<&str>, name: &str) -> Option<String> {
+        let visible = VisibleMembers { members: &self.events, tree: &self.tree, layer: written_in };
+        Self::canonical(name, resolve_member_reference(name, referrer_system, visible))
+    }
+
+    /// Whether layer `viewer` sees the declarations of layer `declared_in` (its own or an
+    /// ancestor's).
+    pub fn sees(&self, viewer: usize, declared_in: usize) -> bool {
+        self.tree.sees(viewer, declared_in)
+    }
+
+    fn canonical(name: &str, resolved: MemberRef) -> Option<String> {
+        match resolved {
+            MemberRef::AlreadyCanonical => Some(name.to_string()),
+            MemberRef::Resolved(canonical) => Some(canonical),
+            MemberRef::Unknown | MemberRef::Ambiguous(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

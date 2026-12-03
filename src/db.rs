@@ -316,7 +316,9 @@ impl Db {
     /// Opens (or creates) the DB at `path` and upgrades it to the current schema.
     pub fn open(path: &str) -> Result<Self, String> {
         let db = Self::connect(path)?;
-        db.exec("PRAGMA foreign_keys = ON;")?;
+        // Another process (`load` while the studio runs) may hold the file's lock for a
+        // moment; wait for it rather than failing the statement with SQLITE_BUSY.
+        db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         db.init_schema()?;
         Ok(db)
     }
@@ -645,6 +647,12 @@ impl Db {
             let _ = self.exec("ROLLBACK TO bspec_tx; RELEASE bspec_tx;");
         }
         result
+    }
+
+    /// SQLite's `PRAGMA data_version`: it differs from the value this connection read last
+    /// time if another connection (e.g. `bspec-rs load`) committed in between.
+    pub fn data_version(&self) -> Result<i64, String> {
+        Ok(self.query("PRAGMA data_version", &[], |r| r.int(0))?[0])
     }
 
     /// Rows changed by the last INSERT/UPDATE/DELETE (rows matched, for an UPDATE).
@@ -1595,6 +1603,30 @@ impl Db {
         Ok(())
     }
 
+    /// The row ids of a layer's actions, `refine action`s, events and permissions, each list
+    /// in the order `render_layer_bspec` writes them: the n-th action parsed from the layer's
+    /// rendering is the n-th id (unowned ones first, see `render_layer_bspec`).
+    pub fn rendered_declaration_ids(&self, layer_id: i64) -> Result<RenderedDeclarationIds, String> {
+        let in_render_order = "ORDER BY TRIM(system_name) <> '', id";
+        let actions = self.query(
+            &format!("SELECT id, is_refinement FROM actions WHERE layer_id = ? {}", in_render_order),
+            &[BindVal::Int(layer_id)],
+            |r| (r.int(0), r.int(1) != 0),
+        )?;
+        let events = self.query(
+            &format!("SELECT id FROM events WHERE layer_id = ? {}", in_render_order),
+            &[BindVal::Int(layer_id)],
+            |r| r.int(0),
+        )?;
+        let permissions = self.query("SELECT id FROM permissions WHERE layer_id = ? ORDER BY id", &[BindVal::Int(layer_id)], |r| r.int(0))?;
+        Ok(RenderedDeclarationIds {
+            actions: actions.iter().filter(|(_, is_refinement)| !is_refinement).map(|(id, _)| *id).collect(),
+            refinements: actions.iter().filter(|(_, is_refinement)| *is_refinement).map(|(id, _)| *id).collect(),
+            events,
+            permissions,
+        })
+    }
+
     pub fn render_all_bspec(&self) -> Result<String, String> {
         let layers = self.load_layers()?;
         let mut all = String::new();
@@ -1907,6 +1939,15 @@ pub struct LayerRow {
     pub parent_name: Option<String>,
     pub subsystem: String,
     pub _sort_order: i64,
+}
+
+/// See `Db::rendered_declaration_ids`.
+#[derive(Debug, Default)]
+pub struct RenderedDeclarationIds {
+    pub actions: Vec<i64>,
+    pub refinements: Vec<i64>,
+    pub events: Vec<i64>,
+    pub permissions: Vec<i64>,
 }
 
 /// Renders a stored `distributed_lock` (NULL: none). The parser stores a bare `serialized`
