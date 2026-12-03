@@ -69,9 +69,12 @@ pub fn prepare(source: String, budget: Duration) -> Result<PreparedImport, NotPr
     let deadline = Instant::now() + budget;
     let (result_sender, result_receiver) = mpsc::channel();
     let worker = move || {
-        let _release = release;
         let result = panic::catch_unwind(AssertUnwindSafe(|| check_import(&source, deadline)))
             .unwrap_or_else(|_| Err(NotPrepared::Rejected("internal error while checking the import".to_string())));
+        // Free the slot before handing the result over: once the client has its answer it
+        // may send the next import at once, which must not find this finished check still
+        // holding the slot ("another import is being checked").
+        drop(release);
         let _ = result_sender.send(result);
     };
     // Parsing and sema recurse over the spec's nesting: give them the deep stack.
@@ -188,6 +191,20 @@ mod tests {
             prepare_alone(&with_import, IMPORT_CHECK_BUDGET),
             Err(NotPrepared::Rejected(e)) if e.contains("import \"other.bspec\"")
         ));
+    }
+
+    /// The slot is free as soon as an import's result is known: back-to-back imports from
+    /// one client were refused as Busy while the finished worker had not yet ended.
+    #[test]
+    fn back_to_back_imports_are_never_busy() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        while IMPORT_CHECK_RUNNING.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10)); // a refused worker still finishing
+        }
+        for attempt in 0..200 {
+            let outcome = prepare(SPEC.to_string(), IMPORT_CHECK_BUDGET);
+            assert!(outcome.is_ok(), "import {} was refused: {:?}", attempt, outcome.err());
+        }
     }
 
     /// A long chain of groups takes a while to check; with a tiny budget the import is
