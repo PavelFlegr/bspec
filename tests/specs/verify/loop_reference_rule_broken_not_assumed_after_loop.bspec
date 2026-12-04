@@ -1,0 +1,36 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output rule 'NoteSmall'
+// The loop's iteration can break CapR, so CapR is not assumed on the rows earlier iterations
+// changed (the flow is checked again without it): the `if` arm needing such a row (a card
+// over its holder's limit whose note the last iteration did not reset) stays reachable, and
+// its write breaking NoteSmall is reported.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+    note : int
+    index (cap)
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+rule NoteSmall { forall c: Card => c.note <= 10 }
+action W(c: Card, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(Owner, Card) {
+            for x in query Card by(cap == k) {
+                x.cap = x.cap + 1
+                x.note = 0
+            }
+            if c.cap > c.holder.limit and c.note == 5 {
+                c.note = 100
+            }
+        }
+    }
+}

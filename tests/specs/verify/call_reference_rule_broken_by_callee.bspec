@@ -1,8 +1,9 @@
 // expect: finding INVARIANT_VIOLATION
 // expect: output (Inc)
+// expect: output (W)
 // expect: output rule 'CapR'
-// A callee that breaks a reference-following rule is reported itself (the caller assumes
-// callees preserve the rules: they are checked on their own).
+// A callee that breaks a reference-following rule is reported itself, and the caller is
+// still checked without assuming the callee keeps it.
 subsystem S
 layer test
 resource Owner {
