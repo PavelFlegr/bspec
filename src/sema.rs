@@ -25,8 +25,16 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     /* Resolve resource initial states & field types */
     let res_names: Vec<String> = spec.resources.iter().map(|r| r.name.clone()).collect();
     for r in &mut spec.resources {
-        if !r.states.is_empty() {
-            if let Some(ref init_name) = r.initial_state {
+        if let Some(ref init_name) = r.initial_state {
+            if spec.member_layers.state_only_below(&r.name, init_name, r.layer_idx) {
+                errors.push(fmt_err(names, r.loc, lower_layer_member_error("state", init_name)));
+            } else if r.states.is_empty() {
+                errors.push(fmt_err(
+                    names,
+                    r.loc,
+                    format!("initial state '{}' given for resource '{}', which has no states", init_name, r.name),
+                ));
+            } else {
                 match r.states.iter().position(|s| s == init_name) {
                     Some(idx) => r.initial_state_idx = Some(idx),
                     None => errors.push(fmt_err(
@@ -35,15 +43,9 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                         format!("initial state '{}' not declared in resource '{}'", init_name, r.name),
                     )),
                 }
-            } else {
-                r.initial_state_idx = Some(0);
             }
-        } else if let Some(ref init_name) = r.initial_state {
-            errors.push(fmt_err(
-                names,
-                r.loc,
-                format!("initial state '{}' given for resource '{}', which has no states", init_name, r.name),
-            ));
+        } else if !r.states.is_empty() {
+            r.initial_state_idx = Some(0);
         }
         for f in &mut r.fields {
             resolve_type(names, f.loc, &mut f.ty, &res_names, &mut errors);
@@ -461,7 +463,7 @@ fn report_duplicates<'a>(
 }
 
 /// Names the language gives a meaning of its own: the built-in types and the acting party.
-const BUILT_IN_TYPE_NAMES: [&str; 5] = ["int", "bool", "key", "Actor", "actor"];
+const BUILT_IN_TYPE_NAMES: [&str; 6] = ["int", "bool", "key", "string", "Actor", "actor"];
 
 /// Systems, resources and groups share one namespace: a bare name in an expression or type
 /// (`actor == A`, `x: A`, `actor in A`) must mean one thing, and `Actor` / `int` / `bool` /

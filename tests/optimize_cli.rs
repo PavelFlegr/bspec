@@ -122,3 +122,115 @@ action Lookup(k: key) {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(updated.contains("index (ext_key)"), "{updated}");
 }
+
+#[test]
+fn optimize_dead_if_false_call_and_spawn_does_not_pollute_headers() {
+    let dir = std::env::temp_dir().join(format!("bspec-optimize-dead-if-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("dead_if.bspec");
+    let out_path = dir.join("dead_if_out.bspec");
+
+    let src = r#"resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+event Receipt(a: Account) {
+    on Active
+}
+action Helper(a: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Main(a: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if false {
+            call Helper(a)
+            spawn Receipt(a)
+        }
+    }
+}
+"#;
+    std::fs::write(&src_path, src).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "optimize",
+            src_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run optimize");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rendered = std::fs::read_to_string(&out_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!rendered.contains("calls Helper"), "dead call leaked into header:\n{rendered}");
+    assert!(!rendered.contains("spawns Receipt"), "dead spawn leaked into header:\n{rendered}");
+}
+
+#[test]
+fn optimize_with_imports_preserves_layers_and_layer_flag_keeps_only_target_subsystem() {
+    let dir = std::env::temp_dir().join(format!("bspec-optimize-imp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base_path = dir.join("base.bspec");
+    let app_path = dir.join("app.bspec");
+    let out_all = dir.join("out_all.bspec");
+    let out_leaf = dir.join("out_leaf.bspec");
+
+    std::fs::write(
+        &base_path,
+        "subsystem Core\nlayer base\nresource Account {\n    states { Active }\n    initial Active\n    ext_id : key\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &app_path,
+        "import \"base.bspec\"\nsubsystem Billing\nlayer bill refines base\naction Find(k: key) {\n    on NotFound\n    on ResourceUnavailable\n    on Timeout\n    on Ok {\n        let a = query Account by(ext_id == k)\n    }\n}\n",
+    )
+    .unwrap();
+
+    let run_all = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["optimize", app_path.to_str().unwrap(), "--out", out_all.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(run_all.status.code(), Some(0), "{}", String::from_utf8_lossy(&run_all.stderr));
+    let rendered_all = std::fs::read_to_string(&out_all).unwrap();
+    assert!(rendered_all.contains("layer base"), "layers must not be flattened:\n{rendered_all}");
+    assert!(rendered_all.contains("layer bill refines base"), "{rendered_all}");
+    assert!(rendered_all.contains("refine resource Account"), "{rendered_all}");
+
+    let check_all = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["check", out_all.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(check_all.status.code(), Some(0), "{}", String::from_utf8_lossy(&check_all.stderr));
+
+    // `--layer bill --out` keeps ONLY `Billing` subsystem (never leaking `Core`).
+    let run_leaf = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "optimize",
+            "--layer",
+            "bill",
+            app_path.to_str().unwrap(),
+            "--out",
+            out_leaf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run_leaf.status.code(), Some(0), "{}", String::from_utf8_lossy(&run_leaf.stderr));
+    let rendered_leaf = std::fs::read_to_string(&out_leaf).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(rendered_leaf.contains("subsystem Billing"), "{rendered_leaf}");
+    assert!(!rendered_leaf.contains("subsystem Core"), "leaked ancestor subsystem:\n{rendered_leaf}");
+}

@@ -818,10 +818,12 @@ fn canonicalize_lock_order(
             StmtKind::Tx { locks, label, body } => {
                 if locks.len() > 1 {
                     let before = locks.clone();
-                    // A lock is either a resource-typed variable or a resource name itself.
+                    // Remove duplicate lock names (including non-adjacent ones) keeping first position,
+                    // then stably sort by resource type so distinct same-type variables keep their order.
+                    let mut seen = HashSet::new();
+                    locks.retain(|l| seen.insert(l.clone()));
                     let lock_type = |lock: &String| local_types.get(lock).cloned().unwrap_or_else(|| lock.clone());
                     locks.sort_by_key(lock_type);
-                    locks.dedup();
                     if *locks != before {
                         changes.push(OptChange {
                             pass: "CANONICALIZE_LOCK_ORDER".to_string(),
@@ -978,16 +980,43 @@ fn split_conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
-/// Rows assigned or deleted (by variable) directly in a tx body.
+/// Outer row variables assigned or deleted inside a `tx` body (including inside nested `if`,
+/// `for`, or `tx` blocks, while ignoring inner bindings that shadow an outer name).
 fn top_level_mutated_rows(body: &[Stmt]) -> Vec<String> {
-    body.iter()
-        .filter_map(|s| match &s.kind {
+    let mut out = Vec::new();
+    collect_mutated_outer_rows(body, &mut HashSet::new(), &mut out);
+    out
+}
+
+fn collect_mutated_outer_rows(stmts: &[Stmt], shadowed: &mut HashSet<String>, out: &mut Vec<String>) {
+    for s in stmts {
+        match &s.kind {
             StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
-                Some(target_name.clone())
+                if !shadowed.contains(target_name) && !out.contains(target_name) {
+                    out.push(target_name.clone());
+                }
             }
-            _ => None,
-        })
-        .collect()
+            StmtKind::Create { var_name: Some(v), .. }
+            | StmtKind::Upsert { var_name: Some(v), .. }
+            | StmtKind::Query { var_name: Some(v), .. }
+            | StmtKind::LetCall { var_name: v, .. } => {
+                shadowed.insert(v.clone());
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_mutated_outer_rows(then_body, &mut shadowed.clone(), out);
+                collect_mutated_outer_rows(else_body, &mut shadowed.clone(), out);
+            }
+            StmtKind::ForQuery { var_name, body, .. } => {
+                let mut inner_shadowed = shadowed.clone();
+                inner_shadowed.insert(var_name.clone());
+                collect_mutated_outer_rows(body, &mut inner_shadowed, out);
+            }
+            StmtKind::Tx { body, .. } => {
+                collect_mutated_outer_rows(body, shadowed, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Collects `(row variable, field)` for every field read. Returns false if some read is of a
@@ -1211,6 +1240,10 @@ fn optimize_indexes(spec: &mut Spec, resolver: &ActionResolver, changes: &mut Ve
         let all_cols_on_base = uniq_cols
             .iter()
             .all(|c| c == "state" || spec.resources[ridx].fields.iter().any(|f| &f.name == c));
+        let is_unresolved = spec.member_layers.layer_span.is_empty();
+        let ql = resolver.clamp_layer(query_layer);
+        let res_layer = resolver.clamp_layer(spec.resources[ridx].layer_idx);
+        let attach_to_base = !is_unresolved || (ql == res_layer && all_cols_on_base);
 
         changes.push(OptChange {
             pass: "AUTO_ADD_INDEX".to_string(),
@@ -1222,13 +1255,12 @@ fn optimize_indexes(spec: &mut Spec, resolver: &ActionResolver, changes: &mut Ve
             columns: uniq_cols,
             loc,
         };
-        if all_cols_on_base {
+        if attach_to_base {
             spec.resources[ridx].indexes.push(new_ix);
         } else {
-            // At least one column was added by `refine resource` below the base resource's layer:
-            // attach the index to `refine resource` in `query_layer` so ancestor views never
-            // reference lower-layer fields.
-            let ql = resolver.clamp_layer(query_layer);
+            // In an unresolved multi-layer spec where the query lives in a child layer (or
+            // touches a refined column), attach the index to `refine resource` in `query_layer`
+            // rather than mutating the ancestor layer's `resource`.
             if let Some(rr) = spec
                 .refine_resources
                 .iter_mut()
@@ -1361,14 +1393,16 @@ fn collect_needed_indexes(stmts: &[Stmt], query_layer: usize, out: &mut Vec<(Str
 }
 
 fn block_has_mutation(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| {
-        matches!(
-            s.kind,
-            StmtKind::Assign { .. }
-                | StmtKind::Create { .. }
-                | StmtKind::Upsert { .. }
-                | StmtKind::Delete { .. }
-        )
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Assign { .. }
+        | StmtKind::Create { .. }
+        | StmtKind::Upsert { .. }
+        | StmtKind::Delete { .. } => true,
+        StmtKind::If { then_body, else_body, .. } => {
+            block_has_mutation(then_body) || block_has_mutation(else_body)
+        }
+        StmtKind::ForQuery { body, .. } | StmtKind::Tx { body, .. } => block_has_mutation(body),
+        _ => false,
     })
 }
 
@@ -1573,6 +1607,74 @@ system Payments
     fn lock_order_keeps_same_type_locks_in_place() {
         let (_, changes) = optimize_flow("let b = query Account\n tx locks(b, acc) {\n acc.balance = b.balance\n }");
         assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 0);
+    }
+
+    #[test]
+    fn non_adjacent_duplicate_locks_deduplicate_preserving_order() {
+        let (body, changes) = optimize_flow(
+            "let b = query Account\n tx locks(acc, b, acc) {\n acc.balance = b.balance\n }",
+        );
+        assert_eq!(count_pass(&changes, "CANONICALIZE_LOCK_ORDER"), 1);
+        match &body[1].kind {
+            StmtKind::Tx { locks, .. } => assert_eq!(locks, &["acc".to_string(), "b".to_string()]),
+            other => panic!("expected tx, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn nested_mutation_inside_tx_triggers_recheck_and_outbox_spawn() {
+        let src = format!(
+            "{}\nevent Receipt(acc: Account) {{ on Active on Frozen }}\n\
+             action X(acc: Account, amount: int) {{\n    on Ok {{\n\
+             assume acc.state == Active\n\
+             call Ledger.Post(acc, amount)\n\
+             tx \"T\" locks(acc) {{\n\
+                 if amount > 0 {{\n\
+                     acc.balance = acc.balance - amount\n\
+                 }}\n\
+             }}\n\
+             spawn Receipt(acc)\n\
+             }}\n}}\n",
+            PRELUDE
+        );
+        let mut spec = Spec::default();
+        parser::parse_into_spec("nested.bspec", &src, &mut spec).unwrap();
+        let changes = optimize_spec(&mut spec);
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 1, "{changes:?}");
+        assert_eq!(count_pass(&changes, "OUTBOX_ABSORB_SPAWN"), 1, "{changes:?}");
+    }
+
+    #[test]
+    fn child_layer_query_on_base_field_attaches_index_to_refine_resource() {
+        let src = r#"
+layer base
+resource Account {
+    states { Active }
+    initial Active
+    ext_id : key
+}
+layer ops refines base
+action Lookup(k: key) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let a = query Account by(ext_id == k)
+    }
+}
+"#;
+        let mut spec = Spec::default();
+        parser::parse_into_spec("ml.bspec", src, &mut spec).unwrap();
+        let changes = optimize_spec(&mut spec);
+        assert_eq!(count_pass(&changes, "AUTO_ADD_INDEX"), 1, "{changes:?}");
+        assert!(
+            spec.resources[0].indexes.is_empty(),
+            "ancestor layer resource must not be mutated: {:?}",
+            spec.resources[0].indexes
+        );
+        assert_eq!(spec.refine_resources.len(), 1);
+        assert_eq!(spec.refine_resources[0].layer_idx, 1);
+        assert_eq!(spec.refine_resources[0].added_indexes[0].columns, vec!["ext_id".to_string()]);
     }
 
     #[test]

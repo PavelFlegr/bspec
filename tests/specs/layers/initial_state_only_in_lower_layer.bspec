@@ -1,0 +1,14 @@
+// A resource's `initial` clause cannot name a state that only a refining child layer adds,
+// even when checking only the child layer's view.
+// args: --layer child
+// expect: error unknown state 'Settled': only a lower layer declares it
+layer base
+resource Order {
+    states { Open }
+    initial Settled
+}
+layer child refines base
+refine resource Order {
+    states { Settled }
+    map Settled -> Open
+}

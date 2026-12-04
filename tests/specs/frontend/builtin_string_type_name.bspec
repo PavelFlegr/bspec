@@ -1,0 +1,6 @@
+// `string` is a built-in type alias for `key`, so `resource string` cannot shadow it.
+// expect: error resource cannot be named 'string': it is a built-in name
+resource string {
+    states { Active }
+    initial Active
+}

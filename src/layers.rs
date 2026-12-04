@@ -74,49 +74,54 @@ pub fn resolve_layers(
     let is_bottom_layer = !spec.layers.iter().any(|l| l.parent_idx == Some(target_idx));
 
     // 3. Resolve delegate targets; delegation only ever goes upward to an ancestor layer.
+    //    Valid targets outside `chain` still record `target_layer_idx` so `delegated_faults`
+    //    recognizes ancestor handlers added for a sibling leaf, while errors are reported only
+    //    for delegations written in `chain`.
     for d in &mut spec.delegates {
         let Some(tidx) = spec.layers.iter().position(|l| l.name == d.target_layer_name) else {
-            errors.push(format!(
-                "{}: delegation error: unknown target layer '{}'",
-                names.at(d.loc),
-                d.target_layer_name
-            ));
+            if in_chain(d.from_layer) {
+                errors.push(format!(
+                    "{}: delegation error: unknown target layer '{}'",
+                    names.at(d.loc),
+                    d.target_layer_name
+                ));
+            }
             continue;
         };
         if tidx == d.from_layer || !is_ancestor_or_same(&spec.layers, d.from_layer, tidx) {
-            errors.push(format!(
-                "{}: delegation error: layer '{}' can only delegate to an ancestor layer, but '{}' is not one",
-                names.at(d.loc),
-                spec.layers[d.from_layer].name,
-                d.target_layer_name
-            ));
+            if in_chain(d.from_layer) {
+                errors.push(format!(
+                    "{}: delegation error: layer '{}' can only delegate to an ancestor layer, but '{}' is not one",
+                    names.at(d.loc),
+                    spec.layers[d.from_layer].name,
+                    d.target_layer_name
+                ));
+            }
             continue;
         }
         d.target_layer_idx = Some(tidx);
     }
     let layer_tree = LayerTree::new(&spec.layers);
     let members = LayerMembers::new(spec, &layer_tree);
-    canonicalize_layer_references(&names, spec, &members, &mut errors);
+    canonicalize_layer_references(&names, spec, &members, &chain, &mut errors);
     canonicalize_flow_references(&names, spec, &members, &chain, &mut errors);
     check_references_visible_to_writer(&names, spec, &layer_tree, &chain, &mut errors);
     spec.member_layers = member_layers(spec, &layer_tree);
     check_index_columns_visible_to_writer(&names, spec, &chain, &mut errors);
     // Built after canonicalization, so every declaration and reference has its final name.
     let declarations = DeclarationIndex::new(spec);
-    for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
+    for d in spec.delegates.iter().filter(|d| in_chain(d.from_layer) && d.target_layer_idx.is_some()) {
         check_delegated_faults_declared(&names, spec, &layer_tree, &declarations, d, &mut errors);
     }
 
-    // 4. Validate delegation completeness (for every delegation whose target is in the active chain).
-    //    Also track which EnvFault categories are delegated into `target_idx`.
+    // 4. Validate delegation completeness for every delegation written in the active `chain`.
     for d in &spec.delegates {
+        if !in_chain(d.from_layer) {
+            continue;
+        }
         let Some(tidx) = d.target_layer_idx else {
             continue;
         };
-        // Only check delegations whose target is in the active chain (and if checking full stack, all of them).
-        if !in_chain(tidx) {
-            continue;
-        }
         for item in &d.items {
             match item {
                 DelegateItem::ActionCategories {
@@ -566,11 +571,21 @@ fn canonicalize_reference(
 
 /// Canonicalizes `refine action` targets and `delegate` items, each against the actions and
 /// events of its own layer and that layer's ancestors (the declarations it may target).
-fn canonicalize_layer_references(names: &SourceNames, spec: &mut Spec, members: &LayerMembers, errors: &mut Vec<String>) {
+/// Errors on items written outside `chain` (e.g. a sibling leaf) are suppressed so checking
+/// `--layer <leaf>` only reports errors belonging to `<leaf>` and its ancestors.
+fn canonicalize_layer_references(
+    names: &SourceNames,
+    spec: &mut Spec,
+    members: &LayerMembers,
+    chain: &[usize],
+    errors: &mut Vec<String>,
+) {
+    let mut ignored = Vec::new();
     for ra in &mut spec.refine_actions {
         let prev_name = ra.name.clone();
         let visible = members.actions_of(ra.layer_idx);
-        canonicalize_reference(names, "action", &mut ra.name, None, visible, None, ra.loc, errors);
+        let sink = if chain.contains(&ra.layer_idx) { &mut *errors } else { &mut ignored };
+        canonicalize_reference(names, "action", &mut ra.name, None, visible, None, ra.loc, sink);
         if ra.name != prev_name
             && ra.distributed_lock.as_deref() == Some(format!("self:{}", prev_name).as_str())
         {
@@ -578,15 +593,16 @@ fn canonicalize_layer_references(names: &SourceNames, spec: &mut Spec, members: 
         }
     }
     for d in &mut spec.delegates {
+        let sink = if chain.contains(&d.from_layer) { &mut *errors } else { &mut ignored };
         for item in &mut d.items {
             match item {
                 DelegateItem::ActionCategories { action_name, loc, .. } => {
                     let visible = members.actions_of(d.from_layer);
-                    canonicalize_reference(names, "action", action_name, None, visible, None, *loc, errors);
+                    canonicalize_reference(names, "action", action_name, None, visible, None, *loc, sink);
                 }
                 DelegateItem::Event { event_name, loc } => {
                     let visible = members.events_of(d.from_layer);
-                    canonicalize_reference(names, "event", event_name, None, visible, None, *loc, errors);
+                    canonicalize_reference(names, "event", event_name, None, visible, None, *loc, sink);
                 }
                 DelegateItem::State { .. } => {}
             }

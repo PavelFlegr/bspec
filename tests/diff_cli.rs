@@ -380,7 +380,29 @@ fn rules_and_permissions_gaining_states_are_breaking() {
                permission P on Pay(actor, r, amount) { r.state == B and amount < 0 }\n\
                rule Big { forall r: R => r.n >= 100 and r.state != B }\n";
     let run = run_diff("stateless-gains-states", old, new);
-    assert_breaking(&run, &["[BREAKING_ADDED_RULE] (Big)", "[BREAKING_TIGHTENED_PERMISSION] (Pay)"]);
+    assert_breaking(
+        &run,
+        &[
+            "[BREAKING_CHANGED_INITIAL_STATE] (R) Resource 'R' initial state changed from '<none>' to 'A'.",
+            "[BREAKING_ADDED_RULE] (Big)",
+            "[BREAKING_TIGHTENED_PERMISSION] (Pay)",
+        ],
+    );
+
+    // Pure stateless -> stateful and stateful -> stateless resource transitions (even with no rules) are breaking.
+    let pure_stateless = "resource Ticket { n : int }\n";
+    let pure_stateful = "resource Ticket { states { Open, Closed } initial Open  n : int }\n";
+    assert_breaking(
+        &run_diff("pure-stateless-to-stateful", pure_stateless, pure_stateful),
+        &["[BREAKING_CHANGED_INITIAL_STATE] (Ticket) Resource 'Ticket' initial state changed from '<none>' to 'Open'."],
+    );
+    assert_breaking(
+        &run_diff("pure-stateful-to-stateless", pure_stateful, pure_stateless),
+        &[
+            "[BREAKING_REMOVED_STATE] (Ticket.Open)",
+            "[BREAKING_CHANGED_INITIAL_STATE] (Ticket) Resource 'Ticket' initial state changed from 'Open' to '<none>'.",
+        ],
+    );
 
     let old = "resource T { states { Open } initial Open  n : int }\n";
     let new = "resource N { states { X, Y } initial X }\n\

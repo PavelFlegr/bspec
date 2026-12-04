@@ -2,20 +2,35 @@ mod yaml;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::ast::ErrorCategory;
 use crate::validate;
-use yaml::{parse_openapi_doc, DocValue};
+use yaml::{parse_openapi_doc, DocValue, MAX_OPENAPI_BYTES};
 
 const RESERVED_TYPE_AND_ACTOR_NAMES: [&str; 6] = ["int", "bool", "key", "string", "Actor", "actor"];
+const MAX_SCHEMA_COMBINATOR_DEPTH: usize = 128;
 
 /// Imports an OpenAPI 3.0 / 3.1 document (JSON or YAML) into a complete,
 /// self-contained `.bspec` file with `system <Name>` and `action <Name>.<Op>(...) http <METHOD> "<path>"`.
 pub fn import_openapi_to_bspec(spec_path: &Path, system_name: &str) -> Result<String, String> {
     validate_system_name(system_name)?;
 
-    let raw = fs::read_to_string(spec_path)
+    let file = fs::File::open(spec_path)
+        .map_err(|e| format!("failed to read '{}': {}", spec_path.display(), e))?;
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_OPENAPI_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed to read '{}': {}", spec_path.display(), e))?;
+    if raw_bytes.len() > MAX_OPENAPI_BYTES {
+        return Err(format!(
+            "failed to read '{}': OpenAPI input exceeds maximum size of {} bytes",
+            spec_path.display(),
+            MAX_OPENAPI_BYTES
+        ));
+    }
+    let raw = String::from_utf8(raw_bytes)
         .map_err(|e| format!("failed to read '{}': {}", spec_path.display(), e))?;
     let force_json = spec_path
         .extension()
@@ -116,7 +131,28 @@ fn rewrite_path_placeholders(path_str: &str, placeholder_map: &HashMap<String, S
     out
 }
 
-fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> Result<String, String> {
+/// Normalizes an HTTP path template into its parameter-erased route shape (`/items/{id}` ->
+/// `/items/{}`) so operations with colliding templated paths (`GET /items/{id}` and
+/// `GET /items/{item_id}`) can be detected before `sema::check_http_routes` rejects them.
+fn normalize_http_route_shape(path_str: &str) -> String {
+    let mut out = String::with_capacity(path_str.len());
+    let mut chars = path_str.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    break;
+                }
+            }
+            out.push_str("{}");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn render_openapi_doc<'a>(doc: &'a DocValue, source_label: &str, system_name: &str) -> Result<String, String> {
     let paths = doc
         .get("paths")
         .and_then(|v| v.as_object())
@@ -147,6 +183,8 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
 
     let http_methods = ["get", "post", "put", "patch", "delete"];
     let mut used_action_names: HashSet<String> = HashSet::new();
+    let mut seen_http_routes: HashMap<(String, String), String> = HashMap::new();
+    let mut schema_memo: HashMap<usize, Option<&'a str>> = HashMap::new();
 
     for (path_str, path_item_raw) in paths {
         let path_item = resolve_ref(doc, path_item_raw)?;
@@ -224,7 +262,7 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
                 });
                 let mut bty = matched_param
                     .and_then(|p| p.get("schema"))
-                    .map(|s| map_openapi_type(doc, s))
+                    .map(|s| map_openapi_type(doc, s, &mut schema_memo))
                     .transpose()?
                     .unwrap_or_else(|| "key".to_string());
                 // HTTP path parameters in `.bspec` cannot be `bool`.
@@ -248,7 +286,7 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
                 }
                 let bty = p_resolved
                     .get("schema")
-                    .map(|s| map_openapi_type(doc, s))
+                    .map(|s| map_openapi_type(doc, s, &mut schema_memo))
                     .transpose()?
                     .unwrap_or_else(|| "key".to_string());
                 let base = sanitize_param_ident(pname_raw, system_name);
@@ -266,7 +304,7 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
                     let s = resolve_ref(doc, schema)?;
                     if let Some(props) = s.get("properties").and_then(|p| p.as_object()) {
                         for (prop_name, prop_schema) in props {
-                            let bty = map_openapi_type(doc, prop_schema)?;
+                            let bty = map_openapi_type(doc, prop_schema, &mut schema_memo)?;
                             let base = sanitize_param_ident(prop_name, system_name);
                             let final_name = alloc_unique_param_name(&base, system_name, &mut used_param_names);
                             params.push((final_name, bty));
@@ -290,7 +328,7 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
                             if ret_type.is_none() {
                                 if let Some(schema) = json_media_schema(resp) {
                                     let s = resolve_ref(doc, schema)?;
-                                    if let Some(t) = extract_schema_primitive(doc, s)? {
+                                    if let Some(t) = extract_schema_primitive(doc, s, &mut schema_memo)? {
                                         match t {
                                             "integer" | "number" => ret_type = Some("int".to_string()),
                                             "boolean" => ret_type = Some("bool".to_string()),
@@ -316,6 +354,8 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
             }
 
             let emitted_path = rewrite_path_placeholders(path_str, &placeholder_map);
+            let method_upper = method.to_ascii_uppercase();
+            let route_shape = normalize_http_route_shape(&emitted_path);
             let param_list: Vec<String> = params
                 .iter()
                 .map(|(n, ty)| format!("{}: {}", n, ty))
@@ -338,15 +378,26 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
             } else {
                 format!(" faults {{ {} }}", faults.join(", "))
             };
+            let http_clause = if let Some(prev_op) =
+                seen_http_routes.get(&(method_upper.clone(), route_shape.clone()))
+            {
+                out.push_str(&format!(
+                    "// note: omitted duplicate http {} \"{}\" binding (route shape conflicts with {}.{})\n",
+                    method_upper, emitted_path, system_name, prev_op
+                ));
+                String::new()
+            } else {
+                seen_http_routes.insert((method_upper.clone(), route_shape), op_name.clone());
+                format!(" http {} \"{}\"", method_upper, emitted_path)
+            };
 
             out.push_str(&format!(
-                "action {}.{}({}){} http {} \"{}\"{} timeout 5s{} {{\n",
+                "action {}.{}({}){}{}{} timeout 5s{} {{\n",
                 system_name,
                 op_name,
                 param_list.join(", "),
                 ret_clause,
-                method.to_ascii_uppercase(),
-                emitted_path,
+                http_clause,
                 idem_clause,
                 faults_clause
             ));
@@ -354,9 +405,7 @@ fn render_openapi_doc(doc: &DocValue, source_label: &str, system_name: &str) -> 
                 out.push_str("    on Unauthorized\n");
             }
             if has_404 || !path_placeholders.is_empty() {
-                if has_404 {
-                    out.push_str("    on NotFound\n");
-                }
+                out.push_str("    on NotFound\n");
             }
             if has_409 {
                 out.push_str("    on DuplicateRequest\n");
@@ -434,42 +483,87 @@ fn resolve_ref<'a>(doc: &'a DocValue, mut val: &'a DocValue) -> Result<&'a DocVa
 }
 
 /// Extracts the OpenAPI 3.0 / 3.1 primitive `"type"` (handling 3.1 type arrays such as
-/// `["integer", "null"]` as well as `oneOf` / `anyOf` nullable wrappers).
-fn extract_schema_primitive<'a>(doc: &'a DocValue, schema: &'a DocValue) -> Result<Option<&'a str>, String> {
+/// `["integer", "null"]` as well as `allOf` / `anyOf` / `oneOf` combinators).
+/// Tracks active pointer addresses to break recursive combinator cycles without overflowing the
+/// stack and memoizes settled schema nodes so diamond DAGs run in linear time.
+fn extract_schema_primitive<'a>(
+    doc: &'a DocValue,
+    schema: &'a DocValue,
+    memo: &mut HashMap<usize, Option<&'a str>>,
+) -> Result<Option<&'a str>, String> {
+    let mut active = HashSet::new();
+    let (res, _) = extract_schema_primitive_inner(doc, schema, &mut active, memo)?;
+    Ok(res)
+}
+
+fn extract_schema_primitive_inner<'a>(
+    doc: &'a DocValue,
+    schema: &'a DocValue,
+    active: &mut HashSet<usize>,
+    memo: &mut HashMap<usize, Option<&'a str>>,
+) -> Result<(Option<&'a str>, bool), String> {
     let s = resolve_ref(doc, schema)?;
+    let addr = s as *const DocValue as usize;
+    if let Some(&cached) = memo.get(&addr) {
+        return Ok((cached, false));
+    }
+    if !active.insert(addr) {
+        return Ok((None, true));
+    }
+    if active.len() > MAX_SCHEMA_COMBINATOR_DEPTH {
+        active.remove(&addr);
+        return Err("OpenAPI schema combinator nesting too deep".to_string());
+    }
     if let Some(ty_val) = s.get("type") {
         if let Some(single) = ty_val.as_str() {
             if single != "null" {
-                return Ok(Some(single));
+                active.remove(&addr);
+                memo.insert(addr, Some(single));
+                return Ok((Some(single), false));
             }
         } else if let Some(arr) = ty_val.as_array() {
             for item in arr {
                 if let Some(name) = item.as_str() {
                     if name != "null" {
-                        return Ok(Some(name));
+                        active.remove(&addr);
+                        memo.insert(addr, Some(name));
+                        return Ok((Some(name), false));
                     }
                 }
             }
         }
     }
-    for kw in ["anyOf", "oneOf"] {
+    let mut hit_cycle = false;
+    for kw in ["allOf", "anyOf", "oneOf"] {
         if let Some(variants) = s.get(kw).and_then(|v| v.as_array()) {
             for variant in variants {
                 let v_res = resolve_ref(doc, variant)?;
                 if v_res.get("type").and_then(|t| t.as_str()) == Some("null") {
                     continue;
                 }
-                if let Some(found) = extract_schema_primitive(doc, v_res)? {
-                    return Ok(Some(found));
+                let (found, cyc) = extract_schema_primitive_inner(doc, v_res, active, memo)?;
+                hit_cycle |= cyc;
+                if let Some(prim) = found {
+                    active.remove(&addr);
+                    memo.insert(addr, Some(prim));
+                    return Ok((Some(prim), false));
                 }
             }
         }
     }
-    Ok(None)
+    active.remove(&addr);
+    if !hit_cycle || active.is_empty() {
+        memo.insert(addr, None);
+    }
+    Ok((None, hit_cycle))
 }
 
-fn map_openapi_type(doc: &DocValue, schema: &DocValue) -> Result<String, String> {
-    Ok(match extract_schema_primitive(doc, schema)? {
+fn map_openapi_type<'a>(
+    doc: &'a DocValue,
+    schema: &'a DocValue,
+    memo: &mut HashMap<usize, Option<&'a str>>,
+) -> Result<String, String> {
+    Ok(match extract_schema_primitive(doc, schema, memo)? {
         Some("integer") | Some("number") => "int".to_string(),
         Some("boolean") => "bool".to_string(),
         _ => "key".to_string(),
@@ -728,5 +822,158 @@ paths:
         assert!(validate_system_name("Actor").is_err());
         assert!(validate_system_name("layer").is_err());
         assert!(validate_system_name("Pay\nEvil").is_err());
+    }
+
+    #[test]
+    fn yaml_billion_laughs_alias_bomb_fails_fast_without_oom() {
+        let mut bomb = String::from("a0: &a0 [x, x]\n");
+        for i in 1..=25 {
+            bomb.push_str(&format!(
+                "a{i}: &a{i} [*a{}, *a{}]\n",
+                i - 1,
+                i - 1
+            ));
+        }
+        let started = std::time::Instant::now();
+        let err = parse_openapi_doc(&bomb, false).expect_err("alias bomb must fail node budget");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
+        assert!(err.contains("node limit"), "{err}");
+    }
+
+    #[test]
+    fn yaml_anchored_tagged_block_maps_flow_merges_and_map_key_edge_cases() {
+        let yaml_src = r#"
+openapi: 3.1.0
+info:
+  &info_anchor title: "Inventory API"
+  version: "1.0"
+components:
+  parameters:
+    BaseParam: &base_param
+      in: path
+      schema: { type: string }
+  schemas:
+    TaggedObj:
+      !!map type: object
+      properties:
+        count: { type: integer }
+paths:
+  /items/{id}:
+    parameters:
+      - &p_inline name: id
+        <<: *base_param
+    get:
+      operationId: getById
+      parameters:
+        - { <<: *p_inline, description: "merged in flow map" }
+      responses:
+        "200":
+          description: "multi
+            line: scalar"
+  /items/{item_id}:
+    get:
+      operationId: getByItemId
+      parameters:
+        - name: item_id
+          in: path
+          schema: { type: string }
+      responses:
+        "200": { description: ok }
+    delete:
+      operationId: removeByItemId
+      parameters:
+        - name: item_id
+          in: path
+          schema: { type: string }
+      responses:
+        "204": { description: deleted }
+"#;
+        let doc = parse_openapi_doc(yaml_src, false).expect("YAML parses");
+        assert_eq!(
+            doc.get("info").and_then(|i| i.get("title")).and_then(|t| t.as_str()),
+            Some("Inventory API")
+        );
+        let bspec = render_openapi_doc(&doc, "items.yaml", "Inv").expect("renders bspec");
+        check_generated_bspec(&bspec);
+        // Second colliding GET route omitted duplicate `http GET` binding with explanatory note.
+        assert!(bspec.contains("http GET \"/items/{id}\""), "{bspec}");
+        assert!(bspec.contains("// note: omitted duplicate http GET \"/items/{item_id}\""), "{bspec}");
+        assert!(bspec.contains("action Inv.GetByItemId(item_id: key) idempotent timeout 5s {"), "{bspec}");
+        // DELETE with path placeholder `{item_id}` and only 204 still emits `on NotFound`!
+        let del_section = bspec.split("action Inv.RemoveByItemId").nth(1).unwrap();
+        assert!(del_section.contains("on NotFound"), "{del_section}");
+
+        // Invalid `<<` merge key values are rejected in both block and flow mappings.
+        for bad_merge in [
+            "a:\n  <<: 42\n",
+            "a:\n  <<: [123]\n",
+            "a: { <<: 'nope', k: 1 }\n",
+        ] {
+            let err = parse_openapi_doc(bad_merge, false).expect_err("invalid merge value must fail");
+            assert!(err.contains("merge key '<<'"), "{bad_merge}: {err}");
+        }
+
+        // Multiline quoted scalars and `"http"://foo` without space/EOL in block mode are never mistaken for map keys.
+        let multiline_quoted = "msg: \"hello\n  world\": extra\n";
+        assert!(parse_openapi_doc(multiline_quoted, false).is_err());
+        let no_space_after_quoted_colon = "\"http\"://foo\n";
+        assert!(parse_openapi_doc(no_space_after_quoted_colon, false).is_err());
+
+        // Non-ASCII unexpected characters are decoded as full UTF-8 chars in error messages.
+        let json_err = yaml::parse_json("é").unwrap_err();
+        assert!(json_err.contains("'é'"), "{json_err}");
+        let yaml_err = yaml::parse_yaml("a: \"ok\" €\n").unwrap_err();
+        assert!(yaml_err.contains("'€'"), "{yaml_err}");
+    }
+
+    #[test]
+    fn cyclic_and_diamond_combinator_schemas_run_in_linear_time() {
+        let mut schemas = String::from(
+            r##""Loop": { "oneOf": [{ "$ref": "#/components/schemas/Loop" }] },
+               "LeafInt": { "allOf": [{ "type": "integer" }] }"##,
+        );
+        for d in (0..30).rev() {
+            let next = if d == 29 {
+                "#/components/schemas/LeafInt".to_string()
+            } else {
+                format!("#/components/schemas/D{}", d + 1)
+            };
+            schemas.push_str(&format!(
+                r##", "D{d}": {{ "oneOf": [{{ "$ref": "{next}" }}, {{ "$ref": "{next}" }}] }}"##
+            ));
+        }
+        let json = format!(
+            r##"{{
+                "openapi": "3.1.0",
+                "paths": {{
+                    "/check": {{
+                        "post": {{
+                            "operationId": "runCheck",
+                            "requestBody": {{
+                                "content": {{
+                                    "application/json": {{
+                                        "schema": {{
+                                            "type": "object",
+                                            "properties": {{
+                                                "self_loop": {{ "$ref": "#/components/schemas/Loop" }},
+                                                "diamond": {{ "$ref": "#/components/schemas/D0" }}
+                                            }}
+                                        }}
+                                    }}
+                                }}
+                            }},
+                            "responses": {{ "200": {{ "description": "ok" }} }}
+                        }}
+                    }}
+                }},
+                "components": {{ "schemas": {{ {schemas} }} }}
+            }}"##
+        );
+        let started = std::time::Instant::now();
+        let doc = parse_openapi_doc(&json, true).expect("JSON parses");
+        let bspec = render_openapi_doc(&doc, "comb.json", "Comb").expect("renders bspec");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
+        check_generated_bspec(&bspec);
+        assert!(bspec.contains("self_loop: key, diamond: int"), "{bspec}");
     }
 }

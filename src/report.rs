@@ -139,9 +139,12 @@ impl<'s> ViewIndex<'s> {
         for ev in &spec.events {
             let bodies: Vec<&[Stmt]> = ev.handlers.iter().map(|h| h.body.as_slice()).collect();
             let mut rows = FlowRows::of(spec, &actions, &ev.params, &bodies);
-            // A handler is dispatched on (and moves) its event's primary row, the first parameter.
-            if let Some(ValueType::Resource { res_idx: Some(r), .. }) = ev.params.first().map(|p| &p.ty) {
-                rows.written_cells.push((*r, "state"));
+            // A handler is dispatched on (and moves) its event's primary row, the first resource parameter.
+            if let Some(r) = ev.params.iter().find_map(|p| match p.ty {
+                ValueType::Resource { res_idx: Some(r), .. } => Some(r),
+                _ => None,
+            }) {
+                rows.written_cells.push((r, "state"));
             }
             rows.written_cells.sort_unstable();
             rows.written_cells.dedup();
@@ -1023,24 +1026,36 @@ pub fn write_stdout_or_exit(text: &str, status: i32) {
 /* ==================== Canonical .bspec Source Renderer ==================== */
 
 /// Renders a `Spec` (unresolved multi-layer or resolved single-view) back into valid `.bspec`
-/// source text, preserving subsystems, layers, refinements, delegations, and HTTP clauses.
+/// source text, preserving imports, subsystems, layers, refinements, delegations, and HTTP clauses.
 pub fn render_bspec(spec: &Spec) -> String {
     let mut out = String::new();
+    for imp in &spec.imports {
+        let _ = writeln!(out, "import {}", format_string_literal(imp));
+    }
+    if !spec.imports.is_empty() {
+        out.push('\n');
+    }
+
     let unlayered = spec.layers.is_empty()
         || (spec.layers.len() == 1 && spec.layers[0].is_implicit && spec.layers[0].parent_name.is_none());
 
     if unlayered {
+        let mut seen_subs: HashSet<&str> = HashSet::new();
         for sub in &spec.subsystems {
-            let _ = writeln!(out, "subsystem {}", sub.name);
+            if seen_subs.insert(sub.name.as_str()) {
+                let _ = writeln!(out, "subsystem {}", sub.name);
+            }
         }
-        if !spec.subsystems.is_empty() {
+        if !seen_subs.is_empty() {
             out.push('\n');
         }
         render_layer_contents(spec, None, &mut out);
     } else {
+        let mut emitted_layer_subs: HashSet<&str> = HashSet::new();
         for (lidx, layer) in spec.layers.iter().enumerate() {
-            for sub in spec.subsystems.iter().filter(|s| s.layer_idx == Some(lidx)) {
+            if let Some(sub) = spec.subsystems.iter().find(|s| s.layer_idx == Some(lidx)) {
                 let _ = writeln!(out, "subsystem {}", sub.name);
+                emitted_layer_subs.insert(sub.name.as_str());
             }
             match &layer.parent_name {
                 Some(parent) => {
@@ -1051,6 +1066,12 @@ pub fn render_bspec(spec: &Spec) -> String {
                 }
             }
             render_layer_contents(spec, Some(lidx), &mut out);
+        }
+        let mut seen_unattached: HashSet<&str> = emitted_layer_subs;
+        for sub in spec.subsystems.iter().filter(|s| s.layer_idx.is_none()) {
+            if seen_unattached.insert(sub.name.as_str()) {
+                let _ = writeln!(out, "subsystem {}", sub.name);
+            }
         }
     }
     out
@@ -1166,67 +1187,148 @@ fn render_layer_contents(spec: &Spec, layer_filter: Option<usize>, out: &mut Str
         );
     }
 
-    // Emit unowned actions/events BEFORE `system` lines so a `system X` line never captures them.
-    let is_owned = |name: &str, sys_idx: Option<usize>| name.contains('.') || sys_idx.is_some();
-    for act in spec.actions.iter().filter(|a| in_layer(a.layer_idx) && !is_owned(&a.name, a.system_idx)) {
-        render_action_decl(spec, act, out);
+    // Partition actions and events around the layer's `system` lines using the same rule as
+    // `db::render`: unowned unqualified declarations (plus any qualified declarations ordered
+    // before the last unowned unqualified one) appear before `system` lines so `current_system`
+    // remains `None` for unowned items while preserving relative declaration order.
+    let owner_of = |sys_idx: Option<usize>| -> &str {
+        sys_idx
+            .and_then(|i| spec.systems.get(i))
+            .map(|s| s.name.as_str())
+            .unwrap_or("")
+    };
+    let goes_before_systems = |owner: &str, name: &str, idx: usize, last_unowned: Option<usize>| -> bool {
+        if owner.is_empty() && !name.contains('.') {
+            return true;
+        }
+        match last_unowned {
+            Some(max_unowned) => name.contains('.') && idx < max_unowned,
+            None => false,
+        }
+    };
+
+    let layer_actions: Vec<&ActionDecl> = spec.actions.iter().filter(|a| in_layer(a.layer_idx)).collect();
+    let last_unowned_action = layer_actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| owner_of(a.system_idx).is_empty() && !a.name.contains('.'))
+        .map(|(i, _)| i)
+        .max();
+    let (actions_before, actions_after): (Vec<&ActionDecl>, Vec<&ActionDecl>) = layer_actions
+        .into_iter()
+        .enumerate()
+        .partition_map_before_after(|(i, a)| goes_before_systems(owner_of(a.system_idx), &a.name, *i, last_unowned_action), |(_, a)| a);
+
+    let layer_events: Vec<&EventDecl> = spec.events.iter().filter(|e| in_layer(e.layer_idx)).collect();
+    let last_unowned_event = layer_events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| owner_of(e.system_idx).is_empty() && !e.name.contains('.'))
+        .map(|(i, _)| i)
+        .max();
+    let (events_before, events_after): (Vec<&EventDecl>, Vec<&EventDecl>) = layer_events
+        .into_iter()
+        .enumerate()
+        .partition_map_before_after(|(i, e)| goes_before_systems(owner_of(e.system_idx), &e.name, *i, last_unowned_event), |(_, e)| e);
+
+    let layer_systems_decls: Vec<_> = spec.systems.iter().filter(|s| in_layer(s.layer_idx)).collect();
+    let layer_system_names: HashSet<&str> = layer_systems_decls.iter().map(|s| s.name.as_str()).collect();
+
+    let mut no_active_system: Option<&str> = None;
+    for act in actions_before {
+        render_action_decl(spec, act, &layer_system_names, false, &mut no_active_system, out);
     }
-    for ra in spec.refine_actions.iter().filter(|ra| in_layer(ra.layer_idx)) {
-        render_refine_action_decl(ra, out);
-    }
-    for ev in spec.events.iter().filter(|e| in_layer(e.layer_idx) && !is_owned(&e.name, e.system_idx)) {
-        render_event_decl(spec, ev, out);
+    for ev in events_before {
+        render_event_decl(spec, ev, &layer_system_names, false, &mut no_active_system, out);
     }
 
-    for sys in spec.systems.iter().filter(|s| in_layer(s.layer_idx)) {
+    let mut active_system: Option<&str> = None;
+    for sys in &layer_systems_decls {
         if sys.groups.is_empty() {
             let _ = writeln!(out, "system {}", sys.name);
         } else {
             let _ = writeln!(out, "system {} in {}", sys.name, sys.groups.join(", "));
         }
+        active_system = Some(sys.name.as_str());
     }
-    if spec.systems.iter().any(|s| in_layer(s.layer_idx)) {
+    if !layer_systems_decls.is_empty() {
         out.push('\n');
     }
 
-    for act in spec.actions.iter().filter(|a| in_layer(a.layer_idx) && is_owned(&a.name, a.system_idx)) {
-        render_action_decl(spec, act, out);
+    for act in actions_after {
+        render_action_decl(spec, act, &layer_system_names, true, &mut active_system, out);
     }
-    for ev in spec.events.iter().filter(|e| in_layer(e.layer_idx) && is_owned(&e.name, e.system_idx)) {
-        render_event_decl(spec, ev, out);
+    for ra in spec.refine_actions.iter().filter(|ra| in_layer(ra.layer_idx)) {
+        render_refine_action_decl(ra, out);
+    }
+    for ev in events_after {
+        render_event_decl(spec, ev, &layer_system_names, true, &mut active_system, out);
     }
 }
 
-fn push_owner_if_unqualified(spec: &Spec, name: &str, system_idx: Option<usize>, out: &mut String) {
-    if !name.contains('.') {
-        if let Some(sys) = system_idx.and_then(|i| spec.systems.get(i)) {
-            let _ = writeln!(out, "system {}", sys.name);
+trait PartitionMapBeforeAfter: Iterator + Sized {
+    fn partition_map_before_after<T>(
+        self,
+        mut pred: impl FnMut(&Self::Item) -> bool,
+        mut map_val: impl FnMut(Self::Item) -> T,
+    ) -> (Vec<T>, Vec<T>) {
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for item in self {
+            if pred(&item) {
+                before.push(map_val(item));
+            } else {
+                after.push(map_val(item));
+            }
+        }
+        (before, after)
+    }
+}
+
+impl<I: Iterator> PartitionMapBeforeAfter for I {}
+
+fn push_owner_line<'a>(
+    spec: &'a Spec,
+    decl_name: &'a str,
+    system_idx: Option<usize>,
+    layer_systems: &HashSet<&'a str>,
+    active_system: &mut Option<&'a str>,
+    out: &mut String,
+) {
+    if let Some((qualifier, _)) = decl_name.split_once('.') {
+        if layer_systems.contains(qualifier) && *active_system != Some(qualifier) {
+            let _ = writeln!(out, "system {}", qualifier);
+            *active_system = Some(qualifier);
+        }
+        return;
+    }
+    if let Some(owner) = system_idx.and_then(|i| spec.systems.get(i)).map(|s| s.name.as_str()) {
+        if !owner.is_empty() && *active_system != Some(owner) {
+            let _ = writeln!(out, "system {}", owner);
+            *active_system = Some(owner);
         }
     }
 }
 
-fn format_serialized_clause(decl_name: &str, canon_name: Option<&str>, dlock: Option<&str>) -> String {
+fn format_serialized_clause(decl_name: &str, dlock: Option<&str>) -> String {
     match dlock {
         None => String::new(),
-        Some(lock)
-            if lock == format!("self:{}", decl_name)
-                || canon_name.is_some_and(|c| lock == format!("self:{}", c)) =>
-        {
-            " serialized".to_string()
-        }
+        Some(lock) if lock == format!("self:{}", decl_name) => " serialized".to_string(),
         Some(lock) => format!(" serialized({})", format_string_literal(lock)),
     }
 }
 
-fn render_action_decl(spec: &Spec, act: &ActionDecl, out: &mut String) {
-    push_owner_if_unqualified(spec, &act.name, act.system_idx, out);
-    let canon = if !act.name.contains('.') {
-        act.system_idx
-            .and_then(|i| spec.systems.get(i))
-            .map(|s| format!("{}.{}", s.name, act.name))
-    } else {
-        None
-    };
+fn render_action_decl<'a>(
+    spec: &'a Spec,
+    act: &'a ActionDecl,
+    layer_systems: &HashSet<&'a str>,
+    emit_owner: bool,
+    active_system: &mut Option<&'a str>,
+    out: &mut String,
+) {
+    if emit_owner {
+        push_owner_line(spec, &act.name, act.system_idx, layer_systems, active_system, out);
+    }
     let params = act
         .params
         .iter()
@@ -1243,7 +1345,7 @@ fn render_action_decl(spec: &Spec, act: &ActionDecl, out: &mut String) {
         (true, _) => " idempotent".to_string(),
         (false, _) => String::new(),
     };
-    let ser = format_serialized_clause(&act.name, canon.as_deref(), act.distributed_lock.as_deref());
+    let ser = format_serialized_clause(&act.name, act.distributed_lock.as_deref());
     let be = if act.best_effort { " best_effort" } else { "" };
     let to = act.timeout_ms.map(|ms| format!(" timeout {}ms", ms)).unwrap_or_default();
     let http = match (&act.http_method, &act.http_path) {
@@ -1271,7 +1373,7 @@ fn render_refine_action_decl(ra: &RefineActionDecl, out: &mut String) {
         (true, _) => " idempotent".to_string(),
         (false, _) => String::new(),
     };
-    let ser = format_serialized_clause(&ra.name, None, ra.distributed_lock.as_deref());
+    let ser = format_serialized_clause(&ra.name, ra.distributed_lock.as_deref());
     let be = if ra.best_effort { " best_effort" } else { "" };
     let to = ra.timeout_ms.map(|ms| format!(" timeout {}ms", ms)).unwrap_or_default();
     let http = match (&ra.http_method, &ra.http_path) {
@@ -1315,15 +1417,17 @@ fn render_branches(branches: &[Branch], out: &mut String) {
     }
 }
 
-fn render_event_decl(spec: &Spec, ev: &EventDecl, out: &mut String) {
-    push_owner_if_unqualified(spec, &ev.name, ev.system_idx, out);
-    let canon = if !ev.name.contains('.') {
-        ev.system_idx
-            .and_then(|i| spec.systems.get(i))
-            .map(|s| format!("{}.{}", s.name, ev.name))
-    } else {
-        None
-    };
+fn render_event_decl<'a>(
+    spec: &'a Spec,
+    ev: &'a EventDecl,
+    layer_systems: &HashSet<&'a str>,
+    emit_owner: bool,
+    active_system: &mut Option<&'a str>,
+    out: &mut String,
+) {
+    if emit_owner {
+        push_owner_line(spec, &ev.name, ev.system_idx, layer_systems, active_system, out);
+    }
     let params = ev
         .params
         .iter()
@@ -1335,7 +1439,7 @@ fn render_event_decl(spec: &Spec, ev: &EventDecl, out: &mut String) {
         (true, _) => " idempotent".to_string(),
         (false, _) => String::new(),
     };
-    let ser = format_serialized_clause(&ev.name, canon.as_deref(), ev.distributed_lock.as_deref());
+    let ser = format_serialized_clause(&ev.name, ev.distributed_lock.as_deref());
     let calls = if ev.calls.is_empty() {
         String::new()
     } else {
@@ -1627,18 +1731,26 @@ fn write_expr_bare(out: &mut String, e: &Expr, slot: ExprSlot) {
             out.push_str(" in ");
             out.push_str(group_name);
         }
-        ExprKind::Unary { op: UnaryOp::Not, operand } => {
-            out.push('!');
-            write_expr(out, operand, slot.right(Prec::Unary));
-        }
-        ExprKind::Unary { op: UnaryOp::Neg, operand } => {
-            out.push('-');
-            let min = if matches!(operand.kind, ExprKind::IntLit(n) if n >= 0) {
-                Prec::Postfix
+        ExprKind::Unary { op, operand } => {
+            out.push_str(match op {
+                UnaryOp::Not => "!",
+                UnaryOp::Neg => "-",
+            });
+            // `-5` would re-parse as a folded literal and `--x` would not lex as two minus signs,
+            // so a negated integer literal or nested negation keeps its parentheses.
+            let operand_slot = slot.right(Prec::Unary);
+            let keep_parens = *op == UnaryOp::Neg
+                && matches!(
+                    operand.kind,
+                    ExprKind::IntLit(_) | ExprKind::Unary { op: UnaryOp::Neg, .. }
+                );
+            if keep_parens {
+                out.push('(');
+                write_expr_bare(out, operand, ExprSlot::WHOLE);
+                out.push(')');
             } else {
-                Prec::Unary
-            };
-            write_expr(out, operand, slot.right(min));
+                write_expr(out, operand, operand_slot);
+            }
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let (lp, rp) = match binary_prec(*op) {
@@ -1670,7 +1782,7 @@ fn write_expr_bare(out: &mut String, e: &Expr, slot: ExprSlot) {
         ExprKind::Quant { is_forall, var_name, res_name, body, .. } => {
             let kw = if *is_forall { "forall" } else { "exists" };
             let _ = write!(out, "{} {}: {} => ", kw, var_name, res_name);
-            write_expr(out, body, slot.right(Prec::Implies));
+            write_expr(out, body, ExprSlot::WHOLE);
         }
     }
 }
@@ -1712,5 +1824,110 @@ mod tests {
     #[test]
     fn exhausted_budget_gives_no_core() {
         assert_eq!(minimal_contradiction_core(&|_: &[usize]| None, 10), None);
+    }
+
+    #[test]
+    fn render_bspec_preserves_imports_order_subsystems_neg_parens_and_serialized() {
+        let src = r#"import "common.bspec"
+
+subsystem Payments
+layer base
+
+resource Item {
+    states { Open }
+    initial Open
+    n : int
+}
+
+subsystem Payments
+layer base
+
+rule NegForms {
+    forall i: Item => -(5) + -(-5) + -(-i.n) == i.n - 5
+}
+
+action Pay.First(i: Item) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Unowned(i: Item) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+system Pay
+
+action Second(i: Item) serialized("self:Pay.Second") {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Third(i: Item) serialized {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+subsystem Detached
+"#;
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec("rt.bspec", src, &mut spec).expect("parses");
+        let rendered = render_bspec(&spec);
+
+        assert!(rendered.contains("import \"common.bspec\""), "{rendered}");
+        assert_eq!(rendered.matches("subsystem Payments").count(), 1, "{rendered}");
+        assert!(rendered.contains("subsystem Detached"), "{rendered}");
+        assert!(rendered.contains("-(5) + -(-5) + -(-i.n)"), "{rendered}");
+        // Exact action order: `Pay.First` before `Unowned`, then `Second`, then `Third`.
+        let p_first = rendered.find("action Pay.First").unwrap();
+        let p_unowned = rendered.find("action Unowned").unwrap();
+        let p_second = rendered.find("action Second").unwrap();
+        let p_third = rendered.find("action Third").unwrap();
+        assert!(p_first < p_unowned && p_unowned < p_second && p_second < p_third, "{rendered}");
+        // `system Pay` is emitted once for `Second` & `Third` rather than spammed per action.
+        assert_eq!(rendered.matches("\nsystem Pay\n").count(), 1, "{rendered}");
+        // Explicit `serialized("self:Pay.Second")` on unqualified `Second` is kept verbatim,
+        // while bare `serialized` on `Third` stays bare.
+        assert!(rendered.contains("action Second(i: Item) serialized(\"self:Pay.Second\")"), "{rendered}");
+        assert!(rendered.contains("action Third(i: Item) serialized {"), "{rendered}");
+
+        let mut reparsed = Spec::default();
+        crate::parser::parse_into_spec("rt2.bspec", &rendered, &mut reparsed).expect("re-parses");
+        assert_eq!(reparsed.imports, vec!["common.bspec".to_string()]);
+        assert_eq!(
+            reparsed.actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["Pay.First", "Unowned", "Second", "Third"]
+        );
+        assert!(reparsed.subsystems.iter().any(|s| s.name == "Detached" && s.layer_idx.is_none()));
+    }
+
+    #[test]
+    fn view_index_tracks_event_primary_resource_past_scalar_leading_param() {
+        let src = r#"
+resource Order {
+    states { Open, Closed }
+    initial Open
+}
+event OrderClosed(idem: key, ord: Order) idempotent by(idem) {
+    on Open {
+        ord.state = Closed
+    }
+    on Closed
+}
+"#;
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec("ev.bspec", src, &mut spec).unwrap();
+        crate::layers::resolve_layers("ev.bspec", &mut spec, None).unwrap();
+        crate::sema::sema_check("ev.bspec", &mut spec).unwrap();
+        let idx = ViewIndex::new(&spec);
+        assert!(!idx.writers_of(0, "state").is_empty(), "OrderClosed must be recorded as state writer");
     }
 }
