@@ -166,6 +166,8 @@ const SCHEMA: &[(&str, &str)] = &[
          distributed_lock TEXT, \
          timeout_ms       INTEGER, \
          best_effort      INTEGER NOT NULL DEFAULT 0, \
+         http_method      TEXT, \
+         http_path        TEXT, \
          params_decl      TEXT NOT NULL DEFAULT '', \
          return_type      TEXT NOT NULL DEFAULT '', \
          faults_csv       TEXT NOT NULL DEFAULT '', \
@@ -1185,7 +1187,7 @@ impl Db {
             // NULL means "no timeout declared"; `timeout 0ms` is stored as 0.
             let timeout_ms = act.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, http_method, http_path, params_decl, return_type, faults_csv, calls_csv) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     BindVal::Int(lid_for(act.layer_idx)),
                     BindVal::Text(sys_name),
@@ -1195,6 +1197,8 @@ impl Db {
                     BindVal::OptText(dlock),
                     BindVal::OptInt(timeout_ms),
                     BindVal::Int(if act.best_effort { 1 } else { 0 }),
+                    BindVal::OptText(act.http_method.as_deref()),
+                    BindVal::OptText(act.http_path.as_deref()),
                     BindVal::Text(&params),
                     BindVal::Text(&ret_ty),
                     BindVal::Text(&fcsv),
@@ -1533,16 +1537,16 @@ impl Db {
     /// The layer's actions and action refinements of the given ownership.
     fn render_actions(&self, layer_id: i64, ownership: Ownership, out: &mut String) -> Result<(), String> {
         let actions = self.query(
-            &format!("SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort FROM actions WHERE layer_id = ? AND {} ORDER BY id", ownership.sql_condition()),
+            &format!("SELECT id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, params_decl, return_type, faults_csv, calls_csv, best_effort, http_method, http_path FROM actions WHERE layer_id = ? AND {} ORDER BY id", ownership.sql_condition()),
             &[BindVal::Int(layer_id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.int(4) != 0, r.text(5), r.opt_text(6), r.opt_int(7), r.text(8), r.text(9), r.text(10), r.text(11), r.int(12) != 0, r.opt_text(13), r.opt_text(14)),
         )?;
         let mut branches_of = self.query_grouped(
             &format!("SELECT b.action_id, b.category, b.subcode, b.spawns_csv, b.body_txt FROM action_branches b JOIN actions a ON a.id = b.action_id WHERE a.layer_id = ? AND {} ORDER BY b.sort_order, b.id", ownership.sql_condition()),
             &[BindVal::Int(layer_id)],
             |r| (r.text(1), r.opt_text(2), r.text(3), r.text(4)),
         )?;
-        for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort) in actions {
+        for (aid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, params, ret_ty, faults_csv, calls_csv, best_effort, http_method, http_path) in actions {
             push_owner_line(&sys_name, &name, out);
             let idem_clause = if is_idem {
                 if idem_key.trim().is_empty() {
@@ -1574,10 +1578,14 @@ impl Db {
             } else {
                 format!(" calls {}", calls_csv.trim())
             };
+            let http_clause = match (http_method, http_path) {
+                (Some(m), Some(p)) => format!(" http {} {}", m, string_literal(&p)),
+                _ => String::new(),
+            };
             if is_ref {
                 out.push_str(&format!("refine action {}{}{}{}{}{}{} {{\n", name, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
             } else {
-                out.push_str(&format!("action {}({}){}{}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause));
+                out.push_str(&format!("action {}({}){}{}{}{}{}{}{}{} {{\n", name, params, ret_clause, idem_clause, ser_clause, best_effort_clause, to_clause, http_clause, faults_clause, calls_clause));
             }
             for (cat, sub, sp, body_txt) in branches_of.remove(&aid).unwrap_or_default() {
                 out.push_str(&format!("    on {}", cat));
