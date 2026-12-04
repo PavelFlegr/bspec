@@ -435,6 +435,12 @@ impl Solver {
     /// before other ways of asking.
     pub fn check_sat_within(&self, work_budget: usize) -> SatResult {
         let work_budget = work_budget.min(MAX_SEARCH_WORK);
+        if z3::is_selected() {
+            if cancellation::should_stop() {
+                return SatResult::Unknown;
+            }
+            return z3::check_sat(self, work_budget);
+        }
         let preferred = self.representable_preferences();
         match self.search(work_budget, &preferred) {
             // Preferences only steer the search: one they led astray is redone without them.
@@ -464,9 +470,6 @@ impl Solver {
     fn search(&self, work_budget: usize, preferred: &[[BoolExpr; 2]]) -> SatResult {
         if cancellation::should_stop() {
             return SatResult::Unknown;
-        }
-        if z3::is_selected() {
-            return z3::check_sat(self, work_budget);
         }
         let mut cnf = CnfBuilder::new(self.num_bool_vars, self.num_int_vars);
         for a in &self.assertions {
