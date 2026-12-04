@@ -60,8 +60,8 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
     out.push_str("-- Verified invariants, state machines, indexes, idempotency keys & outbox.\n\n");
 
     for r in &spec.resources {
-        let tbl = sql_ddl_quote(&r.name);
-        let tbl_raw = sql_raw_ident(&r.name);
+        let tbl = res_sql_ddl_quote(spec, &r.name);
+        let tbl_raw = res_sql_table(spec, &r.name);
         out.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n", tbl));
         let mut col_defs: Vec<(String, Option<&'static str>)> =
             vec![("\"id\" TEXT PRIMARY KEY".to_string(), None)];
@@ -80,14 +80,14 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
                 None,
             ));
         }
-        for f in resource_user_fields(r) {
-            let col = sql_ddl_quote(&f.name);
-            let ty = match &f.ty {
+        for rf in resolve_resource_fields(r) {
+            let col = rf.sql_ddl_quote();
+            let ty = match &rf.decl.ty {
                 ValueType::Int => "BIGINT NOT NULL DEFAULT 0",
                 ValueType::Bool => "BOOLEAN NOT NULL DEFAULT FALSE",
                 _ => "TEXT NOT NULL DEFAULT ''",
             };
-            let comment = if f.is_pii { Some("PII") } else { None };
+            let comment = if rf.decl.is_pii { Some("PII") } else { None };
             col_defs.push((format!("{} {}", col, ty), comment));
         }
         col_defs.push(("\"version\" BIGINT NOT NULL DEFAULT 1".to_string(), None));
@@ -101,23 +101,31 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
             }
         }
         out.push_str(");\n");
-        for (ii, ix) in r.indexes.iter().enumerate() {
-            let cols: Vec<String> = ix.columns.iter().map(|c| sql_ddl_quote(c)).collect();
+        for ix in &r.indexes {
+            let raw_cols: Vec<String> = ix.columns.iter().map(|c| res_col_sql_raw(r, c)).collect();
+            let ddl_cols: Vec<String> = ix.columns.iter().map(|c| res_col_ddl_quote(r, c)).collect();
             let uniq = if ix.is_unique { "UNIQUE " } else { "" };
-            let idx_name = format!("\"idx_{}_{}\"", tbl_raw, ii);
+            let raw_idx_name = format!(
+                "{}_{}_{}",
+                if ix.is_unique { "uidx" } else { "idx" },
+                tbl_raw,
+                raw_cols.join("_")
+            );
+            let idx_name = format!("\"{}\"", cap_pg_ident(&raw_idx_name));
             out.push_str(&format!(
                 "CREATE {}INDEX IF NOT EXISTS {} ON {} ({});\n",
                 uniq,
                 idx_name,
                 tbl,
-                cols.join(", ")
+                ddl_cols.join(", ")
             ));
         }
         out.push('\n');
     }
 
     for rel in &spec.relations {
-        let tbl = format!("\"rel_{}\"", sql_raw_ident(&rel.name));
+        let rel_tbl_raw = cap_pg_ident(&format!("rel_{}", rel_fn_slug(spec, &rel.name)));
+        let tbl = format!("\"{}\"", rel_tbl_raw);
         out.push_str(&format!(
             "CREATE TABLE IF NOT EXISTS {} (\n    \"left_id\"  TEXT NOT NULL,\n    \"right_id\" TEXT NOT NULL,\n    PRIMARY KEY (\"left_id\", \"right_id\")\n);\n\n",
             tbl
@@ -130,7 +138,8 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
              \x20   \"scope_name\" TEXT NOT NULL,\n\
              \x20   \"idem_key\"   TEXT NOT NULL,\n\
              \x20   \"status\"     TEXT NOT NULL DEFAULT 'inflight',\n\
-             \x20   \"outcome\"    TEXT,\n\
+             \x20   \"outcome\"    TEXT NOT NULL DEFAULT '',\n\
+             \x20   \"value_json\" TEXT,\n\
              \x20   \"created_at\" TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\
              \x20   PRIMARY KEY (\"scope_name\", \"idem_key\")\n\
              );\n\n",

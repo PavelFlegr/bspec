@@ -220,17 +220,29 @@ fn verifyRsaSized(comptime N: usize, alg: JwtAlg, sig: [N]u8, msg: []const u8, p
     return if (res) |_| true else |_| false;
 }
 
+pub const DEFAULT_ALGORITHMS = [_]JwtAlg{ .RS256, .ES256, .EdDSA };
+const JWKS_REFRESH_FAILURE_COOLDOWN_SECS: i64 = 10;
+const JWKS_HTTP_TIMEOUT_MS: u64 = 5_000;
+
 pub const OidcConfig = struct {
     enabled: bool = false,
     issuer: ?[]const u8 = null,
     jwks_uri: ?[]const u8 = null,
     audience: ?[]const u8 = null,
-    algorithms: []const JwtAlg = &.{ .RS256, .ES256, .EdDSA },
+    algorithms: []const JwtAlg = &DEFAULT_ALGORITHMS,
+    parsed_algs_buf: [10]JwtAlg = undefined,
+    parsed_algs_len: u8 = 0,
+    has_parsed_algs: bool = false,
     actor_claim: []const u8 = "sub",
     groups_claim: []const u8 = "groups",
     leeway_secs: i64 = 30,
     refresh_secs: i64 = 300,
     dev_allow_x_actor: bool = false,
+
+    pub fn allowedAlgorithms(self: *const OidcConfig) []const JwtAlg {
+        if (self.has_parsed_algs) return self.parsed_algs_buf[0..self.parsed_algs_len];
+        return self.algorithms;
+    }
 
     pub fn fromEnv(env: *const std.process.Environ.Map) OidcConfig {
         var cfg = OidcConfig{};
@@ -248,6 +260,30 @@ pub const OidcConfig = struct {
         } else {
             cfg.enabled = cfg.issuer != null or cfg.jwks_uri != null;
         }
+        if (env.get("OIDC_ALGORITHMS")) |raw_algs| {
+            const trimmed_all = std.mem.trim(u8, raw_algs, " \t");
+            if (trimmed_all.len > 0) {
+                cfg.has_parsed_algs = true;
+                var it = std.mem.splitScalar(u8, trimmed_all, ',');
+                while (it.next()) |part| {
+                    const tok = std.mem.trim(u8, part, " \t");
+                    if (tok.len == 0) continue;
+                    if (JwtAlg.parse(tok)) |alg| {
+                        var dup = false;
+                        for (cfg.parsed_algs_buf[0..cfg.parsed_algs_len]) |existing| {
+                            if (existing == alg) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup and cfg.parsed_algs_len < cfg.parsed_algs_buf.len) {
+                            cfg.parsed_algs_buf[cfg.parsed_algs_len] = alg;
+                            cfg.parsed_algs_len += 1;
+                        }
+                    }
+                }
+            }
+        }
         if (env.get("OIDC_ACTOR_CLAIM")) |v| if (v.len > 0) {
             cfg.actor_claim = v;
         };
@@ -255,7 +291,11 @@ pub const OidcConfig = struct {
             cfg.groups_claim = v;
         };
         if (env.get("OIDC_LEEWAY_SECS")) |v| {
-            cfg.leeway_secs = std.fmt.parseInt(i64, v, 10) catch 30;
+            cfg.leeway_secs = std.fmt.parseInt(i64, std.mem.trim(u8, v, " \t"), 10) catch 30;
+        }
+        if (env.get("OIDC_REFRESH_SECS")) |v| {
+            const parsed = std.fmt.parseInt(i64, std.mem.trim(u8, v, " \t"), 10) catch 300;
+            cfg.refresh_secs = if (parsed > 0) parsed else 300;
         }
         if (env.get("OIDC_DEV_ALLOW_X_ACTOR")) |v| {
             cfg.dev_allow_x_actor = std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1");
@@ -280,17 +320,45 @@ fn freeKeyMap(gpa: Allocator, map: *std.StringHashMapUnmanaged(JwkKey)) void {
     map.deinit(gpa);
 }
 
+fn setClientSocketTimeoutMs(fd: std.posix.socket_t, timeout_ms: u64) void {
+    const clamped = if (timeout_ms == 0) @as(u64, 1) else timeout_ms;
+    const tv = std.posix.timeval{
+        .sec = @intCast(clamped / 1000),
+        .usec = @intCast((clamped % 1000) * 1000),
+    };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
 fn fetchBoundedBody(arena: Allocator, http_client: *std.http.Client, url: []const u8) ![]const u8 {
     const buf = try arena.alloc(u8, MAX_JWKS_RESPONSE_BYTES);
     var body_w = Io.Writer.fixed(buf);
-    const res = http_client.fetch(.{
-        .location = .{ .url = url },
-        .response_writer = &body_w,
-    }) catch |err| switch (err) {
-        error.WriteFailed => return error.ResponseTooLarge,
-        else => return err,
+    const uri = try std.Uri.parse(url);
+    var req = try http_client.request(.GET, uri, .{});
+    defer req.deinit();
+    if (req.connection) |conn| {
+        setClientSocketTimeoutMs(conn.stream_reader.stream.socket.handle, JWKS_HTTP_TIMEOUT_MS);
+    }
+    errdefer if (req.connection) |conn| {
+        conn.closing = true;
     };
-    if (res.status != .ok) return error.JwksFetchFailed;
+    try req.sendBodiless();
+    const redirect_buf = try arena.alloc(u8, 8 * 1024);
+    var response = try req.receiveHead(redirect_buf);
+    if (response.head.status != .ok) return error.JwksFetchFailed;
+    var transfer_buf: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const decomp_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    const reader = response.readerDecompressing(&transfer_buf, &decompress, decomp_buf);
+    _ = reader.streamRemaining(&body_w) catch |err| switch (err) {
+        error.WriteFailed => return error.ResponseTooLarge,
+        error.ReadFailed => return response.bodyErr() orelse error.JwksFetchFailed,
+    };
     return body_w.buffered();
 }
 
@@ -299,10 +367,12 @@ pub const OidcVerifier = struct {
     io: Io,
     cfg: OidcConfig,
     mutex: Io.Mutex = .init,
+    refresh_mutex: Io.Mutex = .init,
     keys: std.StringHashMapUnmanaged(JwkKey) = .empty,
     resolved_jwks_uri: ?[]const u8 = null,
     owns_resolved_jwks_uri: bool = false,
     last_refresh_unix: std.atomic.Value(i64) = .init(0),
+    last_attempt_unix: std.atomic.Value(i64) = .init(0),
 
     pub fn init(gpa: Allocator, io: Io, cfg: OidcConfig) OidcVerifier {
         return .{
@@ -358,15 +428,21 @@ pub const OidcVerifier = struct {
         self.mutex.lockUncancelable(self.io);
         var old_keys = self.keys;
         self.keys = new_keys;
-        const now_s = @divFloor(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s);
-        self.last_refresh_unix.store(@intCast(now_s), .monotonic);
+        const now_s: i64 = @intCast(@divFloor(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+        self.last_refresh_unix.store(now_s, .release);
+        self.last_attempt_unix.store(now_s, .release);
         self.mutex.unlock(self.io);
 
         freeKeyMap(self.gpa, &old_keys);
         return count;
     }
 
-    pub fn refreshJwks(self: *OidcVerifier, http_client: *std.http.Client) !usize {
+    fn refreshJwksLocked(self: *OidcVerifier, http_client: *std.http.Client) !usize {
+        // Record the attempt timestamp before network I/O so failed refreshes still honor
+        // the cooldown window and cannot be amplified by repeated unknown-kid requests.
+        const attempt_s: i64 = @intCast(@divFloor(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+        self.last_attempt_unix.store(attempt_s, .release);
+
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -406,6 +482,20 @@ pub const OidcVerifier = struct {
         return self.loadJwksJson(jwks_body);
     }
 
+    pub fn refreshJwks(self: *OidcVerifier, http_client: *std.http.Client) !usize {
+        self.refresh_mutex.lockUncancelable(self.io);
+        defer self.refresh_mutex.unlock(self.io);
+        return self.refreshJwksLocked(http_client);
+    }
+
+    fn tryRefreshWithCooldown(self: *OidcVerifier, http_client: *std.http.Client, now_unix: i64, cooldown_secs: i64) void {
+        if (now_unix -| self.last_attempt_unix.load(.acquire) < cooldown_secs) return;
+        self.refresh_mutex.lockUncancelable(self.io);
+        defer self.refresh_mutex.unlock(self.io);
+        if (now_unix -| self.last_attempt_unix.load(.monotonic) < cooldown_secs) return;
+        _ = self.refreshJwksLocked(http_client) catch {};
+    }
+
     pub fn verifyWithKey(self: *const OidcVerifier, arena: Allocator, token: []const u8, key: JwkKey, now_unix: i64) !VerifiedToken {
         var it = std.mem.splitScalar(u8, token, '.');
         const hdr_b64 = it.next() orelse return error.InvalidToken;
@@ -421,7 +511,7 @@ pub const OidcVerifier = struct {
         const alg = JwtAlg.parse(alg_str) orelse return error.UnsupportedAlg;
 
         var alg_allowed = false;
-        for (self.cfg.algorithms) |a| if (a == alg) {
+        for (self.cfg.allowedAlgorithms()) |a| if (a == alg) {
             alg_allowed = true;
             break;
         };
@@ -518,13 +608,16 @@ pub const OidcVerifier = struct {
         const kid = getStr(hdr_parsed.value.object, "kid") orelse "";
 
         const now_unix: i64 = @intCast(@divFloor(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+        const last_ok = self.last_refresh_unix.load(.acquire);
+        if (last_ok > 0 and self.cfg.refresh_secs > 0 and (now_unix -| last_ok >= self.cfg.refresh_secs)) {
+            self.tryRefreshWithCooldown(http_client, now_unix, JWKS_REFRESH_FAILURE_COOLDOWN_SECS);
+        }
+
         var maybe_key = try self.lookupKeyCloned(arena, kid);
 
         if (maybe_key == null) {
-            if (now_unix -| self.last_refresh_unix.load(.monotonic) >= 10) {
-                _ = self.refreshJwks(http_client) catch {};
-                maybe_key = try self.lookupKeyCloned(arena, kid);
-            }
+            self.tryRefreshWithCooldown(http_client, now_unix, JWKS_REFRESH_FAILURE_COOLDOWN_SECS);
+            maybe_key = try self.lookupKeyCloned(arena, kid);
         }
         const key = maybe_key orelse return error.UnknownKey;
         return self.verifyWithKey(arena, token, key, now_unix);
@@ -854,4 +947,30 @@ test "JWKS rotation eviction, use/alg checks, kid-less JWKS, and malformed nbf r
     const loaded_2 = try verifier.loadJwksJson("{\"keys\":[]}");
     try std.testing.expectEqual(@as(usize, 0), loaded_2);
     try std.testing.expectEqual(@as(?JwkKey, null), try verifier.lookupKeyCloned(a, ""));
+
+    // Failed JWKS refresh still records `last_attempt_unix` so repeated unknown-kid lookups honor cooldown.
+    verifier.last_attempt_unix.store(0, .release);
+    var client: std.http.Client = .{ .allocator = gpa, .io = threaded.io() };
+    defer client.deinit();
+    try std.testing.expectError(error.NoJwksUri, verifier.refreshJwks(&client));
+    try std.testing.expect(verifier.last_attempt_unix.load(.acquire) > 0);
+}
+
+test "OidcConfig.fromEnv parses OIDC_ALGORITHMS and OIDC_REFRESH_SECS safely by value" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("OIDC_ISSUER", "https://auth.example.test");
+    try env.put("OIDC_ALGORITHMS", "RS256, PS256, ES256, EdDSA, RS256");
+    try env.put("OIDC_REFRESH_SECS", "120");
+
+    const cfg = OidcConfig.fromEnv(&env);
+    try std.testing.expect(cfg.enabled);
+    try std.testing.expectEqual(@as(i64, 120), cfg.refresh_secs);
+    const algs = cfg.allowedAlgorithms();
+    try std.testing.expectEqual(@as(usize, 4), algs.len);
+    try std.testing.expectEqual(JwtAlg.RS256, algs[0]);
+    try std.testing.expectEqual(JwtAlg.PS256, algs[1]);
+    try std.testing.expectEqual(JwtAlg.ES256, algs[2]);
+    try std.testing.expectEqual(JwtAlg.EdDSA, algs[3]);
 }

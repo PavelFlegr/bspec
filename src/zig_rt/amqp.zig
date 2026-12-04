@@ -356,15 +356,18 @@ pub const AmqpClient = struct {
     io: Io,
     url: []const u8,
     exchange: []const u8,
+    event_queues: []const []const u8 = &.{},
     mutex: Io.Mutex = .init,
     pub_conn: ?*AmqpConn = null,
+    topology_ready: std.atomic.Value(bool) = .init(false),
 
-    pub fn init(gpa: Allocator, io: Io, url: []const u8, exchange: []const u8) AmqpClient {
+    pub fn init(gpa: Allocator, io: Io, url: []const u8, exchange: []const u8, event_queues: []const []const u8) AmqpClient {
         return .{
             .gpa = gpa,
             .io = io,
             .url = url,
             .exchange = exchange,
+            .event_queues = event_queues,
         };
     }
 
@@ -377,10 +380,7 @@ pub const AmqpClient = struct {
         self.mutex.unlock(self.io);
     }
 
-    pub fn connectAndSetup(self: *AmqpClient, event_queues: []const []const u8) AmqpError!void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
+    fn setupLocked(self: *AmqpClient, event_queues: []const []const u8) AmqpError!void {
         if (self.pub_conn) |old| {
             old.close();
             self.pub_conn = null;
@@ -404,12 +404,22 @@ pub const AmqpClient = struct {
             try conn.queueBind(ev, self.exchange, ev);
         }
         self.pub_conn = conn;
+        self.event_queues = event_queues;
+        self.topology_ready.store(true, .release);
+    }
+
+    pub fn connectAndSetup(self: *AmqpClient, event_queues: []const []const u8) AmqpError!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.setupLocked(event_queues);
     }
 
     pub fn publish(self: *AmqpClient, routing_key: []const u8, body: []const u8, traceparent: ?[]const u8) AmqpError!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.pub_conn == null or !self.pub_conn.?.connected) {
+        if (!self.topology_ready.load(.acquire)) {
+            try self.setupLocked(self.event_queues);
+        } else if (self.pub_conn == null or !self.pub_conn.?.connected) {
             if (self.pub_conn) |old| {
                 old.close();
                 self.pub_conn = null;
@@ -426,7 +436,7 @@ pub const AmqpClient = struct {
     pub fn isConnected(self: *AmqpClient) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.pub_conn != null and self.pub_conn.?.connected;
+        return self.topology_ready.load(.acquire) and self.pub_conn != null and self.pub_conn.?.connected;
     }
 };
 

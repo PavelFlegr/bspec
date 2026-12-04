@@ -1,8 +1,8 @@
-use super::db_ops::*;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::ast::*;
 
+use super::db_ops::*;
 use super::expr::*;
 use super::naming::*;
 
@@ -13,8 +13,13 @@ pub enum FlowMode<'a> {
         ret_ty: Option<&'a ValueType>,
         branches: &'a [Branch],
         in_comp: bool,
+        current_branch: Option<&'a Branch>,
+        header_only_calls: &'a [String],
     },
-    Event,
+    Event {
+        ev: &'a EventDecl,
+        current_handler: Option<&'a EventHandler>,
+    },
 }
 
 pub struct StmtGen<'a> {
@@ -26,7 +31,9 @@ pub struct StmtGen<'a> {
 #[derive(Clone)]
 pub struct ActiveTx {
     pub blk_label: String,
+    pub opt_pool_var: String,
     pub touched_res_idxs: Vec<usize>,
+    pub snap_restores: Vec<(String, String)>,
 }
 
 impl<'a> StmtGen<'a> {
@@ -37,7 +44,28 @@ impl<'a> StmtGen<'a> {
     }
 }
 
-/* ==================== 1. Transitive Effect & Parallel Batch Analyzer ==================== */
+/* ==================== 1. Reachability, Transitive Effect & Parallel Batch Analyzer ==================== */
+
+pub fn stmt_always_terminates(st: &Stmt) -> bool {
+    match &st.kind {
+        StmtKind::Return { .. } => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && stmts_always_terminate(then_body)
+                && stmts_always_terminate(else_body)
+        }
+        StmtKind::Tx { body, .. } => stmts_always_terminate(body),
+        _ => false,
+    }
+}
+
+pub fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_always_terminates)
+}
 
 pub struct CalleeEffects {
     pub reads: HashSet<String>,
@@ -114,7 +142,9 @@ fn scan_stmt_effects(
             } => {
                 if by_key.is_some() {
                     eff.writes.insert(target_name.clone());
-                } else if let Some((_, rname)) = var_res.iter().rev().find(|(p, _)| p == target_name) {
+                } else if let Some((_, rname)) =
+                    var_res.iter().rev().find(|(p, _)| p == target_name)
+                {
                     eff.writes.insert(rname.clone());
                 } else {
                     eff.writes.insert(target_name.clone());
@@ -216,8 +246,6 @@ pub fn parallel_call_batch_len(spec: &Spec, stmts: &[Stmt], start: usize) -> usi
     let mut count = 0;
 
     for st in &stmts[start..] {
-        // Never add another call after a non-best_effort call, because if the required call fails
-        // the subsequent call must NOT have executed!
         if has_required_call {
             break;
         }
@@ -324,6 +352,26 @@ fn collect_tx_touched_resources(
     touched: &mut BTreeMap<usize, ()>,
 ) {
     for st in stmts {
+        if stmt_always_terminates(st) {
+            match &st.kind {
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let saved = vars.len();
+                    collect_tx_touched_resources(spec, then_body, vars, touched);
+                    vars.truncate(saved);
+                    collect_tx_touched_resources(spec, else_body, vars, touched);
+                    vars.truncate(saved);
+                }
+                StmtKind::Tx { body, .. } => {
+                    collect_tx_touched_resources(spec, body, vars, touched);
+                }
+                _ => {}
+            }
+            break;
+        }
         match &st.kind {
             StmtKind::Assign { target_name, .. } => {
                 if let Some(bv) = vars.iter().rev().find(|v| v.bspec_name == *target_name) {
@@ -523,18 +571,132 @@ fn hoist_tx_let_bindings(
             }
             _ => {}
         }
+        if stmt_always_terminates(st) {
+            break;
+        }
     }
 }
 
-/* ==================== 3. Action & Event Emitters ==================== */
+/* ==================== 3. Flow Helpers, Action & Event Emitters ==================== */
+
+pub(super) fn flow_auth_exprs(
+    mode: &FlowMode,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match mode {
+        FlowMode::Action { .. } => ("actor", "caller_is_system", "jwt_groups", "tc"),
+        FlowMode::Event { .. } => ("\"\"", "false", "&.{}", "&tc"),
+    }
+}
+
+pub(super) fn caller_sys_zig_expr(spec: &Spec, mode: &FlowMode) -> String {
+    let sys_idx = match mode {
+        FlowMode::Action { act, .. } => act.system_idx,
+        FlowMode::Event { ev, .. } => ev.system_idx,
+    };
+    if let Some(si) = sys_idx {
+        format!("SYSTEM_{}", sys_screaming_ident(spec, &spec.systems[si].name))
+    } else {
+        "\"\"".to_string()
+    }
+}
 
 pub(super) fn emit_break_outcome(mode: &FlowMode, cat: &str) -> String {
     match mode {
-        FlowMode::Action { .. } => format!("break :__body_blk .{{ .outcome = .{} }}", zig_enum_member(cat)),
-        FlowMode::Event => {
+        FlowMode::Action { act, .. } => {
+            format!(
+                "break :__body_blk .{{ .outcome = .{} }}",
+                outcome_enum_member(act, cat)
+            )
+        }
+        FlowMode::Event { .. } => {
             let ok = matches!(cat, "Ok" | "InvalidState");
             format!("break :__body_blk {}", if ok { "true" } else { "false" })
         }
+    }
+}
+
+pub(super) fn conflict_outcome_cat(mode: &FlowMode) -> &'static str {
+    match mode {
+        FlowMode::Action { branches, .. } => {
+            let has_cc = branches
+                .iter()
+                .any(|b| matches!(b.category, ErrorCategory::ConcurrencyConflict));
+            let has_rule = branches
+                .iter()
+                .any(|b| matches!(b.category, ErrorCategory::RuleViolation));
+            if has_cc || !has_rule {
+                "ConcurrencyConflict"
+            } else {
+                "RuleViolation"
+            }
+        }
+        FlowMode::Event { .. } => "ConcurrencyConflict",
+    }
+}
+
+pub(super) fn locked_row_missing_cat(mode: &FlowMode) -> &'static str {
+    match mode {
+        FlowMode::Action { branches, .. } => {
+            if branches
+                .iter()
+                .any(|b| matches!(b.category, ErrorCategory::NotFound))
+            {
+                "NotFound"
+            } else {
+                "ResourceUnavailable"
+            }
+        }
+        FlowMode::Event { .. } => "InvalidState",
+    }
+}
+
+pub(super) fn emit_eval_err_check(
+    mode: &FlowMode,
+    active_tx: Option<&ActiveTx>,
+    ee_var: &str,
+    ind: &str,
+    out: &mut String,
+) {
+    if let Some(tx) = active_tx {
+        out.push_str(&format!(
+            "{}if ({}) |__ee| {{ __tx_err = __ee; break :{}; }}\n",
+            ind, ee_var, tx.blk_label
+        ));
+    } else {
+        match mode {
+            FlowMode::Action { act, .. } => {
+                let nf_m = outcome_enum_member(act, "NotFound");
+                let ru_m = outcome_enum_member(act, "ResourceUnavailable");
+                out.push_str(&format!(
+                    "{}if ({}) |__ee| break :__body_blk .{{ .outcome = if (__ee == TxFail.NotFound) .{} else .{} }};\n",
+                    ind, ee_var, nf_m, ru_m
+                ));
+            }
+            FlowMode::Event { .. } => {
+                out.push_str(&format!(
+                    "{}if ({}) |__ee| break :__body_blk (__ee == TxFail.NotFound);\n",
+                    ind, ee_var
+                ));
+            }
+        }
+    }
+}
+
+pub(super) fn emit_tx_rollback_and_release(
+    tx: &ActiveTx,
+    release_pool_conn: bool,
+    ind: &str,
+    out: &mut String,
+) {
+    out.push_str(&format!("{}__tx.ensureIdle();\n", ind));
+    for (zig_ident, snap_ident) in &tx.snap_restores {
+        out.push_str(&format!("{}{}.* = {};\n", ind, zig_ident, snap_ident));
+    }
+    if release_pool_conn {
+        out.push_str(&format!(
+            "{}if ({}) |__c| {{ self.pg_pool.release(__c); {} = null; }}\n",
+            ind, tx.opt_pool_var, tx.opt_pool_var
+        ));
     }
 }
 
@@ -568,8 +730,11 @@ fn emit_lock_key_expr(
             vars,
             tx_conn_expr: "null",
             caller_actor_expr: "\"\"",
+            caller_is_system_expr: "false",
             jwt_groups_expr: "&.{}",
             ov_var: None,
+            eval_err_var: None,
+            use_zig_try: false,
         };
         let fake_expr = Expr {
             loc: SrcLoc {
@@ -600,7 +765,7 @@ fn emit_lock_key_expr(
 
 pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &mut String) {
     let ap = act_type_prefix(spec, &act.name);
-    let asn = fn_slug(&act.name);
+    let asn = act_fn_slug(spec, &act.name);
     let mut gen = StmtGen {
         spec,
         has_db_rules,
@@ -612,6 +777,7 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
         "arena: Allocator".to_string(),
         "tc: *const TraceCtx".to_string(),
         "actor: []const u8".to_string(),
+        "caller_is_system: bool".to_string(),
         "jwt_groups: []const Group".to_string(),
         "idemp_key: ?[]const u8".to_string(),
     ];
@@ -630,13 +796,13 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
         ap
     ));
 
-    // Sync aliased Resource pointers (`a.id == b.id` -> `p_b = p_a`) so mutations/reloads stay coherent!
     let mut var_types: Vec<BoundVar> = Vec::new();
     let mut discard_items = vec![
         "&self".to_string(),
         "arena".to_string(),
         "tc".to_string(),
         "actor".to_string(),
+        "caller_is_system".to_string(),
         "jwt_groups".to_string(),
         "idemp_key".to_string(),
     ];
@@ -686,7 +852,14 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
     }
     out.push_str(&format!("        _ = .{{ {} }};\n", discard_items.join(", ")));
 
-    // 1. Enforce ALL permissions declared on this action (`p1 or p2 or ...`) regardless of `on Unauthorized` branch!
+    let unauth_m = outcome_enum_member(act, "Unauthorized");
+    let res_unavail_m = outcome_enum_member(act, "ResourceUnavailable");
+    let timeout_m = outcome_enum_member(act, "Timeout");
+    let dup_m = outcome_enum_member(act, "DuplicateRequest");
+    let nf_m = outcome_enum_member(act, "NotFound");
+    let ok_m = outcome_enum_member(act, "Ok");
+
+    // 1. Enforce ALL permissions declared on this action (`p1 or p2 or ...`) before acquiring locks!
     let perms: Vec<&PermissionDecl> = spec
         .permissions
         .iter()
@@ -727,47 +900,80 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
                 }
             }
             let ov_name = format!("__perm_ov_{}", pi);
+            let ee_name = format!("__perm_ee_{}", pi);
+            let can_fail = expr_can_fail(&perm.body, false);
             out.push_str(&format!(
                 "            if (!__auth_ok) {{\n                var {}: bool = false;\n                _ = .{{ &{} }};\n",
                 ov_name, ov_name
             ));
+            if can_fail {
+                out.push_str(&format!(
+                    "                var {}: ?TxFail = null;\n                _ = .{{ &{} }};\n",
+                    ee_name, ee_name
+                ));
+            }
             let pctx = ExprCtx {
                 vars: &perm_vars,
                 tx_conn_expr: "null",
                 caller_actor_expr: "actor",
+                caller_is_system_expr: "caller_is_system",
                 jwt_groups_expr: "jwt_groups",
                 ov_var: Some(&ov_name),
+                eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                use_zig_try: false,
             };
             let cond = emit_bool_expr(&perm.body, &pctx, spec);
+            out.push_str(&format!("                const __p_cond = {};\n", cond));
+            if can_fail {
+                out.push_str(&format!(
+                    "                if ({}) |__ee| return .{{ .outcome = if (__ee == TxFail.NotFound) .{} else .{} }};\n",
+                    ee_name, nf_m, res_unavail_m
+                ));
+            }
             out.push_str(&format!(
-                "                const __p_cond = {};\n                if (!{} and __p_cond) __auth_ok = true;\n            }}\n",
-                cond, ov_name
+                "                if (!{} and __p_cond) __auth_ok = true;\n            }}\n",
+                ov_name
             ));
         }
-        out.push_str("            if (!__auth_ok) return .{ .outcome = .Unauthorized };\n        }\n");
+        out.push_str(&format!(
+            "            if (!__auth_ok) return .{{ .outcome = .{} }};\n        }}\n",
+            unauth_m
+        ));
     }
 
-    // 2. Distributed lock (`serialized(...)`) via PostgreSQL session advisory lock
+    // 2. Distributed lock (`serialized(...)`) via 64-bit PostgreSQL session advisory lock.
+    // The advisory lock connection is reused across all subsequent DB operations (`__pinned_conn`)
+    // so a serialized action never holds more than 1 pooled connection simultaneously.
     if let Some(ref dlock) = act.distributed_lock {
         let lk_expr = emit_lock_key_expr(dlock, &var_types, &act.name, spec);
         out.push_str(&format!(
             "        const __lock_key: []const u8 = {};\n\
-             \x20       const __adv_conn = self.acquireAdvisoryLock(arena, __lock_key) orelse return .{{ .outcome = .ResourceUnavailable }};\n\
-             \x20       defer self.releaseAdvisoryLock(arena, __adv_conn, __lock_key);\n",
-            lk_expr
+             \x20       const __adv_conn = self.acquireAdvisoryLock(arena, __lock_key) orelse return .{{ .outcome = .{} }};\n\
+             \x20       defer self.releaseAdvisoryLock(arena, __adv_conn, __lock_key);\n\
+             \x20       const __pinned_conn: ?*pg.PgConn = __adv_conn;\n\
+             \x20       _ = .{{ &__pinned_conn }};\n",
+            lk_expr, res_unavail_m
         ));
+    } else {
+        out.push_str(
+            "        const __pinned_conn: ?*pg.PgConn = null;\n\
+             \x20       _ = .{ &__pinned_conn };\n",
+        );
     }
 
-    // 3. Outcome-aware Idempotency check (`idempotent` / `idempotent by(param)`)
+    // 3. Outcome- & value-aware Idempotency check (`idempotent` / `idempotent by(param)`)
     if act.idempotent {
         let fallback_ik = if let Some(ref ik_param) = act.idempotency_key {
             if let Some(bv) = var_types.iter().find(|v| v.bspec_name == *ik_param) {
                 let pctx = ExprCtx {
                     vars: &var_types,
-                    tx_conn_expr: "null",
+                    tx_conn_expr: "__pinned_conn",
                     caller_actor_expr: "actor",
+                    caller_is_system_expr: "caller_is_system",
                     jwt_groups_expr: "jwt_groups",
                     ov_var: None,
+                    eval_err_var: None,
+                    use_zig_try: false,
                 };
                 let fake = Expr {
                     loc: SrcLoc {
@@ -791,24 +997,108 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
         } else {
             "@as(?[]const u8, null)".to_string()
         };
+
+        let has_dup_branch = act
+            .branches
+            .iter()
+            .any(|b| matches!(b.category, ErrorCategory::DuplicateRequest));
+
         out.push_str(&format!(
             "        const __eff_ik: ?[]const u8 = if (idemp_key) |ik| (if (ik.len > 0) ik else {}) else {};\n\
              \x20       var __claimed_ik: ?[]const u8 = null;\n\
              \x20       if (__eff_ik) |ik| {{\n\
              \x20           if (ik.len > 0) {{\n\
-             \x20               const claimed = self.claimIdempotency(arena, {}, ik) catch return .{{ .outcome = .ResourceUnavailable }};\n\
-             \x20               if (!claimed) return .{{ .outcome = .DuplicateRequest }};\n\
-             \x20               __claimed_ik = ik;\n\
-             \x20           }}\n\
-             \x20       }}\n",
+             \x20               const __claim = self.claimIdempotency(arena, __pinned_conn, {}, ik) catch return .{{ .outcome = .{} }};\n\
+             \x20               switch (__claim) {{\n\
+             \x20                   .claimed => __claimed_ik = ik,\n\
+             \x20                   .inflight => return .{{ .outcome = .{} }},\n",
             fallback_ik,
             fallback_ik,
-            zig_str_lit(&act.name)
+            zig_str_lit(&act.name),
+            res_unavail_m,
+            dup_m
         ));
+
+        if has_dup_branch {
+            out.push_str(&format!(
+                "                    .done => return .{{ .outcome = .{} }},\n",
+                dup_m
+            ));
+        } else {
+            out.push_str(&format!(
+                "                    .done => |__prev| {{\n\
+                 \x20                       const __rep_out = {}Outcome.fromStr(__prev.outcome) orelse .{};\n",
+                ap, ok_m
+            ));
+            if let Some(ref rt) = act.return_type {
+                let zty = zig_value_type(spec, rt, true);
+                out.push_str(&format!(
+                    "                        var __rep_val: ?{} = null;\n\
+                     \x20                       if (__rep_out == .{} and __prev.value_json != null) {{\n\
+                     \x20                           const __vj = __prev.value_json.?;\n",
+                    zty, ok_m
+                ));
+                match rt {
+                    ValueType::Int => out.push_str(
+                        "                            __rep_val = std.fmt.parseInt(i64, __vj, 10) catch null;\n",
+                    ),
+                    ValueType::Bool => out.push_str(
+                        "                            __rep_val = std.mem.eql(u8, __vj, \"true\");\n",
+                    ),
+                    ValueType::State { res_idx } => {
+                        let srp = res_type_ident(spec, &spec.resources[*res_idx].name);
+                        out.push_str(&format!(
+                            "                            if (std.json.parseFromSlice(std.json.Value, arena, __vj, .{{}})) |__jp| {{\n\
+                             \x20                               if (__jp.value == .string) __rep_val = {}State.fromDb(__jp.value.string);\n\
+                             \x20                           }} else |_| {{}}\n",
+                            srp
+                        ));
+                    }
+                    ValueType::Resource { name, .. } => {
+                        let rp = res_type_ident(spec, name);
+                        out.push_str(&format!(
+                            "                            if (std.json.parseFromSlice(std.json.Value, arena, __vj, .{{}})) |__jp| {{\n\
+                             \x20                               if (__jp.value == .object) __rep_val = {}.fromJsonObj(arena, __jp.value.object);\n\
+                             \x20                           }} else |_| {{}}\n",
+                            rp
+                        ));
+                    }
+                    _ => out.push_str(
+                        "                            if (std.json.parseFromSlice(std.json.Value, arena, __vj, .{})) |__jp| {\n\
+                         \x20                               if (__jp.value == .string) __rep_val = arena.dupe(u8, __jp.value.string) catch null;\n\
+                         \x20                           } else |_| {}\n",
+                    ),
+                }
+                out.push_str(
+                    "                        }\n\
+                     \x20                       return .{ .outcome = __rep_out, .value = __rep_val };\n\
+                     \x20                   },\n",
+                );
+            } else {
+                out.push_str("                        return .{ .outcome = __rep_out };\n                    },\n");
+            }
+        }
+        out.push_str("                }\n            }\n        }\n");
     }
 
     // 4. Body block (`__body_blk`)
     out.push_str(&format!("        const __act_res: {}Result = __body_blk: {{\n", ap));
+
+    let mut all_body_callees = HashSet::new();
+    for br in &act.branches {
+        collect_body_callees(&br.body, &mut all_body_callees);
+    }
+    let header_only_calls: Vec<String> = act
+        .calls
+        .iter()
+        .filter(|c| !all_body_callees.contains(*c))
+        .cloned()
+        .collect();
+
+    let ok_br_opt = act
+        .branches
+        .iter()
+        .find(|b| matches!(b.category, ErrorCategory::Ok));
 
     let mode = FlowMode::Action {
         act,
@@ -816,23 +1106,13 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
         ret_ty: act.return_type.as_ref(),
         branches: &act.branches,
         in_comp: false,
+        current_branch: ok_br_opt,
+        header_only_calls: &header_only_calls,
     };
 
-    let mut all_body_callees = HashSet::new();
-    for br in &act.branches {
-        collect_body_callees(&br.body, &mut all_body_callees);
-    }
-
-    let mut ends_with_return = false;
-    if let Some(ok_br) = act
-        .branches
-        .iter()
-        .find(|b| matches!(b.category, ErrorCategory::Ok))
-    {
-        ends_with_return = matches!(
-            ok_br.body.last().map(|s| &s.kind),
-            Some(StmtKind::Return { .. })
-        );
+    let mut body_terminates = false;
+    if let Some(ok_br) = ok_br_opt {
+        body_terminates = stmts_always_terminate(&ok_br.body);
         emit_zig_stmts(
             &mut gen,
             &mode,
@@ -843,14 +1123,10 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
             "            ",
             out,
         );
-        if !ends_with_return {
-            // Header-only `calls` on action
-            for callee in &act.calls {
-                if !all_body_callees.contains(callee) {
-                    emit_header_call(&mut gen, &mode, callee, &var_types, None, "            ", out);
-                }
+        if !body_terminates {
+            for callee in &header_only_calls {
+                emit_header_call(&mut gen, &mode, callee, &var_types, None, "            ", out);
             }
-            // Header-only `spawns` on `on Ok` branch
             let mut ok_body_spawns = HashSet::new();
             collect_body_spawns(&ok_br.body, &mut ok_body_spawns);
             for sp in &ok_br.spawns {
@@ -860,18 +1136,22 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
             }
         }
     } else {
-        for callee in &act.calls {
-            if !all_body_callees.contains(callee) {
-                emit_header_call(&mut gen, &mode, callee, &var_types, None, "            ", out);
-            }
+        for callee in &header_only_calls {
+            emit_header_call(&mut gen, &mode, callee, &var_types, None, "            ", out);
         }
     }
 
-    if !ends_with_return {
+    if !body_terminates {
         if act.return_type.is_none() {
-            out.push_str("            break :__body_blk .{ .outcome = .Ok };\n");
+            out.push_str(&format!(
+                "            break :__body_blk .{{ .outcome = .{} }};\n",
+                ok_m
+            ));
         } else {
-            out.push_str("            break :__body_blk .{ .outcome = .Ok, .value = null };\n");
+            out.push_str(&format!(
+                "            break :__body_blk .{{ .outcome = .{}, .value = null }};\n",
+                ok_m
+            ));
         }
     }
     out.push_str("        };\n");
@@ -879,22 +1159,61 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
     if act.idempotent {
         out.push_str(&format!(
             "        if (__claimed_ik) |ik| {{\n\
-             \x20           if (__act_res.outcome == .ResourceUnavailable or __act_res.outcome == .Timeout) {{\n\
-             \x20               self.releaseIdempotency(arena, {}, ik);\n\
-             \x20           }} else {{\n\
-             \x20               self.completeIdempotency(arena, {}, ik, @tagName(__act_res.outcome));\n\
-             \x20           }}\n\
-             \x20       }}\n",
-            zig_str_lit(&act.name),
+             \x20           if (__act_res.outcome == .{} or __act_res.outcome == .{}) {{\n\
+             \x20               self.releaseIdempotency(arena, __pinned_conn, {}, ik);\n\
+             \x20           }} else {{\n",
+            res_unavail_m,
+            timeout_m,
             zig_str_lit(&act.name)
         ));
+        if let Some(ref rt) = act.return_type {
+            out.push_str(&format!(
+                "                var __idem_vw: Io.Writer.Allocating = .init(arena);\n\
+                 \x20               var __idem_vj: ?[]const u8 = null;\n\
+                 \x20               if (__act_res.outcome == .{}) {{\n\
+                 \x20                   if (__act_res.value) |__rv| {{\n",
+                ok_m
+            ));
+            match rt {
+                ValueType::Int => out.push_str(
+                    "                        __idem_vw.writer.print(\"{d}\", .{__rv}) catch {};\n",
+                ),
+                ValueType::Bool => out.push_str(
+                    "                        __idem_vw.writer.writeAll(if (__rv) \"true\" else \"false\") catch {};\n",
+                ),
+                ValueType::State { .. } => out.push_str(
+                    "                        writeJsonStr(&__idem_vw.writer, __rv.asStr()) catch {};\n",
+                ),
+                ValueType::Resource { .. } => out.push_str(
+                    "                        __rv.writeJson(&__idem_vw.writer) catch {};\n",
+                ),
+                _ => out.push_str(
+                    "                        writeJsonStr(&__idem_vw.writer, __rv) catch {};\n",
+                ),
+            }
+            out.push_str(
+                "                        __idem_vj = __idem_vw.written();\n\
+                 \x20                   }\n\
+                 \x20               }\n",
+            );
+            out.push_str(&format!(
+                "                self.completeIdempotency(arena, __pinned_conn, {}, ik, @tagName(__act_res.outcome), __idem_vj);\n",
+                zig_str_lit(&act.name)
+            ));
+        } else {
+            out.push_str(&format!(
+                "                self.completeIdempotency(arena, __pinned_conn, {}, ik, @tagName(__act_res.outcome), null);\n",
+                zig_str_lit(&act.name)
+            ));
+        }
+        out.push_str("            }\n        }\n");
     }
 
     out.push_str("        return __act_res;\n    }\n\n");
 }
 
 pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, out: &mut String) {
-    let esn = fn_slug(&ev.name);
+    let esn = ev_fn_slug(spec, &ev.name);
     let mut gen = StmtGen {
         spec,
         has_db_rules,
@@ -908,7 +1227,6 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
         esn
     ));
 
-    // Parse JSON array payload `[arg0, arg1, ...]`
     if !ev.params.is_empty() {
         out.push_str(
             "        var __ev_items: []const std.json.Value = &.{};\n\
@@ -926,7 +1244,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
         match &p.ty {
             ValueType::Resource { name: rname, .. } => {
                 let rp = res_type_ident(spec, rname);
-                let tbl = sql_zig_quote(rname);
+                let tbl = res_sql_zig_quote(spec, rname);
                 out.push_str(&format!(
                     "        const {}_id: []const u8 = if ({} < __ev_items.len and __ev_items[{}] == .string) __ev_items[{}].string else \"\";\n\
                      \x20       var {}: {} = blk_ev_{}: {{\n\
@@ -1002,15 +1320,22 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
         }
     }
 
-    // Event distributed lock (`serialized(...)`)
+    // Event distributed lock (`serialized(...)`), pinned onto `__pinned_conn`
     if let Some(ref dlock) = ev.distributed_lock {
         let lk_expr = emit_lock_key_expr(dlock, &var_types, &format!("event:{}", ev.name), spec);
         out.push_str(&format!(
             "        const __lock_key: []const u8 = {};\n\
              \x20       const __adv_conn = self.acquireAdvisoryLock(arena, __lock_key) orelse return false;\n\
-             \x20       defer self.releaseAdvisoryLock(arena, __adv_conn, __lock_key);\n",
+             \x20       defer self.releaseAdvisoryLock(arena, __adv_conn, __lock_key);\n\
+             \x20       const __pinned_conn: ?*pg.PgConn = __adv_conn;\n\
+             \x20       _ = .{{ &__pinned_conn }};\n",
             lk_expr
         ));
+    } else {
+        out.push_str(
+            "        const __pinned_conn: ?*pg.PgConn = null;\n\
+             \x20       _ = .{ &__pinned_conn };\n",
+        );
     }
 
     // Event idempotency (`idempotent` / `idempotent by(param)`)
@@ -1020,10 +1345,13 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
             if let Some(bv) = var_types.iter().find(|v| v.bspec_name == *ik_param) {
                 let pctx = ExprCtx {
                     vars: &var_types,
-                    tx_conn_expr: "null",
+                    tx_conn_expr: "__pinned_conn",
                     caller_actor_expr: "\"\"",
+                    caller_is_system_expr: "false",
                     jwt_groups_expr: "&.{}",
                     ov_var: None,
+                    eval_err_var: None,
+                    use_zig_try: false,
                 };
                 let fake = Expr {
                     loc: SrcLoc {
@@ -1050,8 +1378,12 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
         out.push_str(&format!(
             "        const __ev_ik: []const u8 = {};\n\
              \x20       if (__ev_ik.len > 0) {{\n\
-             \x20           const claimed = self.claimIdempotency(arena, {}, __ev_ik) catch return false;\n\
-             \x20           if (!claimed) return true;\n\
+             \x20           const __claim = self.claimIdempotency(arena, __pinned_conn, {}, __ev_ik) catch return false;\n\
+             \x20           switch (__claim) {{\n\
+             \x20               .claimed => {{}},\n\
+             \x20               .done => return true,\n\
+             \x20               .inflight => return false,\n\
+             \x20           }}\n\
              \x20       }}\n",
             ik_expr,
             zig_str_lit(&ev_scope)
@@ -1060,7 +1392,10 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
 
     out.push_str("        const __ev_ok: bool = __body_blk: {\n");
 
-    let mode = FlowMode::Event;
+    let top_mode = FlowMode::Event {
+        ev,
+        current_handler: None,
+    };
     let mut all_ev_body_callees = HashSet::new();
     for h in &ev.handlers {
         collect_body_callees(&h.body, &mut all_ev_body_callees);
@@ -1070,25 +1405,34 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
     }
     for callee in &ev.calls {
         if !all_ev_body_callees.contains(callee) {
-            emit_header_call(&mut gen, &mode, callee, &var_types, None, "            ", out);
+            emit_header_call(
+                &mut gen,
+                &top_mode,
+                callee,
+                &var_types,
+                None,
+                "            ",
+                out,
+            );
         }
     }
 
-    // Dispatch handlers: check exact state match first, then `state_parent_map` ancestor fallback!
-    let first_res = var_types.first().and_then(|bv| match &bv.ty {
+    // Find the FIRST Resource parameter in `ev.params` (even when preceded by scalar parameters!)
+    let first_res = var_types.iter().find_map(|bv| match &bv.ty {
         ValueType::Resource { name, .. } => {
             let r = spec.resources.iter().find(|r| r.name == *name)?;
             if r.states.is_empty() {
                 None
             } else {
-                Some((bv.zig_ident.clone(), name.clone()))
+                Some((bv.zig_ident.clone(), r))
             }
         }
         _ => None,
     });
 
-    if let Some((rvar, rname)) = first_res {
-        let rp = res_type_ident(spec, &rname);
+    let mut terminated_unconditionally = false;
+    if let Some((rvar, r)) = first_res {
+        let rp = res_type_ident(spec, &r.name);
         let mut state_handlers: Vec<&EventHandler> = Vec::new();
         let mut wildcard_handlers: Vec<&EventHandler> = Vec::new();
         for h in &ev.handlers {
@@ -1101,7 +1445,6 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
 
         if !state_handlers.is_empty() {
             out.push_str("            var __handled_state = false;\n");
-            // Pass 1: exact state match
             for (hi, h) in state_handlers.iter().enumerate() {
                 let kw = if hi == 0 { "if" } else { "else if" };
                 out.push_str(&format!(
@@ -1109,12 +1452,11 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     kw,
                     rvar,
                     rp,
-                    zig_enum_member(&h.state_name)
+                    state_enum_member(r, &h.state_name)
                 ));
-                emit_event_handler_branch(&mut gen, &mode, h, &mut var_types, "                ", out);
+                emit_event_handler_branch(&mut gen, ev, h, &mut var_types, "                ", out);
                 out.push_str("            }\n");
             }
-            // Pass 2: `state_parent_map` transitive match if not explicitly handled
             out.push_str("            if (!__handled_state) {\n");
             for (hi, h) in state_handlers.iter().enumerate() {
                 let kw = if hi == 0 { "if" } else { "else if" };
@@ -1123,31 +1465,51 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     kw,
                     rvar,
                     rp,
-                    zig_enum_member(&h.state_name)
+                    state_enum_member(r, &h.state_name)
                 ));
-                emit_event_handler_branch(&mut gen, &mode, h, &mut var_types, "                    ", out);
+                emit_event_handler_branch(
+                    &mut gen,
+                    ev,
+                    h,
+                    &mut var_types,
+                    "                    ",
+                    out,
+                );
                 out.push_str("                }\n");
             }
             out.push_str("            }\n");
         }
         for h in wildcard_handlers {
-            emit_event_handler_branch(&mut gen, &mode, h, &mut var_types, "            ", out);
+            let term = stmts_always_terminate(&h.body);
+            emit_event_handler_branch(&mut gen, ev, h, &mut var_types, "            ", out);
+            if term {
+                terminated_unconditionally = true;
+                break;
+            }
         }
     } else {
         for h in &ev.handlers {
-            emit_event_handler_branch(&mut gen, &mode, h, &mut var_types, "            ", out);
+            let term = stmts_always_terminate(&h.body);
+            emit_event_handler_branch(&mut gen, ev, h, &mut var_types, "            ", out);
+            if term {
+                terminated_unconditionally = true;
+                break;
+            }
         }
     }
 
-    out.push_str("            break :__body_blk true;\n        };\n");
+    if !terminated_unconditionally {
+        out.push_str("            break :__body_blk true;\n");
+    }
+    out.push_str("        };\n");
 
     if ev.idempotent {
         out.push_str(&format!(
             "        if (__ev_ik.len > 0) {{\n\
              \x20           if (!__ev_ok) {{\n\
-             \x20               self.releaseIdempotency(arena, {}, __ev_ik);\n\
+             \x20               self.releaseIdempotency(arena, __pinned_conn, {}, __ev_ik);\n\
              \x20           }} else {{\n\
-             \x20               self.completeIdempotency(arena, {}, __ev_ik, \"Ok\");\n\
+             \x20               self.completeIdempotency(arena, __pinned_conn, {}, __ev_ik, \"Ok\", null);\n\
              \x20           }}\n\
              \x20       }}\n",
             zig_str_lit(&ev_scope),
@@ -1160,26 +1522,33 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
 
 fn emit_event_handler_branch(
     gen: &mut StmtGen,
-    mode: &FlowMode,
+    ev: &EventDecl,
     h: &EventHandler,
     var_types: &mut Vec<BoundVar>,
     ind: &str,
     out: &mut String,
 ) {
+    let mode = FlowMode::Event {
+        ev,
+        current_handler: Some(h),
+    };
     let saved = var_types.len();
-    emit_zig_stmts(gen, mode, &h.body, var_types, None, None, ind, out);
-    let mut body_callees = HashSet::new();
-    collect_body_callees(&h.body, &mut body_callees);
-    for hc in &h.calls {
-        if !body_callees.contains(hc) {
-            emit_header_call(gen, mode, hc, var_types, None, ind, out);
+    let term = stmts_always_terminate(&h.body);
+    emit_zig_stmts(gen, &mode, &h.body, var_types, None, None, ind, out);
+    if !term {
+        let mut body_callees = HashSet::new();
+        collect_body_callees(&h.body, &mut body_callees);
+        for hc in &h.calls {
+            if !body_callees.contains(hc) {
+                emit_header_call(gen, &mode, hc, var_types, None, ind, out);
+            }
         }
-    }
-    let mut body_spawns = HashSet::new();
-    collect_body_spawns(&h.body, &mut body_spawns);
-    for sp in &h.spawns {
-        if !body_spawns.contains(sp) {
-            emit_header_spawn(gen, mode, sp, var_types, None, ind, out);
+        let mut body_spawns = HashSet::new();
+        collect_body_spawns(&h.body, &mut body_spawns);
+        for sp in &h.spawns {
+            if !body_spawns.contains(sp) {
+                emit_header_spawn(gen, &mode, sp, var_types, None, ind, out);
+            }
         }
     }
     var_types.truncate(saved);
@@ -1200,11 +1569,9 @@ pub fn emit_zig_stmts(
 ) {
     let in_tx = active_tx.is_some();
     let in_comp = matches!(mode, FlowMode::Action { in_comp: true, .. });
-    let (caller_actor_expr, jwt_groups_expr, tc_ptr_expr) = match mode {
-        FlowMode::Action { .. } => ("actor", "jwt_groups", "tc"),
-        FlowMode::Event { .. } => ("\"\"", "&.{}", "&tc"),
-    };
-    let tx_conn_expr = if in_tx { "__tx" } else { "null" };
+    let (caller_actor_expr, caller_is_system_expr, jwt_groups_expr, tc_ptr_expr) =
+        flow_auth_exprs(mode);
+    let tx_conn_expr = if in_tx { "__tx" } else { "__pinned_conn" };
 
     let mut i = 0;
     while i < stmts.len() {
@@ -1226,28 +1593,44 @@ pub fn emit_zig_stmts(
         }
         let st = &stmts[i];
         let st_key = st as *const Stmt as usize;
+        let terminates_here = stmt_always_terminates(st);
         i += 1;
 
         match &st.kind {
             StmtKind::Assume { cond } => {
                 let id = gen.fresh_id();
                 let ov_name = format!("__ov_{}", id);
+                let ee_name = format!("__ee_{}", id);
                 let needs_ov = expr_needs_overflow_flag(cond);
+                let can_fail = expr_can_fail(cond, false);
                 if needs_ov {
                     out.push_str(&format!(
                         "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
                         ind, ov_name, ind, ov_name
                     ));
                 }
+                if can_fail {
+                    out.push_str(&format!(
+                        "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                        ind, ee_name, ind, ee_name
+                    ));
+                }
                 let ctx = ExprCtx {
                     vars: var_types,
                     tx_conn_expr,
                     caller_actor_expr,
+                    caller_is_system_expr,
                     jwt_groups_expr,
                     ov_var: if needs_ov { Some(&ov_name) } else { None },
+                    eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                    use_zig_try: false,
                 };
                 let c = emit_bool_expr(cond, &ctx, gen.spec);
                 let fail_cat = assume_fail_cat(mode);
+                out.push_str(&format!("{}{{\n{}    const __c_{} = {};\n", ind, ind, id, c));
+                if can_fail {
+                    emit_eval_err_check(mode, active_tx, &ee_name, &format!("{}    ", ind), out);
+                }
                 if let Some(tx) = active_tx {
                     let tx_fail = if fail_cat == "InvalidState" {
                         "TxFail.InvalidState"
@@ -1256,33 +1639,32 @@ pub fn emit_zig_stmts(
                     };
                     if needs_ov {
                         out.push_str(&format!(
-                            "{}{{ const __c_{} = {}; if ({} or !(__c_{})) {{ __tx_err = {}; break :{}; }} }}\n",
-                            ind, id, c, ov_name, id, tx_fail, tx.blk_label
+                            "{}    if ({} or !(__c_{})) {{ __tx_err = {}; break :{}; }}\n",
+                            ind, ov_name, id, tx_fail, tx.blk_label
                         ));
                     } else {
                         out.push_str(&format!(
-                            "{}if (!({})) {{ __tx_err = {}; break :{}; }}\n",
-                            ind, c, tx_fail, tx.blk_label
+                            "{}    if (!(__c_{})) {{ __tx_err = {}; break :{}; }}\n",
+                            ind, id, tx_fail, tx.blk_label
                         ));
                     }
                 } else if needs_ov {
                     out.push_str(&format!(
-                        "{}{{ const __c_{} = {}; if ({} or !(__c_{})) {}; }}\n",
+                        "{}    if ({} or !(__c_{})) {};\n",
                         ind,
-                        id,
-                        c,
                         ov_name,
                         id,
                         emit_break_outcome(mode, fail_cat)
                     ));
                 } else {
                     out.push_str(&format!(
-                        "{}if (!({})) {};\n",
+                        "{}    if (!(__c_{})) {};\n",
                         ind,
-                        c,
+                        id,
                         emit_break_outcome(mode, fail_cat)
                     ));
                 }
+                out.push_str(&format!("{}}}\n", ind));
             }
             StmtKind::If {
                 cond,
@@ -1291,23 +1673,37 @@ pub fn emit_zig_stmts(
             } => {
                 let id = gen.fresh_id();
                 let ov_name = format!("__ov_{}", id);
+                let ee_name = format!("__ee_{}", id);
                 let needs_ov = expr_needs_overflow_flag(cond);
+                let can_fail = expr_can_fail(cond, false);
                 if needs_ov {
                     out.push_str(&format!(
                         "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
                         ind, ov_name, ind, ov_name
                     ));
                 }
+                if can_fail {
+                    out.push_str(&format!(
+                        "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                        ind, ee_name, ind, ee_name
+                    ));
+                }
                 let ctx = ExprCtx {
                     vars: var_types,
                     tx_conn_expr,
                     caller_actor_expr,
+                    caller_is_system_expr,
                     jwt_groups_expr,
                     ov_var: if needs_ov { Some(&ov_name) } else { None },
+                    eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                    use_zig_try: false,
                 };
                 let c = emit_bool_expr(cond, &ctx, gen.spec);
                 let cond_var = format!("__if_{}", id);
                 out.push_str(&format!("{}const {} = {};\n", ind, cond_var, c));
+                if can_fail {
+                    emit_eval_err_check(mode, active_tx, &ee_name, ind, out);
+                }
                 if needs_ov {
                     if let Some(tx) = active_tx {
                         out.push_str(&format!(
@@ -1331,7 +1727,7 @@ pub fn emit_zig_stmts(
                     then_body,
                     var_types,
                     active_tx,
-                    None,
+                    hoisted,
                     &format!("{}    ", ind),
                     out,
                 );
@@ -1344,7 +1740,7 @@ pub fn emit_zig_stmts(
                         else_body,
                         var_types,
                         active_tx,
-                        None,
+                        hoisted,
                         &format!("{}    ", ind),
                         out,
                     );
@@ -1354,13 +1750,12 @@ pub fn emit_zig_stmts(
             }
             StmtKind::Tx { locks, body, .. } => {
                 if let Some(outer_tx) = active_tx {
-                    // Nested `tx` block: reuse outer `__tx` and outer `__tx_dirty_*` maps without shadowing!
                     emit_tx_locks(gen, locks, var_types, outer_tx, ind, out);
                     emit_zig_stmts(gen, mode, body, var_types, Some(outer_tx), hoisted, ind, out);
                 } else {
-                    // Outermost `tx` block
                     let tx_id = gen.fresh_id();
                     let blk_label = format!("__tx_blk_{}", tx_id);
+                    let opt_pool_var = format!("__opt_pool_tx_{}", tx_id);
                     let mut touched_map = BTreeMap::new();
                     let mut scan_vars = var_types.clone();
                     collect_tx_touched_resources(gen.spec, body, &mut scan_vars, &mut touched_map);
@@ -1368,16 +1763,55 @@ pub fn emit_zig_stmts(
 
                     let mut hoisted_map = BTreeMap::new();
                     let mut vars_after_hoist = var_types.clone();
-                    hoist_tx_let_bindings(gen, body, &mut hoisted_map, &mut vars_after_hoist, ind, out);
+                    hoist_tx_let_bindings(
+                        gen,
+                        body,
+                        &mut hoisted_map,
+                        &mut vars_after_hoist,
+                        ind,
+                        out,
+                    );
+
+                    // Snapshot mutable `*Res` pointer variables in scope so any rollback restores caller memory!
+                    let mut snap_restores: Vec<(String, String)> = Vec::new();
+                    let mut seen_ptrs = HashSet::new();
+                    out.push_str(&format!("{}{{\n", ind));
+                    for (si, bv) in var_types.iter().enumerate() {
+                        if bv.is_ptr
+                            && matches!(bv.ty, ValueType::Resource { .. })
+                            && seen_ptrs.insert(bv.zig_ident.clone())
+                        {
+                            let snap_var = format!("__snap_{}_{}", tx_id, si);
+                            out.push_str(&format!(
+                                "{}    const {} = {}.*;\n{}    _ = .{{ &{} }};\n",
+                                ind, snap_var, bv.zig_ident, ind, snap_var
+                            ));
+                            snap_restores.push((bv.zig_ident.clone(), snap_var));
+                        }
+                    }
 
                     let db_break = emit_break_outcome(mode, "ResourceUnavailable");
                     out.push_str(&format!(
-                        "{}{{\n\
-                         {}    var __tx_err: ?TxFail = null;\n\
-                         {}    const __tx = self.pg_pool.acquire() catch {};\n\
-                         {}    defer self.pg_pool.release(__tx);\n\
+                        "{}    var __tx_err: ?TxFail = null;\n\
+                         {}    _ = .{{ &__tx_err }};\n\
+                         {}    var {}: ?*pg.PgConn = if (__pinned_conn == null) (self.pg_pool.acquire() catch {}) else null;\n\
+                         {}    defer if ({}) |__c| self.pg_pool.release(__c);\n\
+                         {}    const __tx: *pg.PgConn = __pinned_conn orelse {}.?;\n\
+                         {}    _ = .{{ &{}, &__tx }};\n\
                          {}    __tx.simpleQuery(\"BEGIN\") catch {};\n",
-                        ind, ind, ind, db_break, ind, ind, db_break
+                        ind,
+                        ind,
+                        ind,
+                        opt_pool_var,
+                        db_break,
+                        ind,
+                        opt_pool_var,
+                        ind,
+                        opt_pool_var,
+                        ind,
+                        opt_pool_var,
+                        ind,
+                        db_break
                     ));
                     for &ri in &touched_res_idxs {
                         let rp = res_type_ident(gen.spec, &gen.spec.resources[ri].name);
@@ -1391,10 +1825,13 @@ pub fn emit_zig_stmts(
 
                     let active = ActiveTx {
                         blk_label: blk_label.clone(),
+                        opt_pool_var: opt_pool_var.clone(),
                         touched_res_idxs: touched_res_idxs.clone(),
+                        snap_restores: snap_restores.clone(),
                     };
                     let inner_ind = format!("{}        ", ind);
                     emit_tx_locks(gen, locks, var_types, &active, &inner_ind, out);
+                    let body_terminates = stmts_always_terminate(body);
                     emit_zig_stmts(
                         gen,
                         mode,
@@ -1406,53 +1843,97 @@ pub fn emit_zig_stmts(
                         out,
                     );
 
-                    // Commit-time `validate()` across all modified/created/upserted rows + DB quantifier rules!
-                    emit_tx_commit_validation(gen, &active, &inner_ind, out);
+                    if !body_terminates {
+                        emit_tx_commit_validation(gen, mode, &active, &inner_ind, out);
+                    }
                     out.push_str(&format!("{}    }}\n", ind));
 
-                    let conflict_break = emit_break_outcome(mode, "ConcurrencyConflict");
+                    let conflict_break = emit_break_outcome(mode, conflict_outcome_cat(mode));
                     let rule_break = emit_break_outcome(mode, "RuleViolation");
                     let invalid_break = emit_break_outcome(mode, assume_fail_cat(mode));
                     let not_found_break = emit_break_outcome(mode, "NotFound");
+                    let locked_missing_break =
+                        emit_break_outcome(mode, locked_row_missing_cat(mode));
 
-                    out.push_str(&format!(
-                        "{}    if (__tx_err) |te| {{\n\
-                         {}        _ = __tx.simpleQuery(\"ROLLBACK\") catch {{}};\n\
-                         {}        switch (te) {{\n\
-                         {}            TxFail.Conflict => {},\n\
-                         {}            TxFail.Rule => {},\n\
-                         {}            TxFail.InvalidState => {},\n\
-                         {}            TxFail.NotFound => {},\n\
-                         {}            else => {},\n\
-                         {}        }}\n\
-                         {}    }}\n\
-                         {}    __tx.simpleQuery(\"COMMIT\") catch {{\n\
-                         {}        _ = __tx.simpleQuery(\"ROLLBACK\") catch {{}};\n\
-                         {}        {};\n\
-                         {}    }};\n\
-                         {}}}\n",
-                        ind,
-                        ind,
-                        ind,
-                        ind,
-                        conflict_break,
-                        ind,
-                        rule_break,
-                        ind,
-                        invalid_break,
-                        ind,
-                        not_found_break,
-                        ind,
-                        db_break,
-                        ind,
-                        ind,
-                        ind,
-                        ind,
-                        ind,
-                        db_break,
-                        ind,
-                        ind
-                    ));
+                    if body_terminates {
+                        out.push_str(&format!(
+                            "{}    const __te = __tx_err orelse TxFail.Db;\n",
+                            ind
+                        ));
+                        emit_tx_rollback_and_release(&active, false, &format!("{}    ", ind), out);
+                        out.push_str(&format!(
+                            "{}    switch (__te) {{\n\
+                             {}        TxFail.Conflict => {},\n\
+                             {}        TxFail.Rule => {},\n\
+                             {}        TxFail.InvalidState => {},\n\
+                             {}        TxFail.NotFound => {},\n\
+                             {}        TxFail.LockedRowMissing => {},\n\
+                             {}        else => {},\n\
+                             {}    }}\n\
+                             {}}}\n",
+                            ind,
+                            ind,
+                            conflict_break,
+                            ind,
+                            rule_break,
+                            ind,
+                            invalid_break,
+                            ind,
+                            not_found_break,
+                            ind,
+                            locked_missing_break,
+                            ind,
+                            db_break,
+                            ind,
+                            ind
+                        ));
+                    } else {
+                        out.push_str(&format!("{}    if (__tx_err) |__te| {{\n", ind));
+                        emit_tx_rollback_and_release(
+                            &active,
+                            false,
+                            &format!("{}        ", ind),
+                            out,
+                        );
+                        out.push_str(&format!(
+                            "{}        switch (__te) {{\n\
+                             {}            TxFail.Conflict => {},\n\
+                             {}            TxFail.Rule => {},\n\
+                             {}            TxFail.InvalidState => {},\n\
+                             {}            TxFail.NotFound => {},\n\
+                             {}            TxFail.LockedRowMissing => {},\n\
+                             {}            else => {},\n\
+                             {}        }}\n\
+                             {}    }}\n\
+                             {}    __tx.commit() catch {{\n",
+                            ind,
+                            ind,
+                            conflict_break,
+                            ind,
+                            rule_break,
+                            ind,
+                            invalid_break,
+                            ind,
+                            not_found_break,
+                            ind,
+                            locked_missing_break,
+                            ind,
+                            db_break,
+                            ind,
+                            ind,
+                            ind
+                        ));
+                        emit_tx_rollback_and_release(
+                            &active,
+                            false,
+                            &format!("{}        ", ind),
+                            out,
+                        );
+                        out.push_str(&format!(
+                            "{}        {};\n{}    }};\n{}}}\n",
+                            ind, db_break, ind, ind
+                        ));
+                    }
                 }
             }
             StmtKind::Assign {
@@ -1480,8 +1961,6 @@ pub fn emit_zig_stmts(
                     let r = &gen.spec.resources[ri];
                     if field_name == "state" && !r.states.is_empty() {
                         ValueType::State { res_idx: ri }
-                    } else if field_name == "id" {
-                        ValueType::Key
                     } else {
                         r.fields
                             .iter()
@@ -1495,51 +1974,76 @@ pub fn emit_zig_stmts(
 
                 let id = gen.fresh_id();
                 let ov_name = format!("__ov_{}", id);
-                let needs_ov = matches!(expected_fty, ValueType::Int)
-                    && !matches!(value.kind, ExprKind::IntLit(_) | ExprKind::Ident { .. } | ExprKind::Field { .. });
+                let ee_name = format!("__ee_{}", id);
+                let needs_ov = expr_needs_overflow_flag(value);
+                let can_fail = expr_can_fail(value, false);
                 if needs_ov {
                     out.push_str(&format!(
                         "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
                         ind, ov_name, ind, ov_name
                     ));
                 }
+                if can_fail {
+                    out.push_str(&format!(
+                        "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                        ind, ee_name, ind, ee_name
+                    ));
+                }
                 let ctx = ExprCtx {
                     vars: var_types,
                     tx_conn_expr,
                     caller_actor_expr,
+                    caller_is_system_expr,
                     jwt_groups_expr,
                     ov_var: if needs_ov { Some(&ov_name) } else { None },
+                    eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                    use_zig_try: false,
                 };
-                // Note: foreign-key `ref` fields on a struct store `[]const u8` (`.id` when `value` is a `Resource`!).
                 let val_expr = if matches!(expected_fty, ValueType::Resource { .. }) {
                     emit_str_id_expr(value, &ctx, gen.spec)
                 } else {
                     emit_typed_value_expr(value, &expected_fty, &ctx, gen.spec)
                 };
 
-                let target_field = if field_name == "state" {
-                    "state".to_string()
-                } else if field_name == "id" {
-                    "id".to_string()
+                let target_field = if let Some(ri) = r_opt {
+                    res_field_zig_ident(&gen.spec.resources[ri], field_name)
                 } else {
                     zig_struct_field(field_name)
                 };
 
-                if needs_ov {
+                let is_ptr = bv_opt.as_ref().is_some_and(|v| v.is_ptr);
+                let prev_snap_opt = if active_tx.is_none() && r_opt.is_some() {
+                    let sv = format!("__asnap_{}", id);
+                    let deref = if is_ptr { ".*" } else { "" };
+                    out.push_str(&format!(
+                        "{}const {} = {}{};\n{}_ = .{{ &{} }};\n",
+                        ind, sv, rvar, deref, ind, sv
+                    ));
+                    Some(sv)
+                } else {
+                    None
+                };
+
+                if needs_ov || can_fail {
                     let tmp = format!("__av_{}", id);
                     out.push_str(&format!("{}const {} = {};\n", ind, tmp, val_expr));
-                    if let Some(tx) = active_tx {
-                        out.push_str(&format!(
-                            "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
-                            ind, ov_name, tx.blk_label
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "{}if ({}) {};\n",
-                            ind,
-                            ov_name,
-                            emit_break_outcome(mode, "RuleViolation")
-                        ));
+                    if can_fail {
+                        emit_eval_err_check(mode, active_tx, &ee_name, ind, out);
+                    }
+                    if needs_ov {
+                        if let Some(tx) = active_tx {
+                            out.push_str(&format!(
+                                "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
+                                ind, ov_name, tx.blk_label
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "{}if ({}) {};\n",
+                                ind,
+                                ov_name,
+                                emit_break_outcome(mode, "RuleViolation")
+                            ));
+                        }
                     }
                     out.push_str(&format!("{}{}.{} = {};\n", ind, rvar, target_field, tmp));
                 } else {
@@ -1547,8 +2051,17 @@ pub fn emit_zig_stmts(
                 }
 
                 if let Some(ri) = r_opt {
-                    let is_ptr = bv_opt.as_ref().is_some_and(|v| v.is_ptr);
-                    emit_zig_pg_save(gen, mode, ri, &rvar, is_ptr, active_tx, ind, out);
+                    emit_zig_pg_save(
+                        gen,
+                        mode,
+                        ri,
+                        &rvar,
+                        is_ptr,
+                        prev_snap_opt.as_deref(),
+                        active_tx,
+                        ind,
+                        out,
+                    );
                 }
             }
             StmtKind::Create {
@@ -1584,17 +2097,13 @@ pub fn emit_zig_stmts(
                     out.push_str(&format!("{}{} = .{{}};\n", ind, vname));
                 }
 
-                let mut has_id = false;
+                let mut specified_fields: HashSet<&str> = HashSet::new();
                 for (fname, fexpr) in fields {
-                    if fname == "id" {
-                        has_id = true;
-                    }
+                    specified_fields.insert(fname.as_str());
                     let expected_fty = if let Some(ri) = ri_opt {
                         let r = &gen.spec.resources[ri];
                         if fname == "state" && !r.states.is_empty() {
                             ValueType::State { res_idx: ri }
-                        } else if fname == "id" {
-                            ValueType::Key
                         } else {
                             r.fields
                                 .iter()
@@ -1608,62 +2117,97 @@ pub fn emit_zig_stmts(
 
                     let fid = gen.fresh_id();
                     let ov_name = format!("__ov_{}", fid);
-                    let needs_ov = matches!(expected_fty, ValueType::Int)
-                        && !matches!(fexpr.kind, ExprKind::IntLit(_) | ExprKind::Ident { .. } | ExprKind::Field { .. });
+                    let ee_name = format!("__ee_{}", fid);
+                    let needs_ov = expr_needs_overflow_flag(fexpr);
+                    let can_fail = expr_can_fail(fexpr, false);
                     if needs_ov {
                         out.push_str(&format!(
                             "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
                             ind, ov_name, ind, ov_name
                         ));
                     }
+                    if can_fail {
+                        out.push_str(&format!(
+                            "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                            ind, ee_name, ind, ee_name
+                        ));
+                    }
                     let ctx = ExprCtx {
                         vars: var_types,
                         tx_conn_expr,
                         caller_actor_expr,
+                        caller_is_system_expr,
                         jwt_groups_expr,
                         ov_var: if needs_ov { Some(&ov_name) } else { None },
+                        eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                        use_zig_try: false,
                     };
                     let val_s = if matches!(expected_fty, ValueType::Resource { .. }) {
                         emit_str_id_expr(fexpr, &ctx, gen.spec)
                     } else {
                         emit_typed_value_expr(fexpr, &expected_fty, &ctx, gen.spec)
                     };
-                    let zfield = if fname == "state" {
-                        "state".to_string()
-                    } else if fname == "id" {
-                        "id".to_string()
+                    let zfield = if let Some(ri) = ri_opt {
+                        res_field_zig_ident(&gen.spec.resources[ri], fname)
                     } else {
                         zig_struct_field(fname)
                     };
-                    if needs_ov {
+                    if needs_ov || can_fail {
                         let tmp = format!("__fv_{}", fid);
                         out.push_str(&format!("{}const {} = {};\n", ind, tmp, val_s));
-                        if let Some(tx) = active_tx {
-                            out.push_str(&format!(
-                                "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
-                                ind, ov_name, tx.blk_label
-                            ));
-                        } else {
-                            out.push_str(&format!(
-                                "{}if ({}) {};\n",
-                                ind,
-                                ov_name,
-                                emit_break_outcome(mode, "RuleViolation")
-                            ));
+                        if can_fail {
+                            emit_eval_err_check(mode, active_tx, &ee_name, ind, out);
+                        }
+                        if needs_ov {
+                            if let Some(tx) = active_tx {
+                                out.push_str(&format!(
+                                    "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
+                                    ind, ov_name, tx.blk_label
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "{}if ({}) {};\n",
+                                    ind,
+                                    ov_name,
+                                    emit_break_outcome(mode, "RuleViolation")
+                                ));
+                            }
                         }
                         out.push_str(&format!("{}{}.{} = {};\n", ind, vname, zfield, tmp));
                     } else {
                         out.push_str(&format!("{}{}.{} = {};\n", ind, vname, zfield, val_s));
                     }
                 }
-                if !has_id {
+
+                // Generate a 128-bit CSPRNG primary key (`{tbl}-{32 hex}`), failing cleanly on OOM.
+                let prefix_lit = zig_str_lit(&res_sql_table(gen.spec, res_name));
+                if let Some(tx) = active_tx {
                     out.push_str(&format!(
-                        "{}{}.id = std.fmt.allocPrint(arena, \"{}-{{d}}\", .{{g_trace_seq.fetchAdd(1, .monotonic)}}) catch \"id\";\n",
-                        ind, vname, sql_raw_ident(res_name)
+                        "{}{}.id = self.genResourceId(arena, {}) catch {{ __tx_err = TxFail.OutOfMemory; break :{}; }};\n",
+                        ind, vname, prefix_lit, tx.blk_label
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{}{}.id = self.genResourceId(arena, {}) catch {};\n",
+                        ind,
+                        vname,
+                        prefix_lit,
+                        emit_break_outcome(mode, "ResourceUnavailable")
                     ));
                 }
+
                 if let Some(ri) = ri_opt {
-                    emit_zig_pg_insert(gen, mode, ri, &vname, is_upsert, active_tx, ind, out);
+                    emit_zig_pg_insert(
+                        gen,
+                        mode,
+                        ri,
+                        &vname,
+                        is_upsert,
+                        &specified_fields,
+                        active_tx,
+                        ind,
+                        out,
+                    );
                 }
                 if let Some(vn) = var_name {
                     var_types.push(BoundVar {
@@ -1689,24 +2233,41 @@ pub fn emit_zig_stmts(
                         .position(|r| r.name == *target_name);
                     let id = gen.fresh_id();
                     let ov_name = format!("__ov_{}", id);
+                    let ee_name = format!("__ee_{}", id);
                     let kty = infer_expr_type(kexpr, var_types, gen.spec);
-                    let needs_ov = matches!(kty, ValueType::Int) && expr_needs_overflow_flag(kexpr);
+                    let needs_ov = expr_needs_overflow_flag(kexpr);
+                    let can_fail = expr_can_fail(kexpr, false);
                     if needs_ov {
                         out.push_str(&format!(
                             "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
                             ind, ov_name, ind, ov_name
                         ));
                     }
+                    if can_fail {
+                        out.push_str(&format!(
+                            "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                            ind, ee_name, ind, ee_name
+                        ));
+                    }
                     let ctx = ExprCtx {
                         vars: var_types,
                         tx_conn_expr,
                         caller_actor_expr,
+                        caller_is_system_expr,
                         jwt_groups_expr,
                         ov_var: if needs_ov { Some(&ov_name) } else { None },
+                        eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                        use_zig_try: false,
                     };
                     let key_str = emit_str_id_expr(kexpr, &ctx, gen.spec);
                     let key_var = format!("__dk_{}", id);
-                    out.push_str(&format!("{}const {}: []const u8 = {};\n", ind, key_var, key_str));
+                    out.push_str(&format!(
+                        "{}const {}: []const u8 = {};\n",
+                        ind, key_var, key_str
+                    ));
+                    if can_fail {
+                        emit_eval_err_check(mode, active_tx, &ee_name, ind, out);
+                    }
                     if needs_ov {
                         if let Some(tx) = active_tx {
                             out.push_str(&format!(
@@ -1722,40 +2283,79 @@ pub fn emit_zig_stmts(
                             ));
                         }
                     }
-                    let tbl = sql_zig_quote(target_name);
-                    // Also match single-column TEXT unique index (e.g. `delete ConversionCancellation by(conv_id)`)
-                    let single_uniq_text_col = ri_opt.and_then(|ri| {
+                    let tbl = res_sql_zig_quote(gen.spec, target_name);
+                    let extra_where = ri_opt.and_then(|ri| {
                         let r = &gen.spec.resources[ri];
-                        r.indexes.iter().find_map(|ix| {
-                            if ix.is_unique && ix.columns.len() == 1 {
-                                let cname = &ix.columns[0];
-                                let is_text = r.fields.iter().any(|f| {
-                                    f.name == *cname
-                                        && matches!(
-                                            f.ty,
+                        if kty == ValueType::Int {
+                            let ucol = r
+                                .indexes
+                                .iter()
+                                .find_map(|ix| {
+                                    if ix.is_unique && ix.columns.len() == 1 {
+                                        let cname = &ix.columns[0];
+                                        if r.fields
+                                            .iter()
+                                            .any(|f| f.name == *cname && f.ty == ValueType::Int)
+                                        {
+                                            return Some(res_col_zig_quote(r, cname));
+                                        }
+                                    }
+                                    None
+                                })
+                                .or_else(|| {
+                                    find_resource_field(r, "id").and_then(|rf| {
+                                        if rf.decl.ty == ValueType::Int {
+                                            Some(rf.sql_zig_quote())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            ucol.map(|c| format!(" OR {} = $1::bigint", c))
+                        } else {
+                            let ucol = r
+                                .indexes
+                                .iter()
+                                .find_map(|ix| {
+                                    if ix.is_unique && ix.columns.len() == 1 {
+                                        let cname = &ix.columns[0];
+                                        let is_text = r.fields.iter().any(|f| {
+                                            f.name == *cname
+                                                && matches!(
+                                                    f.ty,
+                                                    ValueType::Key
+                                                        | ValueType::Actor
+                                                        | ValueType::Resource { .. }
+                                                )
+                                        });
+                                        if is_text {
+                                            return Some(res_col_zig_quote(r, cname));
+                                        }
+                                    }
+                                    None
+                                })
+                                .or_else(|| {
+                                    find_resource_field(r, "id").and_then(|rf| {
+                                        if matches!(
+                                            rf.decl.ty,
                                             ValueType::Key
                                                 | ValueType::Actor
                                                 | ValueType::Resource { .. }
-                                        )
+                                        ) {
+                                            Some(rf.sql_zig_quote())
+                                        } else {
+                                            None
+                                        }
+                                    })
                                 });
-                                if is_text {
-                                    Some(sql_zig_quote(cname))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
+                            ucol.map(|c| format!(" OR {} = $1", c))
+                        }
                     });
-                    let del_sql = if let Some(ref ucol) = single_uniq_text_col {
-                        format!(
-                            "DELETE FROM {} WHERE \\\"id\\\" = $1 OR {} = $1 RETURNING \\\"id\\\"",
-                            tbl, ucol
-                        )
-                    } else {
-                        format!("DELETE FROM {} WHERE \\\"id\\\" = $1 RETURNING \\\"id\\\"", tbl)
-                    };
+                    let del_sql = format!(
+                        "DELETE FROM {} WHERE \\\"id\\\" = $1{} RETURNING \\\"id\\\"",
+                        tbl,
+                        extra_where.as_deref().unwrap_or("")
+                    );
                     if let Some(tx) = active_tx {
                         out.push_str(&format!(
                             "{}{{\n\
@@ -1775,15 +2375,7 @@ pub fn emit_zig_stmts(
                         }
                         out.push_str(&format!("{}}}\n", ind));
                     } else {
-                        let db_break = emit_break_outcome(mode, "ResourceUnavailable");
-                        out.push_str(&format!(
-                            "{}{{\n\
-                             {}    const __dc = self.pg_pool.acquire() catch {};\n\
-                             {}    defer self.pg_pool.release(__dc);\n\
-                             {}    _ = __dc.query(arena, \"{}\", &.{{ {} }}) catch {};\n\
-                             {}}}\n",
-                            ind, ind, db_break, ind, ind, del_sql, key_var, db_break, ind
-                        ));
+                        emit_outside_tx_delete(gen, mode, &del_sql, &key_var, ind, out);
                     }
                 } else if let Some(bv) = var_types
                     .iter()
@@ -1792,7 +2384,7 @@ pub fn emit_zig_stmts(
                     .cloned()
                 {
                     if let ValueType::Resource { name: rname, .. } = &bv.ty {
-                        let tbl = sql_zig_quote(rname);
+                        let tbl = res_sql_zig_quote(gen.spec, rname);
                         let ri_opt = gen.spec.resources.iter().position(|r| r.name == *rname);
                         if let Some(tx) = active_tx {
                             out.push_str(&format!(
@@ -1808,15 +2400,9 @@ pub fn emit_zig_stmts(
                                 }
                             }
                         } else {
-                            let db_break = emit_break_outcome(mode, "ResourceUnavailable");
-                            out.push_str(&format!(
-                                "{}{{\n\
-                                 {}    const __dc = self.pg_pool.acquire() catch {};\n\
-                                 {}    defer self.pg_pool.release(__dc);\n\
-                                 {}    _ = __dc.query(arena, \"DELETE FROM {} WHERE \\\"id\\\" = $1\", &.{{ {}.id }}) catch {};\n\
-                                 {}}}\n",
-                                ind, ind, db_break, ind, ind, tbl, bv.zig_ident, db_break, ind
-                            ));
+                            let del_sql = format!("DELETE FROM {} WHERE \\\"id\\\" = $1", tbl);
+                            let key_expr = format!("{}.id", bv.zig_ident);
+                            emit_outside_tx_delete(gen, mode, &del_sql, &key_expr, ind, out);
                         }
                     }
                 }
@@ -1933,9 +2519,10 @@ pub fn emit_zig_stmts(
             } => {
                 let call_id = gen.fresh_id();
                 let cp = act_type_prefix(gen.spec, callee);
-                let csn = fn_slug(callee);
+                let csn = act_fn_slug(gen.spec, callee);
                 let callee_act = gen.spec.actions.iter().find(|a| a.name == *callee);
                 let is_be = *best_effort || callee_act.is_some_and(|a| a.best_effort);
+                let caller_sys = caller_sys_zig_expr(gen.spec, mode);
                 let call_args = emit_call_arg_bindings(
                     gen,
                     mode,
@@ -1951,7 +2538,7 @@ pub fn emit_zig_stmts(
                 out.push_str(&format!(
                     "{}var {}: {}Result = .{{ .outcome = .Ok }};\n\
                      {}for (0..{}) |_| {{\n\
-                     {}    {} = self.httpCall_{}(arena, {}{});\n\
+                     {}    {} = self.httpCall_{}(arena, {}, {}{});\n\
                      {}    if ({}.outcome == .Ok) break;\n\
                      {}}}\n",
                     ind,
@@ -1963,6 +2550,7 @@ pub fn emit_zig_stmts(
                     rname,
                     csn,
                     tc_ptr_expr,
+                    caller_sys,
                     call_args,
                     ind,
                     rname,
@@ -1970,8 +2558,8 @@ pub fn emit_zig_stmts(
                 ));
                 if !is_be {
                     out.push_str(&format!("{}if ({}.outcome != .Ok) {{\n", ind, rname));
-                    if active_tx.is_some() {
-                        out.push_str(&format!("{}    _ = __tx.simpleQuery(\"ROLLBACK\") catch {{}};\n", ind));
+                    if let Some(tx) = active_tx {
+                        emit_tx_rollback_and_release(tx, true, &format!("{}    ", ind), out);
                     }
                     emit_zig_failure_dispatch(
                         gen,
@@ -1983,6 +2571,8 @@ pub fn emit_zig_stmts(
                         out,
                     );
                     out.push_str(&format!("{}}}\n", ind));
+                } else {
+                    out.push_str(&format!("{}_ = .{{ &{} }};\n", ind, rname));
                 }
             }
             StmtKind::LetCall {
@@ -1995,12 +2585,13 @@ pub fn emit_zig_stmts(
             } => {
                 let call_id = gen.fresh_id();
                 let cp = act_type_prefix(gen.spec, callee);
-                let csn = fn_slug(callee);
+                let csn = act_fn_slug(gen.spec, callee);
                 let callee_act = gen.spec.actions.iter().find(|a| a.name == *callee);
                 let is_be = *best_effort || callee_act.is_some_and(|a| a.best_effort);
                 let c_ret = callee_act
                     .and_then(|a| a.return_type.clone())
                     .unwrap_or(ValueType::Int);
+                let caller_sys = caller_sys_zig_expr(gen.spec, mode);
                 let call_args = emit_call_arg_bindings(
                     gen,
                     mode,
@@ -2016,7 +2607,7 @@ pub fn emit_zig_stmts(
                 out.push_str(&format!(
                     "{}var {}: {}Result = .{{ .outcome = .Ok }};\n\
                      {}for (0..{}) |_| {{\n\
-                     {}    {} = self.httpCall_{}(arena, {}{});\n\
+                     {}    {} = self.httpCall_{}(arena, {}, {}{});\n\
                      {}    if ({}.outcome == .Ok) break;\n\
                      {}}}\n",
                     ind,
@@ -2028,6 +2619,7 @@ pub fn emit_zig_stmts(
                     rname,
                     csn,
                     tc_ptr_expr,
+                    caller_sys,
                     call_args,
                     ind,
                     rname,
@@ -2035,8 +2627,8 @@ pub fn emit_zig_stmts(
                 ));
                 if !is_be {
                     out.push_str(&format!("{}if ({}.outcome != .Ok) {{\n", ind, rname));
-                    if active_tx.is_some() {
-                        out.push_str(&format!("{}    _ = __tx.simpleQuery(\"ROLLBACK\") catch {{}};\n", ind));
+                    if let Some(tx) = active_tx {
+                        emit_tx_rollback_and_release(tx, true, &format!("{}    ", ind), out);
                     }
                     emit_zig_failure_dispatch(
                         gen,
@@ -2081,86 +2673,159 @@ pub fn emit_zig_stmts(
                 });
             }
             StmtKind::Return { value } => match mode {
-                FlowMode::Action { act, ret_ty, .. } => {
-                    let id = gen.fresh_id();
-                    let ret_var = format!("__ret_{}", id);
-                    if let Some(rt) = ret_ty {
-                        let ov_name = format!("__ov_{}", id);
-                        let needs_ov = matches!(rt, ValueType::Int)
-                            && !matches!(value.kind, ExprKind::IntLit(_) | ExprKind::Ident { .. } | ExprKind::Field { .. });
-                        if needs_ov {
-                            out.push_str(&format!(
-                                "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
-                                ind, ov_name, ind, ov_name
-                            ));
-                        }
-                        let ctx = ExprCtx {
-                            vars: var_types,
-                            tx_conn_expr,
-                            caller_actor_expr,
-                            jwt_groups_expr,
-                            ov_var: if needs_ov { Some(&ov_name) } else { None },
-                        };
-                        let v = emit_typed_value_expr(value, rt, &ctx, gen.spec);
-                        out.push_str(&format!(
-                            "{}const {}: {} = {};\n",
-                            ind,
-                            ret_var,
-                            zig_value_type(gen.spec, rt, true),
-                            v
-                        ));
-                        if needs_ov {
-                            if let Some(tx) = active_tx {
-                                out.push_str(&format!(
-                                    "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
-                                    ind, ov_name, tx.blk_label
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "{}if ({}) break :__body_blk .{{ .outcome = .RuleViolation }};\n",
-                                    ind, ov_name
-                                ));
+                FlowMode::Action {
+                    act,
+                    ret_ty,
+                    in_comp,
+                    current_branch,
+                    header_only_calls,
+                    ..
+                } => {
+                    if *in_comp {
+                        let br_cat = current_branch
+                            .map(|b| b.category.as_str())
+                            .unwrap_or("ResourceUnavailable");
+                        let br_cat_m = outcome_enum_member(act, br_cat);
+                        if let Some(br) = current_branch {
+                            let mut br_body_spawns = HashSet::new();
+                            collect_body_spawns(&br.body, &mut br_body_spawns);
+                            for sp in &br.spawns {
+                                if !br_body_spawns.contains(sp) {
+                                    emit_header_spawn(
+                                        gen, mode, sp, var_types, active_tx, ind, out,
+                                    );
+                                }
                             }
                         }
+                        if let Some(tx) = active_tx {
+                            emit_tx_commit_validation(gen, mode, tx, ind, out);
+                            out.push_str(&format!(
+                                "{}if (__tx_err != null) break :{};\n\
+                                 {}__tx.commit() catch {{ __tx_err = TxFail.Db; break :{}; }};\n",
+                                ind, tx.blk_label, ind, tx.blk_label
+                            ));
+                        }
+                        out.push_str(&format!(
+                            "{}break :__body_blk .{{ .outcome = .{} }};\n",
+                            ind, br_cat_m
+                        ));
+                    } else {
+                        let id = gen.fresh_id();
+                        let ret_var = format!("__ret_{}", id);
+                        let ok_m = outcome_enum_member(act, "Ok");
+                        let rule_m = outcome_enum_member(act, "RuleViolation");
+                        if let Some(rt) = ret_ty {
+                            let ov_name = format!("__ov_{}", id);
+                            let ee_name = format!("__ee_{}", id);
+                            let needs_ov = expr_needs_overflow_flag(value);
+                            let is_res_struct = matches!(rt, ValueType::Resource { .. });
+                            let can_fail = expr_can_fail(value, is_res_struct);
+                            if needs_ov {
+                                out.push_str(&format!(
+                                    "{}var {}: bool = false;\n{}_ = .{{ &{} }};\n",
+                                    ind, ov_name, ind, ov_name
+                                ));
+                            }
+                            if can_fail {
+                                out.push_str(&format!(
+                                    "{}var {}: ?TxFail = null;\n{}_ = .{{ &{} }};\n",
+                                    ind, ee_name, ind, ee_name
+                                ));
+                            }
+                            let ctx = ExprCtx {
+                                vars: var_types,
+                                tx_conn_expr,
+                                caller_actor_expr,
+                                caller_is_system_expr,
+                                jwt_groups_expr,
+                                ov_var: if needs_ov { Some(&ov_name) } else { None },
+                                eval_err_var: if can_fail { Some(&ee_name) } else { None },
+                                use_zig_try: false,
+                            };
+                            let v = emit_typed_value_expr(value, rt, &ctx, gen.spec);
+                            out.push_str(&format!(
+                                "{}const {}: {} = {};\n",
+                                ind,
+                                ret_var,
+                                zig_value_type(gen.spec, rt, true),
+                                v
+                            ));
+                            if can_fail {
+                                emit_eval_err_check(mode, active_tx, &ee_name, ind, out);
+                            }
+                            if needs_ov {
+                                if let Some(tx) = active_tx {
+                                    out.push_str(&format!(
+                                        "{}if ({}) {{ __tx_err = TxFail.Rule; break :{}; }}\n",
+                                        ind, ov_name, tx.blk_label
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "{}if ({}) break :__body_blk .{{ .outcome = .{} }};\n",
+                                        ind, ov_name, rule_m
+                                    ));
+                                }
+                            }
+                        }
+                        for callee in *header_only_calls {
+                            emit_header_call(gen, mode, callee, var_types, active_tx, ind, out);
+                        }
+                        if let Some(ok_br) = current_branch {
+                            let mut ok_body_spawns = HashSet::new();
+                            collect_body_spawns(&ok_br.body, &mut ok_body_spawns);
+                            for sp in &ok_br.spawns {
+                                if !ok_body_spawns.contains(sp) {
+                                    emit_header_spawn(
+                                        gen, mode, sp, var_types, active_tx, ind, out,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(tx) = active_tx {
+                            emit_tx_commit_validation(gen, mode, tx, ind, out);
+                            out.push_str(&format!(
+                                "{}if (__tx_err != null) break :{};\n\
+                                 {}__tx.commit() catch {{ __tx_err = TxFail.Db; break :{}; }};\n",
+                                ind, tx.blk_label, ind, tx.blk_label
+                            ));
+                        }
+                        if ret_ty.is_some() {
+                            out.push_str(&format!(
+                                "{}break :__body_blk .{{ .outcome = .{}, .value = {} }};\n",
+                                ind, ok_m, ret_var
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "{}break :__body_blk .{{ .outcome = .{} }};\n",
+                                ind, ok_m
+                            ));
+                        }
                     }
-                    // Header-only spawns on `on Ok` branch before returning
-                    if let Some(ok_br) = act
-                        .branches
-                        .iter()
-                        .find(|b| matches!(b.category, ErrorCategory::Ok))
-                    {
-                        let mut ok_body_spawns = HashSet::new();
-                        collect_body_spawns(&ok_br.body, &mut ok_body_spawns);
-                        for sp in &ok_br.spawns {
-                            if !ok_body_spawns.contains(sp) {
+                }
+                FlowMode::Event {
+                    current_handler, ..
+                } => {
+                    if let Some(h) = current_handler {
+                        let mut body_callees = HashSet::new();
+                        collect_body_callees(&h.body, &mut body_callees);
+                        for hc in &h.calls {
+                            if !body_callees.contains(hc) {
+                                emit_header_call(gen, mode, hc, var_types, active_tx, ind, out);
+                            }
+                        }
+                        let mut body_spawns = HashSet::new();
+                        collect_body_spawns(&h.body, &mut body_spawns);
+                        for sp in &h.spawns {
+                            if !body_spawns.contains(sp) {
                                 emit_header_spawn(gen, mode, sp, var_types, active_tx, ind, out);
                             }
                         }
                     }
                     if let Some(tx) = active_tx {
-                        // Validate dirty rows + COMMIT `__tx` cleanly before returning!
-                        emit_tx_commit_validation(gen, tx, ind, out);
+                        emit_tx_commit_validation(gen, mode, tx, ind, out);
                         out.push_str(&format!(
                             "{}if (__tx_err != null) break :{};\n\
-                             {}__tx.simpleQuery(\"COMMIT\") catch {{ __tx_err = TxFail.Db; break :{}; }};\n",
-                            ind, tx.blk_label, ind, tx.blk_label
-                        ));
-                    }
-                    if ret_ty.is_some() {
-                        out.push_str(&format!(
-                            "{}break :__body_blk .{{ .outcome = .Ok, .value = {} }};\n",
-                            ind, ret_var
-                        ));
-                    } else {
-                        out.push_str(&format!("{}break :__body_blk .{{ .outcome = .Ok }};\n", ind));
-                    }
-                }
-                FlowMode::Event => {
-                    if let Some(tx) = active_tx {
-                        emit_tx_commit_validation(gen, tx, ind, out);
-                        out.push_str(&format!(
-                            "{}if (__tx_err != null) break :{};\n\
-                             {}__tx.simpleQuery(\"COMMIT\") catch {{ __tx_err = TxFail.Db; break :{}; }};\n",
+                             {}__tx.commit() catch {{ __tx_err = TxFail.Db; break :{}; }};\n",
                             ind, tx.blk_label, ind, tx.blk_label
                         ));
                     }
@@ -2168,5 +2833,81 @@ pub fn emit_zig_stmts(
                 }
             },
         }
+
+        if terminates_here {
+            break;
+        }
+    }
+}
+
+fn emit_outside_tx_delete(
+    gen: &StmtGen,
+    mode: &FlowMode,
+    del_sql: &str,
+    key_expr: &str,
+    ind: &str,
+    out: &mut String,
+) {
+    let db_break = emit_break_outcome(mode, "ResourceUnavailable");
+    let rule_break = emit_break_outcome(mode, "RuleViolation");
+    out.push_str(&format!("{}{{\n", ind));
+    let inner = format!("{}    ", ind);
+    emit_acquire_op_conn("__dc", "__opt_dc", &db_break, &inner, out);
+    if gen.has_db_rules {
+        let (actor_e, is_sys_e, groups_e, _) = flow_auth_exprs(mode);
+        out.push_str(&format!(
+            "{}    __dc.simpleQuery(\"BEGIN\") catch {};\n\
+             {}    _ = __dc.query(arena, \"{}\", &.{{ {} }}) catch {{\n\
+             {}        _ = __dc.simpleQuery(\"ROLLBACK\") catch {{}};\n\
+             {}        {};\n\
+             {}    }};\n\
+             {}    const __db_ok = self.validateDbRules(arena, __dc, {}, {}, {}) catch {{\n\
+             {}        _ = __dc.simpleQuery(\"ROLLBACK\") catch {{}};\n\
+             {}        {};\n\
+             {}    }};\n\
+             {}    if (!__db_ok) {{\n\
+             {}        _ = __dc.simpleQuery(\"ROLLBACK\") catch {{}};\n\
+             {}        {};\n\
+             {}    }}\n\
+             {}    __dc.commit() catch {{\n\
+             {}        _ = __dc.simpleQuery(\"ROLLBACK\") catch {{}};\n\
+             {}        {};\n\
+             {}    }};\n\
+             {}}}\n",
+            ind,
+            db_break,
+            ind,
+            del_sql,
+            key_expr,
+            ind,
+            ind,
+            db_break,
+            ind,
+            ind,
+            actor_e,
+            is_sys_e,
+            groups_e,
+            ind,
+            ind,
+            db_break,
+            ind,
+            ind,
+            ind,
+            ind,
+            rule_break,
+            ind,
+            ind,
+            ind,
+            ind,
+            db_break,
+            ind,
+            ind
+        ));
+    } else {
+        out.push_str(&format!(
+            "{}    _ = __dc.query(arena, \"{}\", &.{{ {} }}) catch {};\n\
+             {}}}\n",
+            ind, del_sql, key_expr, db_break, ind
+        ));
     }
 }
