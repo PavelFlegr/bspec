@@ -467,12 +467,14 @@ fn run_command() {
 
     if args[1] == "diff" {
         let mut target_layer: Option<String> = None;
+        // Last `--solver` wins, like every other flag; applied once after parsing.
+        let mut solver: Option<String> = None;
         let mut paths: Vec<String> = Vec::new();
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
-                "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
+                "--solver" => solver = Some(flag_value(&args, &mut i).to_string()),
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
                     break;
@@ -481,6 +483,9 @@ fn run_command() {
                 p => paths.push(p.to_string()),
             }
             i += 1;
+        }
+        if let Some(name) = &solver {
+            select_solver_or_exit(name);
         }
         let [old_path, new_path] = paths.as_slice() else {
             usage_error("diff takes exactly two files: <old.bspec> <new.bspec>");
@@ -507,12 +512,14 @@ fn run_command() {
 
     if args[1] == "optimize" {
         let mut target_layer: Option<String> = None;
+        // Last `--solver` wins, like every other flag; applied once after parsing.
+        let mut solver: Option<String> = None;
         let mut paths: Vec<String> = Vec::new();
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
-                "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
+                "--solver" => solver = Some(flag_value(&args, &mut i).to_string()),
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
                     break;
@@ -521,6 +528,9 @@ fn run_command() {
                 p => paths.push(p.to_string()),
             }
             i += 1;
+        }
+        if let Some(name) = &solver {
+            select_solver_or_exit(name);
         }
         if paths.is_empty() {
             print_usage();
@@ -701,6 +711,8 @@ fn run_command() {
         json_mode: false,
     };
     let mut target_layer: Option<String> = None;
+    // Last `--solver` wins, like every other flag; applied once after parsing.
+    let mut solver: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
 
     let mut i = 2;
@@ -708,7 +720,7 @@ fn run_command() {
         match args[i].as_str() {
             "--json" => opts.json_mode = true,
             "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
-            "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
+            "--solver" => solver = Some(flag_value(&args, &mut i).to_string()),
             "--scope" => {
                 let value = flag_value(&args, &mut i);
                 opts.scope = match value.parse() {
@@ -724,6 +736,9 @@ fn run_command() {
             p => paths.push(p.to_string()),
         }
         i += 1;
+    }
+    if let Some(name) = &solver {
+        select_solver_or_exit(name);
     }
 
     if paths.is_empty() {
