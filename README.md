@@ -110,6 +110,41 @@ is the file the line and column refer to (an imported file, if the finding is lo
 findings already listed for an earlier view. When the check could not run, the report is
 `{"file":...,"layer":...,"scope":...,"errors":[...],"findings":[],"finding_count":0}` (exit 2).
 
+### Optional z3 Backend
+The built-in solver is the default and needs nothing installed. `check`, `optimize` and `diff`
+take `--solver z3` to send every SMT query to [z3](https://github.com/Z3Prover/z3) instead
+(`--solver builtin` is the default); the web studio uses z3 when started with `BSPEC_SOLVER=z3`.
+z3 is not linked: each solving thread runs one `z3 -in` process and talks SMT-LIB2 to it over
+pipes, so the build keeps zero Cargo dependencies.
+
+```bash
+./target/release/bspec-rs check --solver z3 examples/layered/engineering.bspec
+BSPEC_Z3=/opt/z3/bin/z3 BSPEC_SOLVER=z3 ./target/release/bspec-rs serve --port 8090
+```
+
+- **Where z3 is looked up:** `BSPEC_Z3` (the `z3` binary, or `libz3.so`, next to which the binary
+  is used); otherwise `z3` on `PATH`; otherwise `third_party/z3/bin/z3` or
+  `bspec/third_party/z3/bin/z3` in any directory above the current directory or the executable.
+  If z3 is asked for but not found (or does not run), the command fails with exit status 2
+  before checking anything.
+- **Semantics:** the same questions with the same meaning: integers are unbounded (z3's
+  bignums, so coefficients near the 64-bit limits are exact), a `LinExpr` that overflowed while
+  being built is still `INCONCLUSIVE`, and a model value outside 64 bits makes the query
+  undecided (as with the built-in solver). z3's `unknown` and each query's time limit
+  (`BSPEC_Z3_TIMEOUT_MS`, default 10000, the counterpart of the built-in search budget) give
+  `INCONCLUSIVE`. Model-value preferences (`Solver::prefer_value`) are ignored: they never
+  change an answer, only which counterexample is shown, so counterexample values may differ.
+  The studio's time budget and cancellation also stop a running z3 query (the process is killed
+  and restarted).
+- **When to use it:** as a second opinion on a spec with `INCONCLUSIVE` findings (z3 decides
+  most integer problems the built-in branch-and-bound gives up on), and as a reference oracle
+  when testing the built-in solver (`src/smt/z3/tests.rs`; debug builds also check every z3
+  model against the query). It is not the default because it is slower on bspec's queries:
+  thousands of small, easy problems per spec, where z3's own solving time (not the pipe)
+  exceeds the built-in solver's — about 6-10x on a typical spec.
+- `BSPEC_Z3_LOG=<file>` appends every query's SMT-LIB2 text to `<file>`, for replaying a run's
+  queries in z3 alone.
+
 ### Web Studio (SQLite + Live Verification)
 ```bash
 ./target/release/bspec-rs serve --port 8090 --db bspec.db

@@ -1,6 +1,7 @@
 mod cdcl;
 pub mod rat;
 pub mod simplex;
+pub mod z3;
 
 /// Cooperative cancellation of solver work, for callers that must stay responsive (the web
 /// studio verifies on one worker thread and must move on when a view's time budget is spent
@@ -463,6 +464,9 @@ impl Solver {
     fn search(&self, work_budget: usize, preferred: &[[BoolExpr; 2]]) -> SatResult {
         if cancellation::should_stop() {
             return SatResult::Unknown;
+        }
+        if z3::is_selected() {
+            return z3::check_sat(self, work_budget);
         }
         let mut cnf = CnfBuilder::new(self.num_bool_vars, self.num_int_vars);
         for a in &self.assertions {
