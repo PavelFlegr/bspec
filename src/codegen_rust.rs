@@ -149,6 +149,21 @@ fn fnv1a_64_const(s: &str) -> i64 {
     h as i64
 }
 
+fn is_compact_str_field(ty: &ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::Key | ValueType::Actor | ValueType::Resource { .. } | ValueType::State { .. } | ValueType::Unknown
+    )
+}
+
+fn rust_field_type(ty: &ValueType) -> String {
+    if is_compact_str_field(ty) {
+        "CompactString".to_string()
+    } else {
+        rust_owned_type(ty, false)
+    }
+}
+
 fn rust_owned_type(ty: &ValueType, struct_for_res: bool) -> String {
     match ty {
         ValueType::Int => "i64".to_string(),
@@ -355,6 +370,7 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          webpki-roots = \"0.26\"\n\
          http-body-util = \"0.1\"\n\
          bytes = \"1\"\n\
+         compact_str = \"0.10\"\n\
          jsonwebtoken = {{ version = \"12\", features = [\"rust_crypto\"] }}\n\
          serde = {{ version = \"1\", features = [\"derive\"] }}\n\
          serde_json = \"1\"\n\
@@ -535,6 +551,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          use std::sync::Arc;\n\
          use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n\
          use bytes::Bytes;\n\
+         use compact_str::{format_compact, CompactString};\n\
          use deadpool_postgres::{Object, Pool};\n\
          use http_body_util::{BodyExt, Full};\n\
          use hyper::body::Incoming;\n\
@@ -654,7 +671,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         }
 
         out.push_str(&format!(
-            "#[derive(Clone, Default, PartialEq, Eq)]\npub struct {} {{\n    pub id: String,\n",
+            "#[derive(Clone, Default, PartialEq, Eq)]\npub struct {} {{\n    pub id: CompactString,\n",
             rp
         ));
         if !r.states.is_empty() {
@@ -664,7 +681,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             out.push_str(&format!(
                 "    pub {}: {},\n",
                 to_snake(&f.name),
-                rust_owned_type(&f.ty, false)
+                rust_field_type(&f.ty)
             ));
         }
         out.push_str("    pub version: i64,\n}\n\n");
@@ -704,7 +721,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                 }
             }
         }
-        out.push_str("        true\n    }\n\n    #[inline(always)]\n    pub fn from_row(row: &tokio_postgres::Row) -> Self {\n        Self {\n            id: row.get::<_, String>(\"id\"),\n");
+        out.push_str("        true\n    }\n\n    #[inline(always)]\n    pub fn from_row(row: &tokio_postgres::Row) -> Self {\n        Self {\n            id: CompactString::new(row.get::<_, &str>(\"id\")),\n");
         if !r.states.is_empty() {
             out.push_str(&format!(
                 "            state: {}State::from_db(row.get::<_, &str>(\"state\")),\n",
@@ -712,12 +729,20 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             ));
         }
         for f in &r.fields {
-            out.push_str(&format!(
-                "            {}: row.get::<_, {}>(\"{}\"),\n",
-                to_snake(&f.name),
-                rust_owned_type(&f.ty, false),
-                to_sql_ident(&f.name)
-            ));
+            if is_compact_str_field(&f.ty) {
+                out.push_str(&format!(
+                    "            {}: CompactString::new(row.get::<_, &str>(\"{}\")),\n",
+                    to_snake(&f.name),
+                    to_sql_ident(&f.name)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "            {}: row.get::<_, {}>(\"{}\"),\n",
+                    to_snake(&f.name),
+                    rust_owned_type(&f.ty, false),
+                    to_sql_ident(&f.name)
+                ));
+            }
         }
         out.push_str("            version: row.get::<_, i64>(\"version\"),\n        }\n    }\n}\n\n");
         let _ = rs;
@@ -1202,7 +1227,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             for p in &body_params {
                 let pn = to_snake(&p._name);
                 let v = if matches!(p.ty, ValueType::Resource { .. }) {
-                    format!("serde_json::json!({}.id)", pn)
+                    format!("serde_json::json!({}.id.as_str())", pn)
                 } else {
                     format!("serde_json::json!({})", pn)
                 };
@@ -2483,7 +2508,9 @@ fn emit_fused_stmts(
                     .find(|(n, _, _, _)| n == target_name)
                     .map(|(_, g, _, _)| g.clone())
                     .unwrap_or_else(|| to_snake(target_name));
-                let mut val_rs = emit_rust_expr(value, var_types, spec);
+                let val_rs = emit_rust_expr(value, var_types, spec);
+                let field_sn = to_snake(field_name);
+                let mut emitted_assign = false;
                 if let Some((_, _, ValueType::Resource { name: rname, .. }, _)) =
                     var_types.iter().rev().find(|(n, _, _, _)| n == target_name)
                 {
@@ -2495,7 +2522,12 @@ fn emit_fused_stmts(
                     {
                         match &fd.ty {
                             ValueType::Key | ValueType::Actor => {
-                                val_rs = format!("{}.to_string()", val_rs);
+                                // Buffer-reusing in-place update (zero heap alloc for <=24B or reused capacity)
+                                out.push_str(&format!(
+                                    "{}{}.{}.clear();\n{}{}.{}.push_str({});\n",
+                                    ind, rvar, field_sn, ind, rvar, field_sn, val_rs
+                                ));
+                                emitted_assign = true;
                             }
                             ValueType::Resource { .. } => {
                                 let is_res = matches!(value.ty, ValueType::Resource { .. })
@@ -2504,17 +2536,26 @@ fn emit_fused_stmts(
                                         .rev()
                                         .find(|(n, _, _, _)| n == name)
                                         .is_some_and(|(_, _, ty, _)| matches!(ty, ValueType::Resource { .. })));
-                                val_rs = if is_res {
-                                    format!("{}.id.clone()", val_rs)
+                                if is_res {
+                                    out.push_str(&format!(
+                                        "{}{}.{}.clone_from(&{}.id);\n",
+                                        ind, rvar, field_sn, val_rs
+                                    ));
                                 } else {
-                                    format!("{}.to_string()", val_rs)
-                                };
+                                    out.push_str(&format!(
+                                        "{}{}.{}.clear();\n{}{}.{}.push_str({});\n",
+                                        ind, rvar, field_sn, ind, rvar, field_sn, val_rs
+                                    ));
+                                }
+                                emitted_assign = true;
                             }
                             _ => {}
                         }
                     }
                 }
-                out.push_str(&format!("{}{}.{} = {};\n", ind, rvar, to_snake(field_name), val_rs));
+                if !emitted_assign {
+                    out.push_str(&format!("{}{}.{} = {};\n", ind, rvar, field_sn, val_rs));
+                }
                 if in_tx {
                     if let Some((_, _, ValueType::Resource { name: rname, .. }, _)) =
                         var_types.iter().rev().find(|(n, _, _, _)| n == target_name)
@@ -2560,10 +2601,10 @@ fn emit_fused_stmts(
                                     if is_res {
                                         v = format!("{}.id.clone()", v);
                                     } else {
-                                        v = format!("{}.to_string()", v);
+                                        v = format!("CompactString::new({})", v);
                                     }
                                 }
-                                ValueType::Key | ValueType::Actor => v = format!("{}.to_string()", v),
+                                ValueType::Key | ValueType::Actor => v = format!("CompactString::new({})", v),
                                 _ => {}
                             }
                         }
@@ -2577,7 +2618,7 @@ fn emit_fused_stmts(
                     .unwrap_or_else(|| "__item".to_string());
                 out.push_str(&format!("{}let mut {} = {};\n", ind, tmp_var, lit));
                 out.push_str(&format!(
-                    "{}if {}.id.is_empty() {{ {}.id = format!(\"{}-{{}}-{{}}\", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0), TRACE_SEQ.fetch_add(1, Ordering::Relaxed)); }}\n",
+                    "{}if {}.id.is_empty() {{ {}.id = format_compact!(\"{}-{{}}-{{}}\", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0), TRACE_SEQ.fetch_add(1, Ordering::Relaxed)); }}\n",
                     ind, tmp_var, tmp_var, to_sql_ident(res_name)
                 ));
                 if in_tx {
@@ -2612,8 +2653,8 @@ fn emit_fused_stmts(
                     {
                         let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
-                            "{}{{\n{}    let __s = __tx.prepare_cached(\"DELETE FROM {} WHERE id = $1\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.execute(&__s, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
-                            ind, ind, tbl, ind, rvar, ind
+                            "{}{{\n{}    let __s = __tx.prepare_cached(\"DELETE FROM {} WHERE id = $1\").await.map_err(|_| TxFail::Db)?;\n{}    let __id = {}.id.as_str();\n{}    __tx.execute(&__s, &[&__id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
+                            ind, ind, tbl, ind, rvar, ind, ind
                         ));
                     }
                 }
@@ -2749,8 +2790,8 @@ fn emit_fused_stmts(
                     {
                         let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
-                            "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.query_opt(&__ls, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
-                            inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind
+                            "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    let __lid = {}.id.as_str();\n{}    __tx.query_opt(&__ls, &[&__lid]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
+                            inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind, inner_ind
                         ));
                     } else if spec.resources.iter().any(|r| &r.name == l) {
                         let tbl = to_sql_quoted(l);
@@ -2811,15 +2852,21 @@ fn emit_inline_pg_save(r: &ResourceDecl, rvar: &str, ind: &str, out: &mut String
         binds.push("&__st as &(dyn ToSql + Sync)".to_string());
         idx += 1;
     }
-    for f in &r.fields {
+    for (fi, f) in r.fields.iter().enumerate() {
         set_clauses.push(format!("{} = ${}", to_sql_ident(&f.name), idx));
-        binds.push(format!("&{}.{} as &(dyn ToSql + Sync)", rvar, to_snake(&f.name)));
+        if is_compact_str_field(&f.ty) {
+            out.push_str(&format!("{}    let __f_{} = {}.{}.as_str();\n", ind, fi, rvar, to_snake(&f.name)));
+            binds.push(format!("&__f_{} as &(dyn ToSql + Sync)", fi));
+        } else {
+            binds.push(format!("&{}.{} as &(dyn ToSql + Sync)", rvar, to_snake(&f.name)));
+        }
         idx += 1;
     }
     set_clauses.push("version = version + 1".to_string());
     let id_p = idx;
     let ver_p = idx + 1;
-    binds.push(format!("&{}.id as &(dyn ToSql + Sync)", rvar));
+    out.push_str(&format!("{}    let __id = {}.id.as_str();\n", ind, rvar));
+    binds.push("&__id as &(dyn ToSql + Sync)".to_string());
     binds.push(format!("&{}.version as &(dyn ToSql + Sync)", rvar));
     out.push_str(&format!(
         "{}    let __s = __tx.prepare_cached(\"UPDATE {} SET {} WHERE id = ${} AND version = ${}\").await.map_err(|_| TxFail::Db)?;\n\
@@ -2850,9 +2897,9 @@ fn emit_inline_pg_insert(
     let rp = to_pascal(&r.name);
     let mut cols = vec!["id".to_string()];
     let mut vals = vec!["$1".to_string()];
-    let mut binds = vec![format!("&{}.id as &(dyn ToSql + Sync)", rvar)];
+    let mut binds = vec!["&__id as &(dyn ToSql + Sync)".to_string()];
     let mut idx = 2usize;
-    out.push_str(&format!("{}{{\n", ind));
+    out.push_str(&format!("{}{{\n{}    let __id = {}.id.as_str();\n", ind, ind, rvar));
     if !r.states.is_empty() {
         out.push_str(&format!("{}    let __st = {}.state.as_str();\n", ind, rvar));
         cols.push("state".to_string());
@@ -2860,10 +2907,15 @@ fn emit_inline_pg_insert(
         binds.push("&__st as &(dyn ToSql + Sync)".to_string());
         idx += 1;
     }
-    for f in &r.fields {
+    for (fi, f) in r.fields.iter().enumerate() {
         cols.push(to_sql_ident(&f.name));
         vals.push(format!("${}", idx));
-        binds.push(format!("&{}.{} as &(dyn ToSql + Sync)", rvar, to_snake(&f.name)));
+        if is_compact_str_field(&f.ty) {
+            out.push_str(&format!("{}    let __f_{} = {}.{}.as_str();\n", ind, fi, rvar, to_snake(&f.name)));
+            binds.push(format!("&__f_{} as &(dyn ToSql + Sync)", fi));
+        } else {
+            binds.push(format!("&{}.{} as &(dyn ToSql + Sync)", rvar, to_snake(&f.name)));
+        }
         idx += 1;
     }
     let sql = if is_upsert {
@@ -3198,8 +3250,8 @@ fn emit_fused_event_stmts(
                     {
                         let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
-                            "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.query_opt(&__ls, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
-                            inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind
+                            "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    let __lid = {}.id.as_str();\n{}    __tx.query_opt(&__ls, &[&__lid]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
+                            inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind, inner_ind
                         ));
                     }
                 }
