@@ -1509,8 +1509,8 @@ function parseFlowStmts(src) {
       const ch = s[i];
       if (ch === '"' && s[i - 1] !== '\\') { inStr = !inStr; i++; continue; }
       if (!inStr) {
-        if (ch === '(') depth++;
-        else if (ch === ')') depth = Math.max(0, depth - 1);
+        if (ch === '(' && !stopFn(ch)) depth++;
+        else if (ch === ')' && depth > 0) { depth--; i++; continue; }
         else if (ch === '{' && !stopFn(ch)) bdepth++;
         else if (ch === '}' && bdepth > 0) { bdepth--; i++; continue; }
         else if (depth === 0 && bdepth === 0 && stopFn(ch)) break;
