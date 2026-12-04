@@ -44,33 +44,38 @@ fn run_bspec_compile(spec_path: &Path, out_dir: &Path, pkg: &str, force: bool) {
     );
 }
 
-fn run_zig_build_and_test(out_dir: &Path) {
+fn run_zig_build_and_test(out_dir: &Path, release_safe: bool) {
     let zig = zig_bin();
 
-    let build_out = Command::new(&zig)
-        .arg("build")
-        .arg("-Doptimize=ReleaseSafe")
+    let mut build_cmd = Command::new(&zig);
+    build_cmd.arg("build");
+    if release_safe {
+        build_cmd.arg("-Doptimize=ReleaseSafe");
+    }
+    let build_out = build_cmd
         .current_dir(out_dir)
         .output()
-        .expect("run zig build -Doptimize=ReleaseSafe");
+        .expect("run zig build");
     assert!(
         build_out.status.success(),
-        "zig build -Doptimize=ReleaseSafe failed in {}:\nstdout:\n{}\nstderr:\n{}",
+        "zig build failed in {}:\nstdout:\n{}\nstderr:\n{}",
         out_dir.display(),
         String::from_utf8_lossy(&build_out.stdout),
         String::from_utf8_lossy(&build_out.stderr),
     );
 
-    let test_out = Command::new(&zig)
-        .arg("build")
-        .arg("test")
-        .arg("-Doptimize=ReleaseSafe")
+    let mut test_cmd = Command::new(&zig);
+    test_cmd.arg("build").arg("test");
+    if release_safe {
+        test_cmd.arg("-Doptimize=ReleaseSafe");
+    }
+    let test_out = test_cmd
         .current_dir(out_dir)
         .output()
-        .expect("run zig build test -Doptimize=ReleaseSafe");
+        .expect("run zig build test");
     assert!(
         test_out.status.success(),
-        "zig build test -Doptimize=ReleaseSafe failed in {}:\nstdout:\n{}\nstderr:\n{}",
+        "zig build test failed in {}:\nstdout:\n{}\nstderr:\n{}",
         out_dir.display(),
         String::from_utf8_lossy(&test_out.stdout),
         String::from_utf8_lossy(&test_out.stderr),
@@ -101,7 +106,7 @@ fn compile_layered_engineering_zig_builds_and_passes_tests() {
         "Generated enums must use enum(u16)"
     );
 
-    run_zig_build_and_test(&out_dir);
+    run_zig_build_and_test(&out_dir, false);
     let _ = fs::remove_dir_all(&out_dir);
 }
 
@@ -111,7 +116,7 @@ fn compile_fx_payments_app_zig_builds_and_passes_tests() {
     let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fx_payments_app.bspec");
 
     run_bspec_compile(&spec_path, &out_dir, "fx_payments", true);
-    run_zig_build_and_test(&out_dir);
+    run_zig_build_and_test(&out_dir, false);
 
     let _ = fs::remove_dir_all(&out_dir);
 }
@@ -388,7 +393,7 @@ action DeleteOrderItem(id: key) http DELETE "/items/{id}" {
     );
 
     // Build executable AND run all unit tests (including RS256/PS256/EdDSA/ES256/HS256 OIDC tests!)
-    run_zig_build_and_test(&out_dir);
+    run_zig_build_and_test(&out_dir, false);
 
     let _ = fs::remove_dir_all(&work_dir);
 }
@@ -433,7 +438,7 @@ action Ping(x: int) -> int idempotent {
         !no_ev_app.contains("if (!self.amqp_client.isConnected()) return false;"),
         "Zero-events isReady() must not require RabbitMQ connection"
     );
-    run_zig_build_and_test(&no_ev_out);
+    run_zig_build_and_test(&no_ev_out, false);
 
     // 2. Full hardening spec exercising:
     // - Schema DDL contract (`idempotency_keys` with `value_json`, deterministic FNV-1a index cap <= 63 bytes)
@@ -877,7 +882,7 @@ test "hardening end-to-end HTTP dispatch: bodiless POST, internal token vs JWT s
     full_app.push_str(extra_zig_test);
     fs::write(out_dir.join("src/app.zig"), full_app).expect("append extra test to app.zig");
 
-    run_zig_build_and_test(&out_dir);
+    run_zig_build_and_test(&out_dir, true);
     let _ = fs::remove_dir_all(&work_dir);
 }
 
