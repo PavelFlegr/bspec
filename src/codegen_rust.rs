@@ -376,8 +376,7 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          http-body-util = \"0.1\"\n\
          bytes = \"1\"\n\
          compact_str = \"0.10\"\n\
-         jsonwebtoken = {{ version = \"12\", features = [\"rust_crypto\"] }}\n\
-         serde = {{ version = \"1\", features = [\"derive\"] }}\n\
+         ring = \"0.17\"\n\
          serde_json = \"1\"\n\
          tracing = \"0.1\"\n\
          tracing-subscriber = {{ version = \"0.3\", features = [\"env-filter\", \"json\"] }}\n\n\
@@ -573,8 +572,8 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          use hyper_util::client::legacy::connect::HttpConnector;\n\
          use hyper_util::client::legacy::Client;\n\
          use hyper_util::rt::TokioExecutor;\n\
-         use jsonwebtoken::jwk::JwkSet;\n\
-         use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};\n\
+         use ring::hmac;\n\
+         use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};\n\
          use lapin::options::*;\n\
          use lapin::types::{AMQPValue, FieldTable, ShortString};\n\
          use lapin::{BasicProperties, Channel, ExchangeKind};\n\
@@ -867,6 +866,108 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   pub static TRACEPARENT: TraceCtx;\n\
          \x20   pub static JWT_GROUPS: Vec<Group>;\n\
          }}\n\n\
+         /// Supported JWT signature algorithms (verified directly via `ring`).\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum JwtAlg {{\n\
+         \x20   RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA, HS256,\n\
+         }}\n\n\
+         impl JwtAlg {{\n\
+         \x20   pub fn parse(s: &str) -> Option<Self> {{\n\
+         \x20       match s {{\n\
+         \x20           \"RS256\" => Some(Self::RS256),\n\
+         \x20           \"RS384\" => Some(Self::RS384),\n\
+         \x20           \"RS512\" => Some(Self::RS512),\n\
+         \x20           \"PS256\" => Some(Self::PS256),\n\
+         \x20           \"PS384\" => Some(Self::PS384),\n\
+         \x20           \"PS512\" => Some(Self::PS512),\n\
+         \x20           \"ES256\" => Some(Self::ES256),\n\
+         \x20           \"ES384\" => Some(Self::ES384),\n\
+         \x20           \"EdDSA\" => Some(Self::EdDSA),\n\
+         \x20           \"HS256\" => Some(Self::HS256),\n\
+         \x20           _ => None,\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         #[derive(Clone, Debug)]\n\
+         pub enum JwkKey {{\n\
+         \x20   Rsa {{ n: Vec<u8>, e: Vec<u8> }},\n\
+         \x20   Ec {{ point: Vec<u8> }},\n\
+         \x20   Ed25519(Vec<u8>),\n\
+         \x20   Oct(Vec<u8>),\n\
+         }}\n\n\
+         impl JwkKey {{\n\
+         \x20   fn from_jwk_value(v: &serde_json::Value) -> Option<Self> {{\n\
+         \x20       match v.get(\"kty\")?.as_str()? {{\n\
+         \x20           \"RSA\" => {{\n\
+         \x20               let n = base64url_decode(v.get(\"n\")?.as_str()?)?;\n\
+         \x20               let e = base64url_decode(v.get(\"e\")?.as_str()?)?;\n\
+         \x20               Some(Self::Rsa {{ n, e }})\n\
+         \x20           }}\n\
+         \x20           \"EC\" => {{\n\
+         \x20               let x = base64url_decode(v.get(\"x\")?.as_str()?)?;\n\
+         \x20               let y = base64url_decode(v.get(\"y\")?.as_str()?)?;\n\
+         \x20               let mut point = Vec::with_capacity(1 + x.len() + y.len());\n\
+         \x20               point.push(0x04);\n\
+         \x20               point.extend_from_slice(&x);\n\
+         \x20               point.extend_from_slice(&y);\n\
+         \x20               Some(Self::Ec {{ point }})\n\
+         \x20           }}\n\
+         \x20           \"OKP\" if v.get(\"crv\").and_then(|c| c.as_str()) == Some(\"Ed25519\") => {{\n\
+         \x20               Some(Self::Ed25519(base64url_decode(v.get(\"x\")?.as_str()?)?))\n\
+         \x20           }}\n\
+         \x20           \"oct\" => Some(Self::Oct(base64url_decode(v.get(\"k\")?.as_str()?)?)),\n\
+         \x20           _ => None,\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   fn verify(&self, alg: JwtAlg, msg: &[u8], sig: &[u8]) -> bool {{\n\
+         \x20       match (self, alg) {{\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::RS256) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PKCS1_2048_8192_SHA256, msg, sig).is_ok(),\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::RS384) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PKCS1_2048_8192_SHA384, msg, sig).is_ok(),\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::RS512) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PKCS1_2048_8192_SHA512, msg, sig).is_ok(),\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::PS256) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PSS_2048_8192_SHA256, msg, sig).is_ok(),\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::PS384) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PSS_2048_8192_SHA384, msg, sig).is_ok(),\n\
+         \x20           (Self::Rsa {{ n, e }}, JwtAlg::PS512) => RsaPublicKeyComponents {{ n, e }}.verify(&signature::RSA_PSS_2048_8192_SHA512, msg, sig).is_ok(),\n\
+         \x20           (Self::Ec {{ point }}, JwtAlg::ES256) => UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point).verify(msg, sig).is_ok(),\n\
+         \x20           (Self::Ec {{ point }}, JwtAlg::ES384) => UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_FIXED, point).verify(msg, sig).is_ok(),\n\
+         \x20           (Self::Ed25519(pk), JwtAlg::EdDSA) => UnparsedPublicKey::new(&signature::ED25519, pk).verify(msg, sig).is_ok(),\n\
+         \x20           (Self::Oct(secret), JwtAlg::HS256) => hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, secret), msg, sig).is_ok(),\n\
+         \x20           _ => false,\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         fn base64url_decode(input: &str) -> Option<Vec<u8>> {{\n\
+         \x20   let b = input.trim_end_matches('=').as_bytes();\n\
+         \x20   if b.len() % 4 == 1 {{ return None; }}\n\
+         \x20   #[inline(always)]\n\
+         \x20   fn val(c: u8) -> Option<u8> {{\n\
+         \x20       match c {{\n\
+         \x20           b'A'..=b'Z' => Some(c - b'A'),\n\
+         \x20           b'a'..=b'z' => Some(c - b'a' + 26),\n\
+         \x20           b'0'..=b'9' => Some(c - b'0' + 52),\n\
+         \x20           b'-' | b'+' => Some(62),\n\
+         \x20           b'_' | b'/' => Some(63),\n\
+         \x20           _ => None,\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   let mut out = Vec::with_capacity((b.len() * 3) / 4);\n\
+         \x20   let mut chunks = b.chunks_exact(4);\n\
+         \x20   for ch in &mut chunks {{\n\
+         \x20       let (a, b0, c, d) = (val(ch[0])?, val(ch[1])?, val(ch[2])?, val(ch[3])?);\n\
+         \x20       out.push((a << 2) | (b0 >> 4));\n\
+         \x20       out.push((b0 << 4) | (c >> 2));\n\
+         \x20       out.push((c << 6) | d);\n\
+         \x20   }}\n\
+         \x20   let rem = chunks.remainder();\n\
+         \x20   if rem.len() == 2 {{\n\
+         \x20       let (a, b0) = (val(rem[0])?, val(rem[1])?);\n\
+         \x20       out.push((a << 2) | (b0 >> 4));\n\
+         \x20   }} else if rem.len() == 3 {{\n\
+         \x20       let (a, b0, c) = (val(rem[0])?, val(rem[1])?, val(rem[2])?);\n\
+         \x20       out.push((a << 2) | (b0 >> 4));\n\
+         \x20       out.push((b0 << 4) | (c >> 2));\n\
+         \x20   }}\n\
+         \x20   Some(out)\n\
+         }}\n\n\
          /// Flexible OIDC / JWT + JWKS configuration loaded from environment variables.\n\
          #[derive(Clone, Debug)]\n\
          pub struct OidcConfig {{\n\
@@ -874,7 +975,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   pub issuer: Option<String>,\n\
          \x20   pub jwks_uri: Option<String>,\n\
          \x20   pub audiences: Vec<String>,\n\
-         \x20   pub algorithms: Vec<Algorithm>,\n\
+         \x20   pub algorithms: Vec<JwtAlg>,\n\
          \x20   pub actor_claim: String,\n\
          \x20   pub groups_claim: String,\n\
          \x20   pub leeway_secs: u64,\n\
@@ -897,17 +998,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20       let algorithms = std::env::var(\"OIDC_ALGORITHMS\")\n\
          \x20           .unwrap_or_else(|_| \"RS256,ES256\".to_string())\n\
          \x20           .split(',')\n\
-         \x20           .filter_map(|s| match s.trim() {{\n\
-         \x20               \"RS256\" => Some(Algorithm::RS256),\n\
-         \x20               \"RS384\" => Some(Algorithm::RS384),\n\
-         \x20               \"RS512\" => Some(Algorithm::RS512),\n\
-         \x20               \"ES256\" => Some(Algorithm::ES256),\n\
-         \x20               \"ES384\" => Some(Algorithm::ES384),\n\
-         \x20               \"PS256\" => Some(Algorithm::PS256),\n\
-         \x20               \"EdDSA\" => Some(Algorithm::EdDSA),\n\
-         \x20               \"HS256\" => Some(Algorithm::HS256),\n\
-         \x20               _ => None,\n\
-         \x20           }})\n\
+         \x20           .filter_map(|s| JwtAlg::parse(s.trim()))\n\
          \x20           .collect();\n\
          \x20       Self {{\n\
          \x20           enabled,\n\
@@ -925,7 +1016,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          }}\n\n\
          pub struct OidcVerifier {{\n\
          \x20   pub cfg: OidcConfig,\n\
-         \x20   keys: RwLock<HashMap<String, DecodingKey>>,\n\
+         \x20   keys: RwLock<HashMap<String, JwkKey>>,\n\
          \x20   resolved_jwks_uri: RwLock<Option<String>>,\n\
          \x20   last_refresh_unix: AtomicU64,\n\
          }}\n\n\
@@ -958,11 +1049,12 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20       let req = Request::builder().method(Method::GET).uri(&uri).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;\n\
          \x20       let resp = tokio::time::timeout(Duration::from_secs(5), http.request(req)).await.map_err(|_| \"jwks fetch timeout\".to_string())?.map_err(|e| e.to_string())?;\n\
          \x20       let body = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();\n\
-         \x20       let jwks: JwkSet = serde_json::from_slice(&body).map_err(|e| e.to_string())?;\n\
-         \x20       let mut map = HashMap::with_capacity(jwks.keys.len());\n\
-         \x20       for jwk in &jwks.keys {{\n\
-         \x20           if let (Some(ref kid), Ok(dk)) = (&jwk.common.key_id, DecodingKey::from_jwk(jwk)) {{\n\
-         \x20               map.insert(kid.clone(), dk);\n\
+         \x20       let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;\n\
+         \x20       let keys_arr = doc.get(\"keys\").and_then(|v| v.as_array()).ok_or_else(|| \"invalid jwks: missing keys array\".to_string())?;\n\
+         \x20       let mut map = HashMap::with_capacity(keys_arr.len());\n\
+         \x20       for jwk in keys_arr {{\n\
+         \x20           if let (Some(kid), Some(key)) = (jwk.get(\"kid\").and_then(|v| v.as_str()), JwkKey::from_jwk_value(jwk)) {{\n\
+         \x20               map.insert(kid.to_string(), key);\n\
          \x20           }}\n\
          \x20       }}\n\
          \x20       let n = map.len();\n\
@@ -971,10 +1063,54 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20       self.last_refresh_unix.store(now, Ordering::Relaxed);\n\
          \x20       Ok(n)\n\
          \x20   }}\n\n\
+         \x20   pub fn verify_jwt_with_key(&self, token: &str, key: &JwkKey) -> Result<(String, Vec<Group>), ()> {{\n\
+         \x20       let mut parts = token.split('.');\n\
+         \x20       let (hdr_b64, pay_b64, sig_b64) = (parts.next().ok_or(())?, parts.next().ok_or(())?, parts.next().ok_or(())?);\n\
+         \x20       if parts.next().is_some() {{ return Err(()); }}\n\
+         \x20       let hdr_bytes = base64url_decode(hdr_b64).ok_or(())?;\n\
+         \x20       let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes).map_err(|_| ())?;\n\
+         \x20       let alg = hdr.get(\"alg\").and_then(|v| v.as_str()).and_then(JwtAlg::parse).ok_or(())?;\n\
+         \x20       if !self.cfg.algorithms.contains(&alg) {{ return Err(()); }}\n\
+         \x20       let sig = base64url_decode(sig_b64).ok_or(())?;\n\
+         \x20       let signing_input = &token.as_bytes()[..hdr_b64.len() + 1 + pay_b64.len()];\n\
+         \x20       if !key.verify(alg, signing_input, &sig) {{ return Err(()); }}\n\
+         \x20       let pay_bytes = base64url_decode(pay_b64).ok_or(())?;\n\
+         \x20       let claims: serde_json::Value = serde_json::from_slice(&pay_bytes).map_err(|_| ())?;\n\
+         \x20       let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);\n\
+         \x20       let exp = claims.get(\"exp\").and_then(|v| v.as_u64()).ok_or(())?;\n\
+         \x20       if now > exp.saturating_add(self.cfg.leeway_secs) {{ return Err(()); }}\n\
+         \x20       if let Some(nbf) = claims.get(\"nbf\").and_then(|v| v.as_u64()) {{\n\
+         \x20           if now.saturating_add(self.cfg.leeway_secs) < nbf {{ return Err(()); }}\n\
+         \x20       }}\n\
+         \x20       if let Some(ref iss) = self.cfg.issuer {{\n\
+         \x20           if claims.get(\"iss\").and_then(|v| v.as_str()) != Some(iss.as_str()) {{ return Err(()); }}\n\
+         \x20       }}\n\
+         \x20       if !self.cfg.audiences.is_empty() {{\n\
+         \x20           let aud_ok = match claims.get(\"aud\") {{\n\
+         \x20               Some(serde_json::Value::String(s)) => self.cfg.audiences.iter().any(|a| a == s),\n\
+         \x20               Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str().is_some_and(|s| self.cfg.audiences.iter().any(|a| a == s))),\n\
+         \x20               _ => false,\n\
+         \x20           }};\n\
+         \x20           if !aud_ok {{ return Err(()); }}\n\
+         \x20       }}\n\
+         \x20       let actor = extract_json_path(&claims, &self.cfg.actor_claim).and_then(|v| v.as_str()).ok_or(())?.to_string();\n\
+         \x20       let mut groups = Vec::new();\n\
+         \x20       if let Some(arr) = extract_json_path(&claims, &self.cfg.groups_claim).and_then(|v| v.as_array()) {{\n\
+         \x20           for g in arr {{\n\
+         \x20               if let Some(gs) = g.as_str().and_then(Group::from_name) {{\n\
+         \x20                   groups.push(gs);\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       Ok((actor, groups))\n\
+         \x20   }}\n\n\
          \x20   pub async fn verify_bearer(&self, http: &HttpClient, token: &str) -> Result<(String, Vec<Group>), ()> {{\n\
-         \x20       let header = decode_header(token).map_err(|_| ())?;\n\
-         \x20       if !self.cfg.algorithms.contains(&header.alg) {{ return Err(()); }}\n\
-         \x20       let kid = header.kid.as_deref().unwrap_or(\"\");\n\
+         \x20       let hdr_b64 = token.split('.').next().ok_or(())?;\n\
+         \x20       let hdr_bytes = base64url_decode(hdr_b64).ok_or(())?;\n\
+         \x20       let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes).map_err(|_| ())?;\n\
+         \x20       let alg = hdr.get(\"alg\").and_then(|v| v.as_str()).and_then(JwtAlg::parse).ok_or(())?;\n\
+         \x20       if !self.cfg.algorithms.contains(&alg) {{ return Err(()); }}\n\
+         \x20       let kid = hdr.get(\"kid\").and_then(|v| v.as_str()).unwrap_or(\"\");\n\
          \x20       let mut key = self.keys.read().await.get(kid).cloned();\n\
          \x20       if key.is_none() {{\n\
          \x20           // Rate-limited on-demand JWKS refresh on unknown kid (key rotation)\n\
@@ -985,21 +1121,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20           }}\n\
          \x20       }}\n\
          \x20       let key = key.ok_or(())?;\n\
-         \x20       let mut val = Validation::new(header.alg);\n\
-         \x20       val.leeway = self.cfg.leeway_secs;\n\
-         \x20       if let Some(ref iss) = self.cfg.issuer {{ val.set_issuer(&[iss]); }}\n\
-         \x20       if !self.cfg.audiences.is_empty() {{ val.set_audience(&self.cfg.audiences); }} else {{ val.validate_aud = false; }}\n\
-         \x20       let data = decode::<serde_json::Value>(token, &key, &val).map_err(|_| ())?;\n\
-         \x20       let actor = extract_json_path(&data.claims, &self.cfg.actor_claim).and_then(|v| v.as_str()).ok_or(())?.to_string();\n\
-         \x20       let mut groups = Vec::new();\n\
-         \x20       if let Some(arr) = extract_json_path(&data.claims, &self.cfg.groups_claim).and_then(|v| v.as_array()) {{\n\
-         \x20           for g in arr {{\n\
-         \x20               if let Some(gs) = g.as_str().and_then(Group::from_name) {{\n\
-         \x20                   groups.push(gs);\n\
-         \x20               }}\n\
-         \x20           }}\n\
-         \x20       }}\n\
-         \x20       Ok((actor, groups))\n\
+         \x20       self.verify_jwt_with_key(token, &key)\n\
          \x20   }}\n\
          }}\n\n\
          #[inline]\n\
@@ -1929,7 +2051,70 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             }
         }
     }
-    out.push_str("    }\n}\n");
+    out.push_str("    }\n\n");
+    out.push_str(
+        "    #[test]\n\
+         \x20   fn test_ring_jwt_ed25519_verification() {\n\
+         \x20       use ring::rand::SystemRandom;\n\
+         \x20       use ring::signature::{Ed25519KeyPair, KeyPair};\n\
+         \x20       fn b64u(data: &[u8]) -> String {\n\
+         \x20           const T: &[u8; 64] = b\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_\";\n\
+         \x20           let mut out = String::with_capacity((data.len() * 4).div_ceil(3));\n\
+         \x20           let mut chunks = data.chunks_exact(3);\n\
+         \x20           for c in &mut chunks {\n\
+         \x20               out.push(T[(c[0] >> 2) as usize] as char);\n\
+         \x20               out.push(T[(((c[0] & 3) << 4) | (c[1] >> 4)) as usize] as char);\n\
+         \x20               out.push(T[(((c[1] & 0xf) << 2) | (c[2] >> 6)) as usize] as char);\n\
+         \x20               out.push(T[(c[2] & 0x3f) as usize] as char);\n\
+         \x20           }\n\
+         \x20           let r = chunks.remainder();\n\
+         \x20           if r.len() == 1 {\n\
+         \x20               out.push(T[(r[0] >> 2) as usize] as char);\n\
+         \x20               out.push(T[((r[0] & 3) << 4) as usize] as char);\n\
+         \x20           } else if r.len() == 2 {\n\
+         \x20               out.push(T[(r[0] >> 2) as usize] as char);\n\
+         \x20               out.push(T[(((r[0] & 3) << 4) | (r[1] >> 4)) as usize] as char);\n\
+         \x20               out.push(T[((r[1] & 0xf) << 2) as usize] as char);\n\
+         \x20           }\n\
+         \x20           out\n\
+         \x20       }\n\
+         \x20       let rng = SystemRandom::new();\n\
+         \x20       let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();\n\
+         \x20       let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();\n\
+         \x20       let jwk = JwkKey::Ed25519(kp.public_key().as_ref().to_vec());\n\
+         \x20       let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();\n\
+         \x20       let hdr = b64u(br#\"{\"alg\":\"EdDSA\",\"kid\":\"k1\"}\"#);\n\
+         \x20       let pay = b64u(format!(r#\"{{\"sub\":\"alice\",\"iss\":\"https://idp.test\",\"aud\":\"api\",\"exp\":{}}}\"#, now + 3600).as_bytes());\n\
+         \x20       let msg = format!(\"{}.{}\", hdr, pay);\n\
+         \x20       let sig = b64u(kp.sign(msg.as_bytes()).as_ref());\n\
+         \x20       let token = format!(\"{}.{}\", msg, sig);\n\
+         \x20       let verifier = OidcVerifier::new(OidcConfig {\n\
+         \x20           enabled: true,\n\
+         \x20           issuer: Some(\"https://idp.test\".to_string()),\n\
+         \x20           jwks_uri: None,\n\
+         \x20           audiences: vec![\"api\".to_string()],\n\
+         \x20           algorithms: vec![JwtAlg::EdDSA],\n\
+         \x20           actor_claim: \"sub\".to_string(),\n\
+         \x20           groups_claim: \"groups\".to_string(),\n\
+         \x20           leeway_secs: 30,\n\
+         \x20           refresh_secs: 300,\n\
+         \x20           dev_allow_x_actor: false,\n\
+         \x20       });\n\
+         \x20       let (actor, _) = verifier.verify_jwt_with_key(&token, &jwk).expect(\"valid Ed25519 JWT\");\n\
+         \x20       assert_eq!(actor, \"alice\");\n\
+         \x20       // Tampered signature must fail\n\
+         \x20       let mut bad = token.clone();\n\
+         \x20       bad.pop();\n\
+         \x20       bad.push(if token.ends_with('A') { 'B' } else { 'A' });\n\
+         \x20       assert!(verifier.verify_jwt_with_key(&bad, &jwk).is_err());\n\
+         \x20       // Expired token must fail\n\
+         \x20       let exp_pay = b64u(format!(r#\"{{\"sub\":\"alice\",\"iss\":\"https://idp.test\",\"aud\":\"api\",\"exp\":{}}}\"#, now.saturating_sub(120)).as_bytes());\n\
+         \x20       let exp_msg = format!(\"{}.{}\", hdr, exp_pay);\n\
+         \x20       let exp_tok = format!(\"{}.{}\", exp_msg, b64u(kp.sign(exp_msg.as_bytes()).as_ref()));\n\
+         \x20       assert!(verifier.verify_jwt_with_key(&exp_tok, &jwk).is_err());\n\
+         \x20   }\n\
+         }\n",
+    );
 
     out
 }
