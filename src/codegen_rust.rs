@@ -123,6 +123,20 @@ fn to_sql_ident(s: &str) -> String {
     to_snake(s).replace("r#", "")
 }
 
+/// Escapes PostgreSQL reserved words for SQL strings inside Rust string literals (`\"order\"`).
+fn to_sql_quoted(s: &str) -> String {
+    let raw = to_sql_ident(s);
+    match raw.as_str() {
+        "order" | "user" | "group" | "table" | "select" | "where" | "from" | "limit"
+        | "offset" | "check" | "default" | "index" | "primary" | "foreign" | "references"
+        | "constraint" | "grant" | "all" | "and" | "or" | "not" | "in" | "as" | "to"
+        | "end" | "case" | "when" | "then" | "else" | "do" | "for" | "on" | "is" => {
+            format!("\\\"{}\\\"", raw)
+        }
+        _ => raw,
+    }
+}
+
 fn to_screaming(s: &str) -> String {
     to_sql_ident(s).to_ascii_uppercase()
 }
@@ -1433,7 +1447,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
             } = p0.ty
             {
                 let rp = to_pascal(rname);
-                let tbl = to_sql_ident(rname);
+                let tbl = to_sql_quoted(rname);
                 let mut extra_decls = String::new();
                 let mut ev_call_args = vec!["&mut item".to_string()];
                 for (pi, ep) in ev.params.iter().enumerate().skip(1) {
@@ -1590,7 +1604,9 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   } else if rt.oidc.cfg.enabled && !rt.oidc.cfg.dev_allow_x_actor {\n\
          \x20       return Ok(Response::builder().status(StatusCode::UNAUTHORIZED).header(\"www-authenticate\", \"Bearer\").body(Full::new(Bytes::from_static(b\"missing_token\"))).unwrap());\n\
          \x20   } else {\n\
-         \x20       (req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string(), Vec::new())\n\
+         \x20       let dev_actor = req.headers().get(\"x-actor\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_string();\n\
+         \x20       let dev_groups: Vec<Group> = req.headers().get(\"x-groups\").and_then(|v| v.to_str().ok()).unwrap_or(\"\").split(',').filter_map(|s| Group::from_name(s.trim())).collect();\n\
+         \x20       (dev_actor, dev_groups)\n\
          \x20   };\n\
          \x20   let wants_json = req.headers().get(\"accept\").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains(\"application/json\"))\n\
          \x20       || req.headers().get(\"content-type\").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains(\"application/json\"));\n\
@@ -1645,7 +1661,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                 }
                 ValueType::Resource { name: rname, .. } => {
                     let rp = to_pascal(rname);
-                    let tbl = to_sql_ident(rname);
+                    let tbl = to_sql_quoted(rname);
                     out.push_str(&format!(
                         "            let __id_{} = get_param(\"{}\");\n\
                          \x20           let mut {} = match rt.pg.get().await {{\n\
@@ -1761,6 +1777,7 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          }}\n\n\
          #[tokio::main]\n\
          async fn main() -> Result<(), Box<dyn std::error::Error>> {{\n\
+         \x20   let _ = rustls::crypto::ring::default_provider().install_default();\n\
          \x20   // Structured JSON technical logging (RUST_LOG=info by default)\n\
          \x20   let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(\"info\"));\n\
          \x20   fmt().json().with_env_filter(filter).with_target(false).init();\n\n\
@@ -2342,7 +2359,37 @@ fn emit_fused_stmts(
                     .find(|(n, _, _, _)| n == target_name)
                     .map(|(_, g, _, _)| g.clone())
                     .unwrap_or_else(|| to_snake(target_name));
-                let val_rs = emit_rust_expr(value, var_types, spec);
+                let mut val_rs = emit_rust_expr(value, var_types, spec);
+                if let Some((_, _, ValueType::Resource { name: rname, .. }, _)) =
+                    var_types.iter().rev().find(|(n, _, _, _)| n == target_name)
+                {
+                    if let Some(fd) = spec
+                        .resources
+                        .iter()
+                        .find(|r| r.name == *rname)
+                        .and_then(|r| r.fields.iter().find(|f| &f.name == field_name))
+                    {
+                        match &fd.ty {
+                            ValueType::Key | ValueType::Actor => {
+                                val_rs = format!("{}.to_string()", val_rs);
+                            }
+                            ValueType::Resource { .. } => {
+                                let is_res = matches!(value.ty, ValueType::Resource { .. })
+                                    || matches!(&value.kind, ExprKind::Ident { name, .. } if var_types
+                                        .iter()
+                                        .rev()
+                                        .find(|(n, _, _, _)| n == name)
+                                        .is_some_and(|(_, _, ty, _)| matches!(ty, ValueType::Resource { .. })));
+                                val_rs = if is_res {
+                                    format!("{}.id.clone()", val_rs)
+                                } else {
+                                    format!("{}.to_string()", val_rs)
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 out.push_str(&format!("{}{}.{} = {};\n", ind, rvar, to_snake(field_name), val_rs));
                 if in_tx {
                     if let Some((_, _, ValueType::Resource { name: rname, .. }, _)) =
@@ -2405,6 +2452,10 @@ fn emit_fused_stmts(
                     .map(|v| to_snake(v))
                     .unwrap_or_else(|| "__item".to_string());
                 out.push_str(&format!("{}let mut {} = {};\n", ind, tmp_var, lit));
+                out.push_str(&format!(
+                    "{}if {}.id.is_empty() {{ {}.id = format!(\"{}-{{}}-{{}}\", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0), TRACE_SEQ.fetch_add(1, Ordering::Relaxed)); }}\n",
+                    ind, tmp_var, tmp_var, to_sql_ident(res_name)
+                ));
                 if in_tx {
                     if let Some(res) = spec.resources.iter().find(|r| r.name == *res_name) {
                         emit_inline_pg_insert(res, &tmp_var, is_upsert, ind, out);
@@ -2427,7 +2478,7 @@ fn emit_fused_stmts(
                 if in_tx {
                     if let Some(kexpr) = by_key {
                         let k = emit_rust_expr(kexpr, var_types, spec);
-                        let tbl = to_sql_ident(target_name);
+                        let tbl = to_sql_quoted(target_name);
                         out.push_str(&format!(
                             "{}{{\n{}    let __s = __tx.prepare_cached(\"DELETE FROM {} WHERE id = $1\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.execute(&__s, &[&{}]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
                             ind, ind, tbl, ind, k, ind
@@ -2435,7 +2486,7 @@ fn emit_fused_stmts(
                     } else if let Some((_, rvar, ValueType::Resource { name: rname, .. }, _)) =
                         var_types.iter().rev().find(|(n, _, _, _)| n == target_name)
                     {
-                        let tbl = to_sql_ident(rname);
+                        let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
                             "{}{{\n{}    let __s = __tx.prepare_cached(\"DELETE FROM {} WHERE id = $1\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.execute(&__s, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
                             ind, ind, tbl, ind, rvar, ind
@@ -2572,13 +2623,13 @@ fn emit_fused_stmts(
                     if let Some((_, rvar, ValueType::Resource { name: rname, .. }, _)) =
                         var_types.iter().rev().find(|(n, _, _, _)| n == l)
                     {
-                        let tbl = to_sql_ident(rname);
+                        let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
                             "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.query_opt(&__ls, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
                             inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind
                         ));
                     } else if spec.resources.iter().any(|r| &r.name == l) {
-                        let tbl = to_sql_ident(l);
+                        let tbl = to_sql_quoted(l);
                         out.push_str(&format!(
                             "{}__tx.batch_execute(\"LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE\").await.map_err(|_| TxFail::Db)?;\n",
                             inner_ind, tbl
@@ -2625,7 +2676,7 @@ fn emit_fused_stmts(
 }
 
 fn emit_inline_pg_save(r: &ResourceDecl, rvar: &str, ind: &str, out: &mut String) {
-    let tbl = to_sql_ident(&r.name);
+    let tbl = to_sql_quoted(&r.name);
     let mut set_clauses = Vec::new();
     let mut binds = Vec::new();
     let mut idx = 1usize;
@@ -2671,7 +2722,7 @@ fn emit_inline_pg_insert(
     ind: &str,
     out: &mut String,
 ) {
-    let tbl = to_sql_ident(&r.name);
+    let tbl = to_sql_quoted(&r.name);
     let rp = to_pascal(&r.name);
     let mut cols = vec!["id".to_string()];
     let mut vals = vec!["$1".to_string()];
@@ -2750,7 +2801,7 @@ fn emit_inline_pg_query(
     ind: &str,
     out: &mut String,
 ) {
-    let tbl = to_sql_ident(res_name);
+    let tbl = to_sql_quoted(res_name);
     let rp = to_pascal(res_name);
     let res = spec.resources.iter().find(|r| r.name == res_name);
     let mut where_parts = Vec::new();
@@ -3021,7 +3072,7 @@ fn emit_fused_event_stmts(
                     if let Some((_, rvar, ValueType::Resource { name: rname, .. }, _)) =
                         var_types.iter().rev().find(|(n, _, _, _)| n == l)
                     {
-                        let tbl = to_sql_ident(rname);
+                        let tbl = to_sql_quoted(rname);
                         out.push_str(&format!(
                             "{}{{\n{}    let __ls = __tx.prepare_cached(\"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\").await.map_err(|_| TxFail::Db)?;\n{}    __tx.query_opt(&__ls, &[&{}.id]).await.map_err(|_| TxFail::Db)?;\n{}}}\n",
                             inner_ind, inner_ind, tbl, inner_ind, rvar, inner_ind
