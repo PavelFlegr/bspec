@@ -1,0 +1,61 @@
+// Events spawned transitively inside a called helper action and chained across event handlers
+// (`StageOne -> StageTwo`) may run before a duplicate request arrives, reopening the order.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output o.closed_count
+subsystem S
+layer test
+
+resource Order {
+    states { Open, Closing, Closed }
+    initial Open
+    closed_count : int
+}
+
+event StageTwo(o: Order) idempotent {
+    on Open
+    on Closing
+    on Closed {
+        tx "Reopen" locks(o) {
+            o.state = Open
+        }
+    }
+}
+
+event StageOne(o: Order) idempotent {
+    on Open
+    on Closing {
+        tx "FinishClose" locks(o) {
+            o.state = Closed
+            spawn StageTwo(o)
+        }
+    }
+    on Closed
+}
+
+action NotifyClosing(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Enqueue" locks(o) {
+            spawn StageOne(o)
+        }
+    }
+}
+
+action CloseViaHelper(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if o.state == Open {
+            tx "BeginClose" locks(o) {
+                o.state = Closing
+                o.closed_count = o.closed_count + 1
+            }
+            call NotifyClosing(o)
+        }
+    }
+}

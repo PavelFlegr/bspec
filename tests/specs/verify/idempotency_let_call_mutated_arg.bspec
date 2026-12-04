@@ -1,0 +1,31 @@
+// On duplicate execution, `let cur = call Echo(w.balance)` receives the mutated `w.balance`
+// from the first run rather than replaying the first run's return value unconditionally.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output w.balance
+subsystem S
+layer test
+
+resource Wallet {
+    balance : int
+}
+
+action Echo(x: int) -> int idempotent {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        return x
+    }
+}
+
+action DebitViaEcho(w: Wallet) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let cur = call Echo(w.balance)
+        tx "Debit" locks(w) {
+            w.balance = cur - 10
+        }
+    }
+}

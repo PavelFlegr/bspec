@@ -59,6 +59,9 @@ impl StateChecks {
 struct StaleCheckScan {
     out: Vec<StaleWrite>,
     loop_entries: std::collections::HashMap<(usize, usize, usize), StateChecks>,
+    /// State checks accumulated across `return` exits of the scanned block (used when propagating
+    /// a callee's parameter state checks back to its caller).
+    returned: Vec<StateChecks>,
     /// When `true` (used while checking whether a callee guards its own parameter writes),
     /// only state checks executed inside a `tx` clear a stale mark.
     require_in_tx_recheck: bool,
@@ -69,6 +72,14 @@ struct StaleWrite {
     yield_call: String,
     via_call: Option<String>,
     loc: SrcLoc,
+}
+
+#[derive(Default)]
+struct ToctouWalk {
+    stack: Vec<(usize, usize, bool)>,
+    cut_by_cycle: bool,
+    unguarded_memo: std::collections::HashMap<(usize, usize, bool), bool>,
+    post_checks_memo: std::collections::HashMap<(usize, bool, bool, bool), Vec<StateChecks>>,
 }
 
 fn loc_key(loc: SrcLoc) -> (usize, usize, usize) {
@@ -128,6 +139,7 @@ impl<'a> Verifier<'a> {
         let transition_edges = self.liveness_transition_edges();
 
         // 6b. Multi-step TOCTOU Interleaving check.
+        let mut toctou_walk = ToctouWalk::default();
         for Flow { label, params, body, dispatch_var } in &flows {
             if self.out_of_time() {
                 return;
@@ -139,7 +151,8 @@ impl<'a> Verifier<'a> {
                 checks.recheck(var);
             }
             let mut scan = StaleCheckScan::default();
-            self.scan_stale_state_checks(body, false, &mut checks, &mut scan, &mut Vec::new());
+            toctou_walk.cut_by_cycle = false;
+            self.scan_stale_state_checks(body, false, &mut checks, &mut scan, &mut toctou_walk);
             let mut seen = std::collections::HashSet::new();
             let stale: Vec<StaleWrite> = scan
                 .out
@@ -265,33 +278,36 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Variables whose `.state` is constrained on *every* truth assignment making `e` equal to
-    /// `polarity` (conjunctive under `polarity == true`, De Morgan dual under `false`). An `or`
-    /// such as `o.state == Pending or bypass` does NOT dominate the guarded block unless both
-    /// disjuncts check `o.state`.
-    fn dominating_state_vars(e: &Expr, polarity: bool) -> Vec<String> {
+    /// Variables whose `.state` is pinned to a concrete state literal on *every* truth assignment
+    /// making `e` equal to `when_true` (`row.state == StateLit` when `when_true`, or
+    /// `row.state != StateLit` when `!when_true`). Non-literal comparisons such as
+    /// `o.state == o.state`, `o.state == other.state`, or `(o.state == Active) == bypass`, and
+    /// disjunctive `o.state == Pending or bypass`, do NOT dominate the guarded block.
+    fn dominating_state_vars(e: &Expr, when_true: bool) -> Vec<String> {
         match &e.kind {
-            ExprKind::Unary { op: UnaryOp::Not, operand } => Self::dominating_state_vars(operand, !polarity),
+            ExprKind::Unary { op: UnaryOp::Not, operand } => Self::dominating_state_vars(operand, !when_true),
             ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
-                let l = Self::dominating_state_vars(lhs, polarity);
-                let r = Self::dominating_state_vars(rhs, polarity);
-                if polarity { union_names(l, r) } else { intersect_names(l, r) }
+                let l = Self::dominating_state_vars(lhs, when_true);
+                let r = Self::dominating_state_vars(rhs, when_true);
+                if when_true { union_names(l, r) } else { intersect_names(l, r) }
             }
             ExprKind::Binary { op: BinaryOp::Or, lhs, rhs } => {
-                let l = Self::dominating_state_vars(lhs, polarity);
-                let r = Self::dominating_state_vars(rhs, polarity);
-                if polarity { intersect_names(l, r) } else { union_names(l, r) }
+                let l = Self::dominating_state_vars(lhs, when_true);
+                let r = Self::dominating_state_vars(rhs, when_true);
+                if when_true { intersect_names(l, r) } else { union_names(l, r) }
             }
             ExprKind::Binary { op: BinaryOp::Implies, lhs, rhs } => {
-                let l = Self::dominating_state_vars(lhs, !polarity);
-                let r = Self::dominating_state_vars(rhs, polarity);
-                if polarity { intersect_names(l, r) } else { union_names(l, r) }
+                let l = Self::dominating_state_vars(lhs, !when_true);
+                let r = Self::dominating_state_vars(rhs, when_true);
+                if when_true { intersect_names(l, r) } else { union_names(l, r) }
             }
-            _ => {
-                let mut out = Vec::new();
-                Self::any_state_vars(e, &mut out);
-                out
+            ExprKind::Binary { op: BinaryOp::Eq, lhs, rhs } if when_true => {
+                state_literal_target(lhs, rhs).map(|v| vec![v.to_string()]).unwrap_or_default()
             }
+            ExprKind::Binary { op: BinaryOp::Neq, lhs, rhs } if !when_true => {
+                state_literal_target(lhs, rhs).map(|v| vec![v.to_string()]).unwrap_or_default()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -372,11 +388,18 @@ impl<'a> Verifier<'a> {
         in_tx: bool,
         checks: &mut StateChecks,
         scan: &mut StaleCheckScan,
-        callee_guard_stack: &mut Vec<(usize, usize, bool)>,
+        walk: &mut ToctouWalk,
     ) -> bool {
         for st in stmts {
+            if crate::smt::cancellation::should_stop() {
+                walk.cut_by_cycle = true;
+                return false;
+            }
             match &st.kind {
-                StmtKind::Return { .. } => return false,
+                StmtKind::Return { .. } => {
+                    scan.returned.push(checks.clone());
+                    return false;
+                }
                 StmtKind::Assume { cond } => {
                     Self::apply_cond_state_checks(cond, true, in_tx, scan.require_in_tx_recheck, checks);
                 }
@@ -385,7 +408,7 @@ impl<'a> Verifier<'a> {
                     for (arm, polarity) in [(then_body, true), (else_body, false)] {
                         let mut arm_checks = checks.clone();
                         Self::apply_cond_state_checks(cond, polarity, in_tx, scan.require_in_tx_recheck, &mut arm_checks);
-                        if self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan, callee_guard_stack) {
+                        if self.scan_stale_state_checks(arm, in_tx, &mut arm_checks, scan, walk) {
                             match &mut after {
                                 None => after = Some(arm_checks),
                                 Some(joined) => joined.merge(&arm_checks),
@@ -397,12 +420,12 @@ impl<'a> Verifier<'a> {
                         None => return false,
                     }
                 }
-                StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                StmtKind::Call { callee, args, best_effort, .. } | StmtKind::LetCall { callee, args, best_effort, .. } => {
                     for (arg, param_idx) in args.iter().zip(0..) {
                         let ExprKind::Ident { name, .. } = &arg.kind else { continue };
                         if let Some(yield_call) = checks.stale_since(name) {
                             if !self.param_cells_written(callee, param_idx).is_empty()
-                                && self.callee_has_unguarded_param_write(callee, param_idx, in_tx, callee_guard_stack)
+                                && self.callee_has_unguarded_param_write(callee, param_idx, in_tx, walk)
                             {
                                 scan.out.push(StaleWrite {
                                     var: name.clone(),
@@ -416,6 +439,15 @@ impl<'a> Verifier<'a> {
                     if !in_tx {
                         checks.yield_at(callee);
                     }
+                    self.propagate_callee_state_checks(
+                        callee,
+                        args,
+                        *best_effort,
+                        in_tx,
+                        scan.require_in_tx_recheck,
+                        checks,
+                        walk,
+                    );
                     if let StmtKind::LetCall { var_name, .. } = &st.kind {
                         checks.forget(var_name);
                     }
@@ -435,7 +467,7 @@ impl<'a> Verifier<'a> {
                     checks.forget(var);
                 }
                 StmtKind::Tx { body, .. } => {
-                    if !self.scan_stale_state_checks(body, true, checks, scan, callee_guard_stack) {
+                    if !self.scan_stale_state_checks(body, true, checks, scan, walk) {
                         return false;
                     }
                 }
@@ -449,7 +481,7 @@ impl<'a> Verifier<'a> {
                         in_tx,
                         checks,
                         scan,
-                        callee_guard_stack,
+                        walk,
                     );
                 }
                 _ => {}
@@ -466,15 +498,20 @@ impl<'a> Verifier<'a> {
         callee: &str,
         param_idx: usize,
         caller_in_tx: bool,
-        stack: &mut Vec<(usize, usize, bool)>,
+        walk: &mut ToctouWalk,
     ) -> bool {
         let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return true };
         let Some(param) = self.spec.actions[cidx].params.get(param_idx) else { return false };
         let key = (cidx, param_idx, caller_in_tx);
-        if stack.contains(&key) {
+        if let Some(&cached) = walk.unguarded_memo.get(&key) {
+            return cached;
+        }
+        if walk.stack.contains(&key) {
+            walk.cut_by_cycle = true;
             return false;
         }
-        stack.push(key);
+        let outer_cut = std::mem::replace(&mut walk.cut_by_cycle, false);
+        walk.stack.push(key);
         let param_name = param.name.clone();
         let mut has_unguarded = false;
         for stmts in self.summary.branch_stmts(cidx) {
@@ -484,14 +521,107 @@ impl<'a> Verifier<'a> {
             let mut checks = StateChecks::default();
             checks.rows.insert(param_name.clone(), Some("<caller>".to_string()));
             let mut inner_scan = StaleCheckScan { require_in_tx_recheck: true, ..Default::default() };
-            self.scan_stale_state_checks(stmts, caller_in_tx, &mut checks, &mut inner_scan, stack);
+            self.scan_stale_state_checks(stmts, caller_in_tx, &mut checks, &mut inner_scan, walk);
             if inner_scan.out.iter().any(|w| w.var == param_name) {
                 has_unguarded = true;
                 break;
             }
         }
-        stack.pop();
+        walk.stack.pop();
+        let local_cut = walk.cut_by_cycle;
+        walk.cut_by_cycle = outer_cut || local_cut;
+        if !local_cut {
+            walk.unguarded_memo.insert(key, has_unguarded);
+        }
         has_unguarded
+    }
+
+    /// Propagates state checks made inside `callee` on its parameters out to the caller's
+    /// argument variables (`call EnsureActive(o); call RemotePing(); tx locks(o) { o.amount = 0 }`).
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_callee_state_checks(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        best_effort_call: bool,
+        in_tx: bool,
+        require_in_tx_recheck: bool,
+        checks: &mut StateChecks,
+        walk: &mut ToctouWalk,
+    ) {
+        let Some(cidx) = self.spec.actions.iter().position(|a| a.name == callee) else { return };
+        let act = &self.spec.actions[cidx];
+        if act.params.is_empty() || args.is_empty() {
+            return;
+        }
+        let try_call = best_effort_call || act.best_effort;
+        let memo_key = (cidx, try_call, in_tx, require_in_tx_recheck);
+        let completing_paths = if let Some(cached) = walk.post_checks_memo.get(&memo_key) {
+            cached.clone()
+        } else {
+            let guard_key = (cidx, usize::MAX - usize::from(try_call), in_tx);
+            if walk.stack.contains(&guard_key) {
+                walk.cut_by_cycle = true;
+                return;
+            }
+            let outer_cut = std::mem::replace(&mut walk.cut_by_cycle, false);
+            walk.stack.push(guard_key);
+            let has_ok = act.branches.iter().any(|b| b.category == ErrorCategory::Ok);
+            let mut paths: Vec<StateChecks> = Vec::new();
+            for (bidx, br) in act.branches.iter().enumerate() {
+                if !try_call && has_ok && br.category != ErrorCategory::Ok {
+                    continue;
+                }
+                let stmts = self.summary.branch(cidx, bidx).stmts();
+                if stmts.is_empty() {
+                    paths.push(StateChecks::default());
+                    continue;
+                }
+                let mut branch_checks = StateChecks::default();
+                let mut inner_scan = StaleCheckScan { require_in_tx_recheck, ..Default::default() };
+                let falls_through =
+                    self.scan_stale_state_checks(stmts, in_tx, &mut branch_checks, &mut inner_scan, walk);
+                if falls_through {
+                    paths.push(branch_checks);
+                }
+                paths.extend(inner_scan.returned);
+            }
+            for p in &mut paths {
+                p.rows.retain(|k, _| act.params.iter().any(|param| param.name == *k));
+            }
+            walk.stack.pop();
+            let local_cut = walk.cut_by_cycle;
+            walk.cut_by_cycle = outer_cut || local_cut;
+            if !local_cut {
+                walk.post_checks_memo.insert(memo_key, paths.clone());
+            }
+            paths
+        };
+
+        if completing_paths.is_empty() {
+            return;
+        }
+        for (arg, param) in args.iter().zip(&act.params) {
+            let ExprKind::Ident { name: arg_name, state_val_idx: None, system_idx: None, .. } = &arg.kind else {
+                continue;
+            };
+            let pname = &param.name;
+            let stale_in_callee = (!in_tx)
+                .then(|| completing_paths.iter().find_map(|p| p.stale_since(pname)))
+                .flatten();
+            let any_inspected = completing_paths.iter().any(|p| p.rows.contains_key(pname));
+            let all_fresh = completing_paths.iter().all(|p| p.rows.get(pname) == Some(&None));
+            if let Some(yield_call) = stale_in_callee {
+                let entry = checks.rows.entry(arg_name.clone()).or_insert(None);
+                if entry.is_none() {
+                    *entry = Some(yield_call);
+                }
+            } else if in_tx && (!require_in_tx_recheck || in_tx) && all_fresh {
+                checks.recheck(arg_name);
+            } else if any_inspected {
+                checks.note_inspected(arg_name);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -504,7 +634,7 @@ impl<'a> Verifier<'a> {
         in_tx: bool,
         before: &StateChecks,
         scan: &mut StaleCheckScan,
-        callee_guard_stack: &mut Vec<(usize, usize, bool)>,
+        walk: &mut ToctouWalk,
     ) -> StateChecks {
         let key = loc_key(loc);
         let mut entry = before.clone();
@@ -522,7 +652,7 @@ impl<'a> Verifier<'a> {
             if filters_state && (!scan.require_in_tx_recheck || in_tx) {
                 iteration.recheck(var_name);
             }
-            let completed = self.scan_stale_state_checks(body, in_tx, &mut iteration, scan, callee_guard_stack);
+            let completed = self.scan_stale_state_checks(body, in_tx, &mut iteration, scan, walk);
             iteration.forget(var_name);
             let mut next = entry.clone();
             if completed {
@@ -534,6 +664,24 @@ impl<'a> Verifier<'a> {
             }
             entry = next;
         }
+    }
+}
+
+fn state_literal_target<'e>(lhs: &'e Expr, rhs: &'e Expr) -> Option<&'e str> {
+    let state_field_var = |e: &'e Expr| match &e.kind {
+        ExprKind::Field { target, field, .. } if field == "state" => match &target.kind {
+            ExprKind::Ident { name, state_val_idx: None, system_idx: None, .. } => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_state_lit = |e: &Expr| matches!(e.kind, ExprKind::Ident { state_val_idx: Some(_), .. });
+    if is_state_lit(rhs) {
+        state_field_var(lhs)
+    } else if is_state_lit(lhs) {
+        state_field_var(rhs)
+    } else {
+        None
     }
 }
 

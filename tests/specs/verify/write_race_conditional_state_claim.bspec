@@ -1,0 +1,24 @@
+// An unlocked state transition conditioned on reading the same state field (`if j.state == Open`)
+// is a compare-and-set read-modify-write race under concurrent execution.
+// expect: finding CONCURRENT_WRITE_RACE
+subsystem S
+layer test
+
+resource Job {
+    states { Open, Claimed }
+    initial Open
+}
+
+action ClaimUnlocked(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if j.state == Open {
+            tx "ClaimWithoutLock" {
+                j.state = Claimed
+            }
+        }
+    }
+}

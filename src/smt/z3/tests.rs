@@ -432,8 +432,14 @@ fn select_backend_switches_back_to_builtin_and_reresolves_env() {
     if locate_z3().is_ok() {
         select_backend("z3").expect("select z3");
         assert!(is_selected());
+        let mut s = Solver::new();
+        let x = LinExpr::var(s.fresh_int());
+        s.assert(BoolExpr::eq_lin(&x, &int(5)));
+        assert!(matches!(s.check_sat(), SatResult::Sat(_)));
+        assert!(super::process::has_session_on_current_thread());
         select_backend("builtin").expect("switch back to builtin");
         assert!(!is_selected());
+        assert!(!super::process::has_session_on_current_thread());
     }
     std::env::set_var(Z3_PATH_ENV, "/nonexistent/bspec-z3-test-binary");
     assert!(select_backend("z3").is_err());
@@ -443,4 +449,22 @@ fn select_backend_switches_back_to_builtin_and_reresolves_env() {
         None => std::env::remove_var(Z3_PATH_ENV),
     }
     select_backend("builtin").expect("restore builtin");
+}
+
+#[test]
+fn bounded_reader_rejects_newlineless_stream_over_limit() {
+    // Spawn `/bin/sh` emitting 64 KiB without any newline and verify `read_reply_bounded`
+    // rejects it as oversized without waiting for a newline.
+    let script_dir = std::env::temp_dir().join(format!("bspec-z3-stream-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&script_dir);
+    let script = script_dir.join("fake_z3.sh");
+    std::fs::write(&script, "#!/bin/sh\nhead -c 65536 /dev/zero | tr '\\0' 'a'\nsleep 5\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let result = super::process::Z3Process::with_session(&script, |p| p.read_reply_bounded(2_000, 4_096));
+    let _ = std::fs::remove_dir_all(&script_dir);
+    assert!(matches!(result, Err(super::process::Failure::Broken(msg)) if msg.contains("exceeded maximum size")));
 }

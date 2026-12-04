@@ -1,13 +1,15 @@
 //! Check 10 coordinator plus Saga partial-failure compensation (`UNCOMPENSATED_PARTIAL_FAILURE`)
 //! and PII / sensitive data egress (`PII_EGRESS`).
 
-use super::{json_escape_str, push_unique, summary, walk_stmts, Verifier};
+use super::{block_always_returns, json_escape_str, push_unique, summary, walk_stmts, Verifier};
 use crate::ast::*;
 
 #[derive(Default)]
 struct SuccessWrites {
-    rows: Vec<String>,
-    created_types: Vec<usize>,
+    /// `(res_idx, Option<param_idx>)` for every row or resource type mutated/created/deleted
+    /// along the success path (`Some(p)` when written through action parameter `p`, `None` when
+    /// selected by value, created, upserted, or deleted by key).
+    targets: Vec<(usize, Option<usize>)>,
 }
 
 /// Outcome of scanning a block for a strict cross-system call after a committed `tx` write.
@@ -37,7 +39,7 @@ impl<'a> Verifier<'a> {
                 let Some(remote_callee) = self.find_cross_call_after_tx_write(ok_effects, owner_sys) else {
                     continue;
                 };
-                let written = self.success_path_writes(ok_stmts);
+                let written = self.success_path_writes(&act.params, ok_stmts);
                 let has_compensation = act.branches.iter().zip(&branch_stmts).any(|(b, stmts)| {
                     matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
                         && self.compensates(&act.params, stmts, &written)
@@ -127,7 +129,7 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::Tx { body, .. } => {
                     let writes = self.summary.tx_writes(self.spec, body);
-                    if Self::tx_always_returns(body) {
+                    if block_always_returns(body) {
                         returned_after_write |= *seen_tx_write || writes;
                         return SagaScan { found_call: None, falls_through: false, returned_after_write };
                     }
@@ -194,17 +196,6 @@ impl<'a> Verifier<'a> {
         SagaScan { found_call: None, falls_through: true, returned_after_write }
     }
 
-    fn tx_always_returns(stmts: &[Stmt]) -> bool {
-        stmts.iter().any(|st| match &st.kind {
-            StmtKind::Return { .. } => true,
-            StmtKind::Tx { body, .. } => Self::tx_always_returns(body),
-            StmtKind::If { then_body, else_body, .. } => {
-                Self::tx_always_returns(then_body) && Self::tx_always_returns(else_body)
-            }
-            _ => false,
-        })
-    }
-
     /// Checks whether any `return` nested inside a `tx` body can be reached on a path that wrote.
     fn find_cross_call_after_returns_only(&self, stmts: &[Stmt], seen_write: &mut bool) -> bool {
         let mut any_ret = false;
@@ -253,31 +244,55 @@ impl<'a> Verifier<'a> {
         found
     }
 
-    /// Row variables written and resource types created (directly or via `callee.creates`,
-    /// ) along the success path.
-    fn success_path_writes(&self, stmts: &[Stmt]) -> SuccessWrites {
+    /// Resource targets `(res_idx, Option<param_idx>)` written, created, upserted, or deleted
+    /// (directly or via `callee` summaries) along the success path.
+    fn success_path_writes(&self, params: &[ParamDecl], stmts: &[Stmt]) -> SuccessWrites {
         let mut written = SuccessWrites::default();
+        let rows = self.row_var_bindings(params, stmts);
         let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let target_of_var = |name: &str| {
+            let ridx = Self::row_var_res(&rows, name)?;
+            let param_idx = params.iter().position(|p| p.name == name);
+            Some((ridx, param_idx))
+        };
         walk_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
-                push_unique(&mut written.rows, target_name.clone());
+                if let Some(target) = target_of_var(target_name) {
+                    push_unique(&mut written.targets, target);
+                }
+            }
+            StmtKind::Delete { target_name, by_key: Some(_) } => {
+                if let Some(t) = resource_named(target_name) {
+                    push_unique(&mut written.targets, (t, None));
+                }
             }
             StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
-                if let Some(c) = self.summary.action_named(self.spec, callee) {
-                    for (i, arg) in args.iter().enumerate() {
-                        let ExprKind::Ident { name, .. } = &arg.kind else { continue };
-                        if c.writes.iter().any(|(row, _)| *row == summary::RowRef::Param(i)) {
-                            push_unique(&mut written.rows, name.clone());
+                if let Some(cidx) = self.spec.actions.iter().position(|a| a.name == *callee) {
+                    let c = &self.summary.actions[cidx];
+                    let callee_params = &self.spec.actions[cidx].params;
+                    for &(row, _) in &c.writes {
+                        let mapped = match row {
+                            summary::RowRef::Param(i) => args
+                                .get(i)
+                                .and_then(|arg| match &arg.kind {
+                                    ExprKind::Ident { name, .. } => target_of_var(name),
+                                    _ => None,
+                                })
+                                .or_else(|| summary::row_type(self.spec, callee_params, row).map(|t| (t, None))),
+                            _ => summary::row_type(self.spec, callee_params, row).map(|t| (t, None)),
+                        };
+                        if let Some(target) = mapped {
+                            push_unique(&mut written.targets, target);
                         }
                     }
                     for &t in &c.creates {
-                        push_unique(&mut written.created_types, t);
+                        push_unique(&mut written.targets, (t, None));
                     }
                 }
             }
             StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
                 if let Some(t) = resource_named(res_name) {
-                    push_unique(&mut written.created_types, t);
+                    push_unique(&mut written.targets, (t, None));
                 }
             }
             _ => {}
@@ -287,30 +302,59 @@ impl<'a> Verifier<'a> {
 
     fn compensates(&self, params: &[ParamDecl], branch: &[Stmt], written: &SuccessWrites) -> bool {
         let rows = self.row_var_bindings(params, branch);
-        let of_created_type = |ridx: Option<usize>| ridx.is_some_and(|t| written.created_types.contains(&t));
-        let names_written_row =
-            |args: &[Expr]| args.iter().any(|a| written.rows.iter().any(|r| Self::expr_mentions_ident(a, r)));
+        let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+        let target_of_var = |name: &str| {
+            let ridx = Self::row_var_res(&rows, name)?;
+            let param_idx = params.iter().position(|p| p.name == name);
+            Some((ridx, param_idx))
+        };
+        let matches_written = |(ridx, param): (usize, Option<usize>)| {
+            written.targets.iter().any(|&(wr, wp)| {
+                wr == ridx
+                    && match (wp, param) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            })
+        };
+        let names_written_row = |args: &[Expr]| {
+            args.iter().any(|a| {
+                rows.iter().any(|(v, ridx)| {
+                    Self::expr_mentions_ident(a, v)
+                        && matches_written((*ridx, params.iter().position(|p| p.name == *v)))
+                })
+            })
+        };
         let mut found = false;
         walk_stmts(branch, &mut |st| {
             found |= match &st.kind {
                 StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
-                    written.rows.contains(target_name) || of_created_type(Self::row_var_res(&rows, target_name))
+                    target_of_var(target_name).is_some_and(matches_written)
                 }
                 StmtKind::Delete { target_name, by_key: Some(_) } => {
-                    of_created_type(self.spec.resources.iter().position(|r| r.name == *target_name))
+                    resource_named(target_name).is_some_and(|t| matches_written((t, None)))
+                }
+                StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
+                    resource_named(res_name).is_some_and(|t| matches_written((t, None)))
                 }
                 StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
                     names_written_row(args)
-                        || self.summary.action_named(self.spec, callee).is_some_and(|c| {
-                            let callee_params = self
-                                .spec
-                                .actions
-                                .iter()
-                                .find(|a| a.name == *callee)
-                                .map_or(&[][..], |a| &a.params[..]);
-                            c.writes
-                                .iter()
-                                .any(|&(row, _)| of_created_type(summary::row_type(self.spec, callee_params, row)))
+                        || self.spec.actions.iter().position(|a| a.name == *callee).is_some_and(|cidx| {
+                            let c = &self.summary.actions[cidx];
+                            let callee_params = &self.spec.actions[cidx].params;
+                            c.writes.iter().any(|&(row, _)| {
+                                let mapped = match row {
+                                    summary::RowRef::Param(i) => args
+                                        .get(i)
+                                        .and_then(|arg| match &arg.kind {
+                                            ExprKind::Ident { name, .. } => target_of_var(name),
+                                            _ => None,
+                                        })
+                                        .or_else(|| summary::row_type(self.spec, callee_params, row).map(|t| (t, None))),
+                                    _ => summary::row_type(self.spec, callee_params, row).map(|t| (t, None)),
+                                };
+                                mapped.is_some_and(matches_written)
+                            }) || c.creates.iter().any(|&t| matches_written((t, None)))
                         })
                 }
                 StmtKind::Spawn { .. } => true,

@@ -1,0 +1,46 @@
+// Compensating a queried `Inventory` write under a different local variable name (`inv` vs
+// `item`) and restoring a key-deleted `Reservation` via `upsert` satisfies saga compensation.
+// expect: no-finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+
+system Store
+system Gateway
+
+resource Inventory {
+    sku : int
+    qty : int
+    index (sku)
+}
+
+resource Reservation {
+    sku : int
+    index (sku)
+}
+
+action Gateway.Charge(amount: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Store.Checkout(k: key, sku_id: int, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "Compensate" locks(Inventory, Reservation) {
+            let inv = query Inventory by(sku == sku_id)
+            inv.qty = inv.qty + 1
+            let r = upsert Reservation { sku: sku_id }
+        }
+    }
+    on Ok {
+        tx "CommitLocal" locks(Inventory, Reservation) {
+            let item = query Inventory by(sku == sku_id)
+            item.qty = item.qty - 1
+            delete Reservation by(k)
+        }
+        call Gateway.Charge(amount)
+    }
+}

@@ -1,0 +1,40 @@
+// `upsert` with an explicit `state: Stuck` initializer transitions existing or newly inserted
+// rows from `Pending` into `Stuck`, exposing the trap state in liveness verification.
+// expect: finding LIVENESS_VIOLATION
+subsystem S
+layer test
+
+resource Order {
+    states { Pending, Stuck, Settled }
+    initial Pending
+    tag : int
+    index (tag)
+}
+
+liveness OrderSettles {
+    Order: Pending ~> Settled
+}
+
+action ParkOrder(k: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Park" locks(Order) {
+            let o = upsert Order { tag: k, state: Stuck }
+        }
+    }
+}
+
+action SettlePending(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Settle" locks(o) {
+            assume o.state == Pending
+            o.state = Settled
+        }
+    }
+}

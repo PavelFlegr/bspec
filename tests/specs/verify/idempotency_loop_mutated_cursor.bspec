@@ -1,0 +1,36 @@
+// A loop that reads and mutates non-iterated state (`b.cursor`) enters its duplicate run with
+// `b.cursor` left at the last entry's position rather than its pre-loop value, incrementing
+// `b.total` again when multiple entries have distinct positions.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output b.total
+subsystem S
+layer test
+
+resource Batch {
+    tag : int
+    cursor : int
+    total : int
+}
+
+resource Entry {
+    batch_tag : int
+    pos : int
+    index (batch_tag)
+}
+
+action ScanEntries(b: Batch) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Scan" locks(b, Entry) {
+            for e in query Entry by(batch_tag == b.tag) {
+                if b.cursor != e.pos {
+                    b.total = b.total + 1
+                }
+                b.cursor = e.pos
+            }
+        }
+    }
+}

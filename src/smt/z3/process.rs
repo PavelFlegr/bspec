@@ -8,7 +8,7 @@
 //! process; the next query starts a fresh one, so no stale output can be misread.
 
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,16 +51,36 @@ const OVERRUN_GRACE: Duration = Duration::from_secs(2);
 /// Largest reply `read_reply` will buffer before killing a runaway z3 session.
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Size of each raw stdout read in the reader thread, bounding queued pipe memory even when a
+/// child emits a continuous stream without newlines.
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+
 thread_local! {
     static SESSION: RefCell<Option<Z3Process>> = const { RefCell::new(None) };
+}
+
+/// Drops this thread's warm `z3` child process, if one is running.
+pub fn reset_current_thread() {
+    SESSION.with(|s| {
+        if s.borrow().is_some() {
+            let _ = s.borrow_mut().take();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn has_session_on_current_thread() -> bool {
+    SESSION.with(|s| s.borrow().is_some())
 }
 
 pub struct Z3Process {
     binary: PathBuf,
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    /// Lines z3 printed on stdout, read by a helper thread.
-    lines: Receiver<String>,
+    /// Bounded byte chunks z3 printed on stdout, read by a helper thread.
+    chunks: Receiver<Vec<u8>>,
+    /// Unconsumed stdout bytes buffered after the last newline.
+    pending: Vec<u8>,
     /// The `:timeout` last set (setting it costs about as much as a small query).
     timeout_ms: Option<u64>,
 }
@@ -88,13 +108,18 @@ impl Z3Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (sender, lines) = mpsc::sync_channel(256);
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let (sender, chunks) = mpsc::sync_channel(256);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
+            let mut buf = [0u8; READ_CHUNK_BYTES];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sender.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -103,7 +128,8 @@ impl Z3Process {
             binary: binary.to_path_buf(),
             child,
             stdin,
-            lines,
+            chunks,
+            pending: Vec::new(),
             timeout_ms: None,
         };
         process.send(SESSION_SETUP).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -170,32 +196,21 @@ impl Z3Process {
     /// Reads one complete reply (an atom, or lines until the parentheses balance), which z3
     /// should give within `timeout_ms`.
     pub fn read_reply(&mut self, timeout_ms: u64) -> Result<String, Failure> {
+        self.read_reply_bounded(timeout_ms, MAX_REPLY_BYTES)
+    }
+
+    pub(super) fn read_reply_bounded(&mut self, timeout_ms: u64, max_bytes: usize) -> Result<String, Failure> {
         let wait = Duration::from_millis(timeout_ms).saturating_add(OVERRUN_GRACE);
         let give_up_at = Instant::now().checked_add(wait);
         let mut reply = String::new();
         let mut depth = 0i64;
         let mut lex = LexState::Normal;
         loop {
-            if cancellation::should_stop() {
-                return Err(Failure::Cancelled);
-            }
-            if give_up_at.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(Failure::Overran);
-            }
-            let line = match self.lines.recv_timeout(CANCEL_POLL) {
-                Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err(Failure::Broken("z3 exited".to_string())),
-            };
-            if cancellation::should_stop() {
-                return Err(Failure::Cancelled);
-            }
-            if give_up_at.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(Failure::Overran);
-            }
+            let budget = max_bytes.saturating_sub(reply.len());
+            let line = self.read_line_bounded(give_up_at, budget)?;
             depth += paren_balance_with_state(&line, &mut lex);
             let trimmed = line.trim();
-            if reply.len().saturating_add(trimmed.len()).saturating_add(1) > MAX_REPLY_BYTES {
+            if reply.len().saturating_add(trimmed.len()).saturating_add(usize::from(!reply.is_empty())) > max_bytes {
                 return Err(Failure::Broken("z3 reply exceeded maximum size".to_string()));
             }
             if !reply.is_empty() {
@@ -204,6 +219,53 @@ impl Z3Process {
             reply.push_str(trimmed);
             if lex == LexState::Normal && depth <= 0 && !reply.is_empty() {
                 return Ok(reply);
+            }
+        }
+    }
+
+    fn read_line_bounded(&mut self, give_up_at: Option<Instant>, max_line_bytes: usize) -> Result<String, Failure> {
+        loop {
+            if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                if nl > max_line_bytes {
+                    return Err(Failure::Broken("z3 reply exceeded maximum size".to_string()));
+                }
+                let mut raw: Vec<u8> = self.pending.drain(..=nl).collect();
+                if raw.last() == Some(&b'\n') {
+                    raw.pop();
+                }
+                if raw.last() == Some(&b'\r') {
+                    raw.pop();
+                }
+                return String::from_utf8(raw).map_err(|_| Failure::Broken("invalid UTF-8 from z3".to_string()));
+            }
+            if self.pending.len() > max_line_bytes {
+                return Err(Failure::Broken("z3 reply exceeded maximum size".to_string()));
+            }
+            if cancellation::should_stop() {
+                return Err(Failure::Cancelled);
+            }
+            if give_up_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Failure::Overran);
+            }
+            match self.chunks.recv_timeout(CANCEL_POLL) {
+                Ok(chunk) => {
+                    let line_end = chunk.iter().position(|&b| b == b'\n').unwrap_or(chunk.len());
+                    if self.pending.len().saturating_add(line_end) > max_line_bytes {
+                        return Err(Failure::Broken("z3 reply exceeded maximum size".to_string()));
+                    }
+                    self.pending.extend_from_slice(&chunk);
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if self.pending.is_empty() {
+                        return Err(Failure::Broken("z3 exited".to_string()));
+                    }
+                    let mut raw = std::mem::take(&mut self.pending);
+                    if raw.last() == Some(&b'\r') {
+                        raw.pop();
+                    }
+                    return String::from_utf8(raw).map_err(|_| Failure::Broken("invalid UTF-8 from z3".to_string()));
+                }
             }
         }
     }

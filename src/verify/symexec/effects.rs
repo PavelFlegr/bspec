@@ -161,6 +161,22 @@ pub(super) fn loop_body_effects(
     effects
 }
 
+/// Like `loop_body_effects`, keeping writes through `loop_var` itself in `param_cells` (`Param(0)`)
+/// so `type_cells` and `created_types` list only writes to *other* rows and created rows.
+pub(super) fn loop_body_effects_separating_var(
+    spec: &Spec,
+    summaries: &[BodyEffects],
+    outer: Vec<(String, usize)>,
+    loop_var: (&str, usize),
+    body: &[Stmt],
+) -> BodyEffects {
+    let mut scope: Vec<(String, Origin)> = outer.into_iter().map(|(name, t)| (name, Origin::AnyOf(t))).collect();
+    scope.push((loop_var.0.to_string(), Origin::Param(0)));
+    let mut effects = BodyEffects::default();
+    EffectScanner { spec, param_types: vec![Some(loop_var.1)], summaries, scope, out: &mut effects }.scan(body);
+    effects
+}
+
 struct EffectScanner<'s> {
     spec: &'s Spec,
     /// Resource type of each parameter of the scanned action (`None` for scalars).

@@ -1,0 +1,33 @@
+// Reassigning every referencing Card's `acct` to `backup` under `assume victim != backup`
+// clears all references to `victim` before `delete victim` without false self-reattachment.
+// expect: ok
+subsystem S
+layer test
+
+resource Account {
+    states { Active }
+    initial Active
+}
+
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account
+    index (acct)
+}
+
+action MigrateAndClose(victim: Account, backup: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Migrate" locks(victim, backup, Card) {
+            assume victim != backup
+            for c in query Card by(acct == victim) {
+                c.acct = backup
+            }
+            delete victim
+        }
+    }
+}

@@ -142,18 +142,43 @@ pub fn permission_dead_under(
 
 impl<'a> Verifier<'a> {
     fn new(spec: &'a Spec, opts: VerifyOptions, deadline: Option<std::time::Instant>) -> Self {
-        let mut v = Self::with_summary(spec, opts, summary::SpecSummary::build(spec, deadline));
+        let mut v = Self::with_rc_summary(
+            spec,
+            VerifyOptions { scope: opts.scope.clamp(2, 8), ..opts },
+            std::rc::Rc::new(summary::SpecSummary::build(spec, deadline)),
+        );
         v.deadline = deadline;
         v
     }
 
     /// A verifier for questions about rules only: it skips summarizing the flows.
     fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
-        Self::with_summary(spec, opts, summary::SpecSummary::build(&Spec::default(), None))
+        Self::with_rc_summary(
+            spec,
+            VerifyOptions { scope: opts.scope.clamp(2, 8), ..opts },
+            std::rc::Rc::new(summary::SpecSummary::build(&Spec::default(), None)),
+        )
     }
 
-    fn with_summary(spec: &'a Spec, mut opts: VerifyOptions, summary: summary::SpecSummary) -> Self {
-        opts.scope = opts.scope.clamp(2, 8);
+    /// Builds a wider-scope verifier (up to 16 row slots per resource) sharing `self.summary`,
+    /// so flows binding more distinct rows than `--scope` are not refuted by pigeonhole bounds.
+    pub(self) fn with_deputy_scope(&self, scope: usize) -> Self {
+        let mut v = Self::with_rc_summary(
+            self.spec,
+            VerifyOptions { scope: scope.clamp(2, 16), json_mode: self.opts.json_mode },
+            std::rc::Rc::clone(&self.summary),
+        );
+        v.deadline = self.deadline;
+        v.stopped_at_deadline = self.stopped_at_deadline;
+        let rule_exprs: Vec<BoolExpr> = (0..v.spec.rules.len()).map(|i| v.eval_rule(i)).collect();
+        let prefix = v.satisfiable_rule_prefix(&rule_exprs);
+        for rule_expr in &rule_exprs[..prefix] {
+            v.solver.assert(rule_expr.clone());
+        }
+        v
+    }
+
+    fn with_rc_summary(spec: &'a Spec, opts: VerifyOptions, summary: std::rc::Rc<summary::SpecSummary>) -> Self {
         let mut solver = Solver::new();
         let scope = opts.scope;
         // Slots `0..scope` are generic actors; slots `scope..scope+systems.len()` are named systems.
@@ -247,7 +272,7 @@ impl<'a> Verifier<'a> {
             collected: Vec::new(),
             deadline: None,
             stopped_at_deadline: false,
-            summary: std::rc::Rc::new(summary),
+            summary,
             call_effects: std::cell::OnceCell::new(),
             permission_free_writes: std::collections::HashMap::new(),
             commits_before_ok: std::cell::OnceCell::new(),
@@ -255,7 +280,10 @@ impl<'a> Verifier<'a> {
     }
 
     fn out_of_time(&mut self) -> bool {
-        if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if !self.stopped_at_deadline
+            && (crate::smt::cancellation::should_stop()
+                || self.deadline.is_some_and(|d| std::time::Instant::now() >= d))
+        {
             self.stopped_at_deadline = true;
         }
         self.stopped_at_deadline
@@ -265,11 +293,12 @@ impl<'a> Verifier<'a> {
         if self.out_of_time() {
             return;
         }
-        // Check 1: Rule satisfiability.
+        // Check 1: Rule satisfiability. Only assert the consistent prefix so a contradictory
+        // rule does not make `self.solver` vacuously Unsat for subsequent permission/event checks.
         let rule_exprs: Vec<BoolExpr> = (0..self.spec.rules.len()).map(|i| self.eval_rule(i)).collect();
-        self.check_rules_satisfiable(&rule_exprs);
-        for rule_expr in rule_exprs {
-            self.solver.assert(rule_expr);
+        let consistent_prefix = self.check_rules_satisfiable(&rule_exprs);
+        for rule_expr in &rule_exprs[..consistent_prefix] {
+            self.solver.assert(rule_expr.clone());
         }
 
         // Check 2: Actions & action call cycles.
@@ -501,6 +530,15 @@ pub(self) fn walk_stmts<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt))
     }
 }
 
+pub(self) fn block_always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Return { .. } => true,
+        StmtKind::Tx { body, .. } => block_always_returns(body),
+        StmtKind::If { then_body, else_body, .. } => block_always_returns(then_body) && block_always_returns(else_body),
+        _ => false,
+    })
+}
+
 /// Rotates a simple cycle's vertices (without the repeated closing vertex) so its smallest
 /// vertex index comes first, preserving edge direction.
 pub(self) fn canonical_cycle_key(nodes: &[usize]) -> Vec<usize> {
@@ -513,45 +551,88 @@ pub(self) fn canonical_cycle_key(nodes: &[usize]) -> Vec<usize> {
     key
 }
 
-/// Collects every distinct back-edge cycle across all components of `adj` in `O(V + E)` time,
-/// deduplicating rotations of the same cycle.
+/// Collects elementary cycles across all components of `adj` (canonicalized with each cycle's
+/// smallest vertex first and deduplicated), bounded by `MAX_CYCLES` and `MAX_STEPS` so dense
+/// cyclic graphs stay instantaneous while vertices visited on an earlier DFS branch never hide
+/// elementary cycles through later paths (`0 -> 2 -> 1 -> 0` alongside `0 -> 1 -> 0`).
 pub(self) fn collect_all_cycles(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const MAX_CYCLES: usize = 64;
+    const MAX_STEPS: usize = 10_000;
+
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
+        start: usize,
         u: usize,
         adj: &[Vec<usize>],
-        color: &mut [u8],
+        can_reach_start: &[bool],
+        on_stack: &mut [bool],
         stack: &mut Vec<usize>,
         seen: &mut std::collections::HashSet<Vec<usize>>,
         out: &mut Vec<Vec<usize>>,
+        steps: &mut usize,
     ) {
-        color[u] = 1;
+        if out.len() >= MAX_CYCLES || *steps >= MAX_STEPS {
+            return;
+        }
+        on_stack[u] = true;
         stack.push(u);
         for &v in &adj[u] {
-            if color[v] == 1 {
-                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
-                let ring = &stack[pos..];
-                let key = canonical_cycle_key(ring);
+            *steps += 1;
+            if *steps >= MAX_STEPS || out.len() >= MAX_CYCLES {
+                break;
+            }
+            if v == start {
+                let key = canonical_cycle_key(stack);
                 if seen.insert(key) {
-                    let mut cyc = ring.to_vec();
-                    cyc.push(v);
+                    let mut cyc = stack.clone();
+                    cyc.push(start);
                     out.push(cyc);
                 }
-            } else if color[v] == 0 {
-                dfs(v, adj, color, stack, seen, out);
+            } else if v > start && !on_stack[v] && can_reach_start[v] {
+                dfs(start, v, adj, can_reach_start, on_stack, stack, seen, out, steps);
             }
         }
         stack.pop();
-        color[u] = 2;
+        on_stack[u] = false;
     }
 
     let n = adj.len();
-    let mut color = vec![0u8; n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, nexts) in adj.iter().enumerate() {
+        for &v in nexts {
+            if v < n {
+                rev[v].push(u);
+            }
+        }
+    }
+
+    let mut on_stack = vec![false; n];
     let mut stack = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let mut steps = 0usize;
+    let mut queue = std::collections::VecDeque::new();
+
     for start in 0..n {
-        if color[start] == 0 {
-            dfs(start, adj, &mut color, &mut stack, &mut seen, &mut out);
+        if out.len() >= MAX_CYCLES || steps >= MAX_STEPS {
+            break;
+        }
+        // Reverse-BFS within `{v >= start}` so the DFS only enters vertices that actually have
+        // a directed path back to `start`.
+        let mut can_reach = vec![false; n];
+        can_reach[start] = true;
+        queue.clear();
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            for &prev in &rev[cur] {
+                if prev >= start && !can_reach[prev] {
+                    can_reach[prev] = true;
+                    queue.push_back(prev);
+                }
+            }
+        }
+        if adj[start].iter().any(|&v| v >= start && can_reach[v]) {
+            dfs(start, start, adj, &can_reach, &mut on_stack, &mut stack, &mut seen, &mut out, &mut steps);
         }
     }
     out
@@ -601,5 +682,14 @@ rule R_A { forall a: A => a.b.val < 0 }
         assert_eq!(budget.get(), 0);
         // Exhausted budget returns `None` immediately without running a query.
         assert_eq!(rules_satisfiable_at_scope(&spec, &[0], Some(&budget), 2), None);
+    }
+
+    #[test]
+    fn collect_all_cycles_finds_overlapping_elementary_cycles() {
+        // `0 -> 1 -> 0` and `0 -> 2 -> 1 -> 0` share vertex `1`; an earlier DFS finishing `1`
+        // must not hide `0 -> 2 -> 1 -> 0`.
+        let adj = vec![vec![1, 2], vec![0], vec![1]];
+        let cycles = collect_all_cycles(&adj);
+        assert_eq!(cycles, vec![vec![0, 1, 0], vec![0, 2, 1, 0]]);
     }
 }

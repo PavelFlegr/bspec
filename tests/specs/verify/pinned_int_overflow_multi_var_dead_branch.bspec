@@ -1,0 +1,39 @@
+// Substituting pinned 64-bit extremes into multi-variable or fully-ground linear inequalities
+// whose combined constant exceeds i64::MAX must keep exact equality bounds rather than leaving
+// the pinned variable unconstrained.
+// expect: finding DEAD_BRANCH
+// expect: no-finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+subsystem S
+layer test
+
+resource Box {
+    x : int
+    y : int
+    z : int
+}
+
+rule NonNegY {
+    forall b: Box => b.y >= 0
+}
+
+action CheckBounds(a: Box, b: Box) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.x == 5000000000000000000
+        assume b.z == 5000000000000000000
+        if a.x + a.y <= -5000000000000000000 {
+            tx "UnreachableMultiVar" locks(a) {
+                a.y = -1
+            }
+        }
+        if a.x + b.z <= -5000000000000000000 {
+            tx "UnreachableGround" locks(a) {
+                a.y = -2
+            }
+        }
+    }
+}

@@ -18,12 +18,14 @@
 //! - `PathPosition` (`walk_positions`): whether a statement runs whenever another one does,
 //!   accounting for `if` guards, loops that may run zero times and earlier `return`s.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::Instant;
 
 use super::symexec::Cell;
+use super::{block_always_returns, push_unique};
 use crate::ast::*;
+use crate::smt::FastSet;
 
 /// Which row a write or argument denotes, relative to the summarized flow.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -129,7 +131,7 @@ impl SpecSummary {
             action_branches: spec.actions.iter().map(|a| action_branch_effects(a)).collect(),
             event_handlers: spec.events.iter().map(|e| event_handler_effects(e)).collect(),
         };
-        let out_of_time = || deadline.is_some_and(|d| Instant::now() >= d);
+        let out_of_time = || crate::smt::cancellation::should_stop() || deadline.is_some_and(|d| Instant::now() >= d);
         let order = summary.callees_first_order(spec);
         loop {
             if out_of_time() {
@@ -137,6 +139,9 @@ impl SpecSummary {
             }
             let mut changed = false;
             for &flow in &order {
+                if out_of_time() {
+                    return summary;
+                }
                 match flow {
                     Flow::Action(aidx) => {
                         let next = summary.summarize_action(spec, aidx);
@@ -158,11 +163,17 @@ impl SpecSummary {
                 break;
             }
         }
-        if !summary.settle_cascades(spec, &order, &out_of_time) {
+        if !summary.settle_cascades(spec, &order, &out_of_time) || out_of_time() {
             return summary;
         }
         summary.critical_paths = critical_paths(spec, &summary);
+        if out_of_time() {
+            return summary;
+        }
         summary.committed_txs = committed_txs(spec, &summary);
+        if out_of_time() {
+            return summary;
+        }
         summary.egress = EgressRoutes::compute(spec, &summary);
         summary
     }
@@ -393,7 +404,7 @@ impl SpecSummary {
         let mut sites = self.cascade_sites_ignoring_inserts(spec, rows, stmts);
         sites.retain(|site| {
             !reattaches.iter().any(|r| {
-                r.touches(site.referencing, site.field)
+                r.may_reattach_to(site.referencing, site.field, site.target.as_deref(), stmts)
                     && Some(r.loc) != site.detach_assign_loc
                     && (r.at.comes_after(&site.at) || r.at.shares_loop_with(&site.at))
             })
@@ -410,14 +421,20 @@ impl SpecSummary {
         walk_positions(stmts, &mut |st, at| match &st.kind {
             StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
                 if let Some(referencing) = resource_named(res_name) {
-                    sites.push(ReattachSite { referencing, field: None, loc: st.loc, at: at.clone() });
+                    sites.push(ReattachSite { referencing, field: None, target_row: None, loc: st.loc, at: at.clone() });
                 }
             }
-            StmtKind::Assign { target_name, field_name, .. } => {
+            StmtKind::Assign { target_name, field_name, value } => {
                 let Some(referencing) = row_res(target_name) else { return };
                 let Some(fidx) = spec.resources[referencing].fields.iter().position(|f| f.name == *field_name) else { return };
                 if ref_target(spec, referencing, fidx).is_some() {
-                    sites.push(ReattachSite { referencing, field: Some(fidx), loc: st.loc, at: at.clone() });
+                    let target_row = match &value.kind {
+                        ExprKind::Ident { name, state_val_idx: None, system_idx: None, .. } if row_res(name).is_some() => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    sites.push(ReattachSite { referencing, field: Some(fidx), target_row, loc: st.loc, at: at.clone() });
                 }
             }
             StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
@@ -425,13 +442,13 @@ impl SpecSummary {
                 let summary = &self.actions[cidx];
                 let callee_params = &spec.actions[cidx].params;
                 for &referencing in &summary.creates {
-                    sites.push(ReattachSite { referencing, field: None, loc: st.loc, at: at.clone() });
+                    sites.push(ReattachSite { referencing, field: None, target_row: None, loc: st.loc, at: at.clone() });
                 }
                 for &(row, cell) in &summary.writes {
                     let Cell::Field(fidx) = cell else { continue };
                     let Some(referencing) = row_type(spec, callee_params, row) else { continue };
                     if ref_target(spec, referencing, fidx).is_some() {
-                        sites.push(ReattachSite { referencing, field: Some(fidx), loc: st.loc, at: at.clone() });
+                        sites.push(ReattachSite { referencing, field: Some(fidx), target_row: None, loc: st.loc, at: at.clone() });
                     }
                 }
             }
@@ -490,6 +507,8 @@ pub(super) struct ReattachSite {
     pub referencing: usize,
     /// `None` when a whole row is created/upserted (any `ref` field may point at the deleted row).
     pub field: Option<usize>,
+    /// Row binding assigned on the RHS of a direct `ref`-field assignment (`c.acct = backup`).
+    pub target_row: Option<String>,
     pub loc: SrcLoc,
     pub at: PathPosition,
 }
@@ -497,6 +516,27 @@ pub(super) struct ReattachSite {
 impl ReattachSite {
     pub fn touches(&self, referencing: usize, field: usize) -> bool {
         self.referencing == referencing && (self.field.is_none() || self.field == Some(field))
+    }
+
+    /// Whether this site may point `referencing.field` back at `deleted_row` within `stmts`.
+    /// Assigning `c.acct = backup` where `deleted != backup` dominates this site cannot reattach
+    /// `c.acct` to `deleted`.
+    pub fn may_reattach_to(
+        &self,
+        referencing: usize,
+        field: usize,
+        deleted_row: Option<&str>,
+        stmts: &[Stmt],
+    ) -> bool {
+        if !self.touches(referencing, field) {
+            return false;
+        }
+        if let (Some(deleted), Some(rhs)) = (deleted_row, self.target_row.as_deref()) {
+            if deleted != rhs && dominating_row_neq(stmts, &self.at, deleted, rhs) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -1196,10 +1236,10 @@ fn dominating_row_neq(stmts: &[Stmt], target_at: &PathPosition, a: &str, b: &str
             StmtKind::If { cond, then_body, else_body } => {
                 if target_at.guards.contains(&(st.loc, true)) && expr_implies_neq(cond, a, b) {
                     proven = true;
-                } else if target_at.guards.contains(&(st.loc, false)) && expr_implies_eq(cond, a, b) {
+                } else if target_at.guards.contains(&(st.loc, false)) && holds_when_equal(cond, a, b) {
                     proven = true;
                 } else if target_at.guards.starts_with(&at.guards) {
-                    if expr_implies_eq(cond, a, b) && block_always_returns(then_body) {
+                    if holds_when_equal(cond, a, b) && block_always_returns(then_body) {
                         proven = true;
                     } else if expr_implies_neq(cond, a, b) && block_always_returns(else_body) {
                         proven = true;
@@ -1212,18 +1252,22 @@ fn dominating_row_neq(stmts: &[Stmt], target_at: &PathPosition, a: &str, b: &str
     proven
 }
 
+/// Whether `e` implies `a != b`.
 fn expr_implies_neq(e: &Expr, a: &str, b: &str) -> bool {
     match &e.kind {
         ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => expr_implies_neq(lhs, a, b) || expr_implies_neq(rhs, a, b),
+        ExprKind::Binary { op: BinaryOp::Or, lhs, rhs } => expr_implies_neq(lhs, a, b) && expr_implies_neq(rhs, a, b),
         ExprKind::Binary { op: BinaryOp::Neq, lhs, rhs } => pair_matches_idents(lhs, rhs, a, b),
-        ExprKind::Unary { op: UnaryOp::Not, operand } => expr_implies_eq(operand, a, b),
+        ExprKind::Unary { op: UnaryOp::Not, operand } => holds_when_equal(operand, a, b),
         _ => false,
     }
 }
 
-fn expr_implies_eq(e: &Expr, a: &str, b: &str) -> bool {
+/// Whether `a == b` implies `e` (contrapositively, `!e` implies `a != b`).
+fn holds_when_equal(e: &Expr, a: &str, b: &str) -> bool {
     match &e.kind {
-        ExprKind::Binary { op: BinaryOp::Or, lhs, rhs } => expr_implies_eq(lhs, a, b) && expr_implies_eq(rhs, a, b),
+        ExprKind::Binary { op: BinaryOp::Or, lhs, rhs } => holds_when_equal(lhs, a, b) || holds_when_equal(rhs, a, b),
+        ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => holds_when_equal(lhs, a, b) && holds_when_equal(rhs, a, b),
         ExprKind::Binary { op: BinaryOp::Eq, lhs, rhs } => pair_matches_idents(lhs, rhs, a, b),
         ExprKind::Unary { op: UnaryOp::Not, operand } => expr_implies_neq(operand, a, b),
         _ => false,
@@ -1233,15 +1277,6 @@ fn expr_implies_eq(e: &Expr, a: &str, b: &str) -> bool {
 fn pair_matches_idents(lhs: &Expr, rhs: &Expr, a: &str, b: &str) -> bool {
     let (ExprKind::Ident { name: l, .. }, ExprKind::Ident { name: r, .. }) = (&lhs.kind, &rhs.kind) else { return false };
     (l == a && r == b) || (l == b && r == a)
-}
-
-fn block_always_returns(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|st| match &st.kind {
-        StmtKind::Return { .. } => true,
-        StmtKind::Tx { body, .. } => block_always_returns(body),
-        StmtKind::If { then_body, else_body, .. } => block_always_returns(then_body) && block_always_returns(else_body),
-        _ => false,
-    })
 }
 
 /// Flat `(var_name, res_idx)` map for every resource binding in a flow (sema forbids shadowing
@@ -1303,27 +1338,43 @@ impl CriticalPath {
 /// `calls` count like the calls they stand for (see `BranchEffects`).
 fn critical_paths(spec: &Spec, summary: &SpecSummary) -> Vec<CriticalPath> {
     let mut walk = CallGraphWalk::new(spec, summary);
+    let mut results = Vec::with_capacity(spec.actions.len());
     for aidx in 0..spec.actions.len() {
-        action_critical_path(&mut walk, aidx);
+        walk.steps = 0;
+        walk.cut_by_cycle = false;
+        results.push(action_critical_path(&mut walk, aidx));
     }
-    walk.critical.into_iter().map(Option::unwrap_or_default).collect()
+    results
 }
 
 /// Memoized depth-first walk over the call graph for the per-action results computed after
 /// the summaries (`critical_paths`, `committed_txs`). An action on the call stack counts as
-/// doing nothing (a call cycle).
+/// doing nothing (a call cycle), and results truncated by an active call-stack cycle are not
+/// cached in the shared memo so other entry points into the cycle still explore the full path.
 struct CallGraphWalk<'s> {
     spec: &'s Spec,
     summary: &'s SpecSummary,
     critical: Vec<Option<CriticalPath>>,
     txs: Vec<Option<TxSequence>>,
     on_stack: Vec<bool>,
+    cut_by_cycle: bool,
+    steps: usize,
 }
+
+const MAX_CALL_WALK_STEPS: usize = 10_000;
 
 impl<'s> CallGraphWalk<'s> {
     fn new(spec: &'s Spec, summary: &'s SpecSummary) -> Self {
         let n = spec.actions.len();
-        CallGraphWalk { spec, summary, critical: vec![None; n], txs: (0..n).map(|_| None).collect(), on_stack: vec![false; n] }
+        CallGraphWalk {
+            spec,
+            summary,
+            critical: vec![None; n],
+            txs: (0..n).map(|_| None).collect(),
+            on_stack: vec![false; n],
+            cut_by_cycle: false,
+            steps: 0,
+        }
     }
 }
 
@@ -1331,9 +1382,12 @@ fn action_critical_path(walk: &mut CallGraphWalk, aidx: usize) -> CriticalPath {
     if let Some(done) = &walk.critical[aidx] {
         return done.clone();
     }
-    if walk.on_stack[aidx] {
+    if walk.on_stack[aidx] || walk.steps >= MAX_CALL_WALK_STEPS {
+        walk.cut_by_cycle = true;
         return CriticalPath::default();
     }
+    walk.steps += 1;
+    let outer_cut = std::mem::replace(&mut walk.cut_by_cycle, false);
     walk.on_stack[aidx] = true;
     let mut worst = CriticalPath::default();
     let summary = walk.summary;
@@ -1344,7 +1398,10 @@ fn action_critical_path(walk: &mut CallGraphWalk, aidx: usize) -> CriticalPath {
         }
     }
     walk.on_stack[aidx] = false;
-    walk.critical[aidx] = Some(worst.clone());
+    if !walk.cut_by_cycle {
+        walk.critical[aidx] = Some(worst.clone());
+    }
+    walk.cut_by_cycle |= outer_cut;
     worst
 }
 
@@ -1551,19 +1608,25 @@ impl TxSequence {
 /// Per action, the most transactions one execution commits (see `sequential_txs`).
 fn committed_txs(spec: &Spec, summary: &SpecSummary) -> Vec<TxSequence> {
     let mut walk = CallGraphWalk::new(spec, summary);
+    let mut results = Vec::with_capacity(spec.actions.len());
     for aidx in 0..spec.actions.len() {
-        action_committed_txs(&mut walk, aidx);
+        walk.steps = 0;
+        walk.cut_by_cycle = false;
+        results.push(action_committed_txs(&mut walk, aidx));
     }
-    walk.txs.into_iter().map(Option::unwrap_or_default).collect()
+    results
 }
 
 fn action_committed_txs(walk: &mut CallGraphWalk, aidx: usize) -> TxSequence {
     if let Some(done) = &walk.txs[aidx] {
         return done.clone();
     }
-    if walk.on_stack[aidx] {
+    if walk.on_stack[aidx] || walk.steps >= MAX_CALL_WALK_STEPS {
+        walk.cut_by_cycle = true;
         return TxSequence::default();
     }
+    walk.steps += 1;
+    let outer_cut = std::mem::replace(&mut walk.cut_by_cycle, false);
     walk.on_stack[aidx] = true;
     let mut most = TxSequence::default();
     let summary = walk.summary;
@@ -1574,7 +1637,10 @@ fn action_committed_txs(walk: &mut CallGraphWalk, aidx: usize) -> TxSequence {
         }
     }
     walk.on_stack[aidx] = false;
-    walk.txs[aidx] = Some(most.clone());
+    if !walk.cut_by_cycle {
+        walk.txs[aidx] = Some(most.clone());
+    }
+    walk.cut_by_cycle |= outer_cut;
     most
 }
 
@@ -1708,38 +1774,12 @@ fn walk<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt)) {
 #[derive(Clone, Debug)]
 pub(super) struct UniqueList<T> {
     items: Vec<T>,
-    members: HashSet<T, BuildHasherDefault<WordHasher>>,
+    members: FastSet<T>,
 }
 
 impl<T> Default for UniqueList<T> {
     fn default() -> Self {
-        Self { items: Vec::new(), members: HashSet::default() }
-    }
-}
-
-/// Multiply-rotate hasher for the small integer keys of `UniqueList` (FxHash's scheme): the
-/// default SipHash cost more than the quadratic scans it replaced. Not DoS-resistant, which
-/// does not matter for keys derived from a spec's own indices.
-#[derive(Default)]
-pub(super) struct WordHasher(u64);
-
-impl Hasher for WordHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u64(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-
-    fn write_usize(&mut self, word: usize) {
-        self.write_u64(word as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
+        Self { items: Vec::new(), members: FastSet::default() }
     }
 }
 
@@ -1783,12 +1823,5 @@ impl<'a, T> IntoIterator for &'a UniqueList<T> {
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.items.iter()
-    }
-}
-
-/// For small local lists; summaries use `UniqueList`.
-fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
-    if !list.contains(&item) {
-        list.push(item);
     }
 }

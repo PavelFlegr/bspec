@@ -1,0 +1,33 @@
+// A loop over `by(batch == b, state == Open)` that closes every matching job leaves zero open
+// jobs in the batch on duplicate execution, so `closed_count` is incremented at most once.
+// expect: ok
+subsystem S
+layer test
+
+resource Batch {
+    states { Active }
+    initial Active
+}
+
+resource Job {
+    states { Open, Closed }
+    initial Open
+    batch : ref Batch
+    closed_count : int
+    index (batch, state)
+}
+
+action DrainOpenJobs(b: Batch) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Drain" locks(Job) {
+            for j in query Job by(batch == b, state == Open) {
+                j.state = Closed
+                j.closed_count = j.closed_count + 1
+            }
+        }
+    }
+}

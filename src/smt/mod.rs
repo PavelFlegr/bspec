@@ -120,6 +120,47 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
+/// Exact signed 256-bit integer `hi * 2^128 + lo` for overflow-free evaluation of linear
+/// combinations over `i64` variables and coefficients (`c_i * x_i` fits in signed 127 bits,
+/// whereas summing several extreme terms in `i128` alone would overflow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct I256 {
+    hi: i128,
+    lo: u128,
+}
+
+impl I256 {
+    pub const ZERO: Self = Self { hi: 0, lo: 0 };
+
+    pub fn from_i128(x: i128) -> Self {
+        Self { hi: if x < 0 { -1 } else { 0 }, lo: x as u128 }
+    }
+
+    pub fn add(self, other: Self) -> Self {
+        let (lo, carry) = self.lo.overflowing_add(other.lo);
+        let hi = self.hi.wrapping_add(other.hi).wrapping_add(i128::from(carry));
+        Self { hi, lo }
+    }
+
+    pub fn try_to_i64(self) -> Option<i64> {
+        let min = Self::from_i128(i128::from(i64::MIN));
+        let max = Self::from_i128(i128::from(i64::MAX));
+        (self >= min && self <= max).then_some((self.lo as i128) as i64)
+    }
+
+    pub fn to_clamped_i64(self) -> i64 {
+        let min = Self::from_i128(i128::from(i64::MIN));
+        let max = Self::from_i128(i128::from(i64::MAX));
+        if self <= min {
+            i64::MIN
+        } else if self >= max {
+            i64::MAX
+        } else {
+            (self.lo as i128) as i64
+        }
+    }
+}
+
 /// Linear expression over integer variables: `sum(coeff_i * x_i) + constant`.
 ///
 /// Arithmetic is checked: when a coefficient or the constant leaves the `i64` range (or a
@@ -406,6 +447,7 @@ impl Solver {
     }
 
     pub fn assert(&mut self, expr: BoolExpr) {
+        bump_var_bounds(&expr, &mut self.num_bool_vars, &mut self.num_int_vars);
         self.assertions.push(expr);
     }
 
@@ -441,6 +483,7 @@ impl Solver {
             }
             return z3::check_sat(self, work_budget);
         }
+        z3::drop_unused_session();
         let preferred = self.representable_preferences();
         match self.search(work_budget, &preferred) {
             // Preferences only steer the search: one they led astray is redone without them.
@@ -460,6 +503,7 @@ impl Solver {
             }
             return z3::check_sat(self, work_budget);
         }
+        z3::drop_unused_session();
         self.search(work_budget, &self.representable_preferences())
     }
 
@@ -1137,9 +1181,15 @@ mod tests {
         s.pop();
         s.assert(BoolExpr::Var(stale_b));
         s.assert(BoolExpr::eq_lin(&LinExpr::var(stale_i), &int(42)));
+        let next_b = s.fresh_bool();
+        let next_i = s.fresh_int();
+        assert!(next_b > stale_b && next_i > stale_i);
+        s.assert(BoolExpr::not(BoolExpr::Var(next_b)));
+        s.assert(BoolExpr::eq_lin(&LinExpr::var(next_i), &int(-7)));
         let SatResult::Sat(m) = s.check_sat() else { panic!("stale vars must not panic") };
-        assert!(m.bools[stale_b]);
+        assert!(m.bools[stale_b] && !m.bools[next_b]);
         assert_eq!(m.ints[stale_i], 42);
+        assert_eq!(m.ints[next_i], -7);
     }
 }
 

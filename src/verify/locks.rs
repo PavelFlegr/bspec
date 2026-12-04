@@ -28,7 +28,8 @@ struct DeleteSite {
     from_callee: bool,
 }
 
-struct CommitUnitDeletes {
+struct CommitUnitDeletes<'u> {
+    unit: &'u [Stmt],
     deletes: Vec<DeleteSite>,
     cascades: Vec<summary::CascadeSite>,
     reattaches: Vec<summary::ReattachSite>,
@@ -474,7 +475,8 @@ impl<'a> Verifier<'a> {
                     }
                     if site.from_callee {
                         let caller_reattaches = unit.reattaches.iter().any(|r| {
-                            r.touches(other_idx, fidx) && (r.at.comes_after(&site.at) || r.at.shares_loop_with(&site.at))
+                            r.may_reattach_to(other_idx, fidx, site.row.as_deref(), unit.unit)
+                                && (r.at.comes_after(&site.at) || r.at.shares_loop_with(&site.at))
                         });
                         if !caller_reattaches {
                             continue;
@@ -538,7 +540,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn commit_unit_deletes(&self, rows: &[(String, usize)], unit: &[Stmt]) -> CommitUnitDeletes {
+    fn commit_unit_deletes<'u>(&self, rows: &[(String, usize)], unit: &'u [Stmt]) -> CommitUnitDeletes<'u> {
         let mut deletes = Vec::new();
         summary::walk_positions(unit, &mut |st, at| match &st.kind {
             StmtKind::Delete { target_name, by_key } => {
@@ -569,6 +571,7 @@ impl<'a> Verifier<'a> {
             _ => {}
         });
         CommitUnitDeletes {
+            unit,
             deletes,
             cascades: self.summary.cascade_sites(self.spec, rows, unit),
             reattaches: self.summary.reattach_sites(self.spec, rows, unit),

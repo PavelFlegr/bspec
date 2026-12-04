@@ -1,0 +1,35 @@
+// Four pairwise-distinct Account parameters (`victim != w1` etc.) exceed default `--scope 3`;
+// deputy classification scales the bounded scope to fit the flow's row bindings so the unowned
+// debit on `victim` is never hidden by pigeonhole unsatisfiability.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+
+group Customer
+
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+
+relation owner(Actor, Account)
+
+permission P on StealWithWitnesses(actor, victim, w1, w2, w3) {
+    actor in Customer and owner(actor, w1) and owner(actor, w2) and owner(actor, w3)
+}
+
+action StealWithWitnesses(victim: Account, w1: Account, w2: Account, w3: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "DebitVictim" locks(victim, w1, w2, w3) {
+            assume victim != w1 and victim != w2 and victim != w3
+            assume w1 != w2 and w1 != w3 and w2 != w3
+            victim.balance = victim.balance - 10
+        }
+    }
+}

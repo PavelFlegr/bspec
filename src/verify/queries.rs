@@ -262,7 +262,9 @@ impl<'a> Verifier<'a> {
         roots.extend(self.spec.events.iter().map(|e| (e.name.clone(), e.loc)));
         let mut memo = std::collections::HashMap::new();
         for (root, root_loc) in roots {
-            let worst = worst_retry_chains(&root, &dedup_edges, &mut memo, &mut Vec::new());
+            let mut cut_by_cycle = false;
+            let mut steps = 0usize;
+            let worst = worst_retry_chains(&root, &dedup_edges, &mut memo, &mut Vec::new(), &mut cut_by_cycle, &mut steps);
             let Some(chain) = &worst[2] else { continue };
             if chain.amp <= 9 {
                 continue;
@@ -415,22 +417,33 @@ impl<'a> Verifier<'a> {
     }
 }
 
+const MAX_RETRY_WALK_STEPS: usize = 10_000;
+
 fn worst_retry_chains(
     node: &str,
     edges: &[(String, String, u32, SrcLoc)],
     memo: &mut std::collections::HashMap<String, [Option<RetryChain>; 3]>,
     on_stack: &mut Vec<String>,
+    cut_by_cycle: &mut bool,
+    steps: &mut usize,
 ) -> [Option<RetryChain>; 3] {
     if let Some(known) = memo.get(node) {
         return known.clone();
     }
+    if *steps >= MAX_RETRY_WALK_STEPS {
+        *cut_by_cycle = true;
+        return [Some(RetryChain { amp: 1, path: Vec::new() }), None, None];
+    }
+    *steps += 1;
+    let outer_cut = std::mem::replace(cut_by_cycle, false);
     on_stack.push(node.to_string());
     let mut best: [Option<RetryChain>; 3] = [Some(RetryChain { amp: 1, path: Vec::new() }), None, None];
     for (_, callee, retries, _) in edges.iter().filter(|(u, _, _, _)| u == node) {
         if on_stack.contains(callee) {
+            *cut_by_cycle = true;
             continue;
         }
-        let below = worst_retry_chains(callee, edges, memo, on_stack);
+        let below = worst_retry_chains(callee, edges, memo, on_stack, cut_by_cycle, steps);
         for (hops_below, chain) in below.iter().enumerate() {
             let Some(chain) = chain else { continue };
             let hops = (hops_below + usize::from(*retries > 0)).min(2);
@@ -446,6 +459,9 @@ fn worst_retry_chains(
         }
     }
     on_stack.pop();
-    memo.insert(node.to_string(), best.clone());
+    if !*cut_by_cycle {
+        memo.insert(node.to_string(), best.clone());
+    }
+    *cut_by_cycle |= outer_cut;
     best
 }

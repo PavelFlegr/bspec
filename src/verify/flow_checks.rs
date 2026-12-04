@@ -387,17 +387,33 @@ impl<'a> Verifier<'a> {
         ex.analyse_changed_types(&flow.params, &bodies);
         ex.record_spawns = true;
         ex.run(flow);
-        ex.record_spawns = false;
         // The first run completes: all of its `assume`s hold.
         let first_run_assumptions = ex.assumptions.len();
-        // The events it spawned may run before the duplicate arrives (`spawn Reopen(o)` puts
-        // the row back into the state the flow handles). Their `assume`s are not hypotheses of
-        // the check (only the first run's are): an event whose `assume` fails just does less.
-        for spawn in std::mem::take(&mut ex.spawned) {
-            if let Some((_, params, dispatch)) = events.iter().find(|(name, _, _)| *name == spawn.event) {
-                ex.run_spawned(&spawn, params, dispatch);
+        // The events it spawned (and any downstream events they chain-spawn, bounded by event
+        // count and total delivery cap so spawn cycles cannot loop) may run before the duplicate
+        // arrives (`spawn Reopen(o)` puts the row back into the state the flow handles). Their
+        // `assume`s are not hypotheses of the check (only the first run's are): an event whose
+        // `assume` fails just does less.
+        const MAX_SPAWN_DELIVERIES: usize = 64;
+        let mut deliveries = 0usize;
+        let mut frontier = std::mem::take(&mut ex.spawned);
+        for _depth in 0..events.len() {
+            if frontier.is_empty() || deliveries >= MAX_SPAWN_DELIVERIES {
+                break;
             }
+            for spawn in frontier {
+                if deliveries >= MAX_SPAWN_DELIVERIES {
+                    break;
+                }
+                if let Some((_, params, dispatch)) = events.iter().find(|(name, _, _)| *name == spawn.event) {
+                    ex.run_spawned(&spawn, params, dispatch);
+                    deliveries += 1;
+                }
+            }
+            frontier = std::mem::take(&mut ex.spawned);
         }
+        ex.spawned.clear();
+        ex.record_spawns = false;
         let after_first: Vec<_> = (0..ex.slot_count()).map(|s| ex.slot_values(s).clone()).collect();
         ex.run_again(flow, dispatch.as_ref());
         // Cells either run wrote (the second run may write rows the first did not touch).
@@ -520,7 +536,7 @@ impl<'a> Verifier<'a> {
     /// event handler states (only for resources with liveness rules). Forward BFS uses `must`
     /// and reverse BFS uses `may`, so an undecided transition can neither fabricate a reachable
     /// trap state nor hide a possible exit from one.
-    pub(super) fn liveness_transition_edges(&self) -> LivenessEdges {
+    pub(super) fn liveness_transition_edges(&mut self) -> LivenessEdges {
         let mut edges = LivenessEdges {
             must: vec![Vec::new(); self.spec.resources.len()],
             may: vec![Vec::new(); self.spec.resources.len()],
@@ -531,6 +547,9 @@ impl<'a> Verifier<'a> {
         }
         let rules = self.invariant_rules();
         for flow in self.collect_flows() {
+            if self.out_of_time() {
+                break;
+            }
             let mut ex = SymExec::new(self, &rules);
             ex.run(&flow);
             // Unknown products only add transitions (never a spurious trap), but say so.

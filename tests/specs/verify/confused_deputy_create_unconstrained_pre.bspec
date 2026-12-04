@@ -1,0 +1,45 @@
+// A newly created row (`let draft = create Adjustment { delta: -100 }`) starts in `Draft` with
+// its explicit initializer values and must not inherit pre-state invariants of `Posted` rows
+// (`delta >= 0`), catching the negative adjustment applied to an unowned `src` account.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+
+group Customer
+
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+
+resource Adjustment {
+    states { Draft, Posted }
+    initial Draft
+    delta : int
+}
+
+relation owner(Actor, Account)
+
+rule PostedNonNeg {
+    forall a: Adjustment => a.state == Posted -> a.delta >= 0
+}
+
+permission P on ApplyAdjustment(actor, src, dst) {
+    actor in Customer and owner(actor, dst)
+}
+
+action ApplyAdjustment(src: Account, dst: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Adjust" locks(src, dst) {
+            let draft = create Adjustment { delta: -100 }
+            src.balance = src.balance + draft.delta
+            dst.balance = dst.balance + 100
+        }
+    }
+}

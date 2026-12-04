@@ -256,10 +256,24 @@ impl ConstraintStore {
                 ];
                 if let Some((lo, hi)) = self.offset_range(&a, &b, MAX_OFFSET_DEPTH) {
                     let (low, high) = (lo.min(0), hi.max(0));
-                    parts.push(BoolExpr::ge(&out, &b.add_constant(low)));
-                    parts.push(BoolExpr::le(&out, &b.add_constant(high)));
-                    if let [(v, 1)] = out.terms[..] {
-                        self.offsets.insert(v, (b.clone(), low, high));
+                    let b_low = b.add_constant(low);
+                    if !b_low.overflowed {
+                        let ge = BoolExpr::ge(&out, &b_low);
+                        if !contains_overflow(&ge) {
+                            parts.push(ge);
+                        }
+                    }
+                    let b_high = b.add_constant(high);
+                    if !b_high.overflowed {
+                        let le = BoolExpr::le(&out, &b_high);
+                        if !contains_overflow(&le) {
+                            parts.push(le);
+                        }
+                    }
+                    if !b_low.overflowed && !b_high.overflowed {
+                        if let [(v, 1)] = out.terms[..] {
+                            self.offsets.insert(v, (b.clone(), low, high));
+                        }
                     }
                 }
                 let out = Val::Int(out);
@@ -709,7 +723,9 @@ impl LinkedQuery<'_> {
     }
 
     fn links_hold(&self, model: &Model) -> bool {
-        self.open_links.iter().all(|(_, link)| Verifier::eval_model_bool(model, &link.formula))
+        self.open_links
+            .iter()
+            .all(|(_, link)| Verifier::eval_model_bool_checked(model, &link.formula) == Some(true))
     }
 
     /// States the links `model` breaks; false if it breaks none. A broken link's pair of rows
@@ -720,8 +736,12 @@ impl LinkedQuery<'_> {
     /// round per row it can be. Only the directly broken ones are remembered as needed by
     /// later queries.
     fn state_broken_links(&mut self, model: &Model) -> bool {
-        let broken: Vec<&Link> =
-            self.open_links.iter().filter(|(_, link)| !Verifier::eval_model_bool(model, &link.formula)).map(|(_, link)| *link).collect();
+        let broken: Vec<&Link> = self
+            .open_links
+            .iter()
+            .filter(|(_, link)| Verifier::eval_model_bool_checked(model, &link.formula) != Some(true))
+            .map(|(_, link)| *link)
+            .collect();
         if broken.is_empty() {
             return false;
         }

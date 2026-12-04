@@ -11,7 +11,7 @@
 //! model whose values leave `i64` is `Unknown` as well (the built-in solver does the same).
 //! `prefer_value` hints are ignored: they never change an answer, only which model is found.
 
-mod process;
+pub mod process;
 mod smtlib;
 
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ pub fn select_backend(name: &str) -> Result<(), String> {
     match name {
         "builtin" => {
             *Z3_BINARY.write().unwrap_or_else(|e| e.into_inner()) = None;
+            process::reset_current_thread();
             Ok(())
         }
         "z3" => {
@@ -60,6 +61,11 @@ pub fn select_backend(name: &str) -> Result<(), String> {
 /// Whether queries go to z3.
 pub fn is_selected() -> bool {
     Z3_BINARY.read().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Drops this thread's warm `z3` process once the `z3` backend is no longer selected.
+pub(super) fn drop_unused_session() {
+    process::reset_current_thread();
 }
 
 /// Finds a working z3 binary: `$BSPEC_Z3` if set (an error if it does not work), else `z3` on

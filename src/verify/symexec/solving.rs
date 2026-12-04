@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 
-use crate::smt::{BoolExpr, FastMap as HashMap, LinExpr, Model, SatResult, Solver};
+use crate::smt::{BoolExpr, FastMap as HashMap, I256, LinExpr, Model, SatResult, Solver};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Var {
@@ -181,7 +181,39 @@ fn substitute_facts(formulas: Vec<&BoolExpr>, known: &mut Facts) -> Option<Vec<B
             file(Cow::Owned(f), &mut slots, &mut mentions, known, &mut learned)?;
         }
     }
-    Some(slots.into_iter().flatten().collect())
+    let mut out: Vec<BoolExpr> = slots.into_iter().flatten().collect();
+    // When substituting `v = c` into an inequality with remaining variables would overflow
+    // `i64` (`d + k * c`), `substitute_ints` leaves `l` untouched so the solver (whose LRA and
+    // Z3 backends use wide/arbitrary-precision arithmetic) decides it. Because `v <= c` and
+    // `v >= c` simplified to `True` and were dropped above, re-assert `v == c` for any pinned
+    // integer that still appears in `out` so `v` is never left unconstrained.
+    if !known.ints.is_empty() {
+        let mut retained = Vec::new();
+        for f in &out {
+            let mut vars = Vec::new();
+            vars_of(f, &mut vars);
+            for var in vars {
+                if let Var::Int(v) = var {
+                    if known.ints.contains_key(&v) && !retained.contains(&v) {
+                        retained.push(v);
+                    }
+                }
+            }
+        }
+        for v in retained {
+            let value = known.ints[&v];
+            let x = LinExpr::var(v);
+            let upper = if value == i64::MIN {
+                BoolExpr::lt(&x, &LinExpr::constant(i64::MIN + 1))
+            } else {
+                BoolExpr::le(&x, &LinExpr::constant(value))
+            };
+            let lower = BoolExpr::ge(&x, &LinExpr::constant(value));
+            out.push(upper);
+            out.push(lower);
+        }
+    }
+    Some(out)
 }
 
 /// The largest number of clauses one formula may expand to in `clauses_of`; beyond that it
@@ -307,25 +339,27 @@ fn substitute(f: &BoolExpr, known: &Facts) -> BoolExpr {
     }
 }
 
-/// `l <= 0` with the known integers replaced by their values (decided when none is left).
+/// `l <= 0` with the known integers replaced by their values (decided in exact 256-bit signed
+/// arithmetic when no unknown variable remains).
 fn substitute_ints(l: &LinExpr, ints: &HashMap<usize, i64>) -> BoolExpr {
-    if !l.terms.iter().any(|(v, _)| ints.contains_key(v)) {
+    if l.overflowed || !l.terms.iter().any(|(v, _)| ints.contains_key(v)) {
         return BoolExpr::LeZero(l.clone());
     }
-    let mut constant = Some(l.constant);
+    let mut constant = I256::from_i128(i128::from(l.constant));
     let mut terms = Vec::with_capacity(l.terms.len());
     for &(v, k) in &l.terms {
         match ints.get(&v) {
-            Some(&value) => constant = constant.and_then(|c| c.checked_add(k.checked_mul(value)?)),
+            Some(&value) => constant = constant.add(I256::from_i128(i128::from(k) * i128::from(value))),
             None => terms.push((v, k)),
         }
     }
-    // On overflow the atom stays as it was (the solver handles it, or reports it).
-    let Some(constant) = constant else { return BoolExpr::LeZero(l.clone()) };
     if terms.is_empty() {
-        return if constant <= 0 { BoolExpr::True } else { BoolExpr::False };
+        return if constant <= I256::ZERO { BoolExpr::True } else { BoolExpr::False };
     }
-    BoolExpr::LeZero(LinExpr { terms, constant, overflowed: l.overflowed })
+    // When other variables remain and the folded constant exceeds `i64`, keep the un-substituted
+    // atom intact; `substitute_facts` keeps `v == value` alongside it for the solver.
+    let Some(constant) = constant.try_to_i64() else { return BoolExpr::LeZero(l.clone()) };
+    BoolExpr::LeZero(LinExpr { terms, constant, overflowed: false })
 }
 
 /// Groups the formulas into sets that share no variable.
@@ -468,5 +502,50 @@ impl Renaming {
                 *slot = part.ints.get(new).copied().unwrap_or(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_int_overflow_in_multi_var_atom_keeps_equality_constraint() {
+        // `v0 == 5e18`, `v1 >= 0`, and `v0 + v1 <= -5e18` (`v0 + v1 + 5e18 <= 0`).
+        // Substituting `v0 = 5e18` into `v0 + v1 + 5e18` overflows `i64`, so `v0 == 5e18`
+        // must remain constrained rather than letting `v0` float free to `-5e18`.
+        let big = 5_000_000_000_000_000_000_i64;
+        let v0 = LinExpr::var(0);
+        let v1 = LinExpr::var(1);
+        let formulas = [
+            BoolExpr::eq_lin(&v0, &LinExpr::constant(big)),
+            BoolExpr::ge(&v1, &LinExpr::constant(0)),
+            BoolExpr::le(&v0.add(&v1), &LinExpr::constant(-big)),
+        ];
+        assert!(matches!(solve(formulas.iter().collect(), 0, 2), SatResult::Unsat));
+    }
+
+    #[test]
+    fn pinned_ints_with_no_remaining_vars_decide_without_i64_overflow() {
+        let big = 5_000_000_000_000_000_000_i64;
+        let v0 = LinExpr::var(0);
+        let v1 = LinExpr::var(1);
+        let unsat = [
+            BoolExpr::eq_lin(&v0, &LinExpr::constant(big)),
+            BoolExpr::eq_lin(&v1, &LinExpr::constant(big)),
+            BoolExpr::le(&v0.add(&v1), &LinExpr::constant(-big)),
+        ];
+        assert!(matches!(solve(unsat.iter().collect(), 0, 2), SatResult::Unsat));
+
+        // `-v0 + v1 - 5e18 <= 0` with `v0 = 5e18` and `v1 = 0`: `0 - 10e18 <= 0` is SAT.
+        let sat = [
+            BoolExpr::eq_lin(&v0, &LinExpr::constant(big)),
+            BoolExpr::ge(&v1, &LinExpr::constant(0)),
+            BoolExpr::le(&v1, &LinExpr::constant(10)),
+            BoolExpr::LeZero(v1.sub(&v0).add_constant(-big)),
+        ];
+        let SatResult::Sat(m) = solve(sat.iter().collect(), 0, 2) else { panic!("expected SAT") };
+        assert_eq!(m.ints[0], big);
+        assert!((0..=10).contains(&m.ints[1]));
     }
 }

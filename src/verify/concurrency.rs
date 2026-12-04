@@ -80,6 +80,8 @@ impl<'a> Verifier<'a> {
                     scanned,
                     None,
                     &[],
+                    &[],
+                    &[],
                     is_idem,
                     idem_key.as_deref(),
                     &mut local_writes,
@@ -153,6 +155,8 @@ impl<'a> Verifier<'a> {
                     &self.row_var_bindings(&params, scanned),
                     scanned,
                     None,
+                    &[],
+                    &[],
                     &[],
                     is_idem,
                     idem_key.as_deref(),
@@ -299,7 +303,7 @@ impl<'a> Verifier<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_flow_stmts(
+    fn scan_flow_stmts<'e>(
         &mut self,
         subject: &str,
         branch: Option<&str>,
@@ -308,13 +312,17 @@ impl<'a> Verifier<'a> {
         owner_sys_name: &str,
         params: &[ParamDecl],
         rows: &[(String, usize)],
-        stmts: &[Stmt],
+        stmts: &'e [Stmt],
         active_tx: Option<&str>,
         active_locks: &[String],
+        enclosing_guards: &[&'e Expr],
+        enclosing_filtered: &[(String, String)],
         is_idem: bool,
         caller_idem_key: Option<&str>,
         writes_out: &mut Vec<(String, String, String, bool, bool, SrcLoc)>,
     ) {
+        let mut local_guards: Vec<&'e Expr> = enclosing_guards.to_vec();
+        let mut local_filtered: Vec<(String, String)> = enclosing_filtered.to_vec();
         for st in stmts {
             match &st.kind {
                 StmtKind::Tx { label, locks, body } => {
@@ -336,23 +344,27 @@ impl<'a> Verifier<'a> {
                         body,
                         Some(tx_name),
                         &next_locks,
+                        &local_guards,
+                        &local_filtered,
                         is_idem,
                         caller_idem_key,
                         writes_out,
                     );
                 }
                 StmtKind::If {
+                    cond,
                     then_body,
                     else_body,
-                    ..
                 } => {
+                    let mut branch_guards = local_guards.clone();
+                    branch_guards.push(cond);
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
-                        then_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
+                        then_body, active_tx, active_locks, &branch_guards, &local_filtered, is_idem, caller_idem_key, writes_out,
                     );
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
-                        else_body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
+                        else_body, active_tx, active_locks, &branch_guards, &local_filtered, is_idem, caller_idem_key, writes_out,
                     );
                 }
                 StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
@@ -470,8 +482,13 @@ impl<'a> Verifier<'a> {
                     field_name,
                     value,
                 } => {
+                    let target_ridx = Self::row_var_res(rows, target_name);
                     let res_name = self.row_var_res_name(rows, target_name);
-                    let is_rmw = Self::expr_reads_field(value, target_name, field_name);
+                    let is_rmw = Self::expr_reads_field(value, target_name, field_name)
+                        || target_ridx.is_some_and(|ridx| expr_reads_res_field(value, ridx, field_name))
+                        || target_ridx
+                            .is_some_and(|ridx| local_guards.iter().any(|c| expr_reads_res_field(c, ridx, field_name)))
+                        || local_filtered.iter().any(|(v, f)| v == target_name && f == field_name);
                     let in_tx = active_tx.is_some();
                     let locked = in_tx && active_locks.iter().any(|l| l == target_name || l == &res_name);
                     if !in_tx {
@@ -588,13 +605,25 @@ impl<'a> Verifier<'a> {
                         st.loc,
                     ));
                 }
-                StmtKind::ForQuery { body, .. } => {
+                StmtKind::ForQuery { var_name, filter_cols, body, .. } => {
+                    let mut loop_filtered = local_filtered.clone();
+                    for col in filter_cols {
+                        loop_filtered.push((var_name.clone(), col.clone()));
+                    }
                     self.scan_flow_stmts(
                         subject, branch, flow_label, owner_sys, owner_sys_name, params, rows,
-                        body, active_tx, active_locks, is_idem, caller_idem_key, writes_out,
+                        body, active_tx, active_locks, &local_guards, &loop_filtered, is_idem, caller_idem_key, writes_out,
                     );
                 }
-                StmtKind::Assume { .. } | StmtKind::Return { .. } | StmtKind::Query { .. } => {}
+                StmtKind::Assume { cond } => {
+                    local_guards.push(cond);
+                }
+                StmtKind::Query { var_name: Some(var_name), filter_cols, .. } => {
+                    for col in filter_cols {
+                        local_filtered.push((var_name.clone(), col.clone()));
+                    }
+                }
+                StmtKind::Return { .. } | StmtKind::Query { var_name: None, .. } => {}
             }
         }
     }
@@ -794,5 +823,23 @@ impl<'a> Verifier<'a> {
             assigns |= matches!(&st.kind, StmtKind::Assign { target_name, field_name, .. } if target_name == var && field_name == "state")
         });
         assigns
+    }
+}
+
+fn expr_reads_res_field(e: &Expr, target_ridx: usize, field: &str) -> bool {
+    match &e.kind {
+        ExprKind::Field { target, field: f, res_idx, .. } => {
+            (*res_idx == Some(target_ridx) && f == field) || expr_reads_res_field(target, target_ridx, field)
+        }
+        ExprKind::Unary { operand, .. } => expr_reads_res_field(operand, target_ridx, field),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_reads_res_field(lhs, target_ridx, field) || expr_reads_res_field(rhs, target_ridx, field)
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            expr_reads_res_field(arg0, target_ridx, field) || expr_reads_res_field(arg1, target_ridx, field)
+        }
+        ExprKind::InGroup { actor, .. } => expr_reads_res_field(actor, target_ridx, field),
+        ExprKind::Quant { body, .. } => expr_reads_res_field(body, target_ridx, field),
+        _ => false,
     }
 }

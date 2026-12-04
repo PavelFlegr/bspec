@@ -18,6 +18,7 @@ const SPECS: &[&str] = &[
     "tests/specs/frontend/int_literal_min.bspec",
     "tests/specs/verify/ref_rule_contradiction.bspec",
     "tests/specs/verify/extreme_int_comparisons_ok.bspec",
+    "tests/specs/verify/pinned_int_overflow_multi_var_dead_branch.bspec",
     "tests/specs/verify/create_omitted_field_breaks_rule.bspec",
     "tests/specs/verify/idempotency_conditional_call_second_run.bspec",
 ];

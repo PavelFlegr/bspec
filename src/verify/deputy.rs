@@ -270,15 +270,19 @@ impl WrittenCells<'_> {
         if x == y {
             return RowAlias::Same;
         }
-        let type_of =
-            |name: &str| Verifier::row_var_res(self.rows, name).or_else(|| spec.resources.iter().position(|r| r.name == name));
+        let res_by_name = |name: &str| spec.resources.iter().position(|r| r.name == name);
+        let type_of = |name: &str| {
+            Verifier::row_var_res(self.rows, name)
+                .or_else(|| name.strip_prefix("new ").and_then(res_by_name))
+                .or_else(|| res_by_name(name))
+        };
         match (type_of(x), type_of(y)) {
             (Some(tx), Some(ty)) if tx != ty => return RowAlias::Distinct,
             (Some(_), Some(_)) => {}
             _ => return RowAlias::Maybe,
         }
         match (self.concrete_slot(x), self.concrete_slot(y)) {
-            (Some(sx), Some(sy)) if sx == sy => RowAlias::Same,
+            (Some(sx), Some(sy)) if sx >= 0 && sx == sy => RowAlias::Same,
             (Some(_), Some(_)) => RowAlias::Distinct,
             _ => RowAlias::Maybe,
         }
@@ -287,6 +291,9 @@ impl WrittenCells<'_> {
     fn concrete_slot(&self, name: &str) -> Option<i64> {
         if !self.concrete_rows {
             return None;
+        }
+        if name.starts_with("new ") {
+            return Some(-1);
         }
         match self.env.vars.iter().rev().find(|(n, _)| n == name) {
             Some((_, Val::Int(slot))) if slot.terms.is_empty() => Some(slot.constant),
@@ -435,10 +442,23 @@ impl<'a> Verifier<'a> {
                 Some(f) => f,
                 None => flow_effects.insert(self.deputy_flow_effects()),
             };
+            if self.out_of_time() {
+                return;
+            }
             let own_writes = self.classify_row_writes(FlowOwner::Action(aidx), true);
             let writes = self.arg_writes(aidx, &own_writes, flows);
             let key_selected = self.key_selected_debits(aidx, &own_writes, flows);
-            self.report_key_selected_debits(aidx, &params, &perms_for_act, &key_selected, staff_gidx, internal_gidx);
+            let needed_scope = self.flow_needed_scope(FlowOwner::Action(aidx));
+            let mut wide_verifier = (needed_scope > self.opts.scope).then(|| self.with_deputy_scope(needed_scope));
+            self.report_key_selected_debits(
+                aidx,
+                &params,
+                &perms_for_act,
+                &key_selected,
+                staff_gidx,
+                internal_gidx,
+                wide_verifier.as_mut(),
+            );
 
             let mut types: Vec<usize> = Vec::new();
             for (row, _) in &writes {
@@ -462,15 +482,31 @@ impl<'a> Verifier<'a> {
                 let mut exposed_args: Vec<String> = Vec::new();
                 let mut undecided = false;
                 for unowned in &definite_requirements {
-                    match self.unrelated_actor_permitted_any_aliasing(
-                        aidx,
-                        &params,
-                        &perms_for_act,
-                        ridx,
-                        unowned,
-                        staff_gidx,
-                        internal_gidx,
-                    ) {
+                    let result = match wide_verifier.as_mut() {
+                        Some(wide) => {
+                            let res = wide.unrelated_actor_permitted_any_aliasing(
+                                aidx,
+                                &params,
+                                &perms_for_act,
+                                ridx,
+                                unowned,
+                                staff_gidx,
+                                internal_gidx,
+                            );
+                            self.absorb_wide_flags(wide);
+                            res
+                        }
+                        None => self.unrelated_actor_permitted_any_aliasing(
+                            aidx,
+                            &params,
+                            &perms_for_act,
+                            ridx,
+                            unowned,
+                            staff_gidx,
+                            internal_gidx,
+                        ),
+                    };
+                    match result {
                         SatResult::Sat(_) => exposed_args.extend(unowned.iter().map(|&r| self.arg_row_name(&params, r))),
                         SatResult::Unknown => undecided = true,
                         SatResult::Unsat => {}
@@ -484,8 +520,21 @@ impl<'a> Verifier<'a> {
                         if definite_requirements.contains(&unowned) {
                             continue;
                         }
-                        if !matches!(
-                            self.unrelated_actor_permitted_any_aliasing(
+                        let result = match wide_verifier.as_mut() {
+                            Some(wide) => {
+                                let res = wide.unrelated_actor_permitted_any_aliasing(
+                                    aidx,
+                                    &params,
+                                    &perms_for_act,
+                                    ridx,
+                                    &unowned,
+                                    staff_gidx,
+                                    internal_gidx,
+                                );
+                                self.absorb_wide_flags(wide);
+                                res
+                            }
+                            None => self.unrelated_actor_permitted_any_aliasing(
                                 aidx,
                                 &params,
                                 &perms_for_act,
@@ -494,8 +543,8 @@ impl<'a> Verifier<'a> {
                                 staff_gidx,
                                 internal_gidx,
                             ),
-                            SatResult::Unsat
-                        ) {
+                        };
+                        if !matches!(result, SatResult::Unsat) {
                             undecided = true;
                         }
                     }
@@ -545,6 +594,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn report_key_selected_debits(
         &mut self,
         action_idx: usize,
@@ -553,6 +603,7 @@ impl<'a> Verifier<'a> {
         debits: &[(usize, String, SrcLoc, ArgWrite)],
         staff_gidx: Option<usize>,
         internal_gidx: Option<usize>,
+        mut wide_verifier: Option<&mut Verifier<'a>>,
     ) {
         let act_name = self.spec.actions[action_idx].name.clone();
         let mut reported_types: Vec<usize> = Vec::new();
@@ -564,15 +615,31 @@ impl<'a> Verifier<'a> {
                 }
                 reported_types.push(*ridx);
                 let rname = self.spec.resources[*ridx].name.clone();
-                match self.unrelated_actor_permitted_any_aliasing(
-                    action_idx,
-                    params,
-                    perms_for_act,
-                    *ridx,
-                    &[],
-                    staff_gidx,
-                    internal_gidx,
-                ) {
+                let permitted = match wide_verifier.as_deref_mut() {
+                    Some(wide) => {
+                        let res = wide.unrelated_actor_permitted_any_aliasing(
+                            action_idx,
+                            params,
+                            perms_for_act,
+                            *ridx,
+                            &[],
+                            staff_gidx,
+                            internal_gidx,
+                        );
+                        self.absorb_wide_flags(wide);
+                        res
+                    }
+                    None => self.unrelated_actor_permitted_any_aliasing(
+                        action_idx,
+                        params,
+                        perms_for_act,
+                        *ridx,
+                        &[],
+                        staff_gidx,
+                        internal_gidx,
+                    ),
+                };
+                match permitted {
                     SatResult::Sat(_) if *w == ArgWrite::Debit => self.report(
                         "CONFUSED_DEPUTY",
                         &act_name,
@@ -753,6 +820,9 @@ impl<'a> Verifier<'a> {
         let mut flows = DeputyFlows { action_count: self.spec.actions.len(), flows: Vec::with_capacity(owners.len()) };
         let mut sites = Vec::with_capacity(owners.len());
         for &owner in &owners {
+            if self.out_of_time() {
+                return flows;
+            }
             let params = self.owner_params(owner);
             let summary = std::rc::Rc::clone(&self.summary);
             let mut own = DeputyFlow::default();
@@ -782,6 +852,9 @@ impl<'a> Verifier<'a> {
             sites.push(self.deputy_call_sites(owner));
         }
         loop {
+            if self.out_of_time() {
+                return flows;
+            }
             let mut changed = false;
             for (i, owner_sites) in sites.iter().enumerate() {
                 for site in owner_sites {
@@ -821,11 +894,122 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn absorb_wide_flags(&mut self, wide: &Verifier<'a>) {
+        self.stopped_at_deadline |= wide.stopped_at_deadline;
+        if wide.nonlinear_seen.get() {
+            self.nonlinear_seen.set(true);
+        }
+    }
+
+    /// Maximum number of distinct row slots of one resource that `owner` can reference at once
+    /// (parameters, local row bindings, and `ref`-field projections), clamped to `[scope, 16]`.
+    fn flow_needed_scope(&self, owner: FlowOwner) -> usize {
+        let params = self.owner_params(owner);
+        let summary = &self.summary;
+        let n_res = self.spec.resources.len();
+        let mut param_counts = vec![0usize; n_res];
+        for p in params {
+            if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
+                param_counts[r] += 1;
+            }
+        }
+        let mut perm_ref_counts = vec![0usize; n_res];
+        for pi in self.owner_permissions(owner) {
+            count_expr_ref_projections(self.spec, &self.spec.permissions[pi].body, &mut perm_ref_counts);
+        }
+        let mut max_needed = self.opts.scope;
+        for &c in &param_counts {
+            max_needed = max_needed.max(c);
+        }
+        for (p, r) in param_counts.iter().zip(&perm_ref_counts) {
+            max_needed = max_needed.max(p + r);
+        }
+        for body in Self::owner_bodies(summary, owner) {
+            let mut counts = param_counts.clone();
+            for (r, pr) in counts.iter_mut().zip(&perm_ref_counts) {
+                *r += *pr;
+            }
+            let res_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
+            walk_stmts(body, &mut |st| match &st.kind {
+                StmtKind::Query { var_name: Some(_), res_name, filter_values, .. } => {
+                    if let Some(r) = res_named(res_name) {
+                        counts[r] += 1;
+                    }
+                    for v in filter_values.iter().flatten() {
+                        count_expr_ref_projections(self.spec, v, &mut counts);
+                    }
+                }
+                StmtKind::ForQuery { res_name, filter_values, .. } => {
+                    if let Some(r) = res_named(res_name) {
+                        counts[r] += 1;
+                    }
+                    for v in filter_values.iter().flatten() {
+                        count_expr_ref_projections(self.spec, v, &mut counts);
+                    }
+                }
+                StmtKind::Upsert { res_name, fields, .. } | StmtKind::Create { res_name, fields, .. } => {
+                    if let Some(r) = res_named(res_name) {
+                        counts[r] += 1;
+                    }
+                    for (_, e) in fields {
+                        count_expr_ref_projections(self.spec, e, &mut counts);
+                    }
+                }
+                StmtKind::LetCall { callee, args, .. } => {
+                    if let Some(ValueType::Resource { res_idx: Some(r), .. }) = self
+                        .spec
+                        .actions
+                        .iter()
+                        .find(|a| a.name == *callee)
+                        .and_then(|a| a.return_type.as_ref())
+                    {
+                        counts[*r] += 1;
+                    }
+                    for a in args {
+                        count_expr_ref_projections(self.spec, a, &mut counts);
+                    }
+                }
+                StmtKind::Call { args, .. } | StmtKind::Spawn { args, .. } => {
+                    for a in args {
+                        count_expr_ref_projections(self.spec, a, &mut counts);
+                    }
+                }
+                StmtKind::Assume { cond } | StmtKind::If { cond, .. } => {
+                    count_expr_ref_projections(self.spec, cond, &mut counts);
+                }
+                StmtKind::Assign { value, .. } | StmtKind::Return { value } => {
+                    count_expr_ref_projections(self.spec, value, &mut counts);
+                }
+                StmtKind::Delete { by_key: Some(k), .. } => count_expr_ref_projections(self.spec, k, &mut counts),
+                _ => {}
+            });
+            for c in counts {
+                max_needed = max_needed.max(c);
+            }
+        }
+        max_needed.min(16)
+    }
+
     fn classify_row_writes(&mut self, owner: FlowOwner, with_permission: bool) -> Vec<RowWrite> {
         if !with_permission {
             if let Some(writes) = self.permission_free_writes.get(&owner) {
                 return writes.clone();
             }
+        }
+        let needed_scope = self.flow_needed_scope(owner);
+        if needed_scope > self.opts.scope {
+            let mut wide = self.with_deputy_scope(needed_scope);
+            if let Some(free) = self.permission_free_writes.get(&owner) {
+                wide.permission_free_writes.insert(owner, free.clone());
+            }
+            let writes = wide.classify_row_writes(owner, with_permission);
+            self.absorb_wide_flags(&wide);
+            if !with_permission {
+                self.permission_free_writes.insert(owner, writes.clone());
+            } else if let Some(free) = wide.permission_free_writes.remove(&owner) {
+                self.permission_free_writes.entry(owner).or_insert(free);
+            }
+            return writes;
         }
         let params = self.owner_params(owner);
         let summary = std::rc::Rc::clone(&self.summary);
@@ -993,16 +1177,110 @@ impl<'a> Verifier<'a> {
         }
         let mut out = Vec::new();
         for body in bodies {
+            if self.out_of_time() {
+                break;
+            }
             let rows = self.row_var_bindings(params, body);
             let mut path = WritePath::default();
+            let pre_lens = self.snapshot_pre_lens();
             self.solver.push();
             let saved_env = env.vars.len();
             self.classify_block(body, &rows, params, &mut env, &mut path, run, &mut out);
             env.vars.truncate(saved_env);
             self.solver.pop();
+            self.truncate_pre(&pre_lens);
         }
         self.solver.pop();
         out
+    }
+
+    fn snapshot_pre_lens(&self) -> Vec<usize> {
+        self.pre.iter().map(|rv| rv.exists.len()).collect()
+    }
+
+    fn truncate_pre(&mut self, lens: &[usize]) {
+        for (rv, &len) in self.pre.iter_mut().zip(lens) {
+            rv.exists.truncate(len);
+            if !rv.state.is_empty() {
+                rv.state.truncate(len);
+            }
+            for fvars in &mut rv.fields {
+                fvars.truncate(len);
+            }
+        }
+    }
+
+    /// Appends a fresh created-row slot outside `0..self.opts.scope` onto `self.pre[ridx]` so it
+    /// does not inherit `pre` rules of pre-existing rows and evaluates initialized fields directly.
+    fn alloc_created_row(
+        &mut self,
+        ridx: usize,
+        fields: &[(String, Expr)],
+        rows: &[(String, usize)],
+        env: &mut Env,
+        path: &WritePath,
+        concrete_rows: bool,
+    ) -> (Val, Vec<String>) {
+        let slot = self.pre[ridx].exists.len();
+        let n_states = self.spec.resources[ridx].states.len();
+        let initial_state = self.spec.resources[ridx].initial_state_idx;
+        let field_defs: Vec<(String, ValueType)> = self.spec.resources[ridx]
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.ty.clone()))
+            .collect();
+        let mut tainted = Vec::new();
+
+        let state_val = if n_states > 0 {
+            if let Some((_, expr)) = fields.iter().rev().find(|(n, _)| n == "state") {
+                let reads_mutated =
+                    WrittenCells { rows, env, concrete_rows }.reads_written(self.spec, &path.written, expr, None);
+                if reads_mutated {
+                    tainted.push("state".to_string());
+                    let v = self.solver.fresh_int();
+                    Self::assert_domain(&mut self.solver, v, n_states);
+                    Some(LinExpr::var(v))
+                } else {
+                    Some(self.eval_expr(env, expr).into_int())
+                }
+            } else if let Some(init) = initial_state {
+                Some(LinExpr::constant(init as i64))
+            } else {
+                let v = self.solver.fresh_int();
+                Self::assert_domain(&mut self.solver, v, n_states);
+                Some(LinExpr::var(v))
+            }
+        } else {
+            None
+        };
+
+        let mut field_vals = Vec::with_capacity(field_defs.len());
+        for (fname, fty) in &field_defs {
+            let val = match fields.iter().rev().find(|(n, _)| n == fname) {
+                Some((_, expr)) => {
+                    let reads_mutated =
+                        WrittenCells { rows, env, concrete_rows }.reads_written(self.spec, &path.written, expr, None);
+                    if reads_mutated {
+                        tainted.push(fname.clone());
+                        self.fresh_value_of(fty)
+                    } else {
+                        self.eval_expr(env, expr)
+                    }
+                }
+                None => self.fresh_value_of(fty),
+            };
+            field_vals.push(val);
+        }
+
+        let rv = &mut self.pre[ridx];
+        rv.exists.push(BoolExpr::True);
+        if let Some(st) = state_val {
+            rv.state.push(st);
+        }
+        for (fidx, val) in field_vals.into_iter().enumerate() {
+            rv.fields[fidx].push(val);
+        }
+        (Val::Int(LinExpr::constant(slot as i64)), tainted)
     }
 
     fn eval_lasting_part(&mut self, env: &mut Env, expr: &Expr, mut rx: Option<&mut RowRelaxation>) -> BoolExpr {
@@ -1053,7 +1331,7 @@ impl<'a> Verifier<'a> {
                 }
                 _ => BoolExpr::Var(self.solver.fresh_bool()),
             },
-            ExprKind::Unary { op: UnaryOp::Not, operand } => BoolExpr::not(self.eval_relaxed(operand_env(env), operand, rx)),
+            ExprKind::Unary { op: UnaryOp::Not, operand } => BoolExpr::not(self.eval_relaxed(env, operand, rx)),
             ExprKind::RelCall { arg0, arg1, rel_idx: Some(rel), .. } => {
                 match (self.relaxed_key(env, arg0, rx), self.relaxed_key(env, arg1, rx)) {
                     (Some(k0), Some(k1)) => rx.relation(&mut self.solver, *rel, &k0, &k1),
@@ -1168,6 +1446,9 @@ impl<'a> Verifier<'a> {
         out: &mut Vec<RowWrite>,
     ) -> bool {
         for st in stmts {
+            if self.out_of_time() {
+                return false;
+            }
             match &st.kind {
                 StmtKind::Assume { cond } => path.assume(cond),
                 StmtKind::Return { .. } => return false,
@@ -1232,8 +1513,18 @@ impl<'a> Verifier<'a> {
                     }
                     path.commit_if_outside_tx();
                 }
-                StmtKind::Create { var_name, .. } => {
-                    if let Some(v) = var_name {
+                StmtKind::Create { var_name, res_name, fields } => {
+                    path.written.extend(self.cells_written_by(st, rows));
+                    if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                        let (val, tainted) =
+                            self.alloc_created_row(ridx, fields, rows, env, path, !run.abstract_row_atoms);
+                        if let Some(v) = var_name {
+                            for field in tainted {
+                                path.written.push((v.clone(), field));
+                            }
+                            env.push(v, val);
+                        }
+                    } else if let Some(v) = var_name {
                         let val = self.fresh_row();
                         env.push(v, val);
                     }
@@ -1247,6 +1538,7 @@ impl<'a> Verifier<'a> {
                     env.push(v, val);
                 }
                 StmtKind::ForQuery { var_name, res_name, body, .. } => {
+                    let pre_lens = self.snapshot_pre_lens();
                     self.solver.push();
                     let saved_env = env.vars.len();
                     let val = self.fresh_row();
@@ -1262,6 +1554,7 @@ impl<'a> Verifier<'a> {
                     self.classify_block(body, rows, params, env, &mut loop_path, run, out);
                     env.vars.truncate(saved_env);
                     self.solver.pop();
+                    self.truncate_pre(&pre_lens);
                     path.written = loop_path.written;
                     path.epochs_used = loop_path.epochs_used;
                     if loop_path.epoch != path.epoch {
@@ -1343,10 +1636,12 @@ impl<'a> Verifier<'a> {
     ) -> bool {
         let (conditions_before, written_before, epoch_before, env_before) =
             (path.conditions.len(), path.written.len(), path.epoch, env.vars.len());
+        let pre_lens = self.snapshot_pre_lens();
         path.assume(cond);
         self.solver.push();
         let then_falls_through = self.classify_block(then_body, rows, params, env, path, run, out);
         self.solver.pop();
+        self.truncate_pre(&pre_lens);
         env.vars.truncate(env_before);
         path.truncate_conditions(conditions_before);
         let then_written = path.written.split_off(written_before);
@@ -1357,6 +1652,7 @@ impl<'a> Verifier<'a> {
         self.solver.push();
         let else_falls_through = self.classify_block(else_body, rows, params, env, path, run, out);
         self.solver.pop();
+        self.truncate_pre(&pre_lens);
         env.vars.truncate(env_before);
         path.truncate_conditions(conditions_before);
         let else_committed = else_falls_through && path.epoch != epoch_before;
@@ -1387,6 +1683,12 @@ impl<'a> Verifier<'a> {
         match &st.kind {
             StmtKind::Assign { target_name, field_name, .. } => vec![(target_name.clone(), field_name.clone())],
             StmtKind::Delete { target_name, .. } => vec![(target_name.clone(), "state".to_string())],
+            StmtKind::Create { res_name, fields, .. } => {
+                let created_tag = format!("new {}", res_name);
+                let mut cells = vec![(created_tag.clone(), "state".to_string())];
+                cells.extend(fields.iter().map(|(field, _)| (created_tag.clone(), field.clone())));
+                cells
+            }
             StmtKind::Upsert { res_name, fields, .. } => {
                 let mut cells = vec![(res_name.clone(), "state".to_string())];
                 cells.extend(fields.iter().map(|(field, _)| (res_name.clone(), field.clone())));
@@ -1515,6 +1817,9 @@ impl<'a> Verifier<'a> {
             let Some(aliasings) = self.param_row_assignments(params, &read) else { return ArgWrite::Debit };
             let mut worst = ArgWrite::Credit;
             for rows in aliasings {
+                if self.out_of_time() {
+                    return ArgWrite::Undecided;
+                }
                 self.solver.push();
                 let saved = env.vars.len();
                 for k in (0..params.len()).filter(|&k| read[k]) {
@@ -1774,6 +2079,29 @@ impl<'a> Verifier<'a> {
     }
 }
 
-fn operand_env(env: &mut Env) -> &mut Env {
-    env
+fn count_expr_ref_projections(spec: &Spec, e: &Expr, counts: &mut [usize]) {
+    match &e.kind {
+        ExprKind::Field { target, field_idx: Some(fidx), res_idx: Some(ridx), .. } => {
+            if let Some(referenced) = summary_ref_target(spec, *ridx, *fidx) {
+                counts[referenced] += 1;
+            }
+            count_expr_ref_projections(spec, target, counts);
+        }
+        ExprKind::Field { target, .. } => count_expr_ref_projections(spec, target, counts),
+        ExprKind::Unary { operand, .. } => count_expr_ref_projections(spec, operand, counts),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            count_expr_ref_projections(spec, lhs, counts);
+            count_expr_ref_projections(spec, rhs, counts);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            count_expr_ref_projections(spec, arg0, counts);
+            count_expr_ref_projections(spec, arg1, counts);
+        }
+        ExprKind::InGroup { actor, .. } => count_expr_ref_projections(spec, actor, counts),
+        ExprKind::Quant { res_idx: Some(r), body, .. } => {
+            counts[*r] += 1;
+            count_expr_ref_projections(spec, body, counts);
+        }
+        _ => {}
+    }
 }

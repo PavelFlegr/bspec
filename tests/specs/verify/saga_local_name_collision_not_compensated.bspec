@@ -1,0 +1,45 @@
+// Reusing the same local variable name (`row`) in `on Timeout` to query an unrelated resource
+// (`FailureMetric` vs `Inventory` in `on Ok`) does not compensate the committed inventory debit.
+// expect: finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+
+system Store
+system Gateway
+
+resource Inventory {
+    sku : int
+    qty : int
+    index (sku)
+}
+
+resource FailureMetric {
+    sku : int
+    count : int
+    index (sku)
+}
+
+action Gateway.Charge(amount: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Store.Checkout(k: int, amount: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout {
+        tx "RecordMetric" locks(FailureMetric) {
+            let row = query FailureMetric by(sku == k)
+            row.count = row.count + 1
+        }
+    }
+    on Ok {
+        tx "ReserveStock" locks(Inventory) {
+            let row = query Inventory by(sku == k)
+            row.qty = row.qty - 1
+        }
+        call Gateway.Charge(amount)
+    }
+}

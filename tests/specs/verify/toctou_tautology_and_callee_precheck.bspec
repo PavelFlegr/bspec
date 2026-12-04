@@ -1,0 +1,72 @@
+// Neither a non-literal state tautology (`assume o.state == o.state`) inside the lock nor an
+// unchecked write after a pre-yield callee state check (`call EnsureActive(o)`) prevents TOCTOU.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+// expect: output SweepTautology
+// expect: output SweepCalleeCheck
+subsystem S
+layer test
+
+resource Order {
+    states { Active, Cancelled }
+    initial Active
+    amount : int
+}
+
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action CancelOrder(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Cancel" locks(o) {
+            o.state = Cancelled
+        }
+    }
+}
+
+action EnsureActive(o: Order) {
+    on NotFound
+    on InvalidState
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume o.state == Active
+    }
+}
+
+action SweepTautology(o: Order) {
+    on NotFound
+    on InvalidState
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume o.state == Active
+        call Ping()
+        tx "Sweep1" locks(o) {
+            assume o.state == o.state
+            o.amount = 0
+        }
+    }
+}
+
+action SweepCalleeCheck(o: Order) {
+    on NotFound
+    on InvalidState
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call EnsureActive(o)
+        call Ping()
+        tx "Sweep2" locks(o) {
+            o.amount = 0
+        }
+    }
+}

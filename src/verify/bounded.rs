@@ -2,11 +2,9 @@
 //! global rule satisfiability, action contract & permission checks, event state reachability,
 //! and action-call / event-spawn cycle detection.
 
-use super::{
-    canonical_cycle_key, collect_all_cycles, json_escape_str, summary, symexec, walk_stmts, VerifyFinding, Verifier,
-};
+use super::{collect_all_cycles, json_escape_str, walk_stmts, Verifier};
 use crate::ast::*;
-use crate::smt::{BoolExpr, LinExpr, Model, SatResult, Solver};
+use crate::smt::{BoolExpr, I256, LinExpr, Model, SatResult, Solver};
 
 /// Upper bound on the argument aliasings one permission check enumerates (one SMT query
 /// each, ~0.1 ms): beyond it the check falls back to symbolic rows.
@@ -64,44 +62,6 @@ impl Env {
     }
 }
 
-/// Exact signed 256-bit integer `hi * 2^128 + lo` for order-independent evaluation of linear
-/// expressions under a model (`c_i * x_i` fits in signed 127 bits, so `i128` addition alone can
-/// saturate in a term-order-dependent way when summing multiple extreme terms).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct I256 {
-    hi: i128,
-    lo: u128,
-}
-
-impl I256 {
-    const ZERO: Self = Self { hi: 0, lo: 0 };
-
-    fn from_i128(x: i128) -> Self {
-        Self {
-            hi: if x < 0 { -1 } else { 0 },
-            lo: x as u128,
-        }
-    }
-
-    fn add(self, other: Self) -> Self {
-        let (lo, carry) = self.lo.overflowing_add(other.lo);
-        let hi = self.hi.wrapping_add(other.hi).wrapping_add(i128::from(carry));
-        Self { hi, lo }
-    }
-
-    fn to_clamped_i64(self) -> i64 {
-        let min = Self::from_i128(i128::from(i64::MIN));
-        let max = Self::from_i128(i128::from(i64::MAX));
-        if self <= min {
-            i64::MIN
-        } else if self >= max {
-            i64::MAX
-        } else {
-            (self.lo as i128) as i64
-        }
-    }
-}
-
 impl<'a> Verifier<'a> {
     pub(super) fn alloc_res_vars(
         solver: &mut Solver,
@@ -155,8 +115,8 @@ impl<'a> Verifier<'a> {
 
     /// Checks that the rules admit a state with at least one row of every resource. On a
     /// contradiction, reports it at the first rule that cannot hold together with the rules
-    /// declared before it (re-checking growing prefixes; only done when the rules conflict).
-    pub(super) fn check_rules_satisfiable(&mut self, rule_exprs: &[BoolExpr]) {
+    /// declared before it and returns the length of the satisfiable prefix `0..culprit`.
+    pub(super) fn check_rules_satisfiable(&mut self, rule_exprs: &[BoolExpr]) -> usize {
         let first_rule_loc = self.spec.rules.first().map_or(SrcLoc { line: 1, col: 1, file: 0 }, |r| r.loc);
         self.solver.push();
         self.assert_some_row_of_every_resource();
@@ -166,6 +126,7 @@ impl<'a> Verifier<'a> {
         }
         let result = self.solver.check_sat();
         self.solver.pop();
+        let mut consistent_prefix = rule_exprs.len();
         match result {
             SatResult::Sat(_) => {}
             SatResult::Unsat => {
@@ -177,6 +138,7 @@ impl<'a> Verifier<'a> {
                         break;
                     }
                 }
+                consistent_prefix = culprit.unwrap_or(0);
                 let (loc, message) = match culprit {
                     Some(i) => (
                         self.spec.rules[i].loc,
@@ -195,6 +157,35 @@ impl<'a> Verifier<'a> {
             SatResult::Unknown => self.report_inconclusive("Rules", None, first_rule_loc, "rule satisfiability"),
         }
         self.solver.pop();
+        consistent_prefix
+    }
+
+    /// Returns the length of the longest non-contradictory rule prefix without emitting findings
+    /// (used when building auxiliary wider-scope verifiers).
+    pub(super) fn satisfiable_rule_prefix(&mut self, rule_exprs: &[BoolExpr]) -> usize {
+        self.solver.push();
+        self.assert_some_row_of_every_resource();
+        self.solver.push();
+        for rule_expr in rule_exprs {
+            self.solver.assert(rule_expr.clone());
+        }
+        let all_ok = !matches!(self.solver.check_sat(), SatResult::Unsat);
+        self.solver.pop();
+        let prefix = if all_ok {
+            rule_exprs.len()
+        } else {
+            let mut cut = 0;
+            for (i, rule_expr) in rule_exprs.iter().enumerate() {
+                self.solver.assert(rule_expr.clone());
+                if matches!(self.solver.check_sat(), SatResult::Unsat) {
+                    break;
+                }
+                cut = i + 1;
+            }
+            cut
+        };
+        self.solver.pop();
+        prefix
     }
 
     fn assert_some_row_of_every_resource(&mut self) {
@@ -378,9 +369,14 @@ impl<'a> Verifier<'a> {
                 let a1 = self.eval_expr(env, arg1).into_int();
                 let ridx = rel_idx.expect("resolved rel_idx");
                 if a0.terms.is_empty() && a1.terms.is_empty() {
-                    return Val::Bool(BoolExpr::Var(
-                        self.rel_holds[ridx][a0.constant as usize][a1.constant as usize],
-                    ));
+                    if let Some(&holds) = usize::try_from(a0.constant)
+                        .ok()
+                        .and_then(|i| self.rel_holds[ridx].get(i))
+                        .and_then(|row| usize::try_from(a1.constant).ok().and_then(|j| row.get(j)))
+                    {
+                        return Val::Bool(BoolExpr::Var(holds));
+                    }
+                    return Val::Bool(BoolExpr::Var(self.solver.fresh_bool()));
                 }
                 let mut disj = Vec::new();
                 for (i, row) in self.rel_holds[ridx].iter().enumerate() {
@@ -400,9 +396,13 @@ impl<'a> Verifier<'a> {
                 let a = self.eval_expr(env, actor).into_int();
                 let gidx = group_idx.expect("resolved group_idx");
                 if a.terms.is_empty() {
-                    return Val::Bool(BoolExpr::Var(
-                        self.actor_in_group[gidx][a.constant as usize],
-                    ));
+                    if let Some(&in_grp) = usize::try_from(a.constant)
+                        .ok()
+                        .and_then(|i| self.actor_in_group[gidx].get(i))
+                    {
+                        return Val::Bool(BoolExpr::Var(in_grp));
+                    }
+                    return Val::Bool(BoolExpr::Var(self.solver.fresh_bool()));
                 }
                 let mut disj = Vec::with_capacity(self.actor_count);
                 for i in 0..self.actor_count {
@@ -998,22 +998,26 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Reports every distinct cycle in the spawn/call graph that contains at least one `spawn`,
-    /// deduplicating rotations of the same cycle so multi-spawn loops report once while distinct
-    /// cycles across handlers or layers are all reported.
+    /// Reports every distinct elementary cycle in the spawn/call graph that contains at least one
+    /// `spawn`, deduplicating rotations of the same cycle so multi-spawn loops report once while
+    /// distinct cycles across handlers, actions, or layers are all reported.
     pub(super) fn verify_event_spawn_cycles(&mut self) {
         let graph = self.spawn_call_graph();
-        let mut seen = std::collections::HashSet::new();
-        for &(from, to) in &graph.spawn_edges {
-            let Some(mut cycle) = graph_path(&graph.adj, to, from) else { continue };
-            let key = canonical_cycle_key(&cycle);
-            if !seen.insert(key) {
+        for cyc in collect_all_cycles(&graph.adj) {
+            let ring = &cyc[..cyc.len() - 1];
+            let Some(&(_, to)) = graph.spawn_edges.iter().find(|&&(from, to)| {
+                (0..ring.len()).any(|i| ring[i] == from && ring[(i + 1) % ring.len()] == to)
+            }) else {
                 continue;
-            }
-            cycle.push(to);
-            let names: Vec<&str> = cycle.iter().map(|&node| graph.node_names[node].as_str()).collect();
+            };
+            let start_pos = ring.iter().position(|&node| node == to).unwrap_or(0);
+            let mut rotated = Vec::with_capacity(ring.len() + 1);
+            rotated.extend_from_slice(&ring[start_pos..]);
+            rotated.extend_from_slice(&ring[..start_pos]);
+            rotated.push(rotated[0]);
+            let names: Vec<&str> = rotated.iter().map(|&node| graph.node_names[node].as_str()).collect();
             let path = names.join(" -> ");
-            let ev = &self.spec.events[cycle[0]];
+            let ev = &self.spec.events[rotated[0]];
             self.report(
                 "EVENT_SPAWN_CYCLE",
                 &ev.name,
@@ -1106,16 +1110,35 @@ impl<'a> Verifier<'a> {
         Self::eval_model_lin_exact(m, lin).to_clamped_i64()
     }
 
-    pub(super) fn eval_model_bool(m: &Model, b: &BoolExpr) -> bool {
+    /// Evaluates `b` under `m`, returning `None` if any `LeZero(lin)` atom has `lin.overflowed`
+    /// (whose terms were wiped by `LinExpr::overflow()`, so its value is indeterminate even under
+    /// negation).
+    pub(super) fn eval_model_bool_checked(m: &Model, b: &BoolExpr) -> Option<bool> {
         match b {
-            BoolExpr::True => true,
-            BoolExpr::False => false,
-            BoolExpr::Var(v) => m.bools.get(*v).copied().unwrap_or(false),
-            BoolExpr::LeZero(lin) => Self::eval_model_lin_exact(m, lin) <= I256::ZERO,
-            BoolExpr::Not(inner) => !Self::eval_model_bool(m, inner),
-            BoolExpr::And(items) => items.iter().all(|e| Self::eval_model_bool(m, e)),
-            BoolExpr::Or(items) => items.iter().any(|e| Self::eval_model_bool(m, e)),
+            BoolExpr::True => Some(true),
+            BoolExpr::False => Some(false),
+            BoolExpr::Var(v) => Some(m.bools.get(*v).copied().unwrap_or(false)),
+            BoolExpr::LeZero(lin) => (!lin.overflowed).then(|| Self::eval_model_lin_exact(m, lin) <= I256::ZERO),
+            BoolExpr::Not(inner) => Self::eval_model_bool_checked(m, inner).map(|v| !v),
+            BoolExpr::And(items) => {
+                let mut all = true;
+                for item in items {
+                    all &= Self::eval_model_bool_checked(m, item)?;
+                }
+                Some(all)
+            }
+            BoolExpr::Or(items) => {
+                let mut any = false;
+                for item in items {
+                    any |= Self::eval_model_bool_checked(m, item)?;
+                }
+                Some(any)
+            }
         }
+    }
+
+    pub(super) fn eval_model_bool(m: &Model, b: &BoolExpr) -> bool {
+        Self::eval_model_bool_checked(m, b).unwrap_or(false)
     }
 
     fn fmt_resource_snapshot_json(&self, m: &Model, ridx: usize, slot: usize) -> String {
@@ -1154,33 +1177,6 @@ struct SpawnCallGraph {
     node_names: Vec<String>,
 }
 
-fn graph_path(adj: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> {
-    let mut parent: Vec<Option<usize>> = vec![None; adj.len()];
-    let mut visited = vec![false; adj.len()];
-    let mut queue = std::collections::VecDeque::from([from]);
-    visited[from] = true;
-    while let Some(node) = queue.pop_front() {
-        if node == to {
-            let mut path = vec![to];
-            let mut cur = to;
-            while let Some(prev) = parent[cur] {
-                path.push(prev);
-                cur = prev;
-            }
-            path.reverse();
-            return Some(path);
-        }
-        for &next in &adj[node] {
-            if !visited[next] {
-                visited[next] = true;
-                parent[next] = Some(node);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
-}
-
 fn row_aliasing_count(count: usize, scope: usize) -> usize {
     let mut partitions = vec![0usize; scope + 1];
     partitions[0] = 1;
@@ -1211,9 +1207,6 @@ fn row_aliasings(count: usize, scope: usize) -> Vec<Vec<usize>> {
     extend(count, scope, &mut current, &mut out);
     out
 }
-
-/// Suppress unused import warnings when referenced via `super`.
-const _: Option<(&summary::SpecSummary, &symexec::Cell, &VerifyFinding)> = None;
 
 #[cfg(test)]
 mod tests {
