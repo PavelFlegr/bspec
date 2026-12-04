@@ -449,6 +449,20 @@ impl Solver {
         }
     }
 
+    /// One search within `work_budget` deciding the preferences first, without the plain
+    /// retry of `check_sat_within`: it may answer `Unknown` where the plain search decides
+    /// (the answer is otherwise the same). For callers with a fallback of their own.
+    pub fn check_sat_preferring_within(&self, work_budget: usize) -> SatResult {
+        let work_budget = work_budget.min(MAX_SEARCH_WORK);
+        if z3::is_selected() {
+            if cancellation::should_stop() {
+                return SatResult::Unknown;
+            }
+            return z3::check_sat(self, work_budget);
+        }
+        self.search(work_budget, &self.representable_preferences())
+    }
+
     /// The preferences `check_sat` can state: of existing variables, as atoms `x <= value` and
     /// `x >= value` that do not overflow.
     fn representable_preferences(&self) -> Vec<[BoolExpr; 2]> {

@@ -103,6 +103,8 @@ pub(in crate::verify) struct ConstraintStore {
     /// `LinkedQuery`): later queries of the flow leave them free from the start. Pins only
     /// narrow a question, so an entry costs at most a round of links.
     unpinned_ids: RefCell<HashSet<usize>>,
+    /// Exact solves that refuted their question while preferring the pins (`ask_exactly`).
+    refuted_preferring: std::cell::Cell<usize>,
     /// Per `ite` output variable `v`: `(base, lo, hi)` with `base + lo <= v <= base + hi`,
     /// as stated by its definition (see `ite`).
     offsets: HashMap<usize, (LinExpr, i64, i64)>,
@@ -115,6 +117,10 @@ pub(in crate::verify) struct ConstraintStore {
 
 /// The fewest pins worth a substituted solve before the exact one (see `LinkedQuery`).
 const MIN_SUBSTITUTED_PINS: usize = 10;
+
+/// How many exact solves of a flow may refute their question while preferring the pinned
+/// values before the flow's exact solves search unguided first (see `LinkedQuery::ask_exactly`).
+const MAX_REFUTED_PREFERRING: usize = 8;
 
 /// How many `ite`s deep `offset_range` follows recorded offsets.
 const MAX_OFFSET_DEPTH: usize = 4;
@@ -594,8 +600,8 @@ impl ConstraintStore {
 /// solving. Most questions have a model where those rows are distinct, so the query is first
 /// asked with the free ids of its links pinned to distinct constants (`id_pins`), which the
 /// solver substitutes (a small problem). Where the question needs some rows to be one row, the
-/// pins contradict it: then the question is asked without pins (`ask_exactly`: unguided first,
-/// then trying the pinned values first, `Solver::prefer_value`). That answer is exact, and its
+/// pins contradict it: then the question is asked without pins, the search trying the pinned
+/// values first (`Solver::prefer_value`; see `ask_exactly`). That answer is exact, and its
 /// model shows which pins the question allows: the others are dropped (for the later queries
 /// of the flow too, see `ConstraintStore::unpinned_ids`) and the next round substitutes the
 /// rest again. Any model is only returned once every open link holds in it, and an UNSAT
@@ -647,21 +653,34 @@ impl LinkedQuery<'_> {
         }
     }
 
-    /// The question without pins substituted. First an unguided search: it refutes most
-    /// questions the pins contradicted quickly, where a search trying the pinned values first
-    /// took far longer (minutes over a flow whose unguided searches took seconds). A model it
-    /// finds is the answer if it keeps every open link. Otherwise (it makes rows one row, or
-    /// the search gave up) the search tries the pinned values first (see
-    /// `Solver::prefer_value`), for a model where most rows stay distinct; if that gives up,
-    /// the unguided model is taken.
+    /// The question without pins substituted, the search trying the pinned values first (see
+    /// `Solver::prefer_value`) for a model where most rows stay distinct. A flow whose
+    /// questions keep contradicting the pins (`MAX_REFUTED_PREFERRING` of them refuted) asks
+    /// an unguided search first from then on: refuting a question along 150 preferred values
+    /// took seconds where the unguided search took milliseconds. Its refutation, or a model
+    /// keeping every open link, is the answer; otherwise the preferring search runs, and if
+    /// that gives up the unguided model is taken.
     fn ask_exactly(&self) -> ExactAnswer {
-        let unguided_model = match solving::solve(self.formulas.clone(), self.store.bools, self.store.ints) {
+        let (bools, ints) = (self.store.bools, self.store.ints);
+        let preferring = || solving::solve_preferring(self.formulas.clone(), bools, ints, &self.id_pins, usize::MAX);
+        let refuted = &self.store.refuted_preferring;
+        if refuted.get() < MAX_REFUTED_PREFERRING {
+            let answer = preferring();
+            if matches!(answer, SatResult::Unsat) && !self.id_pins.is_empty() {
+                refuted.set(refuted.get() + 1);
+            }
+            // An undecided answer stands: asking an unguided search instead gives a model that
+            // breaks most pins (unpinned for the rest of the flow), and the flow's later queries
+            // took minutes and lost findings (fz8/s477).
+            return ExactAnswer::Preferring(answer);
+        }
+        let unguided_model = match solving::solve(self.formulas.clone(), bools, ints) {
             SatResult::Unsat => return ExactAnswer::Final(SatResult::Unsat),
             SatResult::Sat(model) if self.links_hold(&model) => return ExactAnswer::Final(SatResult::Sat(model)),
             SatResult::Sat(model) => Some(model),
             SatResult::Unknown => None,
         };
-        match solving::solve_preferring(self.formulas.clone(), self.store.bools, self.store.ints, &self.id_pins) {
+        match preferring() {
             SatResult::Unknown => ExactAnswer::Preferring(unguided_model.map_or(SatResult::Unknown, SatResult::Sat)),
             decided => ExactAnswer::Preferring(decided),
         }
