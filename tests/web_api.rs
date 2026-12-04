@@ -1140,3 +1140,279 @@ fn deletes_never_redirect_references_to_another_declaration() {
     assert_eq!(status, 409, "{}", body);
     assert!(body.contains("action 'Pay.F' is still referenced") && body.contains("call in action Pay.G"), "{}", body);
 }
+
+#[test]
+fn state_exposes_and_updates_action_and_event_metadata() {
+    let server = Server::start();
+    let source = "layer base\nsystem Pay\nresource R { states { A } initial A v: int }\n\
+                  action Pay.Send(r: R) serialized(\"pay-lock\") best_effort timeout 250ms http POST \"/v1/send\" {\n\
+                      on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                      on Ok\n\
+                  }\n\
+                  event Pay.Tick(r: R) serialized { on A }\n\
+                  layer leaf refines base\n\
+                  refine action Pay.Send { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+
+    let send_obj = object_named(&state, "actions", "Pay.Send");
+    assert!(send_obj.contains("\"distributed_lock\":\"pay-lock\""), "{}", send_obj);
+    assert!(send_obj.contains("\"timeout_ms\":250"), "{}", send_obj);
+    assert!(send_obj.contains("\"best_effort\":true"), "{}", send_obj);
+    assert!(send_obj.contains("\"http_method\":\"POST\",\"http_path\":\"/v1/send\""), "{}", send_obj);
+
+    let tick_obj = object_named(&state, "events", "Pay.Tick");
+    assert!(tick_obj.contains("\"distributed_lock\":\"self:Pay.Tick\""), "{}", tick_obj);
+
+    let [base_send, refine_send] = ids_named(&state, "actions", "Pay.Send")[..] else { panic!("{}", state) };
+
+    // Updating HTTP route on the action works via both `/api/actions/<id>/http` and `/api/actions/<id>`.
+    let (status, updated) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/http", base_send),
+        "{\"http_method\":\"put\",\"http_path\":\"/v2/send\"}",
+    );
+    assert_eq!(status, 200, "{}", updated);
+    assert!(updated.contains("\"http_method\":\"PUT\",\"http_path\":\"/v2/send\""), "{}", updated);
+    assert!(studio_spec(&updated).contains("http PUT \"/v2/send\""), "{}", updated);
+
+    let (status, updated) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}", base_send),
+        "{\"http_method\":\"DELETE\",\"http_path\":\"/v2/send/item\",\"timeout_ms\":500}",
+    );
+    assert_eq!(status, 200, "{}", updated);
+    assert!(updated.contains("\"http_method\":\"DELETE\",\"http_path\":\"/v2/send/item\""), "{}", updated);
+    assert!(updated.contains("\"timeout_ms\":500"), "{}", updated);
+
+    // Invalid updates (on `refine action`, partial route, bad method, bad path, missing id) are rejected cleanly.
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", refine_send), "{\"http_method\":\"GET\",\"http_path\":\"/x\"}").0,
+        400
+    );
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", base_send), "{\"http_method\":\"GET\"}").0,
+        400
+    );
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", base_send), "{\"http_method\":\"BOGUS\",\"http_path\":\"/x\"}").0,
+        400
+    );
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", base_send), "{\"http_method\":\"GET\",\"http_path\":\"no-slash\"}").0,
+        400
+    );
+    assert_eq!(
+        server.send_json("PUT", "/api/actions/999999/http", "{\"http_method\":\"GET\",\"http_path\":\"/x\"}").0,
+        404
+    );
+
+    // Clearing the HTTP route sets both back to null and removes `http ...` from rendered `.bspec`.
+    let (status, cleared) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/http", base_send),
+        "{\"http_method\":null,\"http_path\":null}",
+    );
+    assert_eq!(status, 200, "{}", cleared);
+    let cleared_send = object_named(&cleared, "actions", "Pay.Send");
+    assert!(cleared_send.contains("\"http_method\":null,\"http_path\":null"), "{}", cleared_send);
+    assert!(!studio_spec(&cleared).contains(" http "), "{}", studio_spec(&cleared));
+}
+
+#[test]
+fn studio_flow_parser_loops_geometry_headers_and_domain_neutral_views() {
+    let html = include_str!("../src/ui.html");
+    assert!(html.contains(".modal-bg {") && html.contains(".modal-box {"), "missing #flowModal CSS rules");
+    assert!(!html.contains("window.onmousemove ="), "must not clobber window.onmousemove on re-renders");
+
+    let server = Server::start();
+    let source = "layer base\n\
+                  group Customer\n\
+                  group Banned\n\
+                  group CustomerVIP\n\
+                  system Billing\n\
+                  system Audit\n\
+                  resource Seat {\n\
+                      states { Open, Closed }\n\
+                      initial Open\n\
+                      k : key\n\
+                      available_seats : int\n\
+                      retryCount : int\n\
+                      customer_id : int\n\
+                      auth_token : int\n\
+                      Customer : int\n\
+                      index(k)\n\
+                  }\n\
+                  action Audit.Record(s: Seat) {\n\
+                      on NotFound on ResourceUnavailable on Timeout on Ok\n\
+                  }\n\
+                  action Audit.Secondary(s: Seat) {\n\
+                      on NotFound on ResourceUnavailable on Timeout on Ok\n\
+                  }\n\
+                  event Billing.Notified(s: Seat) calls Audit.Secondary {\n\
+                      on Open calls Audit.Record spawns Billing.FollowUp {\n\
+                          tx \"MarkOpen\" locks(s) { s.retryCount = s.retryCount + 1 }\n\
+                      }\n\
+                      on Closed\n\
+                  }\n\
+                  event Billing.FollowUp(s: Seat) {\n\
+                      on Open\n\
+                      on Closed\n\
+                  }\n\
+                  permission P_BATCH on Billing.ProcessBatch(actor, s, k) {\n\
+                      actor in Customer and !(actor in Banned) and ((actor in CustomerVIP) -> false) and s.Customer == 0\n\
+                  }\n\
+                  action Billing.ProcessBatch(s: Seat, k: key) serialized(\"batch\") best_effort timeout 150ms http POST \"/v1/batch\" calls Audit.Record {\n\
+                      on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                      on Ok spawns Billing.Notified {\n\
+                          tx \"BatchLoop\" locks(s) {\n\
+                              assume s.available_seats >= 0\n\
+                              for row in query Seat by(k == k) {\n\
+                                  row.retryCount = row.retryCount + 1\n\
+                                  row.available_seats = row.available_seats - 1\n\
+                                  row.customer_id = 42\n\
+                                  row.auth_token = 7\n\
+                              }\n\
+                          }\n\
+                      }\n\
+                  }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+
+    let script = r#"
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+
+// 1. Block comments, bspec string literals without backslash escapes, `for ... in query`, and multiline statements
+const parsed = parseFlowStmts(`
+  /* leading block comment with { } and "quotes" */
+  tx "a\\" locks(s) {
+    assume s.available_seats >= 0
+      and s.retryCount >= 0
+    let created = create Seat
+    {
+      customer_id: 1,
+      /* inline comment */ auth_token: 2
+    }
+    for item in query Seat by(k == k) {
+      item.retryCount = item.retryCount + 1
+    }
+  }
+`);
+assert(parsed.length === 1 && parsed[0].kind === 'tx', 'expected tx');
+assert(parsed[0].label === 'a\\', 'bspec string literal must end at second quote: got ' + parsed[0].label);
+assert(parsed[0].body.length === 3, 'expected assume, create, for inside tx: ' + JSON.stringify(parsed[0].body));
+assert(parsed[0].body[0].kind === 'assume' && parsed[0].body[0].expr.includes('and s.retryCount >= 0'), 'multiline assume failed');
+assert(parsed[0].body[1].kind === 'create' && parsed[0].body[1].fields.includes('auth_token: 2'), 'multiline create failed');
+assert(parsed[0].body[2].kind === 'for' && parsed[0].body[2].varName === 'item' && parsed[0].body[2].resName === 'Seat' && parsed[0].body[2].filter === 'k == k', 'for-query parse failed');
+assert(parsed[0].body[2].body.length === 1 && parsed[0].body[2].body[0].kind === 'assign', 'for-query body failed');
+
+// 2. Domain-neutral Business View steps (no hardcoded Inventory / Restore, no dropped _id / token / available_seats)
+const baseLayer = getLayerByName('base');
+ACTIVE_FLOW_ITEM = 'act:Billing.ProcessBatch';
+var FLOW_MODE = 'business';
+const bizContainer = {};
+renderFlowDiagram(baseLayer, bizContainer);
+assert(bizContainer.innerHTML.includes('For each Seat'), 'Business View missing for-loop container');
+assert(bizContainer.innerHTML.includes('LOOP'), 'Business View missing LOOP tag');
+assert(bizContainer.innerHTML.includes('Increase Retry Count by 1'), 'missing generic Increase step');
+assert(bizContainer.innerHTML.includes('Decrease Available Seats by 1'), 'missing generic Decrease step');
+assert(!bizContainer.innerHTML.includes('INVENTORY') && !bizContainer.innerHTML.includes('Restore '), 'hardcoded Inventory/Restore leaked');
+assert(bizContainer.innerHTML.includes('Customer Id'), '_id field was wrongly dropped');
+assert(bizContainer.innerHTML.includes('Auth Token'), 'token field was wrongly dropped');
+assert(bizContainer.innerHTML.includes('Require Available Seats'), 'available_seats assume was wrongly dropped');
+// Action header `calls Audit.Record` and branch header `spawns Billing.Notified` alongside non-empty body_txt:
+assert(bizContainer.innerHTML.includes('AUDIT') && bizContainer.innerHTML.includes('Record'), 'header calls_csv missing in action Business View');
+assert(bizContainer.innerHTML.includes('Emit Notified'), 'header spawns_csv missing in action Business View');
+
+// 3. Technical View: `for ... in query`, header calls/spawns, HTTP/modifier subtitle, and event header calls/spawns
+FLOW_MODE = 'technical';
+const techContainer = {};
+renderFlowDiagram(baseLayer, techContainer);
+assert(techContainer.innerHTML.includes('class="flow-for"'), 'Technical View missing flow-for loop container');
+assert(techContainer.innerHTML.includes('for row in query Seat by(k == k)'), 'Technical View missing for-loop header');
+assert(techContainer.innerHTML.includes('Audit.Record'), 'header calls_csv missing in action Technical View');
+assert(techContainer.innerHTML.includes('Billing.Notified'), 'header spawns_csv missing in action Technical View');
+assert(techContainer.innerHTML.includes('POST /v1/batch'), 'HTTP route missing in Technical View subtitle');
+
+ACTIVE_FLOW_ITEM = 'ev:Billing.Notified';
+const evTechContainer = {};
+renderFlowDiagram(baseLayer, evTechContainer);
+assert(evTechContainer.innerHTML.includes('Audit.Record'), 'handler header calls_csv missing when body_txt non-empty');
+assert(evTechContainer.innerHTML.includes('Audit.Secondary'), 'event header calls_csv missing when body_txt non-empty');
+assert(evTechContainer.innerHTML.includes('Billing.FollowUp'), 'handler header spawns_csv missing when body_txt non-empty');
+
+// 4. Asymmetric `if/else` bounding-box alignment in `drawBizSeq`
+const asymStmts = parseFlowStmts(`
+  if x == 1 {
+    s.retryCount = 2
+  } else {
+    if y == 2 {
+      call Audit.Record(s)
+    } else {
+      let other = create Seat { customer_id: 99 }
+    }
+  }
+`);
+const bizAsym = toBusinessSteps(asymStmts);
+const seq = measureBizSeq(bizAsym);
+const cx = 600;
+const parts = [];
+drawBizSeq(seq, cx, 40, parts);
+const svg = parts.join('\n');
+const minAllowed = cx - seq.w / 2 - 0.5;
+const maxAllowed = cx + seq.w / 2 + 0.5;
+for (const m of svg.matchAll(/<rect x="([0-9.\-]+)" y="[0-9.\-]+" width="([0-9.\-]+)"/g)) {
+  const rx = Number(m[1]), rw = Number(m[2]);
+  assert(rx >= minAllowed && rx + rw <= maxAllowed, `rect [${rx}, ${rx + rw}] protrudes outside [${minAllowed}, ${maxAllowed}]`);
+}
+for (const m of svg.matchAll(/<polygon points="([^"]+)"/g)) {
+  for (const pt of m[1].trim().split(/\s+/)) {
+    const px = Number(pt.split(',')[0]);
+    assert(px >= minAllowed && px <= maxAllowed, `polygon point x=${px} protrudes outside [${minAllowed}, ${maxAllowed}]`);
+  }
+}
+
+// 5. System Graph permission edges ignore negated/field/implication-antecedent group mentions
+renderSystemGraph(baseLayer, {});
+const permEdges = GRAPH_SIM.edges.filter(e => e.perms > 0).map(e => `${e.from}->${e.to}`);
+assert(permEdges.includes('grp:Customer->act:Billing.ProcessBatch'), 'Customer should be permitted: ' + JSON.stringify(permEdges));
+assert(!permEdges.some(e => e.startsWith('grp:Banned->')), 'negated Banned group must not get permitted arrow: ' + JSON.stringify(permEdges));
+assert(!permEdges.some(e => e.startsWith('grp:CustomerVIP->')), '(actor in CustomerVIP) -> false must not get permitted arrow: ' + JSON.stringify(permEdges));
+
+// 6. Action cards display HTTP route + modifiers, and promptNewLayer only switches ACTIVE_LAYER on success
+const els = new Map();
+globalThis.document = {
+  getElementById: id => {
+    if (!els.has(id)) els.set(id, { innerHTML: '', textContent: '', classList: { add() {}, remove() {} } });
+    return els.get(id);
+  },
+  addEventListener: () => {},
+};
+var ACTIVE_LAYER = 'base', VIEW_MODE = 'owned';
+globalThis.renderVerifyPanel = () => {};
+(0, eval)(grab('function render()', 'function canonicalMemberName').replace(/^const /gm, 'var '));
+render();
+const cardsHtml = els.get('content').innerHTML;
+assert(cardsHtml.includes('POST /v1/batch'), 'action card missing HTTP route badge');
+assert(cardsHtml.includes('serialized("batch")'), 'action card missing serialized badge: ' + cardsHtml);
+assert(cardsHtml.includes('timeout 150ms'), 'action card missing timeout badge');
+assert(cardsHtml.includes('best_effort'), 'action card missing best_effort badge');
+
+(0, eval)(grab('async function promptNewLayer()', 'function addRule').replace(/^const /gm, 'var '));
+let prompts = ['bad name', 'base'];
+globalThis.prompt = () => prompts.shift();
+globalThis.api = async () => false;
+globalThis.selectLayer = name => { ACTIVE_LAYER = name; };
+(async () => {
+  await promptNewLayer();
+  assert(ACTIVE_LAYER === 'base', 'ACTIVE_LAYER switched despite failed POST /api/layers: ' + ACTIVE_LAYER);
+  prompts = ['qa_layer', 'base'];
+  globalThis.api = async () => true;
+  await promptNewLayer();
+  assert(ACTIVE_LAYER === 'qa_layer', 'ACTIVE_LAYER did not switch after successful POST /api/layers: ' + ACTIVE_LAYER);
+  console.log('ui-checks-ok');
+})();
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("ui-checks-ok\n"), "{}", printed);
+}
