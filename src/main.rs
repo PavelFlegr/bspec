@@ -523,6 +523,8 @@ fn run_command() {
         let mut out_dir = "generated".to_string();
         let mut pkg_name: Option<String> = None;
         let mut force = false;
+        // Last `--solver` wins, like every other flag; applied once after parsing.
+        let mut solver: Option<String> = None;
         let mut paths: Vec<String> = Vec::new();
         let mut i = 2;
         while i < args.len() {
@@ -531,7 +533,7 @@ fn run_command() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
                 "--out" => out_dir = flag_value(&args, &mut i).to_string(),
                 "--pkg" => pkg_name = Some(flag_value(&args, &mut i).to_string()),
-                "--solver" => select_solver_or_exit(flag_value(&args, &mut i)),
+                "--solver" => solver = Some(flag_value(&args, &mut i).to_string()),
                 "--force" => force = true,
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
@@ -541,6 +543,9 @@ fn run_command() {
                 p => paths.push(p.to_string()),
             }
             i += 1;
+        }
+        if let Some(name) = &solver {
+            select_solver_or_exit(name);
         }
         if paths.is_empty() {
             usage_error("no .bspec files given");
