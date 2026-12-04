@@ -1,0 +1,34 @@
+// Mark commits the state change; the spawn afterwards is outside any transaction.
+// expect: finding DUAL_WRITE_HAZARD
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Notify(o: Order) {
+    on Pending
+    on Done
+}
+action Mark(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            o.state = Done
+        }
+    }
+}
+action Finish(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Mark(o)
+        spawn Notify(o)
+    }
+}

@@ -1,0 +1,7 @@
+// An explicit `layer default` names the layer of the declarations before it, so those are in
+// a declared layer (eng's ancestor); it used to stay implicit and be rejected as "declaration
+// outside any `layer`".
+// expect: ok
+resource R { states { X } }
+layer default
+layer eng refines default

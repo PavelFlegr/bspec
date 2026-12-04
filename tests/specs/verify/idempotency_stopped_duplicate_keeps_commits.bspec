@@ -1,0 +1,24 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// A duplicate delivery commits tx A (count 2) and only then stops at the assume in tx B: the
+// commit stays. Comparing with every assume of both runs hid it.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    count : int
+}
+action Bump(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(a) {
+            a.count = a.count + 1
+        }
+        tx "B" locks(a) {
+            assume a.count == 1
+        }
+    }
+}

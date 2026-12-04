@@ -1,0 +1,9 @@
+// Reusing `t` for a B row in the else-arm hid the race between F's and G's writes of A.v.
+// expect: error 't' is already bound earlier in this flow
+resource A { states { X } v: int k: int index(k) }
+resource B { states { X } w: int k: int index(k) }
+action F(x: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok {
+  if x.v > 0 { let t = query A by(k == 1)  tx locks(t) { t.v = t.v + 1 } }
+  else { let t = query B by(k == 2) }
+} }
+action G(y: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok { y.v = y.v + 1 } }

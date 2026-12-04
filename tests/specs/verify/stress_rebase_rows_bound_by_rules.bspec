@@ -1,0 +1,28 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+// Two transactions over two types whose rules reference each other: re-assuming the rules of
+// every row at the second transaction bound 249 rows (47k links between copies) and took
+// minutes; must stay fast.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+    main : ref Account
+}
+resource Account {
+    balance : int
+    note : int
+    owner : ref Owner
+}
+rule MainBal { forall o: Owner => o.main.balance >= o.limit }
+rule Round { forall a: Account => a.owner.main.balance >= a.note }
+action W(o: Owner, a: Account, b: Account) {
+    on Ok {
+        tx "T0" locks(a, b) {
+            b.balance = b.balance - 3
+        }
+        tx "T1" locks(a) {
+            a.note = 1
+        }
+    }
+}

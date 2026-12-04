@@ -1,0 +1,31 @@
+// Reopen(o) (idempotent itself) moves o back to Pending after the transition, so redelivery
+// re-runs the handler: the dispatch shortcut does not apply.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Reopen(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            o.state = Done
+        }
+        call Reopen(o)
+    }
+    on Done
+}

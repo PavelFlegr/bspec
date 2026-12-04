@@ -1,0 +1,33 @@
+// The permission requires owning src, which the spawned Wipe debits.
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+permission P on Pull(actor, dst, src) { actor in Customer and owner(actor, dst) and owner(actor, src) }
+event Wipe(a: Account) {
+    on Active {
+        tx "W" locks(a) {
+            a.balance = 0
+        }
+    }
+}
+action Pull(dst: Account, src: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Pull" locks(dst) {
+            dst.balance = dst.balance + 100
+            spawn Wipe(src)
+        }
+    }
+}

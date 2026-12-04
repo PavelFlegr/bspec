@@ -1,0 +1,58 @@
+// expect: finding DEAD_BRANCH
+// a.b.c.d.v reads a D row three references deep. Rule RC (c.d.v >= 0) was only assumed on rows
+// up to two references deep, so the read row could have v < 0 and the branch looked reachable.
+// Rules are now assumed on every row the flow reads. (From b: B, two deep, always reported.)
+subsystem S
+layer test
+resource D {
+    states { On, Off }
+    initial On
+    v : int
+}
+resource C {
+    states { On }
+    initial On
+    w : int
+    d : ref D
+}
+resource B {
+    states { On }
+    initial On
+    w : int
+    c : ref C
+}
+resource A {
+    states { On }
+    initial On
+    b : ref B
+}
+rule RA { forall a: A => a.b.w >= 0 }
+rule RB { forall b: B => b.c.w >= 0 }
+rule RC { forall c: C => c.d.v >= 0 }
+liveness L { D: Off ~> On }
+action F(a: A, x: D) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(x) {
+            if a.b.c.d.v < 0 {
+                x.state = Off
+            }
+        }
+    }
+}
+action G(x: D) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(x) {
+            assume x.state == Off
+            assume x.v >= 0
+            x.state = On
+        }
+    }
+}

@@ -1,0 +1,39 @@
+// Base references to a state only the leaf's `refine resource` adds (mapped onto a base
+// state): a state literal in a flow, an assigned state, a query filter, a rule, an event
+// handler `on S` and a liveness property. They verified in the leaf view (where the state
+// exists) and were a plain "undefined identifier" in the base view; now each is the
+// writer-layer error in every view.
+// args: --layer leaf
+// expect: error :23:31: semantic error: unknown state 'Closed': only a lower layer declares it
+// expect: error :24:23: semantic error: unknown state 'Closed': only a lower layer declares it
+// expect: error :26:43: semantic error: unknown state 'Closed': only a lower layer declares it
+// expect: error :29:42: semantic error: unknown state 'Closed': only a lower layer declares it
+// expect: error :32:5: semantic error: unknown state 'Closed': only a lower layer declares it
+// expect: error :34:1: semantic error: unknown state 'Closed': only a lower layer declares it
+layer base
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Pay(a: Account) {
+    on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+    on Ok {
+        tx "P" locks(a) {
+            assume a.state == Closed
+            a.state = Closed
+        }
+        let q = query Account by(state == Closed)
+    }
+}
+rule R { forall a: Account => a.state != Closed }
+event E(a: Account) {
+    on Active
+    on Closed
+}
+liveness L { Account: Closed ~> Active }
+layer leaf refines base
+refine resource Account {
+    states { Closed }
+    map Closed -> Frozen
+}

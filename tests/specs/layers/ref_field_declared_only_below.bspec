@@ -1,0 +1,14 @@
+// A base rule reading a field only the leaf's `refine resource` adds passed `check --layer
+// leaf` (the field exists in the leaf view) and failed in the base view with a plain "has no
+// field". Like a resource type, a field is resolved in the layer that wrote the reference.
+// args: --layer leaf
+// expect: error :12:33: semantic error: unknown field 'tier': only a lower layer declares it
+layer base
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+rule R { forall a: Account => a.tier >= 0 }
+layer leaf refines base
+refine resource Account { tier : int }

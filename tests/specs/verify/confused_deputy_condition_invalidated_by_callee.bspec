@@ -1,0 +1,42 @@
+// The credit was proved from 'assume dst.limit <= 10', but the callee raised dst.limit in
+// between: the condition and the value no longer read the pre-state, so the write is a debit.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    limit : int
+}
+relation owner(Actor, Account)
+action Raise(d: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "R" locks(d) {
+            d.limit = d.limit + 100
+        }
+    }
+}
+permission P on Move(actor, src, dst, n) { actor in Customer and owner(actor, src) }
+action Move(src: Account, dst: Account, n: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(src, dst) {
+            assume n > 0
+            assume dst.limit <= 10
+            src.balance = src.balance - n
+            call Raise(dst)
+            dst.balance = dst.balance + 10 - dst.limit
+        }
+    }
+}

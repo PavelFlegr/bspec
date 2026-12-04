@@ -1,0 +1,44 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output violating rule 'Lim'
+// The then arm writes the owner row (p.limit = 0), the else arm binds c.holder, a copy of
+// it. On the then path that copy must hold the written value: before, it kept the else
+// arm's (unwritten) values there and hid the Lim violation of another account.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    note : int
+    owner : ref Owner
+}
+resource Card {
+    states { On, Off }
+    initial On
+    holder : ref Owner
+}
+rule Lim { forall x: Account => x.owner.limit >= x.note }
+action W(a: Account, c: Card, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account, Owner, Card) {
+            assume a.owner == c.holder
+            assume a.note <= 0
+            if k > 0 {
+                let p = query Owner by(limit == 9)
+                assume a.owner == p
+                p.limit = 0
+            } else {
+                assume c.holder.limit >= 0
+            }
+        }
+    }
+}

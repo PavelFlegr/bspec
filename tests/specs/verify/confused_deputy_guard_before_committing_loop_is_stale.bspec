@@ -1,0 +1,53 @@
+// From the second iteration the credit runs after the loop body's tx committed: the guard
+// read before the loop is stale. The body used to be classified once, in the pre-loop epoch.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+resource Log {
+    states { Open }
+    initial Open
+    n : int
+    bonus : int
+}
+relation owner(Actor, Account)
+action Other(l: Log) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "O" locks(l) {
+            l.n = 1
+        }
+    }
+}
+permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, l: Log, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        for x in query Log {
+            b.balance = b.balance + a.bonus
+            tx "L" locks(x) {
+                x.n = 3
+            }
+        }
+    }
+}

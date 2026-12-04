@@ -1,0 +1,30 @@
+// The header `calls Ext.Notify` runs when the branch completes: at the `return` inside the
+// tx that is after the tx commits, so it is not a remote call inside the transaction.
+// expect: no-finding CROSS_SYSTEM_TX
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Ext
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Ext.Notify() timeout 50ms {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Finish(o: Order) -> int timeout 500ms calls Ext.Notify {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(o) {
+            o.count = o.count + 1
+            return 1
+        }
+    }
+}

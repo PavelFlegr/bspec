@@ -1,0 +1,42 @@
+// The loop's state filter is a check, stale after call Ping inside the loop body.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    k : int
+    index (state)
+    index (k)
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Sweep(n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        for x in query Account by(state == Active) {
+            call Ping()
+            tx "S" locks(x) {
+                x.balance = 0
+            }
+        }
+    }
+}

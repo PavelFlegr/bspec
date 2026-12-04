@@ -1,0 +1,32 @@
+// Notify has no body but its header spawns non-idempotent Bump, so it has effects.
+// expect: finding NON_IDEMPOTENT_DEPENDENCY
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Bump(o: Order) {
+    on Pending {
+        tx "B" locks(o) {
+            o.count = o.count + 1
+        }
+    }
+    on Done
+}
+action Notify(o: Order) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Bump
+}
+action Finish(o: Order) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Notify(o)
+    }
+}

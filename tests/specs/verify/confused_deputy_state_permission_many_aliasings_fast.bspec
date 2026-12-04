@@ -1,0 +1,535 @@
+// Perf: 20 permissioned actions with 8 same-type row parameters (1094 aliasings each); the
+// permission proves the credits only through a row's state (relaxed away) and every
+// condition mentions another parameter, so no two aliasings shared a query (4.6 s release).
+// One run with symbolic rows now proves the credits for every aliasing at once.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+resource Account {
+ states { Active, Frozen }
+ initial Active
+ balance : int
+ bonus : int
+}
+relation owner(Actor, Account)
+permission P0 on F0(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F0(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P1 on F1(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F1(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P2 on F2(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F2(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P3 on F3(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F3(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P4 on F4(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F4(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P5 on F5(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F5(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P6 on F6(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F6(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P7 on F7(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F7(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P8 on F8(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F8(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P9 on F9(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F9(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P10 on F10(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F10(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P11 on F11(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F11(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P12 on F12(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F12(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P13 on F13(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F13(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P14 on F14(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F14(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P15 on F15(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F15(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P16 on F16(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F16(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P17 on F17(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F17(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P18 on F18(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F18(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}
+permission P19 on F19(actor, a0, a1, a2, a3, a4, a5, a6, a7, n) { actor in Customer and owner(actor, a0) and (a0.state == Active -> n >= 0) }
+action F19(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+  tx locks(a0, a1, a2, a3, a4, a5, a6, a7) {
+   assume a0.state == Active
+   assume a0.bonus >= 0
+   assume a1.bonus >= 0
+   assume a2.bonus >= 0
+   assume a3.bonus >= 0
+   assume a4.bonus >= 0
+   assume a5.bonus >= 0
+   assume a6.bonus >= 0
+   assume a7.bonus >= 0
+   a7.bonus = 0 - 1
+   a0.balance = a0.balance + n
+   a1.balance = a1.balance + n
+   a2.balance = a2.balance + n
+   a3.balance = a3.balance + n
+   a4.balance = a4.balance + n
+   a5.balance = a5.balance + n
+   a6.balance = a6.balance + n
+   a7.balance = a7.balance + n
+  }
+ }
+}

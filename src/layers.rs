@@ -1,4 +1,5 @@
 use crate::ast::*;
+use std::collections::{HashMap, HashSet};
 
 /// Composes layers up to `target_layer` (or the only leaf layer if `None`; several leaves
 /// are then an error, see `leaf_layer_names`),
@@ -11,6 +12,7 @@ pub fn resolve_layers(
 ) -> Result<usize, Vec<String>> {
     let names = SourceNames::new(filename, spec);
     let mut errors = Vec::new();
+    canonicalize_declared_names(spec);
 
     if spec.layers.is_empty() {
         spec.layers.push(LayerDecl {
@@ -92,6 +94,18 @@ pub fn resolve_layers(
         }
         d.target_layer_idx = Some(tidx);
     }
+    let layer_tree = LayerTree::new(&spec.layers);
+    let members = LayerMembers::new(spec, &layer_tree);
+    canonicalize_layer_references(&names, spec, &members, &mut errors);
+    canonicalize_flow_references(&names, spec, &members, &chain, &mut errors);
+    check_references_visible_to_writer(&names, spec, &layer_tree, &chain, &mut errors);
+    spec.member_layers = member_layers(spec, &layer_tree);
+    check_index_columns_visible_to_writer(&names, spec, &chain, &mut errors);
+    // Built after canonicalization, so every declaration and reference has its final name.
+    let declarations = DeclarationIndex::new(spec);
+    for d in spec.delegates.iter().filter(|d| d.target_layer_idx.is_some()) {
+        check_delegated_faults_declared(&names, spec, &layer_tree, &declarations, d, &mut errors);
+    }
 
     // 4. Validate delegation completeness (for every delegation whose target is in the active chain).
     //    Also track which EnvFault categories are delegated into `target_idx`.
@@ -113,6 +127,8 @@ pub fn resolve_layers(
                     for cat in categories {
                         let handled = layer_or_ancestor_handles_action_cat(
                             spec,
+                            &layer_tree,
+                            &declarations,
                             tidx,
                             action_name,
                             cat,
@@ -130,7 +146,7 @@ pub fn resolve_layers(
                     }
                 }
                 DelegateItem::Event { event_name, loc } => {
-                    let handled = layer_or_ancestor_handles_event(spec, tidx, event_name);
+                    let handled = layer_or_ancestor_handles_event(spec, &layer_tree, &declarations, tidx, event_name);
                     if !handled {
                         errors.push(format!(
                             "{}: UNHANDLED_DELEGATION: event '{}' was delegated from '{}' to '{}' but has no handler in '{}'",
@@ -147,17 +163,8 @@ pub fn resolve_layers(
                     state_name,
                     loc,
                 } => {
-                    let declared = layer_or_ancestor_has_state(spec, tidx, res_name, state_name);
-                    if !declared {
-                        errors.push(format!(
-                            "{}: UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}'",
-                            names.at(*loc),
-                            res_name,
-                            state_name,
-                            spec.layers[d.from_layer].name,
-                            spec.layers[tidx].name,
-                            spec.layers[tidx].name
-                        ));
+                    if let Some(problem) = state_delegation_problem(spec, d.from_layer, tidx, res_name, state_name) {
+                        errors.push(format!("{}: {}", names.at(*loc), problem));
                     }
                 }
             }
@@ -167,22 +174,30 @@ pub fn resolve_layers(
     // 5. Apply `refine resource` in chain order (root -> target) and verify every new state
     //    is mapped to a parent state.
     let refines_res = std::mem::take(&mut spec.refine_resources);
+    let refines_res_by_layer = positions_by_layer(spec.layers.len(), refines_res.iter().map(|rr| rr.layer_idx));
     for &lidx in &chain {
-        for rr in refines_res.iter().filter(|r| r.layer_idx == lidx) {
+        for rr in refines_res_by_layer[lidx].iter().map(|&i| &refines_res[i]) {
             apply_refine_resource(&names, spec, lidx, rr, &mut errors);
         }
     }
 
     // 6. Apply `refine action` in chain order (root -> target).
-    let refines_act = std::mem::take(&mut spec.refine_actions);
+    let mut refines_act = std::mem::take(&mut spec.refine_actions);
+    let refines_act_by_layer = positions_by_layer(spec.layers.len(), refines_act.iter().map(|ra| ra.layer_idx));
     for &lidx in &chain {
-        for ra in refines_act.iter().filter(|a| a.layer_idx == lidx) {
+        for &ra_idx in &refines_act_by_layer[lidx] {
+            // Each refinement is applied at most once (its layer occurs once in the chain), so
+            // its branches are moved into the action rather than cloned.
+            let ra = &mut refines_act[ra_idx];
             // Only declarations of this layer or an ancestor can be refined; a descendant's
-            // declaration is not part of this layer's view.
-            let Some(aidx) = spec
+            // declaration is not part of this layer's view. (`spec.actions` keeps its order
+            // until step 7, so the index built above still points at the right actions.)
+            let Some(aidx) = declarations
                 .actions
+                .positions(&ra.name)
                 .iter()
-                .position(|a| a.name == ra.name && is_ancestor_or_same(&spec.layers, lidx, a.layer_idx))
+                .copied()
+                .find(|&i| layer_tree.sees(lidx, spec.actions[i].layer_idx))
             else {
                 errors.push(format!(
                     "{}: refine error: unknown action '{}' (not declared in layer '{}' or an ancestor)",
@@ -192,6 +207,7 @@ pub fn resolve_layers(
                 ));
                 continue;
             };
+            spec.actions[aidx].refined_at.push(ra.loc);
             let owner = format!("refine action '{}'", ra.name);
             check_duplicate_branches(&names, &owner, &ra.branches, &mut errors);
             check_fault_list(&names, &owner, ra.loc, &ra.declared_faults, &mut errors);
@@ -220,14 +236,14 @@ pub fn resolve_layers(
                     spec.actions[aidx].calls.push(c.clone());
                 }
             }
-            for br in &ra.branches {
+            for br in std::mem::take(&mut ra.branches) {
                 // If an earlier branch has the exact same (category, subcode), refine/replace it in place.
                 if let Some(pos) = spec.actions[aidx]
                     .branches
                     .iter()
                     .position(|eb| eb.category == br.category && eb.subcode == br.subcode)
                 {
-                    spec.actions[aidx].branches[pos] = br.clone();
+                    spec.actions[aidx].branches[pos] = br;
                 } else {
                     // Insert new error/fault branches before `on Ok` so `on Ok` remains last.
                     let insert_pos = spec.actions[aidx]
@@ -235,7 +251,7 @@ pub fn resolve_layers(
                         .iter()
                         .position(|eb| eb.category == ErrorCategory::Ok)
                         .unwrap_or(spec.actions[aidx].branches.len());
-                    spec.actions[aidx].branches.insert(insert_pos, br.clone());
+                    spec.actions[aidx].branches.insert(insert_pos, br);
                 }
             }
         }
@@ -258,8 +274,11 @@ pub fn resolve_layers(
     //      by the chain. Faults a sibling branch delegates to an ancestor are not raised in
     //      this view, so the ancestor's handlers for them are never required here.
     //    - Upper layer: ONLY the faults delegated into `chain` (or handled in `chain`).
+    let delegated_into_chain = faults_delegated_into_chain(&spec.delegates, &chain);
     for act in &mut spec.actions {
-        act.delegated_faults = faults_delegated_into_chain(&spec.delegates, &chain, &act.name);
+        let (delegated_faults, delegated_at) = delegated_into_chain.get(&act.name).cloned().unwrap_or_default();
+        act.delegated_faults = delegated_faults;
+        act.refined_at.extend(delegated_at);
         if is_bottom_layer {
             act.required_faults = act.declared_faults.clone();
         } else {
@@ -282,21 +301,502 @@ pub fn resolve_layers(
     }
 }
 
-/// Fault names that any layer (in this chain or not) delegates for `action_name` to a layer
-/// of `chain`.
-fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], action_name: &str) -> Vec<String> {
-    let mut faults: Vec<String> = Vec::new();
+/// Gives every action and event its fully qualified name: `action F` after `system Pay` is
+/// `Pay.F`, the same item as `action Pay.F`. Every later stage (duplicate checks, lookups,
+/// refinement, delegation, messages) sees only this canonical name; references to it are
+/// rewritten to it by `canonicalize_layer_references` / `canonicalize_view_references`.
+/// Done here rather than in the parser so the stored (DB) copy keeps the spelling written.
+fn canonicalize_declared_names(spec: &mut Spec) {
+    let systems = &spec.systems;
+    let qualify = |name: &mut String, system_idx: Option<usize>| {
+        if let (false, Some(system)) = (name.contains('.'), system_idx.and_then(|i| systems.get(i))) {
+            *name = format!("{}.{}", system.name, name);
+        }
+    };
+    for a in &mut spec.actions {
+        qualify(&mut a.name, a.system_idx);
+    }
+    for e in &mut spec.events {
+        qualify(&mut e.name, e.system_idx);
+    }
+}
+
+/// What a reference to an action or event (`call F`, `refine action F`, `delegate ... { event
+/// E }`) names, among the declarations visible to it.
+enum MemberRef {
+    /// The reference is spelled as the canonical name already.
+    AlreadyCanonical,
+    /// The canonical (system-qualified, see `Parser::parse_declared_member_name`) name.
+    Resolved(String),
+    /// Nothing visible has that name; left as written for the "unknown ..." error.
+    Unknown,
+    /// Several systems declare that local name; the reference must be qualified.
+    Ambiguous(Vec<String>),
+}
+
+/// Answers "does layer `viewer` see the declarations of layer `declared_in`" (is
+/// `declared_in` the same layer or an ancestor) in constant time, from the entry and exit
+/// order of a depth-first walk of the layer tree: a layer's subtree is exactly the layers
+/// entered between its own entry and exit. Resolution asks this for every reference, so
+/// walking the parent chain each time made it quadratic in the depth of the layer stack.
+struct LayerTree {
+    entered: Vec<usize>,
+    exited: Vec<usize>,
+}
+
+impl LayerTree {
+    /// `layers` must have resolved, acyclic parent links.
+    fn new(layers: &[LayerDecl]) -> Self {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); layers.len()];
+        let mut roots = Vec::new();
+        for (lidx, layer) in layers.iter().enumerate() {
+            match layer.parent_idx {
+                Some(parent) => children[parent].push(lidx),
+                None => roots.push(lidx),
+            }
+        }
+        let mut tree = LayerTree { entered: vec![0; layers.len()], exited: vec![0; layers.len()] };
+        let mut clock = 0;
+        // Iterative, so a deep stack of layers cannot overflow the call stack.
+        let mut walk: Vec<(usize, bool)> = roots.into_iter().rev().map(|root| (root, false)).collect();
+        while let Some((lidx, children_done)) = walk.pop() {
+            clock += 1;
+            if children_done {
+                tree.exited[lidx] = clock;
+                continue;
+            }
+            tree.entered[lidx] = clock;
+            walk.push((lidx, true));
+            walk.extend(children[lidx].iter().rev().map(|&child| (child, false)));
+        }
+        tree
+    }
+
+    fn sees(&self, viewer: usize, declared_in: usize) -> bool {
+        self.entered[declared_in] <= self.entered[viewer] && self.exited[viewer] <= self.exited[declared_in]
+    }
+}
+
+/// The canonical names of all actions (or events), each with the layers declaring it, so the
+/// members one layer sees (its own and its ancestors') are found by hash lookup and a
+/// `LayerTree` check, without building a name set per layer.
+#[derive(Default)]
+struct DeclaredMembers {
+    layers_by_name: HashMap<String, Vec<usize>>,
+    /// System-qualified names by their local part (`F` -> [(`Pay.F`, layer), (`Led.F`, layer)]),
+    /// one entry per declaration, in declaration order.
+    qualified_by_local_name: HashMap<String, Vec<(String, usize)>>,
+}
+
+impl DeclaredMembers {
+    fn new<'d>(declared: impl Iterator<Item = (usize, &'d str)>) -> Self {
+        let mut members = DeclaredMembers::default();
+        for (lidx, name) in declared {
+            members.layers_by_name.entry(name.to_string()).or_default().push(lidx);
+            if let Some((_, local)) = name.rsplit_once('.') {
+                members.qualified_by_local_name.entry(local.to_string()).or_default().push((name.to_string(), lidx));
+            }
+        }
+        members
+    }
+}
+
+/// The members of `members` that layer `layer` sees.
+#[derive(Clone, Copy)]
+struct VisibleMembers<'a> {
+    members: &'a DeclaredMembers,
+    tree: &'a LayerTree,
+    layer: usize,
+}
+
+impl VisibleMembers<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.members
+            .layers_by_name
+            .get(name)
+            .is_some_and(|declaring| declaring.iter().any(|&lidx| self.tree.sees(self.layer, lidx)))
+    }
+
+    /// The visible system-qualified names whose local part is `local`, each listed once, in
+    /// declaration order.
+    fn qualified_names(&self, local: &str) -> Vec<&str> {
+        let mut found: Vec<&str> = Vec::new();
+        for (name, lidx) in self.members.qualified_by_local_name.get(local).into_iter().flatten() {
+            if self.tree.sees(self.layer, *lidx) && !found.contains(&name.as_str()) {
+                found.push(name);
+            }
+        }
+        found
+    }
+}
+
+/// The actions and events each layer sees. A reference is resolved against the members of the
+/// layer that wrote it, never against a composed view: a lower layer may add declarations, but
+/// it must not change what a reference of an ancestor means (e.g. an unowned `F` added by a
+/// leaf must not capture the base layer's `call F` that meant `Pay.F`).
+struct LayerMembers<'t> {
+    tree: &'t LayerTree,
+    actions: DeclaredMembers,
+    events: DeclaredMembers,
+}
+
+impl<'t> LayerMembers<'t> {
+    fn new(spec: &Spec, tree: &'t LayerTree) -> Self {
+        LayerMembers {
+            tree,
+            actions: DeclaredMembers::new(spec.actions.iter().map(|a| (a.layer_idx, a.name.as_str()))),
+            events: DeclaredMembers::new(spec.events.iter().map(|e| (e.layer_idx, e.name.as_str()))),
+        }
+    }
+
+    fn actions_of(&self, layer: usize) -> VisibleMembers<'_> {
+        VisibleMembers { members: &self.actions, tree: self.tree, layer }
+    }
+
+    fn events_of(&self, layer: usize) -> VisibleMembers<'_> {
+        VisibleMembers { members: &self.events, tree: self.tree, layer }
+    }
+
+    /// Resolves the flow references written in layer `lidx` by a declaration of `system`, in
+    /// the view of layer `view_idx`.
+    fn resolver<'a>(
+        &'a self,
+        names: &'a SourceNames,
+        lidx: usize,
+        view_idx: usize,
+        system: Option<&'a str>,
+    ) -> FlowReferenceResolver<'a> {
+        FlowReferenceResolver {
+            names,
+            actions: self.actions_of(lidx),
+            events: self.events_of(lidx),
+            view_actions: self.actions_of(view_idx),
+            view_events: self.events_of(view_idx),
+            system,
+        }
+    }
+}
+
+/// Resolves the reference `name`, written in a declaration of system `referrer_system` (if
+/// any), against the canonical names `visible`:
+/// 1. a declaration with exactly that name (`Pay.F`, or an unowned `F`);
+/// 2. for an unqualified `F` written in a declaration of system `S`: `S.F`;
+/// 3. for an unqualified `F`: the only declaration whose local name is `F`, whichever system
+///    owns it (so `call F` reaches `action F` declared after `system Pay`, now `Pay.F`).
+fn resolve_member_reference(name: &str, referrer_system: Option<&str>, visible: VisibleMembers) -> MemberRef {
+    if visible.contains(name) {
+        return MemberRef::AlreadyCanonical;
+    }
+    if name.contains('.') {
+        return MemberRef::Unknown;
+    }
+    if let Some(system) = referrer_system {
+        let own = format!("{}.{}", system, name);
+        if visible.contains(&own) {
+            return MemberRef::Resolved(own);
+        }
+    }
+    match visible.qualified_names(name).as_slice() {
+        [] => MemberRef::Unknown,
+        [only] => MemberRef::Resolved(only.to_string()),
+        several => MemberRef::Ambiguous(several.iter().map(|c| c.to_string()).collect()),
+    }
+}
+
+/// The system part of a canonical member name (`Pay` for `Pay.F`).
+fn system_of(member_name: &str) -> Option<&str> {
+    member_name.split_once('.').map(|(system, _)| system)
+}
+
+/// Rewrites the reference `name` to the canonical name it resolves to; reports an ambiguous one.
+/// `view` is the whole verified view, when it can have declarations of layers below the
+/// referrer's: a reference only such a declaration would match is an error rather than left
+/// for later stages to match by name (it would mean different things in different leaves).
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_reference(
+    names: &SourceNames,
+    what: &str,
+    name: &mut String,
+    referrer_system: Option<&str>,
+    visible: VisibleMembers,
+    view: Option<VisibleMembers>,
+    loc: SrcLoc,
+    errors: &mut Vec<String>,
+) {
+    match resolve_member_reference(name, referrer_system, visible) {
+        MemberRef::AlreadyCanonical => {}
+        MemberRef::Resolved(canonical) => *name = canonical,
+        MemberRef::Unknown => {
+            let declared_below = view.is_some_and(|view| {
+                !matches!(resolve_member_reference(name, referrer_system, view), MemberRef::Unknown)
+            });
+            if declared_below {
+                errors.push(format!(
+                    "{}: semantic error: unknown {} '{}': only a lower layer declares it, and a layer can only refer to its own and its ancestors' declarations",
+                    names.at(loc),
+                    what,
+                    name
+                ));
+            }
+        }
+        MemberRef::Ambiguous(candidates) => {
+            let error = format!(
+                "{}: semantic error: ambiguous {} '{}': it could be {}; qualify it with its system",
+                names.at(loc),
+                what,
+                name,
+                candidates.iter().map(|c| format!("'{}'", c)).collect::<Vec<_>>().join(" or ")
+            );
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+    }
+}
+
+/// Canonicalizes `refine action` targets and `delegate` items, each against the actions and
+/// events of its own layer and that layer's ancestors (the declarations it may target).
+fn canonicalize_layer_references(names: &SourceNames, spec: &mut Spec, members: &LayerMembers, errors: &mut Vec<String>) {
+    for ra in &mut spec.refine_actions {
+        let visible = members.actions_of(ra.layer_idx);
+        canonicalize_reference(names, "action", &mut ra.name, None, visible, None, ra.loc, errors);
+    }
+    for d in &mut spec.delegates {
+        for item in &mut d.items {
+            match item {
+                DelegateItem::ActionCategories { action_name, loc, .. } => {
+                    let visible = members.actions_of(d.from_layer);
+                    canonicalize_reference(names, "action", action_name, None, visible, None, *loc, errors);
+                }
+                DelegateItem::Event { event_name, loc } => {
+                    let visible = members.events_of(d.from_layer);
+                    canonicalize_reference(names, "event", event_name, None, visible, None, *loc, errors);
+                }
+                DelegateItem::State { .. } => {}
+            }
+        }
+    }
+}
+
+/// Positions (in declaration order) of the declarations with each name.
+#[derive(Default)]
+struct PositionsByName(HashMap<String, Vec<usize>>);
+
+impl PositionsByName {
+    fn new<'d>(names: impl Iterator<Item = &'d str>) -> Self {
+        let mut by_name = PositionsByName::default();
+        for (position, name) in names.enumerate() {
+            by_name.0.entry(name.to_string()).or_default().push(position);
+        }
+        by_name
+    }
+
+    fn positions(&self, name: &str) -> &[usize] {
+        self.0.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Where the actions, `refine action`s and events of each (canonical) name are, in `spec`'s
+/// lists. Resolution looks a declaration up for every refinement and delegated item; scanning
+/// the lists each time made it quadratic (seconds on specs with tens of thousands of them).
+struct DeclarationIndex {
+    actions: PositionsByName,
+    refine_actions: PositionsByName,
+    events: PositionsByName,
+}
+
+impl DeclarationIndex {
+    fn new(spec: &Spec) -> Self {
+        DeclarationIndex {
+            actions: PositionsByName::new(spec.actions.iter().map(|a| a.name.as_str())),
+            refine_actions: PositionsByName::new(spec.refine_actions.iter().map(|ra| ra.name.as_str())),
+            events: PositionsByName::new(spec.events.iter().map(|e| e.name.as_str())),
+        }
+    }
+}
+
+/// For each layer, the positions of the items (given by their layer indices) it declares, so
+/// a walk of the chain visits each layer's refinements without rescanning all of them.
+fn positions_by_layer(layer_count: usize, item_layers: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut by_layer = vec![Vec::new(); layer_count];
+    for (position, lidx) in item_layers.enumerate() {
+        by_layer[lidx].push(position);
+    }
+    by_layer
+}
+
+/// Resolves the flow references written in one layer, by a declaration of `system` (if any).
+struct FlowReferenceResolver<'a> {
+    names: &'a SourceNames,
+    actions: VisibleMembers<'a>,
+    events: VisibleMembers<'a>,
+    /// The verified view's actions and events (see `canonicalize_reference`).
+    view_actions: VisibleMembers<'a>,
+    view_events: VisibleMembers<'a>,
+    system: Option<&'a str>,
+}
+
+impl FlowReferenceResolver<'_> {
+    fn action(&self, callee: &mut String, loc: SrcLoc, errors: &mut Vec<String>) {
+        canonicalize_reference(self.names, "action", callee, self.system, self.actions, Some(self.view_actions), loc, errors);
+    }
+
+    fn event(&self, event: &mut String, loc: SrcLoc, errors: &mut Vec<String>) {
+        canonicalize_reference(self.names, "event", event, self.system, self.events, Some(self.view_events), loc, errors);
+    }
+
+    /// A header `calls` list. Deduplicated only after canonicalization: `calls Core.Send, Send`
+    /// names one action, and listing it twice would count its time twice.
+    fn header_calls(&self, calls: &mut Vec<String>, loc: SrcLoc, errors: &mut Vec<String>) {
+        for callee in calls.iter_mut() {
+            self.action(callee, loc, errors);
+        }
+        dedupe_keeping_first(calls);
+    }
+
+    /// A header `spawns` list; deduplicated after canonicalization like `header_calls`.
+    fn header_spawns(&self, spawns: &mut Vec<String>, loc: SrcLoc, errors: &mut Vec<String>) {
+        for event in spawns.iter_mut() {
+            self.event(event, loc, errors);
+        }
+        dedupe_keeping_first(spawns);
+    }
+
+    /// The `call`/`spawn` statements of one flow body.
+    fn flow_body(&self, body: &mut [Stmt], errors: &mut Vec<String>) {
+        for_each_stmt_mut(body, &mut |stmt| match &mut stmt.kind {
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => self.action(callee, stmt.loc, errors),
+            StmtKind::Spawn { event_name, .. } => self.event(event_name, stmt.loc, errors),
+            _ => {}
+        });
+    }
+
+    fn branches(&self, branches: &mut [Branch], errors: &mut Vec<String>) {
+        for br in branches {
+            self.header_spawns(&mut br.spawns, br.loc, errors);
+            self.flow_body(&mut br.body, errors);
+        }
+    }
+}
+
+/// Removes repeated names, keeping the first occurrence of each in place.
+fn dedupe_keeping_first(list: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    list.retain(|name| seen.insert(name.clone()));
+}
+
+/// Canonicalizes the flow references of the declarations in `chain` (the verified view):
+/// permission targets, header `calls`/`spawns` lists and `call`/`spawn` statements, including
+/// those a `refine action` adds. Done before the view is composed, so each reference is
+/// resolved against the layer that wrote it (see `LayerMembers`). A reference written inside a
+/// declaration of system `S` prefers `S`'s own member.
+fn canonicalize_flow_references(
+    names: &SourceNames,
+    spec: &mut Spec,
+    members: &LayerMembers,
+    chain: &[usize],
+    errors: &mut Vec<String>,
+) {
+    let Some(&view_idx) = chain.last() else { return };
+    for p in spec.permissions.iter_mut().filter(|p| chain.contains(&p.layer_idx)) {
+        members.resolver(names, p.layer_idx, view_idx, None).action(&mut p.action_name, p.loc, errors);
+    }
+    for act in spec.actions.iter_mut().filter(|a| chain.contains(&a.layer_idx)) {
+        let system = system_of(&act.name).map(str::to_string);
+        let r = members.resolver(names, act.layer_idx, view_idx, system.as_deref());
+        r.header_calls(&mut act.calls, act.loc, errors);
+        r.branches(&mut act.branches, errors);
+    }
+    for ra in spec.refine_actions.iter_mut().filter(|ra| chain.contains(&ra.layer_idx)) {
+        // Written in a refinement of the action, so it prefers the refined action's system.
+        let system = system_of(&ra.name).map(str::to_string);
+        let r = members.resolver(names, ra.layer_idx, view_idx, system.as_deref());
+        r.header_calls(&mut ra.calls, ra.loc, errors);
+        r.branches(&mut ra.branches, errors);
+    }
+    for ev in spec.events.iter_mut().filter(|e| chain.contains(&e.layer_idx)) {
+        let system = system_of(&ev.name).map(str::to_string);
+        let r = members.resolver(names, ev.layer_idx, view_idx, system.as_deref());
+        r.header_calls(&mut ev.calls, ev.loc, errors);
+        for h in &mut ev.handlers {
+            r.header_calls(&mut h.calls, h.loc, errors);
+            r.header_spawns(&mut h.spawns, h.loc, errors);
+            r.flow_body(&mut h.body, errors);
+        }
+    }
+}
+
+/// Calls `f` on every statement of `body`, including those nested in `if`, `tx` and `for`.
+fn for_each_stmt_mut(body: &mut [Stmt], f: &mut dyn FnMut(&mut Stmt)) {
+    for stmt in body {
+        f(stmt);
+        match &mut stmt.kind {
+            StmtKind::If { then_body, else_body, .. } => {
+                for_each_stmt_mut(then_body, f);
+                for_each_stmt_mut(else_body, f);
+            }
+            StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => for_each_stmt_mut(body, f),
+            _ => {}
+        }
+    }
+}
+
+/// A delegated fault must be one the delegating layer can raise: declared with `faults { ... }`
+/// on the action (or a `refine action`) by that layer or an ancestor. Otherwise an ancestor's
+/// handler for a fault nobody raises would be accepted, and a typo would go unnoticed.
+fn check_delegated_faults_declared(
+    names: &SourceNames,
+    spec: &Spec,
+    layer_tree: &LayerTree,
+    declarations: &DeclarationIndex,
+    d: &DelegateDecl,
+    errors: &mut Vec<String>,
+) {
+    let in_delegating_chain = |lidx: usize| layer_tree.sees(d.from_layer, lidx);
+    for item in &d.items {
+        let DelegateItem::ActionCategories { action_name, categories, loc } = item else {
+            continue;
+        };
+        let actions = declarations.actions.positions(action_name).iter().map(|&i| &spec.actions[i]);
+        let refinements = declarations.refine_actions.positions(action_name).iter().map(|&i| &spec.refine_actions[i]);
+        for fault in categories.iter().filter_map(|c| c.fault_name()) {
+            let declared_by_action = actions
+                .clone()
+                .any(|a| in_delegating_chain(a.layer_idx) && a.declared_faults.iter().any(|f| f == fault));
+            let declared_by_refinement = refinements
+                .clone()
+                .any(|ra| in_delegating_chain(ra.layer_idx) && ra.declared_faults.iter().any(|f| f == fault));
+            if !declared_by_action && !declared_by_refinement {
+                errors.push(format!(
+                    "{}: delegation error: layer '{}' delegates fault '{}' of action '{}', but neither '{}' nor its ancestors declare it (add `faults {{ {} }}` to the action or a `refine action {}`)",
+                    names.at(*loc),
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name,
+                    spec.layers[d.from_layer].name,
+                    fault,
+                    action_name
+                ));
+            }
+        }
+    }
+}
+
+/// For each action name: the fault names that any layer (in this chain or not) delegates for
+/// it to a layer of `chain`, and where those delegations are. Collected in one pass over the
+/// delegations, in declaration order, rather than once per action.
+fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize]) -> HashMap<String, (Vec<String>, Vec<SrcLoc>)> {
+    let mut by_action: HashMap<String, (Vec<String>, Vec<SrcLoc>)> = HashMap::new();
     for d in delegates {
         if !d.target_layer_idx.is_some_and(|t| chain.contains(&t)) {
             continue;
         }
         for item in &d.items {
-            let DelegateItem::ActionCategories { action_name: name, categories, .. } = item else {
+            let DelegateItem::ActionCategories { action_name, categories, loc } = item else {
                 continue;
             };
-            if name != action_name {
-                continue;
-            }
+            let (faults, delegated_at) = by_action.entry(action_name.clone()).or_default();
+            delegated_at.push(*loc);
             for fname in categories.iter().filter_map(|c| c.fault_name()) {
                 if !faults.iter().any(|f| f == fname) {
                     faults.push(fname.to_string());
@@ -304,7 +804,7 @@ fn faults_delegated_into_chain(delegates: &[DelegateDecl], chain: &[usize], acti
             }
         }
     }
-    faults
+    by_action
 }
 
 /// Declarations outside any `layer` line live in the implicit `default` root layer. When the
@@ -381,6 +881,7 @@ fn apply_refine_resource(
         return;
     };
     check_map_entries(names, &spec.resources[ridx], rr, errors);
+    spec.resources[ridx].refined_at.push(rr.loc);
 
     // A resource declared in this very layer has no parent version, so its extra states
     // need no map: they are plain states of this layer, like those in the declaration.
@@ -465,7 +966,13 @@ fn resolve_state_map(
         .iter()
         .zip(&resource.state_layer)
         .position(|(s, &layer)| s == &entry.parent_state && layer != lidx);
-    if parent_state_idx.is_none() {
+    if parent_state_idx.is_none() && spec.member_layers.state_only_below(&rr.name, &entry.parent_state, lidx) {
+        errors.push(format!(
+            "{}: refine error: map target: {}",
+            names.at(entry.loc),
+            lower_layer_member_error("state", &entry.parent_state)
+        ));
+    } else if parent_state_idx.is_none() {
         errors.push(format!(
             "{}: refine error: map target '{}' is not a state of '{}' in a parent layer of '{}'",
             names.at(entry.loc),
@@ -617,6 +1124,9 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
         }
         match spec.systems.iter().position(|s| s.name == sys.name) {
             Some(merged) => {
+                let merged_system = &mut spec.systems[merged];
+                merged_system.redeclared_at.push(sys.loc);
+                merged_system.redeclared_at.extend(sys.redeclared_at);
                 for g in sys.groups {
                     if !spec.systems[merged].groups.contains(&g) {
                         spec.systems[merged].groups.push(g);
@@ -672,35 +1182,87 @@ fn is_ancestor_or_same(layers: &[LayerDecl], mut child: usize, target: usize) ->
     }
 }
 
+/// Whether action `action_name`, as declared or refined by `layer_idx` or an ancestor, has a
+/// branch for `cat`.
 fn layer_or_ancestor_handles_action_cat(
     spec: &Spec,
+    layer_tree: &LayerTree,
+    declarations: &DeclarationIndex,
     layer_idx: usize,
     action_name: &str,
     cat: &ErrorCategory,
 ) -> bool {
-    // Check base actions declared at `layer_idx` or an ancestor
-    for a in &spec.actions {
-        if a.name == action_name && is_ancestor_or_same(&spec.layers, layer_idx, a.layer_idx) {
-            if a.branches.iter().any(|b| &b.category == cat) {
-                return true;
-            }
-        }
-    }
-    // Check refine actions at `layer_idx` or an ancestor
-    for ra in &spec.refine_actions {
-        if ra.name == action_name && is_ancestor_or_same(&spec.layers, layer_idx, ra.layer_idx) {
-            if ra.branches.iter().any(|b| &b.category == cat) {
-                return true;
-            }
-        }
-    }
-    false
+    let visible = |decl_layer: usize| layer_tree.sees(layer_idx, decl_layer);
+    let handled_by_action = declarations.actions.positions(action_name).iter().any(|&i| {
+        let a = &spec.actions[i];
+        visible(a.layer_idx) && a.branches.iter().any(|b| &b.category == cat)
+    });
+    handled_by_action
+        || declarations.refine_actions.positions(action_name).iter().any(|&i| {
+            let ra = &spec.refine_actions[i];
+            visible(ra.layer_idx) && ra.branches.iter().any(|b| &b.category == cat)
+        })
 }
 
-fn layer_or_ancestor_handles_event(spec: &Spec, layer_idx: usize, event_name: &str) -> bool {
-    spec.events.iter().any(|e| {
-        e.name == event_name && is_ancestor_or_same(&spec.layers, layer_idx, e.layer_idx)
-    })
+fn layer_or_ancestor_handles_event(
+    spec: &Spec,
+    layer_tree: &LayerTree,
+    declarations: &DeclarationIndex,
+    layer_idx: usize,
+    event_name: &str,
+) -> bool {
+    declarations
+        .events
+        .positions(event_name)
+        .iter()
+        .any(|&i| layer_tree.sees(layer_idx, spec.events[i].layer_idx))
+}
+
+/// Why delegating state `res_name.state_name` from layer `from` to its ancestor `target`
+/// fails, if it does. A state a lower layer adds through `refine resource` is never declared
+/// in the target, and does not need delegating: its `map Child -> Parent` already tells the
+/// ancestor which of its own states the row is in.
+fn state_delegation_problem(
+    spec: &Spec,
+    from: usize,
+    target: usize,
+    res_name: &str,
+    state_name: &str,
+) -> Option<String> {
+    if layer_or_ancestor_has_state(spec, target, res_name, state_name) {
+        return None;
+    }
+    let (from_name, target_name) = (&spec.layers[from].name, &spec.layers[target].name);
+    let resource_visible = spec
+        .resources
+        .iter()
+        .any(|r| r.name == res_name && is_ancestor_or_same(&spec.layers, from, r.layer_idx));
+    if !resource_visible {
+        return Some(format!(
+            "delegation error: unknown resource '{}' in `state {}.{}` (not declared in '{}' or its ancestors)",
+            res_name, res_name, state_name, from_name
+        ));
+    }
+    let adding_refinement = spec.refine_resources.iter().find(|rr| {
+        rr.name == res_name
+            && is_ancestor_or_same(&spec.layers, from, rr.layer_idx)
+            && rr.added_states.iter().any(|s| s == state_name)
+    });
+    if let Some(rr) = adding_refinement {
+        let mapping = rr
+            .state_maps
+            .iter()
+            .find(|m| m.child_state == state_name)
+            .map_or(String::new(), |m| format!(" (mapped to {})", m.parent_state));
+        return Some(format!(
+            "delegation error: '{}' is added by layer '{}'{}; state delegation is unnecessary, remove it (the `map` tells '{}' which of its states the row is in)",
+            state_name, spec.layers[rr.layer_idx].name, mapping, target_name
+        ));
+    }
+    Some(format!(
+        "UNHANDLED_DELEGATION: state '{}.{}' was delegated from '{}' to '{}' but is not declared in '{}' or its ancestors",
+        res_name, state_name, from_name, target_name, target_name
+    ))
 }
 
 fn layer_or_ancestor_has_state(
@@ -724,4 +1286,428 @@ fn layer_or_ancestor_has_state(
         }
     }
     false
+}
+
+/// Where action and event references point, resolved exactly as `resolve_layers` resolves
+/// them (each in the layer that wrote it, see `LayerMembers`) but without composing a view:
+/// for tools that show or check every layer's references at once (the web studio's graphs
+/// and its refusal to delete a declaration that is still referenced).
+pub struct MemberReferences {
+    tree: LayerTree,
+    actions: DeclaredMembers,
+    events: DeclaredMembers,
+}
+
+impl MemberReferences {
+    /// `layers` with their `parent_idx` links set; `actions` and `events` are the declarations
+    /// as (layer index, canonical name), e.g. `Pay.F` for `action F` after `system Pay`.
+    pub fn new<'d>(
+        layers: &[LayerDecl],
+        actions: impl Iterator<Item = (usize, &'d str)>,
+        events: impl Iterator<Item = (usize, &'d str)>,
+    ) -> Self {
+        MemberReferences { tree: LayerTree::new(layers), actions: DeclaredMembers::new(actions), events: DeclaredMembers::new(events) }
+    }
+
+    /// The canonical name of the action that `name`, written in layer `written_in` (inside a
+    /// declaration of `referrer_system`, if any), refers to; `None` if it is unknown or
+    /// ambiguous there.
+    pub fn action(&self, written_in: usize, referrer_system: Option<&str>, name: &str) -> Option<String> {
+        let visible = VisibleMembers { members: &self.actions, tree: &self.tree, layer: written_in };
+        Self::canonical(name, resolve_member_reference(name, referrer_system, visible))
+    }
+
+    /// Like `action`, for an event reference.
+    pub fn event(&self, written_in: usize, referrer_system: Option<&str>, name: &str) -> Option<String> {
+        let visible = VisibleMembers { members: &self.events, tree: &self.tree, layer: written_in };
+        Self::canonical(name, resolve_member_reference(name, referrer_system, visible))
+    }
+
+    /// Whether layer `viewer` sees the declarations of layer `declared_in` (its own or an
+    /// ancestor's).
+    pub fn sees(&self, viewer: usize, declared_in: usize) -> bool {
+        self.tree.sees(viewer, declared_in)
+    }
+
+    fn canonical(name: &str, resolved: MemberRef) -> Option<String> {
+        match resolved {
+            MemberRef::AlreadyCanonical => Some(name.to_string()),
+            MemberRef::Resolved(canonical) => Some(canonical),
+            MemberRef::Unknown | MemberRef::Ambiguous(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `layers` stacked layers over a base of `actions` actions; every other layer refines each
+    /// action with its own fault and delegates the base fault back to the base layer. The
+    /// shape of `tests/specs/layers/many_refinements_and_delegations_stress.bspec`.
+    fn stress_spec_source(layers: usize, actions: usize) -> String {
+        let mut src = String::from("layer l0\nresource R { states { A } initial A v: int }\n");
+        for a in 0..actions {
+            src.push_str(&format!(
+                "action F{a}(r: R) faults {{ X0 }} {{ on NotFound on ResourceUnavailable on Timeout on Ok on X0 }}\n"
+            ));
+        }
+        for l in 1..layers {
+            src.push_str(&format!("layer l{l} refines l{}\n", l - 1));
+            for a in 0..actions {
+                src.push_str(&format!("refine action F{a} faults {{ X{l} }} {{ on X{l} }}\n"));
+            }
+            src.push_str("delegate to l0 {\n");
+            for a in 0..actions {
+                src.push_str(&format!("    action F{a} {{ X0 }}\n"));
+            }
+            src.push_str("}\n");
+        }
+        src
+    }
+
+    fn parse(src: &str) -> Spec {
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec("stress.bspec", src, &mut spec).expect("parses");
+        spec
+    }
+
+    /// 25,200 refinements and as many delegated items: resolution looked each one up by
+    /// scanning every declaration and walking the layer chain (8.9 s for the leaf view in a
+    /// debug build; 0.5 s now, parsing included).
+    #[test]
+    fn many_refinements_resolve_quickly() {
+        let (layers, actions) = (64, 400);
+        let parsed = parse(&stress_spec_source(layers, actions));
+        let started = std::time::Instant::now();
+        let mut leaf = parsed.clone();
+        resolve_layers("stress.bspec", &mut leaf, Some("l63")).expect("resolves");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+
+        let f0 = leaf.actions.iter().find(|a| a.name == "F0").expect("F0 in the leaf view");
+        assert_eq!(f0.declared_faults.len(), layers, "X0 plus one fault per refining layer");
+        assert_eq!(f0.refined_at.len(), 2 * (layers - 1), "every refinement and delegation of F0");
+        // Refined branches go before `on Ok`, in chain order.
+        let categories: Vec<&str> = f0.branches.iter().map(|b| b.category.as_str()).collect();
+        assert_eq!(categories[3..6], ["X1", "X2", "X3"]);
+        assert_eq!(categories[3 + layers - 1], "Ok");
+
+        // A middle layer's view sees only its own chain's refinements.
+        let mut middle = parsed;
+        resolve_layers("stress.bspec", &mut middle, Some("l10")).expect("resolves");
+        let f0 = middle.actions.iter().find(|a| a.name == "F0").expect("F0 in the l10 view");
+        assert_eq!(f0.declared_faults.len(), 11);
+    }
+
+    #[test]
+    fn layer_tree_sees_own_layer_and_ancestors_only() {
+        let spec = parse("layer base\nlayer a refines base\nlayer a2 refines a\nlayer b refines base\nlayer other\n");
+        let mut spec = spec;
+        let names = SourceNames::new("t.bspec", &spec);
+        link_layer_parents(&names, &mut spec, &mut Vec::new());
+        let tree = LayerTree::new(&spec.layers);
+        let idx = |name: &str| spec.layers.iter().position(|l| l.name == name).unwrap();
+        let (base, a, a2, b, other) = (idx("base"), idx("a"), idx("a2"), idx("b"), idx("other"));
+        for (viewer, declared_in) in [(base, base), (a, base), (a2, base), (a2, a), (b, base), (other, other)] {
+            assert!(tree.sees(viewer, declared_in), "{} sees {}", viewer, declared_in);
+        }
+        for (viewer, declared_in) in [(base, a), (a, a2), (a, b), (b, a), (a2, b), (other, base), (base, other)] {
+            assert!(!tree.sees(viewer, declared_in), "{} does not see {}", viewer, declared_in);
+        }
+    }
+}
+
+/// The kinds of declaration a reference can name besides actions and events (those are
+/// resolved by `canonicalize_flow_references`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DeclKind {
+    ResourceType,
+    Group,
+    Relation,
+    System,
+}
+
+impl DeclKind {
+    /// How the kind is named in messages (like sema's "unknown ..." errors).
+    fn noun(self) -> &'static str {
+        match self {
+            DeclKind::ResourceType => "resource type",
+            DeclKind::Group => "group",
+            DeclKind::Relation => "relation",
+            DeclKind::System => "system",
+        }
+    }
+}
+
+/// A name written in layer `layer` that refers to a resource, group, relation or system.
+struct NameReference<'s> {
+    kind: DeclKind,
+    name: &'s str,
+    loc: SrcLoc,
+    layer: usize,
+}
+
+/// Collects the resource, group, relation and system names that the declarations of one
+/// layer refer to.
+struct ReferenceCollector<'s, 'c> {
+    /// The layers of the view: references written elsewhere are not collected.
+    chain: &'c [usize],
+    /// The layer of the declaration being collected.
+    layer: usize,
+    found: Vec<NameReference<'s>>,
+}
+
+impl<'s> ReferenceCollector<'s, '_> {
+    /// The collector for a declaration written in `layer`, if that layer is in the view.
+    fn written_in(&mut self, layer: usize) -> Option<&mut Self> {
+        self.layer = layer;
+        self.chain.contains(&layer).then_some(self)
+    }
+
+    fn add(&mut self, kind: DeclKind, name: &'s str, loc: SrcLoc) {
+        self.found.push(NameReference { kind, name, loc, layer: self.layer });
+    }
+
+    fn value_type(&mut self, ty: &'s ValueType, loc: SrcLoc) {
+        if let ValueType::Resource { name, .. } = ty {
+            self.add(DeclKind::ResourceType, name, loc);
+        }
+    }
+
+    fn params(&mut self, params: &'s [ParamDecl]) {
+        for p in params {
+            self.value_type(&p.ty, p.loc);
+        }
+    }
+
+    fn fields(&mut self, fields: &'s [FieldDecl]) {
+        for f in fields {
+            self.value_type(&f.ty, f.loc);
+        }
+    }
+
+    /// The owner of a qualified flow name (`Pay` in `action Pay.F`).
+    fn qualified_owner(&mut self, flow_name: &'s str, loc: SrcLoc) {
+        if let Some(system) = system_of(flow_name) {
+            self.add(DeclKind::System, system, loc);
+        }
+    }
+
+    fn expr(&mut self, expr: &'s Expr) {
+        match &expr.kind {
+            ExprKind::RelCall { name, arg0, arg1, .. } => {
+                self.add(DeclKind::Relation, name, expr.loc);
+                self.expr(arg0);
+                self.expr(arg1);
+            }
+            ExprKind::InGroup { actor, group_name, .. } => {
+                self.add(DeclKind::Group, group_name, expr.loc);
+                self.expr(actor);
+            }
+            ExprKind::Quant { res_name, body, .. } => {
+                self.add(DeclKind::ResourceType, res_name, expr.loc);
+                self.expr(body);
+            }
+            ExprKind::Field { target, .. } => self.expr(target),
+            ExprKind::Unary { operand, .. } => self.expr(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => {}
+        }
+    }
+
+    fn stmts(&mut self, body: &'s [Stmt]) {
+        for stmt in body {
+            match &stmt.kind {
+                StmtKind::LetCall { args, .. } | StmtKind::Call { args, .. } | StmtKind::Spawn { args, .. } => {
+                    args.iter().for_each(|a| self.expr(a));
+                }
+                StmtKind::Assign { value, .. } | StmtKind::Return { value } => self.expr(value),
+                StmtKind::Create { res_name, fields, .. } | StmtKind::Upsert { res_name, fields, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    fields.iter().for_each(|(_, v)| self.expr(v));
+                }
+                StmtKind::Delete { target_name, by_key } => {
+                    // `delete R by(key)` names a resource; `delete x` a row variable.
+                    if let Some(key) = by_key {
+                        self.add(DeclKind::ResourceType, target_name, stmt.loc);
+                        self.expr(key);
+                    }
+                }
+                StmtKind::Query { res_name, filter_values, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    filter_values.iter().flatten().for_each(|v| self.expr(v));
+                }
+                StmtKind::ForQuery { res_name, filter_values, body, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    filter_values.iter().flatten().for_each(|v| self.expr(v));
+                    self.stmts(body);
+                }
+                StmtKind::Assume { cond } => self.expr(cond),
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.expr(cond);
+                    self.stmts(then_body);
+                    self.stmts(else_body);
+                }
+                // A lock is a row variable or, naming a resource, its whole table; variables
+                // cannot be named like a resource type, so a resource name is a table lock.
+                StmtKind::Tx { locks, body, .. } => {
+                    locks.iter().for_each(|l| self.add(DeclKind::ResourceType, l, stmt.loc));
+                    self.stmts(body);
+                }
+            }
+        }
+    }
+}
+
+/// Every resource, group, relation and system name the declarations of the layers in `chain`
+/// refer to, each with the layer that wrote it.
+fn name_references_in_chain<'s>(spec: &'s Spec, chain: &[usize]) -> Vec<NameReference<'s>> {
+    let mut collector = ReferenceCollector { chain, layer: 0, found: Vec::new() };
+    for r in &spec.resources {
+        if let Some(c) = collector.written_in(r.layer_idx) {
+            c.fields(&r.fields);
+        }
+    }
+    for rr in &spec.refine_resources {
+        if let Some(c) = collector.written_in(rr.layer_idx) {
+            c.fields(&rr.added_fields);
+        }
+    }
+    for rel in &spec.relations {
+        if let Some(c) = collector.written_in(rel.layer_idx) {
+            c.value_type(&rel.left_type, rel.loc);
+            c.value_type(&rel.right_type, rel.loc);
+        }
+    }
+    for g in &spec.groups {
+        if let Some(c) = collector.written_in(g.layer_idx) {
+            g.parents.iter().for_each(|p| c.add(DeclKind::Group, p, g.loc));
+        }
+    }
+    for s in &spec.systems {
+        if let Some(c) = collector.written_in(s.layer_idx) {
+            s.groups.iter().for_each(|g| c.add(DeclKind::Group, g, s.loc));
+        }
+    }
+    for rule in &spec.rules {
+        if let Some(c) = collector.written_in(rule.layer_idx) {
+            c.expr(&rule.body);
+        }
+    }
+    for p in &spec.permissions {
+        if let Some(c) = collector.written_in(p.layer_idx) {
+            c.expr(&p.body);
+        }
+    }
+    for lv in &spec.liveness {
+        if let Some(c) = collector.written_in(lv.layer_idx) {
+            c.add(DeclKind::ResourceType, &lv.res_name, lv.loc);
+        }
+    }
+    for act in &spec.actions {
+        if let Some(c) = collector.written_in(act.layer_idx) {
+            c.qualified_owner(&act.name, act.loc);
+            c.params(&act.params);
+            if let Some(ty) = &act.return_type {
+                c.value_type(ty, act.loc);
+            }
+            act.branches.iter().for_each(|b| c.stmts(&b.body));
+        }
+    }
+    for ra in &spec.refine_actions {
+        if let Some(c) = collector.written_in(ra.layer_idx) {
+            ra.branches.iter().for_each(|b| c.stmts(&b.body));
+        }
+    }
+    for ev in &spec.events {
+        if let Some(c) = collector.written_in(ev.layer_idx) {
+            c.qualified_owner(&ev.name, ev.loc);
+            c.params(&ev.params);
+            ev.handlers.iter().for_each(|h| c.stmts(&h.body));
+        }
+    }
+    collector.found
+}
+
+/// Which layers declare each field and state of each resource name, over the whole spec (see
+/// `MemberLayers`). Sema checks field and state references against it, where their types are
+/// known: like a resource name, a member only a lower layer declares is an error.
+fn member_layers(spec: &Spec, tree: &LayerTree) -> MemberLayers {
+    let mut members = MemberLayers {
+        layer_span: tree.entered.iter().copied().zip(tree.exited.iter().copied()).collect(),
+        ..MemberLayers::default()
+    };
+    let mut add = |res: &str, fields: &[FieldDecl], states: &[String], layer: usize| {
+        for f in fields {
+            members.fields.entry((res.to_string(), f.name.clone())).or_default().push(layer);
+        }
+        for st in states {
+            members.states.entry((res.to_string(), st.clone())).or_default().push(layer);
+        }
+    };
+    for r in &spec.resources {
+        add(&r.name, &r.fields, &r.states, r.layer_idx);
+    }
+    for rr in &spec.refine_resources {
+        add(&rr.name, &rr.added_fields, &rr.added_states, rr.layer_idx);
+    }
+    members
+}
+
+/// An index column (of a resource declaration or a `refine resource`) must be a field the
+/// index's layer sees: in a lower view the index would otherwise pick up a lower layer's field.
+fn check_index_columns_visible_to_writer(names: &SourceNames, spec: &Spec, chain: &[usize], errors: &mut Vec<String>) {
+    let indexes = (spec.resources.iter().map(|r| (&r.name, &r.indexes, r.layer_idx)))
+        .chain(spec.refine_resources.iter().map(|rr| (&rr.name, &rr.added_indexes, rr.layer_idx)));
+    for (res, indexes, layer) in indexes {
+        if !chain.contains(&layer) {
+            continue;
+        }
+        for ix in indexes {
+            for col in &ix.columns {
+                if spec.member_layers.field_only_below(res, col, layer) {
+                    let error = format!("{}: semantic error: {}", names.at(ix.loc), lower_layer_member_error("field", col));
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A reference to a resource, group, relation or system means what it means in the layer that
+/// wrote it, like a flow reference (see `LayerMembers`): it must name a declaration of that
+/// layer or an ancestor. One that only a lower layer declares would mean something different in
+/// each leaf (or nothing in the writer's own view), so it is an error, reported the same in
+/// every view that contains the writer. A name nobody declares is left to sema's "unknown".
+fn check_references_visible_to_writer(names: &SourceNames, spec: &Spec, tree: &LayerTree, chain: &[usize], errors: &mut Vec<String>) {
+    let mut declared_in: HashMap<(DeclKind, &str), Vec<usize>> = HashMap::new();
+    let declarations = (spec.resources.iter().map(|r| (DeclKind::ResourceType, r.name.as_str(), r.layer_idx)))
+        .chain(spec.groups.iter().map(|g| (DeclKind::Group, g.name.as_str(), g.layer_idx)))
+        .chain(spec.relations.iter().map(|r| (DeclKind::Relation, r.name.as_str(), r.layer_idx)))
+        .chain(spec.systems.iter().map(|s| (DeclKind::System, s.name.as_str(), s.layer_idx)));
+    for (kind, name, layer) in declarations {
+        declared_in.entry((kind, name)).or_default().push(layer);
+    }
+    for reference in name_references_in_chain(spec, chain) {
+        // A name no layer declares (or a lock naming a row variable) is left to sema.
+        let Some(layers) = declared_in.get(&(reference.kind, reference.name)) else { continue };
+        let visible = layers.iter().any(|&d| tree.sees(reference.layer, d));
+        let declared_below = layers.iter().any(|&d| tree.sees(d, reference.layer));
+        if !visible && declared_below {
+            let error = format!(
+                "{}: semantic error: unknown {} '{}': only a lower layer declares it, and a layer can only refer to its own and its ancestors' declarations",
+                names.at(reference.loc),
+                reference.kind.noun(),
+                reference.name
+            );
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+    }
 }

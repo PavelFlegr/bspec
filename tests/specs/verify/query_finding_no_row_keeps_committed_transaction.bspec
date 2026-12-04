@@ -1,0 +1,52 @@
+// expect: finding LIVENESS_VIOLATION
+// expect: no-finding DEAD_BRANCH
+// T1's query finds no row when k > 0 (rule OwnerPos), so the flow ends there with NotFound
+// after T0 committed the Frozen state: the k > 0 arm is reachable and freezes accounts
+// for good. The query's "a row matched" must not constrain the paths before it.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Gone }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen, Closed }
+    initial Active
+    note : int
+}
+rule OwnerPos { forall o: Owner => o.limit >= 0 }
+liveness L_CLOSE {
+    Account: Active ~> Closed
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            assume a.state == Active
+            a.state = Closed
+        }
+    }
+}
+action Freeze(a: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a) {
+            assume a.state == Active
+            if k > 0 {
+                a.state = Frozen
+            }
+        }
+        tx "T1" locks(Owner) {
+            let p = query Owner by(limit == 0 - k)
+            p.limit = 1
+        }
+    }
+}

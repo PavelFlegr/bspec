@@ -182,6 +182,11 @@ pub struct SystemDecl {
     pub layer_idx: usize,
     pub groups: Vec<String>,
     pub group_idxs: Vec<usize>,
+    /// In a resolved view: the `system` lines of lower layers merged into this one (they may
+    /// add groups). Two views share the system only if they share these too (see `report`).
+    /// Repeated lines in one layer are merged by the parser without a trace: every view has
+    /// all of them.
+    pub redeclared_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +272,17 @@ pub struct DelegateDecl {
     pub items: Vec<DelegateItem>,
 }
 
+/// A `subsystem X` line. It names the subsystem of the layer whose `layer` line comes right
+/// after it (the studio stores one subsystem per layer and renders each layer that way).
+#[derive(Debug, Clone)]
+pub struct SubsystemDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    /// The layer declared or reopened by the `layer` line right after this line; `None` when
+    /// anything else follows (another declaration, or the end of the file).
+    pub layer_idx: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LayerDecl {
     pub name: String,
@@ -289,6 +305,9 @@ pub struct ResourceDecl {
     pub initial_state_idx: Option<usize>,
     pub fields: Vec<FieldDecl>,
     pub indexes: Vec<IndexDecl>,
+    /// `refine resource` blocks applied to this resource in the resolved view, in order.
+    /// Two views share the resource only if they share these too (see `report`).
+    pub refined_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +444,8 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub struct Branch {
     pub loc: SrcLoc,
+    /// The layer that wrote the branch (an action's, or a `refine action`'s that added it).
+    pub layer_idx: usize,
     pub category: ErrorCategory,
     pub subcode: Option<String>,
     pub spawns: Vec<String>,
@@ -467,6 +488,9 @@ pub struct ActionDecl {
     /// Other actions called by this action (from header `calls` or `body` statements).
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
+    /// `refine action` blocks and `delegate` items that changed this action in the resolved
+    /// view, in order. Two views share the action only if they share these too (see `report`).
+    pub refined_at: Vec<SrcLoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -487,7 +511,7 @@ pub struct EventDecl {
 pub struct Spec {
     /// Paths of all parsed files, indexed by `SrcLoc::file`.
     pub source_files: Vec<String>,
-    pub subsystems: Vec<String>,
+    pub subsystems: Vec<SubsystemDecl>,
     pub systems: Vec<SystemDecl>,
     pub imports: Vec<String>,
     pub layers: Vec<LayerDecl>,
@@ -504,4 +528,51 @@ pub struct Spec {
     pub permissions: Vec<PermissionDecl>,
     pub actions: Vec<ActionDecl>,
     pub events: Vec<EventDecl>,
+    /// Filled by layer resolution, from every layer of the spec (also those outside the
+    /// resolved view): the layers that declare each field and state of each resource name.
+    pub member_layers: MemberLayers,
+}
+
+/// Which layers declare a resource's fields and states: its declaration and every `refine
+/// resource` of it. Keyed by resource name, then member name. Sema checks with it that a
+/// reference names a member its writer's layer (or an ancestor) declares.
+#[derive(Debug, Default, Clone)]
+pub struct MemberLayers {
+    pub fields: std::collections::HashMap<(String, String), Vec<usize>>,
+    pub states: std::collections::HashMap<(String, String), Vec<usize>>,
+    /// Per layer, its entry and exit time in a depth-first walk of the layer tree: layer `v`
+    /// sees layer `d` (its own or an ancestor) iff `d`'s interval contains `v`'s.
+    pub layer_span: Vec<(usize, usize)>,
+}
+
+impl MemberLayers {
+    fn sees(&self, viewer: usize, declared_in: usize) -> bool {
+        match (self.layer_span.get(viewer), self.layer_span.get(declared_in)) {
+            (Some(v), Some(d)) => d.0 <= v.0 && v.1 <= d.1,
+            _ => false,
+        }
+    }
+
+    /// True if only layers below `writer` declare `layers`' member: a reference to it
+    /// written in `writer` means nothing in `writer`'s own view.
+    fn only_below(&self, layers: Option<&Vec<usize>>, writer: usize) -> bool {
+        let Some(layers) = layers else { return false };
+        !layers.iter().any(|&d| self.sees(writer, d)) && layers.iter().any(|&d| self.sees(d, writer))
+    }
+
+    pub fn field_only_below(&self, res: &str, field: &str, writer: usize) -> bool {
+        self.only_below(self.fields.get(&(res.to_string(), field.to_string())), writer)
+    }
+
+    pub fn state_only_below(&self, res: &str, state: &str, writer: usize) -> bool {
+        self.only_below(self.states.get(&(res.to_string(), state.to_string())), writer)
+    }
+}
+
+/// The writer-layer error message for a field or state (`what`) named `name`.
+pub fn lower_layer_member_error(what: &str, name: &str) -> String {
+    format!(
+        "unknown {} '{}': only a lower layer declares it, and a layer can only refer to its own and its ancestors' declarations",
+        what, name
+    )
 }

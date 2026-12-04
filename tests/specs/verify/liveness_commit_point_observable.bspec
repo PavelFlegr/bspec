@@ -1,0 +1,38 @@
+// expect: finding LIVENESS_VIOLATION
+// Stuck is committed by the first transaction; the later assume cannot hide that transition.
+subsystem S
+layer test
+resource Job {
+    states { Queued, Stuck, Done }
+    initial Queued
+    tries : int
+}
+liveness L_JOB_FINISHES {
+    Job: Queued ~> Done
+}
+action StallJob(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Stall" locks(j) {
+            j.state = Stuck
+        }
+        tx "Check" locks(j) {
+            assume j.state == Done
+        }
+    }
+}
+action FinishQueued(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Fin" locks(j) {
+            assume j.state == Queued
+            j.state = Done
+        }
+    }
+}

@@ -1,0 +1,22 @@
+// P2 needs a negative balance, which NonNeg forbids: dead, although P1 admits callers.
+// expect: finding DEAD_PERMISSION
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+relation owner(Actor, Account)
+permission P1 on Pay(actor, a) { actor in Customer and owner(actor, a) }
+permission P2 on Pay(actor, a) { actor in Staff and a.balance < 0 }
+action Pay(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}

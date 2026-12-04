@@ -1,0 +1,40 @@
+// Passing a whole Customer row (ssn: pii) to an external system's row parameter is egress.
+// expect: finding PII_EGRESS
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Customer {
+    states { Active }
+    initial Active
+    ssn : pii int
+}
+action Rail.Send(n: int) timeout 500ms {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Rail.Upload(c: Customer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Export(c: Customer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Rail.Upload(c)
+    }
+}

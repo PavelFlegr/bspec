@@ -1,0 +1,27 @@
+// Deleting the Card only when flag holds does not cover deleting the Account.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Live }
+    initial Live
+}
+resource Card {
+    states { Live }
+    initial Live
+    acct : ref Account
+}
+action Remove(a: Account, c: Card, flag: bool) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a, c) {
+            delete a
+            if flag {
+                delete c
+            }
+        }
+    }
+}

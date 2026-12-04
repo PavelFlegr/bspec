@@ -198,11 +198,7 @@ impl<'a, 's> Parser<'a, 's> {
     fn parse(&mut self) -> Result<(), String> {
         while self.cur.kind != TokenKind::Eof {
             match self.cur.kind {
-                TokenKind::Subsystem => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    self.spec.subsystems.push(name);
-                }
+                TokenKind::Subsystem => self.parse_subsystem()?,
                 TokenKind::System => {
                     self.ensure_default_layer();
                     self.parse_system()?;
@@ -332,6 +328,7 @@ impl<'a, 's> Parser<'a, 's> {
                 layer_idx: self.current_layer,
                 groups,
                 group_idxs: Vec::new(),
+                redeclared_at: Vec::new(),
             });
             self.current_system = Some(idx);
         }
@@ -471,6 +468,22 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
+    /// `subsystem X`, and the `layer` line right after it, if any: the layer it names the
+    /// subsystem of. Recorded here because only the token order says which layer that is.
+    fn parse_subsystem(&mut self) -> Result<(), String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Subsystem)?;
+        let name = self.expect_ident()?;
+        let layer_idx = if self.cur.kind == TokenKind::Layer {
+            self.parse_layer()?;
+            Some(self.current_layer)
+        } else {
+            None
+        };
+        self.spec.subsystems.push(SubsystemDecl { name, loc, layer_idx });
+        Ok(())
+    }
+
     fn parse_layer(&mut self) -> Result<(), String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Layer)?;
@@ -502,6 +515,14 @@ impl<'a, 's> Parser<'a, 's> {
             self.current_layer = idx;
             if parent_name.is_some() {
                 self.spec.layers[idx].parent_name = parent_name;
+            }
+            // An explicit `layer default` after declarations outside any layer names the layer
+            // those declarations went to; it is a declared layer from now on, so it must not be
+            // rejected as "declaration outside any `layer`" (it is part of every view below it).
+            let layer = &mut self.spec.layers[idx];
+            if layer.is_implicit {
+                layer.is_implicit = false;
+                layer.loc = loc;
             }
         } else {
             self.current_layer = self.spec.layers.len();
@@ -655,7 +676,7 @@ impl<'a, 's> Parser<'a, 's> {
                     loc: iloc,
                 });
             } else if self.eat(&TokenKind::Event) {
-                let event_name = self.expect_ident()?;
+                let event_name = self.parse_qualified_name()?;
                 items.push(DelegateItem::Event {
                     event_name,
                     loc: iloc,
@@ -780,6 +801,7 @@ impl<'a, 's> Parser<'a, 's> {
             initial_state_idx: None,
             fields,
             indexes,
+            refined_at: Vec::new(),
         })
     }
 
@@ -917,7 +939,8 @@ impl<'a, 's> Parser<'a, 's> {
         let mut out = Vec::new();
         if self.eat(&TokenKind::Spawns) {
             loop {
-                out.push(self.expect_ident()?);
+                // `spawns Pay.E` names the event of one system, like `spawn Pay.E(...)`.
+                out.push(self.parse_qualified_name()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -1257,6 +1280,7 @@ impl<'a, 's> Parser<'a, 's> {
             };
             branches.push(Branch {
                 loc: bloc,
+                layer_idx: self.current_layer,
                 category,
                 subcode,
                 spawns,
@@ -1342,6 +1366,7 @@ impl<'a, 's> Parser<'a, 's> {
             delegated_faults: Vec::new(),
             calls,
             branches,
+            refined_at: Vec::new(),
         })
     }
 

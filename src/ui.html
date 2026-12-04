@@ -41,6 +41,8 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .dot.ok { background: var(--ok); }
   .dot.err { background: var(--err); }
+  .dot.warn { background: var(--warn); }
+  .dot.pending { background: var(--muted); }
   .ms { font-size: 11px; color: var(--muted); font-family: var(--mono); }
   .spacer { flex: 1; }
   .btn {
@@ -231,25 +233,65 @@ let SELECTED_NODE = null;
 let SELECTED_EDGE = null;
 let HOVERED_EDGE = null;
 
-async function api(method, path, body) {
+// Every state response carries verification details for one layer only: the one named by
+// `?layer=` (the shown layer), so requests always say which layer that is.
+function withShownLayer(path) {
+  return ACTIVE_LAYER ? `${path}?layer=${encodeURIComponent(ACTIVE_LAYER)}` : path;
+}
+
+// Sends a request and adopts the state it returns. Returns the response data, or null after
+// reporting an error. A 504 means the server accepted the request but its result is unknown,
+// so the state is reloaded instead of inviting a retry that could apply it twice. A 409 means
+// the request conflicts with the spec (e.g. deleting an action others still call; the error
+// lists them), which may have changed since it was shown, so it is reloaded too.
+async function apiData(method, path, body) {
   const opts = { method, headers: {} };
   // The server only accepts state-changing requests as JSON (blocks cross-site form posts).
   if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body ?? {});
   }
-  const r = await fetch(path, opts);
+  const r = await fetch(withShownLayer(path), opts);
   const data = await r.json();
   if (!r.ok) {
     alert(data.error || 'Request failed');
-    return false;
+    if (r.status === 504 || r.status === 409) refreshState();
+    return null;
   }
+  if (isOutdated(data)) return data; // a later response already showed newer state
   STATE = data;
-  if (!ACTIVE_LAYER && STATE.layers.length) {
+  if (!getLayerByName(ACTIVE_LAYER) && STATE.layers.length) {
     ACTIVE_LAYER = STATE.layers[0].name;
   }
   render();
-  return true;
+  pollWhilePending();
+  return data;
+}
+
+// Responses may arrive out of order (a pending-poll GET sent before a write can be answered
+// after it). Every state response carries the server's snapshot sequence number, which
+// grows with every write; a response older than the state shown is dropped. A restarted
+// server (new server_id) starts its sequence over.
+let SHOWN_STATE_VERSION = null;
+function isOutdated(data) {
+  const shown = SHOWN_STATE_VERSION;
+  if (shown && data.server_id === shown.server_id && data.state_seq < shown.state_seq) return true;
+  SHOWN_STATE_VERSION = { server_id: data.server_id, state_seq: data.state_seq };
+  return false;
+}
+
+async function api(method, path, body) {
+  return (await apiData(method, path, body)) !== null;
+}
+
+function refreshState() { return api('GET', '/api/state'); }
+
+// The shown layer may still be verifying (large specs); ask again until its report is in.
+let PENDING_POLL = null;
+function pollWhilePending() {
+  const cur = getLayerByName(ACTIVE_LAYER);
+  if (PENDING_POLL || !cur || cur.verify.details) return;
+  PENDING_POLL = setTimeout(() => { PENDING_POLL = null; refreshState(); }, 1500);
 }
 
 function setViewMode(m) {
@@ -273,11 +315,12 @@ function getLayerById(id) {
   return STATE.layers.find(l => l.id === id);
 }
 
+// The ids of a layer and its ancestors, leaf first. Stops at a layer already listed rather
+// than at a fixed depth: the server allows many layers but a stored spec may have a cycle.
 function getChainIds(layerName) {
   const ids = [];
   let cur = getLayerByName(layerName);
-  let guard = 0;
-  while (cur && guard++ < 32) {
+  while (cur && !ids.includes(cur.id)) {
     ids.push(cur.id);
     cur = cur.parent_name ? getLayerByName(cur.parent_name) : null;
   }
@@ -304,6 +347,7 @@ document.addEventListener('click', ev => {
     case 'flow-diagram': openFlowDiagramFor(d.key); break;
     case 'flow-modal': openFlowModal(d.kind, Number(d.id), d.title); break;
     case 'flow-item': ACTIVE_FLOW_ITEM = d.key; render(); break;
+    case 'delete-declaration': deleteDeclaration(d.path, d.what); break;
   }
 });
 
@@ -311,12 +355,13 @@ function render() {
   if (!STATE) return;
   const tabs = document.getElementById('layerTabs');
   tabs.innerHTML = STATE.layers.map(l => {
-    const ok = l.verify.ok;
+    const v = l.verify;
+    const dot = v.status === 'pending' ? 'pending' : v.status === 'budget_exceeded' ? 'warn' : v.ok ? 'ok' : 'err';
     const act = l.name === ACTIVE_LAYER ? 'active' : '';
     return `<button class="tab ${act}" data-click="select-layer" data-layer="${esc(l.name)}">
-      <span class="dot ${ok ? 'ok' : 'err'}"></span>
+      <span class="dot ${dot}"></span>
       <span>${esc(l.name)}</span>
-      <span class="ms">${l.verify.elapsed_ms.toFixed(1)}ms</span>
+      <span class="ms">${v.elapsed_ms === null ? '…' : v.elapsed_ms.toFixed(1) + 'ms'}</span>
     </button>`;
   }).join('');
 
@@ -489,17 +534,18 @@ function render() {
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(a.name)}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="act:${esc(memberKey(a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/actions/${a.id}" data-what="${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
         ${a.branches.map(b => `<div style="display:flex;flex-direction:column;gap:3px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
+            <span class="badge ${b.category === 'Ok' ? 'ok' : 'map'}">on ${esc(b.category)}${b.subcode != null ? `("${esc(b.subcode)}")` : ''}${b.spawns_csv ? ` ⟶ ${esc(b.spawns_csv)}` : ''}
               <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/action_branches/${b.id}');return false;">×</a></span>
             <button class="btn small" style="padding:1px 7px;font-size:11px;" data-click="flow-modal" data-kind="branch" data-id="${b.id}" data-title="${esc(a.name)} :: on ${esc(b.category)}">${b.body_txt ? 'Edit Flow' : '+ Flow'}</button>
           </div>
@@ -533,8 +579,9 @@ function render() {
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
-          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(e.name)}">Flow Diagram</button>
+          <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(memberKey(e))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
+          <button class="btn small danger" data-click="delete-declaration" data-path="/api/events/${e.id}" data-what="event ${esc(e.name)}">Delete</button>
         </div>
       </div>
       <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
@@ -558,6 +605,56 @@ function render() {
   content.innerHTML = html;
 }
 
+// Canonical action/event names, as layer resolution gives them: `F` declared after a
+// `system S` line is `S.F`, the same item as `S.F` written out, so both spellings must map to
+// one node.
+//
+// References (calls, spawns, refinements, permissions) are never resolved here. They mean
+// what they mean in the layer that wrote them, not in the displayed view (a leaf's unowned `F`
+// must not capture a base layer's `calls F` that means `Vendor.F`), so the server resolves
+// them as layers.rs does and sends the canonical targets as `resolved` (`resolved_action` on
+// permissions). `resolved` is null when the layer's source does not parse; names are then
+// used as written.
+function canonicalMemberName(name, owner) {
+  return !owner || name.includes('.') ? name : `${owner}.${name}`;
+}
+// The node name of an action, `refine action` (the refined action's) or event row.
+const memberKey = m => m.resolved?.canonical_name ?? canonicalMemberName(m.name, m.system_name);
+// The owner of a canonical name (`S` of `S.F`), or ''.
+const ownerOfMember = name => (name.includes('.') ? name.split('.')[0] : '');
+// Declarations before refinements, so a refinement's branches replace the declared ones.
+const declarationsFirst = actions => [...actions.filter(a => !a.is_refinement), ...actions.filter(a => a.is_refinement)];
+const splitCsv = csv => (csv || '').split(',').map(x => x.trim()).filter(Boolean);
+const bodyCalls = txt => [...(txt || '').matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+const bodySpawns = txt => [...(txt || '').matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+// The header `calls` targets of an action, `refine action` or event row.
+const headerCallTargets = m => (m.resolved ? m.resolved.calls : splitCsv(m.calls_csv));
+// `{calls, spawns}` of a branch or state handler: its header lists and body statements.
+const outcomeTargets = o => o.resolved || {
+  calls: [...splitCsv(o.calls_csv), ...bodyCalls(o.body_txt)],
+  spawns: [...splitCsv(o.spawns_csv), ...bodySpawns(o.body_txt)],
+};
+
+// Adds `branch` ({category, subcode, ...}) to an action's effective branches as layer resolution
+// does (layers.rs): it replaces the branch with the same category and subcode (a `refine action`
+// overriding a declared outcome), else goes before `on Ok`, which stays last. A null subcode
+// (`on X`) and "" (`on X("")`) are different branches.
+function mergeBranch(branches, branch) {
+  const pos = branches.findIndex(b => b.category === branch.category && b.subcode === branch.subcode);
+  if (pos >= 0) branches[pos] = branch;
+  else {
+    const okPos = branches.findIndex(b => b.category === 'Ok');
+    if (okPos >= 0) branches.splice(okPos, 0, branch);
+    else branches.push(branch);
+  }
+}
+// The action rows of a view in the order layer resolution applies them: root layer first, and
+// in each layer declarations before refinements, so later refinements replace earlier branches.
+function actionRowsInResolutionOrder(layerName) {
+  const rootFirst = getChainIds(layerName).slice().reverse();
+  return rootFirst.flatMap(lid => declarationsFirst((STATE.actions || []).filter(a => a.layer_id === lid)));
+}
+
 function renderSystemGraph(cur, container) {
   const chainIds = getChainIds(cur.name);
   const inChain = id => chainIds.includes(id);
@@ -569,52 +666,41 @@ function renderSystemGraph(cur, container) {
     if (!grpSeen.has(g.name)) { grpSeen.add(g.name); groups.push(g); }
   }
 
-  const extractBodyCalls = txt => {
-    const out = [];
-    if (!txt) return out;
-    for (const m of txt.matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
-    return out;
-  };
-  const extractBodySpawns = txt => {
-    const out = [];
-    if (!txt) return out;
-    for (const m of txt.matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)) out.push(m[1]);
-    return out;
-  };
-
+  // Keyed by canonical name; calls and spawns are the targets the server resolved. Header
+  // `calls` and faults accumulate over refinements; outcomes are the effective branches, so a
+  // refinement's `on Ok { }` drops the calls of the `on Ok` it replaces.
   const actionMap = new Map();
-  for (const a of (STATE.actions || []).filter(x => inChain(x.layer_id))) {
-    if (!actionMap.has(a.name)) {
-      actionMap.set(a.name, {
-        name: a.name,
-        system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+  for (const a of actionRowsInResolutionOrder(cur.name)) {
+    const key = memberKey(a);
+    if (!actionMap.has(key)) {
+      actionMap.set(key, {
+        name: key,
+        system_name: ownerOfMember(key) || a.system_name || '',
         return_type: a.return_type || '',
-        calls: [], faults: [], spawns: [],
+        calls: [], faults: [], spawns: [], branches: [],
       });
     }
-    const entry = actionMap.get(a.name);
+    const entry = actionMap.get(key);
     if (!entry.system_name && a.system_name) entry.system_name = a.system_name;
     if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
-    if (a.calls_csv) a.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => {
-      if (!entry.calls.includes(c)) entry.calls.push(c);
-    });
-    if (a.faults_csv) a.faults_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(f => {
+    headerCallTargets(a).forEach(c => { if (!entry.calls.includes(c)) entry.calls.push(c); });
+    splitCsv(a.faults_csv).forEach(f => {
       if (!entry.faults.includes(f)) entry.faults.push(f);
     });
     for (const b of a.branches || []) {
-      if (b.spawns_csv) b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(sp => {
-        entry.spawns.push({ via: b.category, event: sp });
-      });
-      for (const c of extractBodyCalls(b.body_txt)) {
-        if (!entry.calls.includes(c)) entry.calls.push(c);
-      }
-      for (const sp of extractBodySpawns(b.body_txt)) {
-        entry.spawns.push({ via: b.category, event: sp });
-      }
+      mergeBranch(entry.branches, { category: b.category, subcode: b.subcode ?? null, targets: outcomeTargets(b) });
+    }
+  }
+  for (const entry of actionMap.values()) {
+    for (const b of entry.branches) {
+      b.targets.calls.forEach(c => { if (!entry.calls.includes(c)) entry.calls.push(c); });
+      b.targets.spawns.forEach(sp => entry.spawns.push({ via: b.category, event: sp }));
     }
   }
   const actions = Array.from(actionMap.values());
-  const events = (STATE.events || []).filter(x => inChain(x.layer_id));
+  const events = (STATE.events || [])
+    .filter(x => inChain(x.layer_id))
+    .map(e => ({ ...e, name: memberKey(e) }));
   const perms = (STATE.permissions || []).filter(x => inChain(x.layer_id));
 
   const findings = cur.verify?.findings || [];
@@ -629,6 +715,7 @@ function renderSystemGraph(cur, container) {
     }
   }
 
+  const eventOwner = e => ownerOfMember(e.name) || e.system_name || '';
   // Collect ALL systems: declared `system` rows + any system referenced by actions or events
   const systemMap = new Map();
   for (const s of (STATE.systems || []).filter(x => inChain(x.layer_id))) {
@@ -642,13 +729,12 @@ function renderSystemGraph(cur, container) {
     }
   }
   for (const e of events) {
-    const esys = e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
+    const esys = eventOwner(e);
     if (esys && !systemMap.has(esys)) {
       systemMap.set(esys, { name: esys, groups_csv: 'External' });
     }
   }
   const systems = Array.from(systemMap.values());
-  const eventOwner = e => e.system_name || (e.name.includes('.') ? e.name.split('.')[0] : '');
   const eventNodeId = evName => {
     const ev = events.find(x => x.name === evName);
     if (!ev) return null;
@@ -707,7 +793,7 @@ function renderSystemGraph(cur, container) {
 
   // 1. Group -> Action permissions
   for (const p of perms) {
-    const act = actionMap.get(p.action_name);
+    const act = actionMap.get(p.resolved_action ?? p.action_name);
     if (!act) continue;
     const toId = `act:${act.name}`;
     for (const g of humanGroups) {
@@ -735,26 +821,17 @@ function renderSystemGraph(cur, container) {
   for (const e of events) {
     const fromId = `ev:${e.name}`;
     const owner = eventOwner(e);
-    if (e.calls_csv) {
-      for (const calleeName of e.calls_csv.split(',').map(x => x.trim()).filter(Boolean)) {
-        const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
-        addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
-      }
+    for (const calleeName of headerCallTargets(e)) {
+      const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
+      addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
     }
     for (const h of e.handlers) {
-      const hCalls = [
-        ...(h.calls_csv ? h.calls_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
-        ...extractBodyCalls(h.body_txt),
-      ];
-      for (const calleeName of hCalls) {
+      const targets = outcomeTargets(h);
+      for (const calleeName of targets.calls) {
         const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
         addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
       }
-      const hSpawns = [
-        ...(h.spawns_csv ? h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean) : []),
-        ...extractBodySpawns(h.body_txt),
-      ];
-      for (const targetEv of hSpawns) {
+      for (const targetEv of targets.spawns) {
         const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
         addEdge(fromId, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
@@ -1722,17 +1799,19 @@ function renderFlowDiagram(cur, container) {
   const actMap = new Map();
   for (const lid of chainIds) {
     const lname = getLayerById(lid)?.name || '';
-    for (const a of (STATE.actions || []).filter(x => x.layer_id === lid)) {
-      if (!actMap.has(a.name)) {
-        actMap.set(a.name, {
-          key: `act:${a.name}`, kind: 'action', name: a.name,
-          system_name: a.system_name || (a.name.includes('.') ? a.name.split('.')[0] : ''),
+    // Keyed by canonical name, so `refine action F` lands on `Pay.F` (declared as `F` after `system Pay`).
+    for (const a of declarationsFirst((STATE.actions || []).filter(x => x.layer_id === lid))) {
+      const name = memberKey(a);
+      if (!actMap.has(name)) {
+        actMap.set(name, {
+          key: `act:${name}`, kind: 'action', name,
+          system_name: ownerOfMember(name) || a.system_name || '',
           params_decl: a.params_decl || '', return_type: a.return_type || '',
           idempotent: !!a.idempotent, idempotency_key: a.idempotency_key || '',
           branches: [],
         });
       }
-      const entry = actMap.get(a.name);
+      const entry = actMap.get(name);
       if (!entry.params_decl && a.params_decl) entry.params_decl = a.params_decl;
       if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
       if (a.idempotent) entry.idempotent = true;
@@ -1740,17 +1819,12 @@ function renderFlowDiagram(cur, container) {
       for (const b of a.branches || []) {
         const bObj = {
           id: b.id, layer: lname,
-          label: b.subcode ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
-          category: b.category, subcode: b.subcode || '',
-          body_txt: b.body_txt || (b.spawns_csv ? b.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).map(x => `spawn ${x}`).join('\n') : ''),
+          label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
+          // null (`on X`) and "" (`on X("")`) are different branches, as in layers.rs.
+          category: b.category, subcode: b.subcode ?? null,
+          body_txt: b.body_txt || splitCsv(b.spawns_csv).map(x => `spawn ${x}`).join('\n'),
         };
-        const pos = entry.branches.findIndex(eb => eb.category === b.category && eb.subcode === (b.subcode || ''));
-        if (pos >= 0) entry.branches[pos] = bObj;
-        else {
-          const okPos = entry.branches.findIndex(eb => eb.category === 'Ok');
-          if (okPos >= 0) entry.branches.splice(okPos, 0, bObj);
-          else entry.branches.push(bObj);
-        }
+        mergeBranch(entry.branches, bObj);
       }
     }
   }
@@ -1758,9 +1832,10 @@ function renderFlowDiagram(cur, container) {
   for (const lid of chainIds) {
     const lname = getLayerById(lid)?.name || '';
     for (const e of (STATE.events || []).filter(x => x.layer_id === lid)) {
+      const name = memberKey(e);
       evList.push({
-        key: `ev:${e.name}`, kind: 'event', name: e.name,
-        system_name: e.system_name || '', params_decl: e.params_decl || '', return_type: '',
+        key: `ev:${name}`, kind: 'event', name,
+        system_name: ownerOfMember(name) || e.system_name || '', params_decl: e.params_decl || '', return_type: '',
         idempotent: !!e.idempotent, idempotency_key: e.idempotency_key || '',
         branches: (e.handlers || []).map(h => {
           let synth = h.body_txt || '';
@@ -1772,7 +1847,7 @@ function renderFlowDiagram(cur, container) {
           }
           return {
             id: h.id, layer: lname,
-            label: `on ${h.state_name}`, category: h.state_name, subcode: '',
+            label: `on ${h.state_name}`, category: h.state_name, subcode: null,
             body_txt: synth,
           };
         }),
@@ -1986,8 +2061,12 @@ function wireFlowPanZoom() {
 
 function renderVerifyPanel(layer) {
   const v = layer.verify;
-  document.getElementById('verifyMs').textContent = `${v.elapsed_ms.toFixed(2)} ms`;
+  document.getElementById('verifyMs').textContent = v.elapsed_ms === null ? '' : `${v.elapsed_ms.toFixed(2)} ms`;
   const panel = document.getElementById('verifyPanel');
+  if (!v.details) {
+    panel.innerHTML = `<div class="finding"><div class="finding-msg">Verifying layer "${esc(layer.name)}"…</div></div>`;
+    return;
+  }
   if (v.ok) {
     panel.innerHTML = `<div class="ok-box">✓ Layer "${esc(layer.name)}" verified cleanly.<br>
       <span style="font-size:12px;font-weight:400;color:var(--muted);">No rule contradictions, no unhandled edge cases, no dead branches, and all delegations &amp; state mappings satisfied.</span>
@@ -1995,6 +2074,13 @@ function renderVerifyPanel(layer) {
     return;
   }
   let html = '';
+  if (v.status === 'budget_exceeded') {
+    html += `<div class="finding"><div class="finding-title" style="color:var(--warn)">VERIFICATION INCOMPLETE</div>
+      <div class="finding-msg">Verification of this layer ran out of its time budget. The findings below are the ones found so far; the layer is not verified.</div></div>`;
+  }
+  if (v.findings.length < v.finding_count) {
+    html += `<div class="finding-msg">Showing ${v.findings.length} of ${v.finding_count} findings.</div>`;
+  }
   for (const err of v.errors) {
     html += `<div class="finding"><div class="finding-title">SPEC / LAYER ERROR</div>
       <div class="finding-msg">${esc(err)}</div></div>`;
@@ -2009,21 +2095,19 @@ function renderVerifyPanel(layer) {
   panel.innerHTML = html;
 }
 
-function selectLayer(name) { ACTIVE_LAYER = name; render(); }
+function selectLayer(name) {
+  ACTIVE_LAYER = name;
+  render();
+  // Only the shown layer's details are sent; fetch them for the newly selected one.
+  if (!getLayerByName(name)?.verify.details) refreshState();
+}
 function resetDb() {
   if (!confirm('Reset the database to the banking example? All current layers and edits are discarded.')) return;
   api('POST', '/api/reset');
 }
 async function runOptimize() {
-  const r = await fetch('/api/optimize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}',
-  });
-  const data = await r.json();
-  if (!r.ok) { alert(data.error || 'Optimize failed'); return; }
-  STATE = data;
-  render();
+  const data = await apiData('POST', '/api/optimize', {});
+  if (!data) return;
   const ch = data.opt_changes || [];
   if (!ch.length) {
     alert('Flows are already optimal — no changes needed.');
@@ -2032,8 +2116,17 @@ async function runOptimize() {
   }
 }
 function delItem(path) { api('DELETE', path); }
+// Deleting a whole action or event (with all its outcomes / handlers) is asked first. The
+// server refuses it while other declarations still reference it, and says which.
+function deleteDeclaration(path, what) {
+  if (confirm(`Delete ${what} with all its outcomes?\n\nIt is refused while calls, spawns, permissions, refinements or delegations still name it.`)) delItem(path);
+}
 
+// The spec version the import dialog was opened on. The import is refused (409) if the spec
+// was written since, instead of silently discarding those edits.
+let IMPORT_BASE = {};
 function openImportModal() {
+  IMPORT_BASE = STATE ? { base_state_seq: STATE.state_seq, base_server_id: STATE.server_id } : {};
   const fullSrc = STATE ? STATE.layers.map(l => l.bspec).join('\n') : '';
   document.getElementById('importText').value = fullSrc;
   document.getElementById('importModal').style.display = 'flex';
@@ -2052,12 +2145,13 @@ async function submitImport() {
   const bspec = document.getElementById('importText').value;
   if (!bspec.trim()) return;
   if (!confirm('Replace the entire database with this spec? All current layers and edits are discarded.')) return;
-  if (!await api('POST', '/api/import', { bspec })) return;
+  if (!await api('POST', '/api/import', { bspec, ...IMPORT_BASE })) return;
   ACTIVE_LAYER = STATE?.layers?.[0]?.name || null;
   GRAPH_SIM.nodes = new Map();
   GRAPH_SIM.layerKey = '';
   closeImportModal();
   render();
+  pollWhilePending();
 }
 
 function promptNewLayer() {
@@ -2213,7 +2307,7 @@ function addDelegation(fromLayerId, targetLayer) {
   api('POST', '/api/delegations', { from_layer_id: fromLayerId, target_layer: targetLayer, item_kind, item_name, categories });
 }
 
-api('GET', '/api/state');
+refreshState();
 </script>
 </body>
 </html>

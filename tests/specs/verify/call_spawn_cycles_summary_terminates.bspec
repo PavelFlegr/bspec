@@ -1,0 +1,75 @@
+// expect: finding ACTION_CALL_CYCLE
+// expect: finding EVENT_SPAWN_CYCLE
+// Three actions calling each other in a cycle, each spawning one of three events that spawn
+// each other in a cycle: the flow-summary fixpoint compared entry order, which kept rotating,
+// so it never terminated.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+event E0(a: Account) {
+    on Active {
+        tx "E0" locks(a) {
+            a.balance = a.balance + 1
+            spawn E1(a)
+        }
+    }
+}
+event E1(a: Account) {
+    on Active {
+        tx "E1" locks(a) {
+            a.balance = a.balance + 1
+            spawn E2(a)
+        }
+    }
+}
+event E2(a: Account) {
+    on Active {
+        tx "E2" locks(a) {
+            a.balance = a.balance + 1
+            spawn E0(a)
+        }
+    }
+}
+action C0(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a) {
+            a.balance = a.balance + 1
+            call C1(a)
+            spawn E0(a)
+        }
+    }
+}
+action C1(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(a) {
+            a.balance = a.balance + 1
+            call C2(a)
+            spawn E1(a)
+        }
+    }
+}
+action C2(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T2" locks(a) {
+            a.balance = a.balance + 1
+            call C0(a)
+            spawn E2(a)
+        }
+    }
+}

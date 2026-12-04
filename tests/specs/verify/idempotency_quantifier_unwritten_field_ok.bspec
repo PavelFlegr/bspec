@@ -1,0 +1,25 @@
+// expect: ok
+// The quantifier reads balance; writing note does not change its value on the second run.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+action Mark(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if exists x: Account => x.balance > 100 {
+                a.note = 1
+            } else {
+                a.note = 2
+            }
+        }
+    }
+}

@@ -1,0 +1,28 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output violating rule 'NonNeg'
+// The credit that would cover the debit only runs in one branch: following the row's values
+// back to the credit (and assuming the rule held before it where that branch ran) must not
+// prove the debit on the path that skipped it.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Move(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M" locks(a) {
+            if a.note == 1 {
+                a.balance = a.balance + 5
+            }
+            a.balance = a.balance - 5
+        }
+    }
+}

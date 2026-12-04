@@ -1,0 +1,43 @@
+// A check on a row returned by `let r = call Find(n)` goes stale across call Ping.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Find(n: int) -> Account {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Sweep(n: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let r = call Find(n)
+        assume r.state == Active
+        call Ping()
+        tx "S" locks(r) {
+            r.balance = 0
+        }
+    }
+}

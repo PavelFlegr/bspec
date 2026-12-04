@@ -1,0 +1,7 @@
+// args: --layer leaf
+// expect: error unknown resource type 'B': only a lower layer declares it
+layer base
+resource A { states { X } n : int }
+rule R { forall b: B => b.n > 0 }
+layer leaf refines base
+resource B { states { X } n : int }

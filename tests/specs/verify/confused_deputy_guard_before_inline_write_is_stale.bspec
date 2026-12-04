@@ -1,0 +1,51 @@
+// The flow's own write `l.n = 1` outside a tx commits between the guard on a.bonus and the
+// credit of b, like a callee writing outside a tx: the guard is stale at the credit. Only
+// the callee's write used to count as a commit point.
+// expect: finding CONFUSED_DEPUTY
+// expect: output 'b'
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+resource Log {
+    states { Open }
+    initial Open
+    n : int
+    bonus : int
+}
+relation owner(Actor, Account)
+action Other(l: Log) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "O" locks(l) {
+            l.n = 1
+        }
+    }
+}
+permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, l: Log, n: int) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            a.balance = 0
+        }
+        if a.bonus < 0 {
+            return 0
+        }
+        l.n = 1
+        b.balance = b.balance + a.bonus
+    }
+}

@@ -1,0 +1,31 @@
+// The `if` that returns reads a.bonus before the tx; inside the tx a.bonus may hold any
+// other valid value, so it does not prove `b.balance + a.bonus` a credit. It used to.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account) -> int {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if a.bonus < 0 {
+            return 0
+        }
+        tx "Move" locks(a, b) {
+            a.balance = 0
+            b.balance = b.balance + a.bonus
+        }
+    }
+}

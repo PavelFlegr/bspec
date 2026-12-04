@@ -1,0 +1,50 @@
+// The callee reaches Rail.Send only through its header `calls`; inside the tx it is still remote.
+// expect: finding CROSS_SYSTEM_TX
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Customer {
+    states { Active }
+    initial Active
+    ssn : pii int
+}
+action Rail.Send(n: int) timeout 500ms {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Rail.Upload(c: Customer) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Local(a: Account) calls Rail.Send {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            a.balance = a.balance - 1
+            call Core.Local(a)
+        }
+    }
+}

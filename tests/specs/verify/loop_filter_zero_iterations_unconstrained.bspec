@@ -1,0 +1,26 @@
+// expect: finding INVARIANT_VIOLATION
+// A loop may run zero times: its filter (balance == delta) says nothing about delta then,
+// so delta = -5 makes a.balance negative.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    index (balance)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Adjust(a: Account, delta: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            for x in query Account by(balance == delta) {
+                x.state = Frozen
+            }
+            a.balance = a.balance + delta
+        }
+    }
+}

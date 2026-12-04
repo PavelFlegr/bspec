@@ -1,0 +1,37 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: no-finding TOCTOU_INTERLEAVING_BUG
+// The header `spawns Reopen` is published whenever the branch completes, also on the path that
+// ends in `return 1`: Reopen may put o back to Pending, so a duplicate counts again. Header
+// effects used to be placed only at the end of the body, which the return skips.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Reopen(o: Order) idempotent {
+    on Pending
+    on Done {
+        tx "R" locks(o) {
+            o.state = Pending
+        }
+    }
+}
+action Finish(o: Order) -> int idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok spawns Reopen {
+        tx "F" locks(o) {
+            assume o.state == Pending
+            assume o.count > 1000
+            o.count = o.count + 1
+            o.state = Done
+        }
+        if o.count > 100 {
+            return 1
+        }
+    }
+}

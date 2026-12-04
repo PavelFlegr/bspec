@@ -1,0 +1,26 @@
+// Group membership is transitive along `in` chains (encoded with direct-parent edges only):
+// a member of the leaf group is a member of the root, so this permission can never hold.
+// expect: finding DEAD_PERMISSION
+subsystem S
+layer test
+group Root
+group Mid in Root
+group Leaf in Mid
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+permission P on Touch(actor, a) { actor in Leaf and !(actor in Root) }
+action Touch(a: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            a.balance = 1
+        }
+    }
+}

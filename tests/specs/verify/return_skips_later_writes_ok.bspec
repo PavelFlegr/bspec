@@ -1,0 +1,25 @@
+// expect: ok
+// The returned path never reaches the debit, so it cannot overdraw.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Take(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.balance < 10 {
+                return 0
+            }
+            a.balance = a.balance - 10
+        }
+    }
+}

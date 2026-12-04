@@ -1,0 +1,45 @@
+// expect: finding DEAD_BRANCH
+// a.n >= a.b.m >= a.b.c.k >= a.b.c.d.v >= 0: the rules of rows four references away (through
+// distinct types) are assumed, so `a.n < 0` is dead.
+subsystem S
+layer test
+resource D {
+    states { X }
+    initial X
+    v : int
+}
+resource C {
+    states { X }
+    initial X
+    k : int
+    d : ref D
+}
+resource B {
+    states { X }
+    initial X
+    m : int
+    c : ref C
+}
+resource A {
+    states { X }
+    initial X
+    n : int
+    b : ref B
+}
+rule RA { forall a: A => a.n >= a.b.m }
+rule RB { forall b: B => b.m >= b.c.k }
+rule RC { forall c: C => c.k >= c.d.v }
+rule RD { forall d: D => d.v >= 0 }
+action W(a: A) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.n < 0 {
+                a.n = 0
+            }
+        }
+    }
+}

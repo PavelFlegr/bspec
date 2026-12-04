@@ -1,0 +1,26 @@
+// expect: ok
+// The debit of `a` is guarded by an `assume` two writes back, with a credit of `a` and a
+// write through `b` (which may be `a`) in between: the write step follows the row's values
+// back to the `assume` and proves it.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Move(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M" locks(a, b) {
+            assume a.balance >= 5
+            a.balance = a.balance + 5
+            b.balance = b.balance + 1
+            a.balance = a.balance - 5
+        }
+    }
+}

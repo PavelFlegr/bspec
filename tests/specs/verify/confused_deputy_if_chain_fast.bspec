@@ -1,0 +1,143 @@
+// Perf: 40 non-writing `if`s in a permissioned action. Classifying its writes copied the
+// path's written cells into both arms of every `if` (3^n growth: >60 s for 14 ifs).
+// expect: ok
+subsystem S
+layer test
+group Customer
+resource Account {
+ states { Active, Frozen }
+ initial Active
+ balance : int
+ fee : int
+}
+relation owner(Actor, Account)
+permission P on F(actor, a, n) { actor in Customer and owner(actor, a) }
+action F(a: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a) {
+  a.fee = 1
+  if n > 0 {
+   assume a.balance > 0
+  }
+  if n > 1 {
+   assume a.balance > 1
+  }
+  if n > 2 {
+   assume a.balance > 2
+  }
+  if n > 3 {
+   assume a.balance > 3
+  }
+  if n > 4 {
+   assume a.balance > 4
+  }
+  if n > 5 {
+   assume a.balance > 5
+  }
+  if n > 6 {
+   assume a.balance > 6
+  }
+  if n > 7 {
+   assume a.balance > 7
+  }
+  if n > 8 {
+   assume a.balance > 8
+  }
+  if n > 9 {
+   assume a.balance > 9
+  }
+  if n > 10 {
+   assume a.balance > 10
+  }
+  if n > 11 {
+   assume a.balance > 11
+  }
+  if n > 12 {
+   assume a.balance > 12
+  }
+  if n > 13 {
+   assume a.balance > 13
+  }
+  if n > 14 {
+   assume a.balance > 14
+  }
+  if n > 15 {
+   assume a.balance > 15
+  }
+  if n > 16 {
+   assume a.balance > 16
+  }
+  if n > 17 {
+   assume a.balance > 17
+  }
+  if n > 18 {
+   assume a.balance > 18
+  }
+  if n > 19 {
+   assume a.balance > 19
+  }
+  if n > 20 {
+   assume a.balance > 20
+  }
+  if n > 21 {
+   assume a.balance > 21
+  }
+  if n > 22 {
+   assume a.balance > 22
+  }
+  if n > 23 {
+   assume a.balance > 23
+  }
+  if n > 24 {
+   assume a.balance > 24
+  }
+  if n > 25 {
+   assume a.balance > 25
+  }
+  if n > 26 {
+   assume a.balance > 26
+  }
+  if n > 27 {
+   assume a.balance > 27
+  }
+  if n > 28 {
+   assume a.balance > 28
+  }
+  if n > 29 {
+   assume a.balance > 29
+  }
+  if n > 30 {
+   assume a.balance > 30
+  }
+  if n > 31 {
+   assume a.balance > 31
+  }
+  if n > 32 {
+   assume a.balance > 32
+  }
+  if n > 33 {
+   assume a.balance > 33
+  }
+  if n > 34 {
+   assume a.balance > 34
+  }
+  if n > 35 {
+   assume a.balance > 35
+  }
+  if n > 36 {
+   assume a.balance > 36
+  }
+  if n > 37 {
+   assume a.balance > 37
+  }
+  if n > 38 {
+   assume a.balance > 38
+  }
+  if n > 39 {
+   assume a.balance > 39
+  }
+  a.balance = a.balance + 1
+ }
+ }
+}

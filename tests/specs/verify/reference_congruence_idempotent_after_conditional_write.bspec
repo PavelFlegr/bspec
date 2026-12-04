@@ -1,0 +1,30 @@
+// expect: ok
+// After the conditional write the reference is an `ite`; the duplicate run's `t.dst.note`
+// reads the same row as the first run's, so the flow is idempotent. The duplicate run used
+// to read an unrelated Transfer.dst row: false NON_IDEMPOTENT_MUTATION.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    note : int
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    dst : ref Account
+}
+action W(a: Account, t: Transfer, k: int) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a, t) {
+            if k > 0 {
+                t.dst = a
+            }
+            a.note = t.dst.note
+        }
+    }
+}

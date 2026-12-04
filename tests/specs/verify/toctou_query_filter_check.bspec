@@ -1,0 +1,41 @@
+// `query Account by(state == Active)` checks the state; it is stale after call Ping.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    k : int
+    index (state)
+    index (k)
+}
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "F" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+action Sweep(n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let x = query Account by(state == Active)
+        call Ping()
+        tx "S" locks(x) {
+            x.balance = 0
+        }
+    }
+}

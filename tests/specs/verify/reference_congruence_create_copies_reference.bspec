@@ -1,0 +1,29 @@
+// expect: ok
+// Copying b's owner and note into a new Account keeps Lim: b satisfies it, and the new row
+// points at the same Owner. The copied reference used to reach an unrelated Owner row.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+}
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+action W(a: Account, b: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account) {
+            create Account { balance: 0, note: b.note, owner: b.owner }
+        }
+    }
+}

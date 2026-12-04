@@ -1,0 +1,24 @@
+// A handler header `calls Charge` runs the non-idempotent action on every delivery.
+// expect: finding NON_IDEMPOTENT_DEPENDENCY
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action Charge(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(o) {
+            o.count = o.count + 1
+        }
+    }
+}
+event Proc(o: Order) idempotent {
+    on Pending calls Charge
+    on Done
+}

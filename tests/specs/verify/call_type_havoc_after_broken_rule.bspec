@@ -1,0 +1,38 @@
+// expect: finding INVARIANT_VIOLATION
+// Like call_havoc_after_broken_rule, with the callee finding the row itself (type-wide havoc).
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    cap : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule UnderCap { forall a: Account => a.balance <= a.cap }
+action MirrorAll() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M" locks(Account) {
+            for x in query Account {
+                x.balance = x.cap - x.balance
+            }
+        }
+    }
+}
+action Bonus(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            a.balance = a.balance + 10
+            call MirrorAll()
+            a.cap = a.balance
+        }
+    }
+}

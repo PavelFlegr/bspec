@@ -1,6 +1,7 @@
 // Every one of the 18 resource arguments is constrained by the permission: too many aliasings
-// to enumerate, so the confused-deputy check is reported INCONCLUSIVE instead of running for minutes.
-// expect: finding INCONCLUSIVE
+// to enumerate (this was reported INCONCLUSIVE). The permission requires ownership of the only
+// debited row, which one query with unaliased arguments shows for every aliasing at once.
+// expect: ok
 subsystem S
 layer test
 group Customer

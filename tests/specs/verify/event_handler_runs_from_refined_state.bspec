@@ -1,0 +1,24 @@
+// expect: finding INVARIANT_VIOLATION
+// The product-layer `on Pending` handler also receives Retrying rows (map Retrying -> Pending),
+// whose rule requires tries >= 1; decrementing tries can break it.
+subsystem S
+layer product
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    tries : int
+}
+event Process(o: Order) {
+    on Pending {
+        tx "P" locks(o) {
+            o.tries = o.tries - 1
+        }
+    }
+    on Done
+}
+layer eng refines product
+refine resource Order {
+    states { Retrying }
+    map Retrying -> Pending
+}
+rule RetryBudget { forall o: Order => o.state != Retrying or o.tries >= 1 }

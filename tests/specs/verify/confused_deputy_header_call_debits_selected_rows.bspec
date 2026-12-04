@@ -1,0 +1,34 @@
+// A header-only `calls Drain` debits rows Drain selects itself, exactly like a body call.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+relation owner(Actor, Account)
+action Drain() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(Account) {
+            for x in query Account {
+                x.balance = 0
+            }
+        }
+    }
+}
+permission P on Go(actor, a) { actor in Customer and owner(actor, a) }
+action Go(a: Account) calls Drain {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}

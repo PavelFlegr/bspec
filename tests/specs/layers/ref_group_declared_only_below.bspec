@@ -1,0 +1,8 @@
+// `actor in Staff` in a base permission, with `Staff` declared by the leaf only.
+// expect: error unknown group 'Staff': only a lower layer declares it
+layer base
+resource A { states { X } }
+permission P on G(actor, a) { actor in Staff }
+action G(a: A) { on Unauthorized on NotFound on ResourceUnavailable on Timeout on Ok }
+layer leaf refines base
+group Staff

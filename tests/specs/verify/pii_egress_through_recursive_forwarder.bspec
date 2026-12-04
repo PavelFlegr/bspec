@@ -1,0 +1,35 @@
+// A recursive internal action that forwards its argument to an external system: the
+// summaries must settle (building the egress call path inside the fixpoint added a hop per
+// round and never terminated), and the ssn still reaches the vendor.
+// expect: finding PII_EGRESS
+subsystem S
+layer test
+group InternalSystem
+system Core in InternalSystem
+system Vendor
+resource Customer {
+    states { Active }
+    initial Active
+    ssn : pii int
+}
+action Vendor.Send(v: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Fwd(x: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Core.Fwd(x)
+        call Vendor.Send(x)
+    }
+}
+action Core.Export(c: Customer) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Core.Fwd(c.ssn)
+    }
+}

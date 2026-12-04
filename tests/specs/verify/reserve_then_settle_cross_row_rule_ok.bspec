@@ -1,0 +1,38 @@
+// expect: ok
+// expect: no-finding INCONCLUSIVE
+// "Reserve then settle": two top-level transactions on two same-typed rows each re-check and
+// lower a cell a cross-row rule reads (a.note <= a.owner.limit). Must be clean and fast.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+}
+resource Owner {
+    states { Live }
+    initial Live
+    limit : int
+}
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Reserve(a: Account, c: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Reserve" locks(a, c) {
+            assume a.balance >= 1
+            a.balance = a.balance - 1
+            a.note = a.note - 1
+        }
+        tx "Settle" locks(a, c) {
+            assume a.note + 1 <= a.owner.limit
+            a.note = a.note + 1
+            c.balance = c.balance + 1
+        }
+    }
+}

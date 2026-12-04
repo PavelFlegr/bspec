@@ -1,0 +1,47 @@
+// expect: ok
+// x.v = a.b.c.d.v copies a value RC keeps non-negative into x.v (RE: v >= 0). RC was not
+// assumed three references deep, so this was reported as an INVARIANT_VIOLATION.
+subsystem S
+layer test
+resource E {
+    states { On }
+    initial On
+    v : int
+}
+resource D {
+    states { On, Off }
+    initial On
+    v : int
+}
+resource C {
+    states { On }
+    initial On
+    w : int
+    d : ref D
+}
+resource B {
+    states { On }
+    initial On
+    w : int
+    c : ref C
+}
+resource A {
+    states { On }
+    initial On
+    b : ref B
+}
+rule RA { forall a: A => a.b.w >= 0 }
+rule RB { forall b: B => b.c.w >= 0 }
+rule RC { forall c: C => c.d.v >= 0 }
+rule RE { forall e: E => e.v >= 0 }
+action F(a: A, x: E) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(x) {
+            x.v = a.b.c.d.v
+        }
+    }
+}

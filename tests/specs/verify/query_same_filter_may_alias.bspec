@@ -1,0 +1,27 @@
+// expect: finding INVARIANT_VIOLATION
+// Two queries with the same filter may return the same row: control for
+// query_filters_rule_out_aliases_ok.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    index (note)
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W() {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            let x = query Account by(note == 0)
+            assume x.balance >= 1
+            let y = query Account by(note == 0)
+            y.balance = 0
+            x.balance = x.balance - 1
+        }
+    }
+}

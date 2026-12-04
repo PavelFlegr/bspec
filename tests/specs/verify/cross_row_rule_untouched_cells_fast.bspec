@@ -1,0 +1,35 @@
+// expect: ok
+// expect: no-finding INCONCLUSIVE
+// A cross-row rule over cells no transaction writes, two same-typed rows and two top-level
+// transactions ("reserve then settle"): nothing to re-check, must be clean and fast.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+}
+resource Owner {
+    states { Live }
+    initial Live
+    limit : int
+}
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+action W(a: Account, c: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a, c) {
+            a.balance = a.balance - 1
+
+        }
+        tx "T1" locks(a, c) {
+            a.balance = a.balance - 1
+
+        }
+    }
+}

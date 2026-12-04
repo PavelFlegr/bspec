@@ -1,43 +1,63 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::ast::Spec;
 use crate::db::{self, BindVal, Db};
-use crate::layers;
-use crate::optimize;
-use crate::parser;
-use crate::sema;
+use crate::optimize::OptChange;
 use crate::validate;
-use crate::verify::{self, json_escape_str, VerifyFinding, VerifyOptions};
+use crate::verify::{json_escape_str, VerifyFinding};
+
+mod import;
+mod optimization;
+mod references;
+mod structure;
+mod verifier;
+use import::PreparedImport;
+use optimization::{NotApplied, NotPrepared, PreparedOptimization};
+use references::{MemberKind, SpecReferences};
+use structure::RenderedLayers;
+use verifier::{LayerReport, SourceVersion, VerifyService};
 
 const UI_HTML: &str = include_str!("ui.html");
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Bounds each socket write, and each read of a request that is still within its deadline.
+/// Bounds each socket read and write within the request and response deadlines.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// The whole request (headers and body) must arrive within this time. A per-read timeout
 /// alone lets a client trickle one byte every few seconds and hold a connection slot
 /// forever; enough such clients lock everyone else out (slowloris).
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+/// The same for the response: a client that reads a large response a few bytes at a time
+/// is cut off after this long, freeing its connection slot.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_OPEN_CONNECTIONS: usize = 64;
 /// Largest `.bspec` source accepted by /api/import (the request body may be larger
 /// because of JSON escaping).
 const MAX_IMPORT_SOURCE_BYTES: usize = 1024 * 1024;
-/// How long a connection waits for the DB thread before answering 503. Requests run one
-/// at a time, so a slow verification would otherwise leave every caller hanging.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request waits for the DB thread to start it. A request still queued after
+/// this is withdrawn and answered 503: it never runs, so retrying it is safe.
+const QUEUE_WAIT: Duration = Duration::from_secs(30);
+/// How long a connection waits for a request the DB thread has started. A started write
+/// may commit at any moment, so after this the answer is 504 "result unknown", never 503.
+const RUNNING_REQUEST_WAIT: Duration = Duration::from_secs(120);
+/// How long a state response waits for the verification of the layer the client shows;
+/// after that the layer is reported as "pending" and the client asks again.
+const VERIFY_WAIT: Duration = Duration::from_secs(5);
+/// Findings of the shown layer included in a state response (`finding_count` has the total).
+const MAX_FINDINGS_PER_RESPONSE: usize = 50;
 
 struct Request {
     method: String,
     path: String,
+    /// The `layer` query parameter: the layer whose verification details the client shows.
+    shown_layer: Option<String>,
     /// Header names are lower-cased; values are trimmed.
     headers: Vec<(String, String)>,
     body: String,
@@ -65,16 +85,51 @@ impl Response {
     }
 }
 
-/// A parsed request, when it was queued, and the channel its connection thread waits on.
+/// What the DB thread produced for a request. Spec state is finished (verification added)
+/// by the connection thread, so the DB thread never waits for the verifier: a write
+/// commits and is answered without re-verifying anything.
+enum Reply {
+    Done(Response),
+    State(StateReply),
+    /// The current spec version (for `DbTask::CurrentVersion`).
+    Version(SourceVersion),
+    /// The current `state_seq` (for `DbTask::CurrentStateSeq`).
+    StateSeq(u64),
+}
+
+/// Work for the DB thread.
+enum DbTask {
+    /// An HTTP request routed against the DB.
+    Http(Request),
+    /// Read-only: the current rendered spec.
+    CurrentVersion,
+    /// Read-only: the `state_seq` of the current spec.
+    CurrentStateSeq,
+    /// Store an optimization prepared off the DB thread (`None`: nothing to change), if the
+    /// spec is still the one it was prepared from; answered with the state (`shown_layer` as
+    /// for a request) and the changes made.
+    ApplyOptimization { prepared: Option<Box<PreparedOptimization>>, shown_layer: Option<String> },
+    /// Store an import checked off the DB thread (unless `base` says it must not overwrite
+    /// writes made since); answered with the state.
+    ApplyImport { prepared: Box<PreparedImport>, shown_layer: Option<String>, base: ImportBase },
+}
+
+/// Lifecycle of a queued request, shared by its connection and the DB thread. Exactly one
+/// side wins the transition out of `QUEUED`, so a request the connection gave up on can
+/// never run, and one that started is never reported as "not applied".
+const QUEUED: u8 = 0;
+const STARTED: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
 struct DbJob {
-    request: Request,
-    queued_at: Instant,
-    reply: mpsc::Sender<Response>,
+    task: DbTask,
+    lifecycle: Arc<AtomicU8>,
+    reply: mpsc::Sender<Reply>,
 }
 
 pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     let db = Db::open(db_path)?;
-    db.seed_if_empty()?;
+    db.seed_if_new()?;
 
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {} failed: {}", addr, e))?;
@@ -86,19 +141,116 @@ pub fn run_server(db_path: &str, port: u16) -> Result<(), String> {
     // but the SQLite handle is single-threaded: every request is executed here, in order.
     let (job_sender, job_receiver) = mpsc::channel::<DbJob>();
     let allowed_hosts = Arc::new(allowed_host_headers(bound_port));
-    thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts));
+    let verifier = VerifyService::start();
+    thread::spawn(move || accept_connections(listener, job_sender, allowed_hosts, verifier));
 
-    let mut verify_cache = VerifyCache::default();
+    let mut state_cache = StateCache::default();
     for job in job_receiver {
-        // The caller already got a 503 for a job that waited this long; running it now
-        // would apply a write the client believes failed.
-        if job.queued_at.elapsed() >= REPLY_TIMEOUT {
-            continue;
+        if job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            continue; // withdrawn: its client was told it did not run
         }
-        let response = execute_request(&job.request, &db, &mut verify_cache);
-        let _ = job.reply.send(response);
+        let reply = run_db_task(job.task, &db, &mut state_cache);
+        let _ = job.reply.send(reply);
     }
     Ok(())
+}
+
+/// Runs one task on the DB thread, as one transaction: a task that writes holds the write
+/// lock from before it looks at the DB until it commits, and one that reads sees a single
+/// DB version. Writes of other processes (`bspec-rs load`) are therefore either seen by the
+/// whole task or wait until it ends; none can slip in between a write's checks and the
+/// write itself.
+///
+/// A panic must not take the server down: it is answered 500, and the transaction rolled back.
+fn run_db_task(task: DbTask, db: &Db, state_cache: &mut StateCache) -> Reply {
+    #[cfg(test)]
+    state_cache.test_hooks.run_before_transaction();
+    // Lock contention earlier tasks hit says nothing about this one (see `db_error_response`).
+    db.take_contention();
+    let writes = task.writes();
+    let begun = if writes { db.begin_write() } else { db.begin_read() };
+    if let Err(e) = begun {
+        return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
+    }
+    // What clients were told before the task, put back if its transaction is thrown away.
+    let published = state_cache.published();
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        // Inside the transaction: a commit by another connection after this check would have
+        // to wait for the transaction to end.
+        if let Err(e) = state_cache.notice_external_writes(db) {
+            return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
+        }
+        #[cfg(test)]
+        state_cache.test_hooks.run_inside_transaction();
+        match task {
+            DbTask::Http(request) => execute_request(&request, db, state_cache),
+            DbTask::CurrentVersion => current_version(db, state_cache),
+            DbTask::CurrentStateSeq => current_state_seq(db, state_cache),
+            DbTask::ApplyOptimization { prepared, shown_layer } => apply_optimization(&prepared, shown_layer.as_deref(), db, state_cache),
+            DbTask::ApplyImport { prepared, shown_layer, base } => apply_import(&prepared, shown_layer.as_deref(), base, db, state_cache),
+        }
+    }));
+    let reply = match outcome {
+        Ok(reply) => reply,
+        Err(_) => {
+            db.rollback();
+            state_cache.discard_task(published);
+            return Reply::Done(Response::error("500 Internal Server Error", "internal error while handling request"));
+        }
+    };
+    if !reply.succeeded() {
+        // A refused write rolled its changes back already; this only ends the transaction.
+        db.rollback();
+        return reply;
+    }
+    match db.commit() {
+        Ok(()) => reply,
+        Err(e) => {
+            // Not committed, so the snapshot taken after the write shows a spec that is not
+            // stored, and the `state_seq` it took must not count as a change.
+            db.rollback();
+            state_cache.discard_task(published);
+            Reply::Done(db_error_response("500 Internal Server Error", &e, db))
+        }
+    }
+}
+
+/// An error response for a failed task; `status` unless another connection held a lock the
+/// request needed. Then the whole request was rolled back (or never started), so it is a
+/// 503: "not applied, retry", as for a request the server was too busy to start.
+///
+/// Contention is asked of `db`, never read from `message`: validation errors quote the
+/// request (a rule named "x [lock contention]"), which must not turn a 400 into a 503.
+fn db_error_response(status: &'static str, message: &str, db: &Db) -> Response {
+    if db.take_contention() {
+        Response::error(
+            "503 Service Unavailable",
+            &format!("the database is locked by another process; the request was not applied, try again later ({})", message),
+        )
+    } else {
+        Response::error(status, message)
+    }
+}
+
+impl DbTask {
+    /// Whether the task may write to the DB (and so needs the write lock for its whole run).
+    fn writes(&self) -> bool {
+        match self {
+            DbTask::Http(request) => !matches!(request.method.as_str(), "GET" | "HEAD"),
+            DbTask::CurrentVersion | DbTask::CurrentStateSeq => false,
+            DbTask::ApplyOptimization { .. } | DbTask::ApplyImport { .. } => true,
+        }
+    }
+}
+
+impl Reply {
+    /// Whether the task did what it was asked; anything else is rolled back.
+    fn succeeded(&self) -> bool {
+        match self {
+            Reply::Done(response) => response.status.starts_with('2'),
+            Reply::State(_) | Reply::Version(_) | Reply::StateSeq(_) => true,
+        }
+    }
 }
 
 /// Host header values a browser sends for this server; anything else (e.g. a
@@ -114,7 +266,12 @@ fn allowed_host_headers(port: u16) -> Vec<String> {
     hosts
 }
 
-fn accept_connections(listener: TcpListener, jobs: mpsc::Sender<DbJob>, allowed_hosts: Arc<Vec<String>>) {
+fn accept_connections(
+    listener: TcpListener,
+    jobs: mpsc::Sender<DbJob>,
+    allowed_hosts: Arc<Vec<String>>,
+    verifier: VerifyService,
+) {
     let open_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -125,24 +282,44 @@ fn accept_connections(listener: TcpListener, jobs: mpsc::Sender<DbJob>, allowed_
             }
         };
         if open_connections.load(Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
-            let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-            write_response(&mut stream, &Response::error("503 Service Unavailable", "too many open connections"));
+            // Written on the accept thread, so it must not wait on a slow client.
+            let busy = Response::error("503 Service Unavailable", "too many open connections");
+            write_response_by(&mut stream, &busy, true, Instant::now() + Duration::from_secs(1));
             continue;
         }
-        open_connections.fetch_add(1, Ordering::SeqCst);
+        let slot = ConnectionSlot::take(&open_connections);
         let jobs = jobs.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
-        let open_connections = Arc::clone(&open_connections);
+        let verifier = verifier.clone();
         thread::spawn(move || {
-            handle_connection(stream, &jobs, &allowed_hosts);
-            open_connections.fetch_sub(1, Ordering::SeqCst);
+            let _slot = slot;
+            handle_connection(stream, &jobs, &allowed_hosts, &verifier);
         });
     }
 }
 
-fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_hosts: &[String]) {
+/// One of the `MAX_OPEN_CONNECTIONS` slots, held by a connection thread. It is given back
+/// when dropped, so also when the thread panics (or cannot be started): a slot given back
+/// only after `handle_connection` returned leaked on every panic, until no slot was left.
+struct ConnectionSlot {
+    open_connections: Arc<AtomicUsize>,
+}
+
+impl ConnectionSlot {
+    fn take(open_connections: &Arc<AtomicUsize>) -> Self {
+        open_connections.fetch_add(1, Ordering::SeqCst);
+        ConnectionSlot { open_connections: Arc::clone(open_connections) }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.open_connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_hosts: &[String], verifier: &VerifyService) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let request = match read_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -151,87 +328,203 @@ fn handle_connection(mut stream: TcpStream, jobs: &mpsc::Sender<DbJob>, allowed_
             return;
         }
     };
+    // A HEAD response has the headers a GET would have, but no body.
+    let is_head = request.method == "HEAD";
     let response = match reject_non_local_request(&request, allowed_hosts) {
         Some(rejection) => rejection,
-        None => {
-            let (reply_sender, reply_receiver) = mpsc::channel();
-            let job = DbJob { request, queued_at: Instant::now(), reply: reply_sender };
-            if jobs.send(job).is_err() {
-                return;
-            }
-            match reply_receiver.recv_timeout(REPLY_TIMEOUT) {
-                Ok(response) => response,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    Response::error("503 Service Unavailable", "server is busy; try again later")
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Response::error("500 Internal Server Error", "request handler failed")
-                }
-            }
-        }
+        // Served here, not by the DB thread: the page is static, so it must load while the
+        // DB is locked by another process or busy with a long task.
+        None if is_ui_page(&request) => Response { status: "200 OK", content_type: "text/html", body: UI_HTML.to_string() },
+        None if request.method == "POST" && request.path == "/api/optimize" => optimize(request, jobs, verifier),
+        None if request.method == "POST" && request.path == "/api/import" => import_spec(request, jobs, verifier),
+        None => finish(run_on_db_thread(DbTask::Http(request), jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier),
     };
-    write_response(&mut stream, &response);
+    write_response_by(&mut stream, &response, !is_head, Instant::now() + RESPONSE_DEADLINE);
 }
 
-/// Runs one request against the DB; a panic in verification must not take the server down.
-fn execute_request(request: &Request, db: &Db, verify_cache: &mut VerifyCache) -> Response {
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+/// Whether `request` asks for the studio page (HEAD is answered like GET).
+fn is_ui_page(request: &Request) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD") && matches!(request.path.as_str(), "/" | "/index.html")
+}
+
+fn finish(reply: Reply, verifier: &VerifyService) -> Response {
+    match reply {
+        Reply::Done(response) => response,
+        Reply::State(state) => state.finish(verifier),
+        Reply::Version(_) | Reply::StateSeq(_) => Response::error("500 Internal Server Error", "unexpected reply"),
+    }
+}
+
+/// `/api/optimize`: prepared on this connection thread from a snapshot of the spec, then
+/// applied by the DB thread (see `optimization`), so other requests are not held up.
+fn optimize(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyService) -> Response {
+    let version = match run_on_db_thread(DbTask::CurrentVersion, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
+        Reply::Version(version) => version,
+        other => return finish(other, verifier),
+    };
+    // The rewrite and its checks run the whole pipeline; a bug there is answered 500 (and
+    // releases the optimization slot as it unwinds) instead of ending the connection unanswered.
+    let prepared = panic::catch_unwind(AssertUnwindSafe(|| optimization::prepare(&version.source, &version.layer_names)));
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared.map(Box::new),
+        Ok(Err(NotPrepared::Busy)) => {
+            return Response::error("503 Service Unavailable", "another optimization is running; nothing was changed, try again later")
+        }
+        Ok(Err(NotPrepared::Rejected(message))) => return Response::error("400 Bad Request", &message),
+        Err(_) => return Response::error("500 Internal Server Error", "internal error while optimizing; nothing was changed"),
+    };
+    let task = DbTask::ApplyOptimization { prepared, shown_layer: request.shown_layer };
+    finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
+}
+
+/// `/api/import`: checked on a worker within `import::IMPORT_CHECK_BUDGET` (see `import`),
+/// then stored by the DB thread, so a huge import neither holds up other requests nor
+/// runs without a deadline. Other writes are served while it is checked; see `ImportBase`
+/// for what becomes of them.
+fn import_spec(request: Request, jobs: &mpsc::Sender<DbJob>, verifier: &VerifyService) -> Response {
+    let (source, client_base) = match import_request(&request.body) {
+        Ok(parts) => parts,
+        Err(message) => return Response::error("400 Bad Request", &message),
+    };
+    let base = match client_base {
+        Some(base) => base,
+        None => match run_on_db_thread(DbTask::CurrentStateSeq, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT) {
+            Reply::StateSeq(seq) => ImportBase::CheckStartedAt(seq),
+            other => return finish(other, verifier),
+        },
+    };
+    let prepared = match import::prepare(source, import::IMPORT_CHECK_BUDGET) {
+        Ok(prepared) => Box::new(prepared),
+        Err(import::NotPrepared::Busy) => {
+            return Response::error("503 Service Unavailable", "another import is being checked; nothing was changed, try again later")
+        }
+        Err(import::NotPrepared::Rejected(message)) => return Response::error("400 Bad Request", &message),
+        Err(import::NotPrepared::OverBudget(message)) => return Response::error("422 Unprocessable Entity", &message),
+    };
+    let task = DbTask::ApplyImport { prepared, shown_layer: request.shown_layer, base };
+    finish(run_on_db_thread(task, jobs, QUEUE_WAIT, RUNNING_REQUEST_WAIT), verifier)
+}
+
+/// What an import replaces. Checking it takes a while, and writes made meanwhile are
+/// acknowledged with 200, so replacing them silently would lose edits their authors saw
+/// succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportBase {
+    /// The client sent the `state_seq` and `server_id` of the spec it based the import on
+    /// (the studio: the one it pre-filled the import dialog from). If any write happened
+    /// since, or the server restarted (its `state_seq` counts from 1 again), the import is
+    /// refused (409) rather than overwriting it.
+    ClientSaw { state_seq: u64, server_id: u64 },
+    /// The client sent no base (an API client replacing the spec): the import replaces the
+    /// spec whatever was written meanwhile, and the response counts those writes
+    /// (`"overwritten_writes"`), the `state_seq` steps since checking started.
+    CheckStartedAt(u64),
+}
+
+/// The `.bspec` source of an import request body (`{"bspec": "...", "base_state_seq": n,
+/// "base_server_id": n}`, the base optional but both or neither) and the client's base.
+fn import_request(body: &str) -> Result<(String, Option<ImportBase>), String> {
+    let members = parse_json_object(body)?;
+    let source = req_str(&members, "bspec")?;
+    if source.len() > MAX_IMPORT_SOURCE_BYTES {
+        return Err(format!("spec source is {} bytes; at most {} are accepted", source.len(), MAX_IMPORT_SOURCE_BYTES));
+    }
+    let optional_count = |key: &str| match members.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Num(n)) if *n >= 0 => Ok(Some(*n as u64)),
+        Some(_) => Err(format!("'{}' must be a non-negative integer", key)),
+    };
+    // Both or neither: ignoring one would replace the spec unchecked (or checked against the
+    // wrong state) while the client believes it asked for the check.
+    let base = match (optional_count("base_state_seq")?, optional_count("base_server_id")?) {
+        (Some(state_seq), Some(server_id)) => Some(ImportBase::ClientSaw { state_seq, server_id }),
+        // A server id alone names no state to compare with.
+        (None, Some(_)) => return Err("'base_server_id' needs 'base_state_seq'".to_string()),
+        // A sequence number alone is ambiguous: after a restart the new server counts from 1
+        // again, so an old client's number could match a state it never saw.
+        (Some(_), None) => return Err("'base_state_seq' needs 'base_server_id'".to_string()),
+        (None, None) => None,
+    };
+    Ok((source, base))
+}
+
+/// Queues `request` for the DB thread and waits for its reply, keeping the contract that a
+/// 503 means "not applied, retry" and anything after the request started is its real
+/// result (or a 504 that never invites a blind retry).
+fn run_on_db_thread(task: DbTask, jobs: &mpsc::Sender<DbJob>, queue_wait: Duration, running_wait: Duration) -> Reply {
+    let lifecycle = Arc::new(AtomicU8::new(QUEUED));
+    let (reply_sender, reply_receiver) = mpsc::channel();
+    let job = DbJob { task, lifecycle: Arc::clone(&lifecycle), reply: reply_sender };
+    if jobs.send(job).is_err() {
+        return Reply::Done(Response::error("500 Internal Server Error", "request handler is gone"));
+    }
+    let handler_failed = || Reply::Done(Response::error("500 Internal Server Error", "request handler failed"));
+    match reply_receiver.recv_timeout(queue_wait) {
+        Ok(reply) => return reply,
+        Err(mpsc::RecvTimeoutError::Disconnected) => return handler_failed(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+    if lifecycle.compare_exchange(QUEUED, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        return Reply::Done(Response::error(
+            "503 Service Unavailable",
+            "server is busy; the request was not applied, try again later",
+        ));
+    }
+    match reply_receiver.recv_timeout(running_wait) {
+        Ok(reply) => reply,
+        Err(mpsc::RecvTimeoutError::Disconnected) => handler_failed(),
+        Err(mpsc::RecvTimeoutError::Timeout) => Reply::Done(Response::error(
+            "504 Gateway Timeout",
+            "the request was accepted but is still running, so its result is unknown; reload the spec to see whether it was applied before repeating it",
+        )),
+    }
+}
+
+/// Runs one request against the DB (in the transaction `run_db_task` opened for it).
+fn execute_request(request: &Request, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let outcome = (|| {
         let routed = if request.method == "GET" || request.method == "HEAD" {
-            route(&request.method, &request.path, &request.body, db)?
+            // HEAD is answered like GET; the connection thread leaves the body out.
+            route("GET", &request.path, &request.body, db, None)?
         } else {
-            apply_write(request, db)?
+            apply_write(request, db, state_cache)?
         };
         Ok::<_, String>(match routed {
-            Routed::Html(page) => Response { status: "200 OK", content_type: "text/html", body: page },
-            Routed::State => state_response(db, verify_cache, "")?,
-            Routed::StateWith(extra_members) => state_response(db, verify_cache, &extra_members)?,
-            Routed::NotFound(msg) => Response::error("404 Not Found", &msg),
+            Routed::State => Reply::State(state_cache.state(db, request.shown_layer.as_deref(), String::new())?),
+            Routed::NotFound(msg) => Reply::Done(Response::error("404 Not Found", &msg)),
+            Routed::Conflict(msg) => Reply::Done(Response::error("409 Conflict", &msg)),
         })
-    }));
+    })();
+    outcome.unwrap_or_else(|msg| Reply::Done(db_error_response("400 Bad Request", &msg, db)))
+}
+
+/// Runs a state-changing request in a transaction that is rolled back if the change breaks
+/// the structure of a layer view (see `structure`). The spec as it was before is the one the
+/// last state snapshot rendered; the spec after the write becomes the next snapshot, so a
+/// write renders the spec only once.
+fn apply_write(request: &Request, db: &Db, state_cache: &mut StateCache) -> Result<Routed, String> {
+    let before = state_cache.snapshot(db)?;
+    // Forgotten while the write runs: a panic in it leaves the DB in an unknown state.
+    state_cache.forget_snapshot();
+    let outcome = db.in_transaction(|| {
+        let routed = route(&request.method, &request.path, &request.body, db, Some(&before.references))?;
+        let mut after = RenderedLayers::read(db)?;
+        structure::check_write(&before.rendered, &mut after)?;
+        Ok((routed, after))
+    });
     match outcome {
-        Ok(Ok(response)) => response,
-        Ok(Err(msg)) => Response::error("400 Bad Request", &msg),
-        Err(_) => {
-            // The panic may have interrupted a transaction; never leave one open.
-            let _ = db.exec("ROLLBACK;");
-            Response::error("500 Internal Server Error", "internal error while handling request")
+        Ok((routed, after)) => {
+            state_cache.snapshot = Some(state_cache.snapshot_of(db, after)?);
+            Ok(routed)
+        }
+        Err(error) => {
+            // Rolled back, so the snapshot still shows the DB (and what is known about its
+            // views): the next write need not render the spec or resolve views again, and
+            // `state_seq` does not move for a write that changed nothing.
+            state_cache.snapshot = Some(before);
+            Err(error)
         }
     }
-}
-
-/// Runs a state-changing request in a transaction that is rolled back if the change leaves
-/// the spec unparsable or its layers unresolvable (e.g. a layer refining itself, or a
-/// `map` on a base resource). Such a write would break verification of every layer, not
-/// just report a finding. A DB that was already broken stays editable so it can be repaired.
-fn apply_write(request: &Request, db: &Db) -> Result<Routed, String> {
-    let source_before = db.render_all_bspec()?;
-    db.in_transaction(|| {
-        let routed = route(&request.method, &request.path, &request.body, db)?;
-        let source_after = db.render_all_bspec()?;
-        if source_after != source_before {
-            if let Err(e) = check_structure(&source_after) {
-                if check_structure(&source_before).is_ok() {
-                    return Err(format!("change rejected: the spec would no longer parse or resolve: {}", e));
-                }
-            }
-        }
-        Ok(routed)
-    })
-}
-
-fn check_structure(source: &str) -> Result<(), String> {
-    db::check_layer_views("db.bspec", || db::parse_source("db.bspec", source), db::ViewCheck::Structure)
-}
-
-fn state_response(db: &Db, verify_cache: &mut VerifyCache, extra_members: &str) -> Result<Response, String> {
-    let mut body = build_state_json(db, verify_cache)?;
-    if !extra_members.is_empty() {
-        body.pop(); // the closing '}'
-        body.push(',');
-        body.push_str(extra_members);
-        body.push('}');
-    }
-    Ok(Response { status: "200 OK", content_type: "application/json", body })
 }
 
 /// Reads one HTTP/1.1 request. `Ok(None)` means the client closed without sending anything.
@@ -268,7 +561,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Err(Response::error("400 Bad Request", "malformed request line"));
     };
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let mut headers = Vec::new();
     for line in lines {
@@ -296,6 +589,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     Ok(Some(Request {
         method: method.to_string(),
         path: path.to_string(),
+        shown_layer: query_param(query, "layer"),
         headers,
         body,
     }))
@@ -374,22 +668,82 @@ fn reject_non_local_request(request: &Request, allowed_hosts: &[String]) -> Opti
     None
 }
 
+/// The percent-decoded value of `name` in a URL query string (`a=1&layer=x`).
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| percent_decode(value))
+}
+
+/// Decodes `%XX` escapes and `+`; malformed escapes are kept as they are.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes.get(i + 1..i + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[i], escaped) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b'+', _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) {
+    write_response_by(stream, response, true, Instant::now() + RESPONSE_DEADLINE);
+}
+
+/// Writes the response, giving up at `deadline`: per-write timeouts alone let a client that
+/// reads a few bytes at a time hold its connection slot for as long as it likes.
 /// Every response forbids framing: the studio's buttons replace or reset the whole DB, so
 /// a page that framed it could trick a user into clicking them (clickjacking).
-fn write_response(stream: &mut TcpStream, response: &Response) {
+/// Without `with_body` (a HEAD request) the body is left out; `Content-Length` still gives
+/// its size, as for the GET.
+fn write_response_by(stream: &mut TcpStream, response: &Response, with_body: bool, deadline: Instant) {
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         response.status,
         response.content_type,
         response.body.len()
     );
-    let result = stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(response.body.as_bytes()))
+    let body: &[u8] = if with_body { response.body.as_bytes() } else { &[] };
+    let result = write_all_by(stream, head.as_bytes(), deadline)
+        .and_then(|_| write_all_by(stream, body, deadline))
         .and_then(|_| stream.flush());
     if let Err(e) = result {
         eprintln!("http write error: {}", e);
+        let _ = stream.shutdown(Shutdown::Both);
     }
+}
+
+fn write_all_by(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "response deadline passed"));
+        }
+        stream.set_write_timeout(Some(remaining.min(SOCKET_TIMEOUT)))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "connection closed")),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -399,12 +753,20 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// What a routed request produced. Responses that carry the spec state are rendered by the
 /// caller, after a write's transaction has been checked and committed.
 enum Routed {
-    Html(String),
     /// The full state JSON.
     State,
-    /// The full state JSON plus extra top-level members (`"key":value,...`).
-    StateWith(String),
     NotFound(String),
+    /// The request conflicts with the current spec (409); nothing was changed.
+    Conflict(String),
+}
+
+/// The id in a resource path (`/api/rules/<id>`). Anything else names no resource: 404.
+fn path_id(text: &str) -> Option<i64> {
+    text.parse().ok()
+}
+
+fn no_such(what: &str) -> Routed {
+    Routed::NotFound(format!("no {} with that id", what))
 }
 
 /// `State` if the preceding UPDATE/DELETE by id hit a row, else 404.
@@ -416,40 +778,70 @@ fn changed_or_not_found(db: &Db) -> Routed {
     }
 }
 
-fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String> {
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        return Ok(Routed::Html(UI_HTML.to_string()));
+/// Whether action row `id` is a `refine action` (`None`: no such row).
+fn is_refinement(db: &Db, id: i64) -> Result<Option<bool>, String> {
+    Ok(db.query("SELECT is_refinement FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.int(0) != 0)?.into_iter().next())
+}
+
+/// Deletes a system that owns no actions or events. Those are rendered under a `system X`
+/// line, which declares the system again: deleting it from under them would "succeed" while
+/// the system stayed (minus its groups). They must be deleted first.
+fn delete_system(db: &Db, id: i64) -> Result<Routed, String> {
+    let Some((layer_id, name)) = db
+        .query("SELECT layer_id, name FROM systems WHERE id = ?", &[BindVal::Int(id)], |r| (r.int(0), r.text(1)))?
+        .into_iter()
+        .next()
+    else {
+        return Ok(Routed::NotFound("no row with that id".to_string()));
+    };
+    let owned = db.query(
+        "SELECT (SELECT COUNT(*) FROM actions WHERE layer_id = ?1 AND TRIM(system_name) = ?2), \
+                (SELECT COUNT(*) FROM events WHERE layer_id = ?1 AND TRIM(system_name) = ?2)",
+        &[BindVal::Int(layer_id), BindVal::Text(&name)],
+        |r| (r.int(0), r.int(1)),
+    )?;
+    let (actions, events) = owned.first().copied().unwrap_or((0, 0));
+    if actions + events > 0 {
+        return Ok(Routed::Conflict(format!(
+            "system '{}' still owns {} action(s) and {} event(s) in this layer; delete them first",
+            name, actions, events
+        )));
     }
+    db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
+    Ok(changed_or_not_found(db))
+}
+
+/// Deletes an action (or `refine action`) or event row, unless references elsewhere still
+/// point at it: calls, spawns, header lists, permissions, refinements or delegations, each
+/// resolved in the layer that wrote it. Deleting it would leave every view that sees them
+/// with semantic errors, so the client is told what to change first (409).
+fn delete_member(db: &Db, kind: MemberKind, id: i64, references: Option<&SpecReferences>) -> Result<Routed, String> {
+    let (table, what) = match kind {
+        MemberKind::Action => ("actions", "action"),
+        MemberKind::Event => ("events", "event"),
+    };
+    if let Some(references) = references {
+        let referrers = references.referrers_of(kind, id);
+        if !referrers.is_empty() {
+            return Ok(Routed::Conflict(format!(
+                "{} '{}' is still referenced; change or delete these first: {}",
+                what,
+                references.declared_name(kind, id).unwrap_or_default(),
+                referrers.join("; ")
+            )));
+        }
+    }
+    db.execute(&format!("DELETE FROM {} WHERE id = ?", table), &[BindVal::Int(id)])?;
+    Ok(changed_or_not_found(db))
+}
+
+/// `references`: where the spec's references point before the request (for writes).
+fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&SpecReferences>) -> Result<Routed, String> {
     if method == "GET" && path == "/api/state" {
         return Ok(Routed::State);
     }
     if method == "POST" && path == "/api/reset" {
         db.reset_to_banking_example()?;
-        return Ok(Routed::State);
-    }
-    if method == "POST" && path == "/api/optimize" {
-        let changes = optimize_db_verified(db)?;
-        let mut changes_json = String::from("\"opt_changes\":[");
-        for (i, c) in changes.iter().enumerate() {
-            if i > 0 { changes_json.push(','); }
-            changes_json.push_str(&format!(
-                "{{\"pass\":{},\"target\":{},\"description\":{}}}",
-                json_escape_str(&c.pass),
-                json_escape_str(&c.target),
-                json_escape_str(&c.description)
-            ));
-        }
-        changes_json.push(']');
-        return Ok(Routed::StateWith(changes_json));
-    }
-    if method == "POST" && path == "/api/import" {
-        let obj = parse_json_object(body)?;
-        let bspec_src = req_str(&obj, "bspec")?;
-        if bspec_src.len() > MAX_IMPORT_SOURCE_BYTES {
-            return Err(format!("spec source is {} bytes; at most {} are accepted", bspec_src.len(), MAX_IMPORT_SOURCE_BYTES));
-        }
-        let spec = db::parse_source("import.bspec", &bspec_src)?;
-        db.import_checked("import.bspec", &spec, || db::parse_source("import.bspec", &bspec_src))?;
         return Ok(Routed::State);
     }
 
@@ -480,7 +872,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/layers/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid layer id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("layer")) };
         if method == "DELETE" {
             // Everything declared in the layer goes with it (ON DELETE CASCADE). Deleting a
             // layer that others refine is refused by the structure check of the write.
@@ -504,7 +896,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/rules/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid rule id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("rule")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
@@ -538,7 +930,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_states/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid state id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("state")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let name = req_str(&obj, "name")?;
@@ -571,7 +963,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_fields/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid field id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("field")) };
         if method == "DELETE" {
             db.execute("DELETE FROM resource_fields WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -595,7 +987,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_indexes/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid index id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("index")) };
         if method == "DELETE" {
             db.execute("DELETE FROM resource_indexes WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -617,18 +1009,22 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/systems/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid system id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("system")) };
         if method == "DELETE" {
-            db.execute("DELETE FROM systems WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(changed_or_not_found(db));
+            return delete_system(db, id);
         }
     }
 
-    // ---- Action Faults, Calls & Branches ----
+    // ---- Actions: delete; faults, calls & branches ----
     if let Some(rest) = path.strip_prefix("/api/actions/") {
+        if method == "DELETE" {
+            // Its branches go with it (ON DELETE CASCADE).
+            let Some(id) = path_id(rest) else { return Ok(no_such("action")) };
+            return delete_member(db, MemberKind::Action, id, references);
+        }
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let faults_csv = opt_str(&obj, "faults_csv").unwrap_or_default();
                 validate::identifier_list("faults_csv", &faults_csv)?;
@@ -641,7 +1037,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/calls") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let calls_csv = opt_str(&obj, "calls_csv").unwrap_or_default();
                 validate::qualified_name_list("calls_csv", &calls_csv)?;
@@ -654,10 +1050,15 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/return_type") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let return_type = opt_str(&obj, "return_type").unwrap_or_default();
                 validate::return_type(&return_type)?;
+                // `refine action` has no return type in the language, so it would be stored
+                // but never rendered (nor checked).
+                if is_refinement(db, id)? == Some(true) {
+                    return Err("a `refine action` has no return type; set it on the action it refines".to_string());
+                }
                 db.execute(
                     "UPDATE actions SET return_type = ? WHERE id = ?",
                     &[BindVal::Text(&return_type), BindVal::Int(id)],
@@ -667,7 +1068,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid action id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
                 let obj = parse_json_object(body)?;
                 let val = match obj.get("idempotent") {
                     Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
@@ -693,7 +1094,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         validate::identifier("category", &category)?;
         validate::subcode(&subcode)?;
-        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::qualified_name_list("spawns_csv", &spawns_csv)?;
         validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM action_branches WHERE action_id = ?",
@@ -706,7 +1107,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
                 BindVal::Int(action_id),
                 BindVal::Int(max_ord + 1),
                 BindVal::Text(&category),
-                BindVal::Text(&subcode),
+                // The API's empty subcode means "none"; `on X("")` can only be imported.
+                BindVal::OptText(Some(subcode.as_str()).filter(|s| !s.is_empty())),
                 BindVal::Text(&spawns_csv),
                 BindVal::Text(&body_txt),
             ],
@@ -714,7 +1116,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/action_branches/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid branch id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("branch")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
@@ -733,9 +1135,14 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
 
     // ---- Events ----
     if let Some(rest) = path.strip_prefix("/api/events/") {
+        if method == "DELETE" {
+            // Its state handlers go with it (ON DELETE CASCADE).
+            let Some(id) = path_id(rest) else { return Ok(no_such("event")) };
+            return delete_member(db, MemberKind::Event, id, references);
+        }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
-                let id: i64 = id_s.parse().map_err(|_| "invalid event id")?;
+                let Some(id) = path_id(id_s) else { return Ok(no_such("event")) };
                 let obj = parse_json_object(body)?;
                 let val = match obj.get("idempotent") {
                     Some(JsonVal::Bool(b)) => if *b { 1 } else { 0 },
@@ -763,7 +1170,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
         validate::identifier("state_name", &state_name)?;
         validate::qualified_name_list("calls_csv", &calls_csv)?;
-        validate::identifier_list("spawns_csv", &spawns_csv)?;
+        validate::qualified_name_list("spawns_csv", &spawns_csv)?;
         validate::statements("body_txt", &body_txt)?;
         let max_ord = db.query(
             "SELECT COALESCE(MAX(sort_order), -1) FROM event_handlers WHERE event_id = ?",
@@ -784,7 +1191,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/event_handlers/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid event handler id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("event handler")) };
         if method == "PUT" {
             let obj = parse_json_object(body)?;
             let body_txt = opt_str(&obj, "body_txt").unwrap_or_default();
@@ -824,7 +1231,7 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/delegations/") {
-        let id: i64 = id_s.parse().map_err(|_| "invalid delegation id")?;
+        let Some(id) = path_id(id_s) else { return Ok(no_such("delegation")) };
         if method == "DELETE" {
             db.execute("DELETE FROM delegations WHERE id = ?", &[BindVal::Int(id)])?;
             return Ok(changed_or_not_found(db));
@@ -834,180 +1241,384 @@ fn route(method: &str, path: &str, body: &str, db: &Db) -> Result<Routed, String
     Ok(Routed::NotFound("not found".to_string()))
 }
 
-/// Optimizes the DB spec and keeps the rewrite only if every layer still parses, resolves
-/// and passes sema, and no layer gains a finding it did not have before.
-fn optimize_db_verified(db: &Db) -> Result<Vec<optimize::OptChange>, String> {
-    let original_src = db.render_all_bspec()?;
-    let before = verify_all_layers(db, &original_src).map_err(|e| format!("cannot optimize: {}", e))?;
-    let mut spec = Spec::default();
-    parser::parse_into_spec("db.bspec", &original_src, &mut spec)?;
-    let changes = optimize::optimize_spec(&mut spec);
-    if changes.is_empty() {
-        return Ok(changes);
+fn current_version(db: &Db, state_cache: &mut StateCache) -> Reply {
+    match state_cache.snapshot(db) {
+        Ok(snapshot) => Reply::Version(snapshot.version),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
     }
-    db.replace_from_spec_if(&spec, || {
-        let optimized_src = db.render_all_bspec()?;
-        let after = verify_all_layers(db, &optimized_src).map_err(|e| format!("optimization rejected: {}", e))?;
-        for (layer, after_findings) in &after {
-            let before_findings = before
-                .iter()
-                .find(|(name, _)| name == layer)
-                .map_or(&[][..], |(_, findings)| findings.as_slice());
-            if let Some(f) = optimize::findings_introduced(before_findings, after_findings).first() {
-                return Err(format!(
-                    "optimization rejected: layer '{}' would gain [{}] {}: {}",
-                    layer, f.kind, f.subject, f.message
+}
+
+/// Stores a prepared optimization (see `optimization::apply`) and answers with the state
+/// plus `"opt_changes"`. Runs in the task's write transaction, so the spec the optimization
+/// is compared with is the one it replaces.
+fn apply_optimization(prepared: &Option<Box<PreparedOptimization>>, shown_layer: Option<&str>, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let changes: &[OptChange] = match prepared {
+        None => &[],
+        Some(prepared) => {
+            state_cache.forget_snapshot();
+            match optimization::apply(db, prepared) {
+                Ok(()) => &prepared.changes,
+                Err(NotApplied::SpecChanged) => {
+                    return Reply::Done(Response::error(
+                        "409 Conflict",
+                        "the spec changed while it was being optimized; nothing was changed, optimize again",
+                    ))
+                }
+                Err(NotApplied::Failed(e)) => return Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
+            }
+        }
+    };
+    match state_cache.state(db, shown_layer, opt_changes_json(changes)) {
+        Ok(state) => Reply::State(state),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
+    }
+}
+
+fn current_state_seq(db: &Db, state_cache: &mut StateCache) -> Reply {
+    match state_cache.snapshot(db) {
+        Ok(snapshot) => Reply::StateSeq(snapshot.seq),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
+    }
+}
+
+/// Stores an import checked off the DB thread (see `import::apply`) unless its client based
+/// it on a spec that has been written since, and answers with the state plus
+/// `"overwritten_writes"` (writes made while it was checked, now replaced). Runs in the
+/// task's write transaction, so no write can land between the base check and the store.
+fn apply_import(prepared: &PreparedImport, shown_layer: Option<&str>, base: ImportBase, db: &Db, state_cache: &mut StateCache) -> Reply {
+    let current_seq = match state_cache.snapshot(db) {
+        Ok(snapshot) => snapshot.seq,
+        Err(e) => return Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
+    };
+    let overwritten_writes = match base {
+        ImportBase::ClientSaw { state_seq, server_id } => {
+            if server_id != server_instance_id() || state_seq != current_seq {
+                return Reply::Done(Response::error(
+                    "409 Conflict",
+                    "the spec changed since you opened the import dialog; nothing was imported, reload and import again",
                 ));
             }
+            0
         }
-        Ok(())
-    })?;
-    Ok(changes)
-}
-
-/// Findings per layer; an error if any layer fails to parse, resolve or pass sema.
-fn verify_all_layers(db: &Db, all_src: &str) -> Result<Vec<(String, Vec<VerifyFinding>)>, String> {
-    let mut per_layer = Vec::new();
-    for layer in db.load_layers()? {
-        let report = verify_layer_from_source(all_src, &layer.name);
-        if let Some(err) = report.errors.first() {
-            return Err(format!("layer '{}' has errors: {}", layer.name, err));
-        }
-        per_layer.push((layer.name, report.findings));
+        ImportBase::CheckStartedAt(seq) => current_seq.saturating_sub(seq),
+    };
+    state_cache.forget_snapshot();
+    if let Err(e) = import::apply(db, prepared) {
+        return Reply::Done(db_error_response("500 Internal Server Error", &e, db));
     }
-    Ok(per_layer)
+    match state_cache.state(db, shown_layer, format!("\"overwritten_writes\":{}", overwritten_writes)) {
+        Ok(state) => Reply::State(state),
+        Err(e) => Reply::Done(db_error_response("500 Internal Server Error", &e, db)),
+    }
 }
 
-/* ---- Live Verification + Full State Serialization ---- */
+/// `"opt_changes":[{"pass","target","description"},...]`.
+fn opt_changes_json(changes: &[OptChange]) -> String {
+    let items: Vec<String> = changes
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"pass\":{},\"target\":{},\"description\":{}}}",
+                json_escape_str(&c.pass),
+                json_escape_str(&c.target),
+                json_escape_str(&c.description)
+            )
+        })
+        .collect();
+    format!("\"opt_changes\":[{}]", items.join(","))
+}
 
+/* ---- Full State Serialization ---- */
+
+/// The spec state as last read from the DB, without verification results.
 #[derive(Clone)]
-struct LayerVerifyReport {
-    ok: bool,
-    elapsed_ms: f64,
-    errors: Vec<String>,
-    findings: Vec<VerifyFinding>,
+struct SpecSnapshot {
+    version: SourceVersion,
+    /// Increases whenever the state differs from the previous snapshot's: with every write
+    /// that changes something, here or by another process (`load`). Responses carry it
+    /// (`"state_seq"`, with `"server_id"`) so a client can drop a response that was
+    /// overtaken by a later one, e.g. a poll started before a write but answered after it.
+    seq: u64,
+    rendered: Arc<RenderedLayers>,
+    /// Where the spec's action and event references point (for deletes and the state JSON).
+    references: Arc<SpecReferences>,
+    /// Each layer's JSON object without its closing brace; `"verify"` is appended last.
+    open_layer_objects: Arc<Vec<String>>,
+    /// The members after `"layers"` (`,"systems":[...],...`), without the closing brace.
+    other_members: Arc<String>,
 }
 
-fn verify_layer_from_source(all_src: &str, layer_name: &str) -> LayerVerifyReport {
-    let start = Instant::now();
-    let mut spec = Spec::default();
-    if let Err(e) = parser::parse_into_spec(layer_name, all_src, &mut spec) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: vec![e],
-            findings: Vec::new(),
-        };
-    }
-    if let Err(errs) = layers::resolve_layers(layer_name, &mut spec, Some(layer_name)) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: errs,
-            findings: Vec::new(),
-        };
-    }
-    if let Err(errs) = sema::sema_check(layer_name, &mut spec) {
-        return LayerVerifyReport {
-            ok: false,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            errors: errs,
-            findings: Vec::new(),
-        };
-    }
-    let findings = verify::verify_spec_collect(
-        layer_name,
-        &spec,
-        VerifyOptions {
-            scope: 3,
-            json_mode: false,
-        },
-    );
-    LayerVerifyReport {
-        ok: findings.is_empty(),
-        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        errors: Vec::new(),
-        findings,
-    }
-}
-
-/// Verification reports for the spec as last rendered. Every state response used to
-/// re-parse and re-verify every layer on the single DB thread, so with many layers even a
-/// GET took seconds and held up all other requests. Reports depend only on the rendered
-/// source, so they stay valid until a write changes it; comparing the whole source (not
-/// a hash) makes a stale hit impossible.
+/// The DB thread's last state snapshot. Rendering a large spec's state takes seconds, so
+/// reads reuse the snapshot until a request other than GET/HEAD arrives, or another process
+/// (`bspec-rs load`) commits to the DB file.
 #[derive(Default)]
-struct VerifyCache {
-    source: String,
-    reports: HashMap<String, LayerVerifyReport>,
+struct StateCache {
+    snapshot: Option<SpecSnapshot>,
+    /// The `state_seq` of the latest snapshot.
+    seq: u64,
+    /// The state JSON parts the latest snapshot was taken with, to tell whether a new
+    /// snapshot shows anything new (else it keeps the `state_seq`).
+    latest_state: Option<(Arc<Vec<String>>, Arc<String>)>,
+    /// Kept across writes so an unchanged source keeps its generation (and cached reports).
+    latest_version: Option<SourceVersion>,
+    /// `PRAGMA data_version` when the DB was last looked at; it changes when another
+    /// connection commits.
+    seen_data_version: Option<i64>,
+    #[cfg(test)]
+    test_hooks: TestHooks,
 }
 
-impl VerifyCache {
-    fn report(&mut self, all_src: &str, layer_name: &str) -> LayerVerifyReport {
-        if self.source != all_src {
-            self.source = all_src.to_string();
-            self.reports.clear();
+/// Code a test runs at the points of a DB task where another connection's commit used to
+/// slip in unnoticed, each once.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    /// After the task was started, before its transaction.
+    before_transaction: Option<Box<dyn FnOnce()>>,
+    /// After the task's transaction began and the DB was checked for external writes.
+    inside_transaction: Option<Box<dyn FnOnce()>>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn run_before_transaction(&mut self) {
+        if let Some(hook) = self.before_transaction.take() {
+            hook();
         }
-        self.reports
-            .entry(layer_name.to_string())
-            .or_insert_with(|| verify_layer_from_source(all_src, layer_name))
-            .clone()
+    }
+
+    fn run_inside_transaction(&mut self) {
+        if let Some(hook) = self.inside_transaction.take() {
+            hook();
+        }
     }
 }
 
-fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, String> {
-    let layers = db.load_layers()?;
-    let layer_sources = layers.iter().map(|l| db.render_layer_bspec(l)).collect::<Result<Vec<_>, _>>()?;
-    let all_bspec = layer_sources.concat();
+/// The numbering a `StateCache` gave out: what the next snapshot's `state_seq` and source
+/// generation are counted from.
+struct Published {
+    seq: u64,
+    latest_state: Option<(Arc<Vec<String>>, Arc<String>)>,
+    latest_version: Option<SourceVersion>,
+}
 
-    let mut out = String::from("{\"layers\":[");
-    for (i, (l, layer_src)) in layers.iter().zip(&layer_sources).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let report = verify_cache.report(&all_bspec, &l.name);
-
-        out.push_str(&format!(
-            "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{},\"verify\":{{",
-            l.id,
-            json_escape_str(&l.name),
-            match &l.parent_name {
-                Some(p) => json_escape_str(p),
-                None => "null".to_string(),
-            },
-            json_escape_str(&l.subsystem),
-            json_escape_str(&layer_src)
-        ));
-        out.push_str(&format!(
-            "\"ok\":{},\"elapsed_ms\":{:.2},\"errors\":[",
-            report.ok, report.elapsed_ms
-        ));
-        for (ei, err) in report.errors.iter().enumerate() {
-            if ei > 0 {
-                out.push(',');
-            }
-            out.push_str(&json_escape_str(err));
-        }
-        out.push_str("],\"findings\":[");
-        for (fi, f) in report.findings.iter().enumerate() {
-            if fi > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"kind\":{},\"subject\":{},\"branch\":{},\"rule\":{},\"message\":{},\"counterexample\":{}}}",
-                json_escape_str(&f.kind),
-                json_escape_str(&f.subject),
-                f.branch.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
-                f.rule.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
-                json_escape_str(&f.message),
-                f.counterexample_json.as_deref().unwrap_or("null"),
-            ));
-        }
-        out.push_str("]}}");
+impl StateCache {
+    fn forget_snapshot(&mut self) {
+        self.snapshot = None;
     }
 
+    fn published(&self) -> Published {
+        Published { seq: self.seq, latest_state: self.latest_state.clone(), latest_version: self.latest_version.clone() }
+    }
+
+    /// Forgets what a task whose transaction was rolled back saw, numbering included: a
+    /// snapshot of its write advanced `state_seq` (and the source generation) for a spec
+    /// that was never stored, and the next read, seeing the old spec again, would advance
+    /// it once more, so clients would see a change that did not happen.
+    fn discard_task(&mut self, published: Published) {
+        self.forget_snapshot();
+        self.seq = published.seq;
+        self.latest_state = published.latest_state;
+        self.latest_version = published.latest_version;
+    }
+
+    /// Drops the snapshot if another process committed to the DB since it was last looked
+    /// at: serving it would show a spec that is gone, check writes against it, and let an
+    /// import based on it pass the `base_state_seq` check. Must run inside the task's
+    /// transaction (see `run_db_task`): a commit after an earlier check went unnoticed.
+    fn notice_external_writes(&mut self, db: &Db) -> Result<(), String> {
+        let version = db.data_version()?;
+        if self.seen_data_version.is_some_and(|seen| seen != version) {
+            self.forget_snapshot();
+        }
+        self.seen_data_version = Some(version);
+        Ok(())
+    }
+
+    /// The current snapshot, read from the DB if a write invalidated it.
+    fn snapshot(&mut self, db: &Db) -> Result<SpecSnapshot, String> {
+        if let Some(snapshot) = &self.snapshot {
+            return Ok(snapshot.clone());
+        }
+        let snapshot = self.read_snapshot(db)?;
+        self.snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// The state for a response; `extra_members` (`"key":value,...`) are added at the top level.
+    fn state(&mut self, db: &Db, requested_layer: Option<&str>, extra_members: String) -> Result<StateReply, String> {
+        let snapshot = self.snapshot(db)?;
+        let names = &snapshot.version.layer_names;
+        let shown_layer = requested_layer
+            .filter(|requested| names.iter().any(|name| name == requested))
+            .map(str::to_string)
+            .or_else(|| names.first().cloned());
+        Ok(StateReply { snapshot, extra_members, shown_layer })
+    }
+
+    fn read_snapshot(&mut self, db: &Db) -> Result<SpecSnapshot, String> {
+        let rendered = RenderedLayers::read(db)?;
+        self.snapshot_of(db, rendered)
+    }
+
+    /// The snapshot of the DB whose layers render as `rendered`.
+    fn snapshot_of(&mut self, db: &Db, rendered: RenderedLayers) -> Result<SpecSnapshot, String> {
+        let open_layer_objects = rendered
+            .layers
+            .iter()
+            .zip(&rendered.sources)
+            .map(|(l, layer_src)| {
+                format!(
+                    "{{\"id\":{},\"name\":{},\"parent_name\":{},\"subsystem\":{},\"bspec\":{}",
+                    l.id,
+                    json_escape_str(&l.name),
+                    l.parent_name.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+                    json_escape_str(&l.subsystem),
+                    json_escape_str(layer_src)
+                )
+            })
+            .collect();
+        let layer_names = rendered.layers.iter().map(|l| l.name.clone()).collect();
+        let references = SpecReferences::read(db, &rendered)?;
+        let open_layer_objects = Arc::new(open_layer_objects);
+        let other_members = Arc::new(state_members_after_layers(db, &references)?);
+        Ok(SpecSnapshot {
+            seq: self.seq_for(&open_layer_objects, &other_members),
+            version: self.version_of(rendered.source(), layer_names),
+            rendered: Arc::new(rendered),
+            references: Arc::new(references),
+            open_layer_objects,
+            other_members,
+        })
+    }
+
+    /// The `state_seq` of a snapshot with this state JSON: the latest one's if the state is
+    /// the same (a write that changed nothing, e.g. a 404 delete), else the next one.
+    fn seq_for(&mut self, open_layer_objects: &Arc<Vec<String>>, other_members: &Arc<String>) -> u64 {
+        let unchanged = self
+            .latest_state
+            .as_ref()
+            .is_some_and(|(layers, others)| layers == open_layer_objects && others == other_members);
+        if !unchanged {
+            self.seq += 1;
+            self.latest_state = Some((Arc::clone(open_layer_objects), Arc::clone(other_members)));
+        }
+        self.seq
+    }
+
+    /// Numbers rendered sources for the verifier (see `SourceVersion`).
+    fn version_of(&mut self, source: String, layer_names: Vec<String>) -> SourceVersion {
+        if let Some(latest) = &self.latest_version {
+            if *latest.source == *source {
+                return latest.clone();
+            }
+        }
+        let generation = self.latest_version.as_ref().map_or(1, |v| v.generation + 1);
+        let version = SourceVersion { generation, source: Arc::from(source), layer_names: Arc::new(layer_names) };
+        self.latest_version = Some(version.clone());
+        version
+    }
+}
+
+/// Distinguishes this server process from earlier ones, whose `state_seq` started over.
+fn server_instance_id() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        // Kept below 2^53 so JavaScript reads it exactly.
+        (nanos ^ ((std::process::id() as u64) << 40)) & ((1 << 53) - 1)
+    })
+}
+
+/// A state response still waiting for verification results.
+struct StateReply {
+    snapshot: SpecSnapshot,
+    extra_members: String,
+    /// The layer whose verification details are included: the requested one if it exists,
+    /// else the first.
+    shown_layer: Option<String>,
+}
+
+impl StateReply {
+    /// Adds verification: details for the shown layer (waiting up to `VERIFY_WAIT` for it)
+    /// and whatever is already known about the others. Other layers carry only a summary,
+    /// so a finding shared by many views is sent once rather than once per view.
+    fn finish(self, verifier: &VerifyService) -> Response {
+        let version = &self.snapshot.version;
+        let shown_report = self
+            .shown_layer
+            .as_deref()
+            .and_then(|layer| verifier.report_within(version, layer, VERIFY_WAIT));
+        let mut body = String::from("{\"layers\":[");
+        for (i, (name, object)) in version.layer_names.iter().zip(self.snapshot.open_layer_objects.iter()).enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(object);
+            body.push_str(",\"verify\":");
+            if self.shown_layer.as_deref() == Some(name.as_str()) {
+                body.push_str(&verify_json(shown_report.as_deref(), true));
+            } else {
+                body.push_str(&verify_json(verifier.cached_report(version, name).as_deref(), false));
+            }
+            body.push('}');
+        }
+        body.push(']');
+        body.push_str(&self.snapshot.other_members);
+        body.push_str(&format!(",\"server_id\":{},\"state_seq\":{}", server_instance_id(), self.snapshot.seq));
+        if !self.extra_members.is_empty() {
+            body.push(',');
+            body.push_str(&self.extra_members);
+        }
+        body.push('}');
+        Response { status: "200 OK", content_type: "application/json", body }
+    }
+}
+
+/// A layer's `"verify"` member. `status` is `verified`, `errors` (the view does not parse,
+/// resolve or pass sema), `budget_exceeded` (findings so far only) or `pending` (not
+/// verified yet; ask again). With `details`, errors and up to `MAX_FINDINGS_PER_RESPONSE`
+/// findings are listed; `finding_count` is the number of distinct findings.
+fn verify_json(report: Option<&LayerReport>, details: bool) -> String {
+    let Some(report) = report else {
+        return "{\"status\":\"pending\",\"ok\":null,\"elapsed_ms\":null,\"errors\":[],\"findings\":[],\"finding_count\":null,\"details\":false}".to_string();
+    };
+    let (errors, findings): (&[String], &[VerifyFinding]) = if details {
+        (&report.errors, &report.findings[..report.findings.len().min(MAX_FINDINGS_PER_RESPONSE)])
+    } else {
+        (&[], &[])
+    };
+    let errors_json: Vec<String> = errors.iter().map(|e| json_escape_str(e)).collect();
+    let findings_json: Vec<String> = findings.iter().map(finding_json).collect();
+    format!(
+        "{{\"status\":\"{}\",\"ok\":{},\"elapsed_ms\":{:.2},\"errors\":[{}],\"findings\":[{}],\"finding_count\":{},\"details\":{}}}",
+        report.status.as_str(),
+        report.ok(),
+        report.elapsed_ms,
+        errors_json.join(","),
+        findings_json.join(","),
+        report.finding_count,
+        details
+    )
+}
+
+fn finding_json(f: &VerifyFinding) -> String {
+    format!(
+        "{{\"kind\":{},\"subject\":{},\"branch\":{},\"rule\":{},\"message\":{},\"counterexample\":{}}}",
+        json_escape_str(&f.kind),
+        json_escape_str(&f.subject),
+        f.branch.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+        f.rule.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()),
+        json_escape_str(&f.message),
+        f.counterexample_json.as_deref().unwrap_or("null"),
+    )
+}
+
+/// `,"systems":[...],...,"delegations":[...]`: every table of the state except layers.
+fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<String, String> {
+    let mut out = String::new();
     // Systems
-    out.push_str("],\"systems\":[");
+    out.push_str(",\"systems\":[");
     let systems = db.query("SELECT id, layer_id, name, groups_csv FROM systems ORDER BY id", &[], |r| {
         (r.int(0), r.int(1), r.text(2), r.text(3))
     })?;
@@ -1139,8 +1750,8 @@ fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, S
     for (i, (id, lid, name, act, params, body)) in perms.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"action_name\":{},\"params_csv\":{},\"body\":{}}}",
-            id, lid, json_escape_str(name), json_escape_str(act), json_escape_str(params), json_escape_str(body)
+            "{{\"id\":{},\"layer_id\":{},\"name\":{},\"action_name\":{},{},\"params_csv\":{},\"body\":{}}}",
+            id, lid, json_escape_str(name), json_escape_str(act), references.permission_json(*id), json_escape_str(params), json_escape_str(body)
         ));
     }
 
@@ -1151,22 +1762,25 @@ fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, S
         &[],
         |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.int(5) != 0, r.text(6), r.text(7), r.text(8), r.text(9), r.text(10)),
     )?;
+    let branches_of = db.query_grouped(
+        "SELECT action_id, id, category, subcode, spawns_csv, body_txt FROM action_branches ORDER BY sort_order, id",
+        &[],
+        |r| (r.int(1), r.text(2), r.opt_text(3), r.text(4), r.text(5)),
+    )?;
     for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},\"branches\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},{},\"branches\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv),
+            references.declaration_json(MemberKind::Action, *id)
         ));
-        let branches = db.query(
-            "SELECT id, category, subcode, spawns_csv, body_txt FROM action_branches WHERE action_id = ? ORDER BY sort_order, id",
-            &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
-        )?;
+        let branches = branches_of.get(id).map_or(&[][..], Vec::as_slice);
         for (bi, (bid, cat, sub, sp, body_txt)) in branches.iter().enumerate() {
             if bi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
-                bid, json_escape_str(cat), json_escape_str(sub), json_escape_str(sp), json_escape_str(body_txt)
+                "{{\"id\":{},\"category\":{},\"subcode\":{},\"spawns_csv\":{},\"body_txt\":{},{}}}",
+                bid, json_escape_str(cat), sub.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string()), json_escape_str(sp), json_escape_str(body_txt),
+                references.outcome_json(MemberKind::Action, *id, bi)
             ));
         }
         out.push_str("]}");
@@ -1179,22 +1793,25 @@ fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, S
         &[],
         |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
     )?;
+    let handlers_of = db.query_grouped(
+        "SELECT event_id, id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers ORDER BY sort_order, id",
+        &[],
+        |r| (r.int(1), r.text(2), r.text(3), r.text(4), r.text(5)),
+    )?;
     for (i, (id, lid, sys_name, name, is_idem, idem_key, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},\"handlers\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv)
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},{},\"handlers\":[",
+            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv),
+            references.declaration_json(MemberKind::Event, *id)
         ));
-        let handlers = db.query(
-            "SELECT id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers WHERE event_id = ? ORDER BY sort_order, id",
-            &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2), r.text(3), r.text(4)),
-        )?;
+        let handlers = handlers_of.get(id).map_or(&[][..], Vec::as_slice);
         for (hi, (hid, st, cl, sp, body_txt)) in handlers.iter().enumerate() {
             if hi > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{},\"body_txt\":{}}}",
-                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp), json_escape_str(body_txt)
+                "{{\"id\":{},\"state_name\":{},\"calls_csv\":{},\"spawns_csv\":{},\"body_txt\":{},{}}}",
+                hid, json_escape_str(st), json_escape_str(cl), json_escape_str(sp), json_escape_str(body_txt),
+                references.outcome_json(MemberKind::Event, *id, hi)
             ));
         }
         out.push_str("]}");
@@ -1215,7 +1832,7 @@ fn build_state_json(db: &Db, verify_cache: &mut VerifyCache) -> Result<String, S
         ));
     }
 
-    out.push_str("]}");
+    out.push(']');
     Ok(out)
 }
 
@@ -1431,5 +2048,350 @@ fn req_i64(m: &HashMap<String, JsonVal>, k: &str) -> Result<i64, String> {
     match m.get(k) {
         Some(JsonVal::Num(n)) => Ok(*n),
         _ => Err(format!("missing integer field '{}'", k)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            path: "/api/rules".to_string(),
+            shown_layer: None,
+            headers: Vec::new(),
+            body: String::new(),
+        }
+    }
+
+    fn status_of(reply: Reply) -> &'static str {
+        match reply {
+            Reply::Done(response) => response.status,
+            Reply::State(_) => "state",
+            Reply::Version(_) => "version",
+            Reply::StateSeq(_) => "state_seq",
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// A connection slot is given back when its holder is dropped, which also happens when
+    /// a connection thread unwinds from a panic (not exercised here: dev builds use the
+    /// Cranelift backend, where a panic aborts instead of unwinding).
+    #[test]
+    fn a_connection_slot_is_given_back_when_dropped() {
+        let open_connections = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<ConnectionSlot> = (0..3).map(|_| ConnectionSlot::take(&open_connections)).collect();
+        assert_eq!(open_connections.load(Ordering::SeqCst), 3);
+        let holder = thread::spawn(move || drop(slots));
+        holder.join().unwrap();
+        assert_eq!(open_connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// A request still queued when its client gives up is withdrawn: it gets 503 and the
+    /// DB thread can no longer start it.
+    #[test]
+    fn a_withdrawn_request_never_runs() {
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let status = status_of(run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, SHORT));
+        assert_eq!(status, "503 Service Unavailable");
+        let job = queue.recv().unwrap();
+        assert!(job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_err());
+    }
+
+    /// A started request that outlives every wait is reported as 504 "result unknown",
+    /// never as the retryable 503, because it may still commit.
+    #[test]
+    fn a_started_request_is_never_answered_with_try_again() {
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let db_thread = thread::spawn(move || {
+            let job = queue.recv().unwrap();
+            assert!(job.lifecycle.compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+            thread::sleep(SHORT * 4);
+            let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
+        });
+        let reply = run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, SHORT);
+        assert_eq!(status_of(reply), "504 Gateway Timeout");
+        db_thread.join().unwrap();
+
+        // Started but finished within the running wait: the client gets the real result.
+        let (jobs, queue) = mpsc::channel::<DbJob>();
+        let db_thread = thread::spawn(move || {
+            let job = queue.recv().unwrap();
+            job.lifecycle.store(STARTED, Ordering::SeqCst);
+            thread::sleep(SHORT * 2);
+            let _ = job.reply.send(Reply::Done(Response::error("200 OK", "committed")));
+        });
+        let reply = run_on_db_thread(DbTask::Http(request()), &jobs, SHORT, Duration::from_secs(10));
+        assert_eq!(status_of(reply), "200 OK");
+        db_thread.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+
+    /// Shrinks a socket buffer so a test can fill it quickly (Linux constants).
+    #[cfg(target_os = "linux")]
+    fn set_buffer_size(stream: &TcpStream, option: i32, bytes: i32) {
+        use std::os::fd::AsRawFd;
+        const SOL_SOCKET: i32 = 1;
+        let value = bytes;
+        let rc = unsafe { setsockopt(stream.as_raw_fd(), SOL_SOCKET, option, &value as *const i32 as *const _, 4) };
+        assert_eq!(rc, 0);
+    }
+
+    /// A client that never reads cannot hold the connection past the response deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_does_not_read_is_cut_off_at_the_deadline() {
+        const SO_SNDBUF: i32 = 7;
+        const SO_RCVBUF: i32 = 8;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_buffer_size(&client, SO_RCVBUF, 4096);
+        let (mut server_side, _) = listener.accept().unwrap();
+        set_buffer_size(&server_side, SO_SNDBUF, 4096);
+        let response = Response { status: "200 OK", content_type: "application/json", body: "x".repeat(8 * 1024 * 1024) };
+        let started = Instant::now();
+        write_response_by(&mut server_side, &response, true, started + Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(5), "{:?}", elapsed);
+        drop(client);
+    }
+
+    #[test]
+    fn query_parameters_are_decoded() {
+        assert_eq!(query_param("a=1&layer=eng%5Fx", "layer").as_deref(), Some("eng_x"));
+        assert_eq!(query_param("layer=a+b%zz", "layer").as_deref(), Some("a b%zz"));
+        assert_eq!(query_param("other=1", "layer"), None);
+    }
+
+    /// A spec stored by an older version may fail checks added since (e.g. new sema rules);
+    /// the studio must still serve it and show the errors.
+    #[test]
+    fn stored_specs_that_no_longer_check_are_shown_with_their_errors() {
+        let db = Db::open(":memory:").unwrap();
+        db.exec(
+            "INSERT INTO layers (id, name) VALUES (1, 'old');
+             INSERT INTO rules (layer_id, name, body) VALUES (1, 'R', 'forall x: Missing => true');",
+        )
+        .unwrap();
+        let mut cache = StateCache::default();
+        let state = cache.state(&db, None, String::new()).unwrap();
+        let body = state.finish(&VerifyService::start()).body;
+        assert!(body.contains("\"status\":\"errors\",\"ok\":false"), "{}", body);
+        assert!(body.contains("Missing"), "{}", body);
+    }
+
+    /// An import is stored over writes made while it was checked only when its client did
+    /// not base it on a spec version, and then the response counts them; one based on an
+    /// older version is refused (409) and changes nothing.
+    #[test]
+    fn an_import_never_silently_overwrites_writes_made_while_it_was_checked() {
+        let db = Db::open(":memory:").unwrap();
+        db.exec("INSERT INTO layers (id, name) VALUES (1, 'base');").unwrap();
+        let mut cache = StateCache::default();
+        let seq_at_check_start = cache.snapshot(&db).unwrap().seq;
+        // Prepared by hand: `import::prepare` checks one import at a time, and its own tests
+        // hold that slot.
+        let spec = db::parse_source("t.bspec", "layer base\nresource R { states { A } initial A }\n").unwrap();
+        let scratch = Db::open(":memory:").unwrap();
+        scratch.store_exactly(&spec).unwrap();
+        let prepared = PreparedImport { spec, stored_source: scratch.render_all_bspec().unwrap() };
+
+        // A write acknowledged while the import was being checked.
+        let mut edit = request();
+        edit.body = "{\"layer_id\":1,\"name\":\"Concurrent\",\"body\":\"true\"}".to_string();
+        assert_eq!(status_of(execute_request(&edit, &db, &mut cache)), "state");
+        let has_edit = |db: &Db| db.render_all_bspec().unwrap().contains("Concurrent");
+
+        let stale = ImportBase::ClientSaw { state_seq: seq_at_check_start, server_id: server_instance_id() };
+        assert_eq!(status_of(apply_import(&prepared, None, stale, &db, &mut cache)), "409 Conflict");
+        assert!(has_edit(&db), "a refused import changed the spec");
+        let other_server = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: server_instance_id() ^ 1 };
+        assert_eq!(status_of(apply_import(&prepared, None, other_server, &db, &mut cache)), "409 Conflict");
+
+        let Reply::State(state) = apply_import(&prepared, None, ImportBase::CheckStartedAt(seq_at_check_start), &db, &mut cache) else {
+            panic!("import without a base was not stored");
+        };
+        assert_eq!(state.extra_members, "\"overwritten_writes\":1");
+        assert!(!has_edit(&db));
+
+        let current = ImportBase::ClientSaw { state_seq: cache.snapshot(&db).unwrap().seq, server_id: server_instance_id() };
+        assert_eq!(status_of(apply_import(&prepared, None, current, &db, &mut cache)), "state");
+    }
+
+    /// A DB file (two connections cannot share an in-memory DB), removed when dropped.
+    struct TempDb {
+        path: String,
+    }
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("bspec-web-unit-{}-{}.db", std::process::id(), tag));
+            let _ = std::fs::remove_file(&path);
+            TempDb { path: path.to_str().unwrap().to_string() }
+        }
+
+        /// A connection like the studio's, holding `source`.
+        fn open_with(&self, source: &str) -> Db {
+            let db = Db::open(&self.path).unwrap();
+            db.store_exactly(&db::parse_source("t.bspec", source).unwrap()).unwrap();
+            db
+        }
+
+        /// Another process's connection that gives up at once on a lock instead of waiting.
+        fn other_process(&self) -> Db {
+            let db = Db::open(&self.path).unwrap();
+            db.exec("PRAGMA busy_timeout = 0;").unwrap();
+            db
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-journal", self.path));
+        }
+    }
+
+    fn http(method: &str, path: &str, body: &str) -> DbTask {
+        DbTask::Http(Request { method: method.to_string(), path: path.to_string(), body: body.to_string(), ..request() })
+    }
+
+    const TWO_ACTIONS: &str = "layer base\nresource R { states { A } initial A }\nsystem Pay\n\
+                               action F(r: R) { on Ok }\naction G(r: R) { on Ok }\n";
+
+    /// Another process makes `G` call `F` after a delete of `F` was started but before it
+    /// took the write lock. The delete must see that call and refuse (409): it used to check
+    /// for external writes first and then write over a spec it had not seen, leaving `calls F`
+    /// dangling.
+    #[test]
+    fn a_write_never_applies_over_an_external_commit_it_did_not_see() {
+        let file = TempDb::new("unseen-commit");
+        let db = file.open_with(TWO_ACTIONS);
+        // Opened first: opening a connection may write to the DB (schema upgrades).
+        let other = file.other_process();
+        let mut cache = StateCache::default();
+        assert_eq!(status_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), "state");
+        assert!(cache.snapshot.is_some(), "the delete below must start from a cached snapshot");
+
+        let f = db.query("SELECT id FROM actions WHERE name = 'F'", &[], |r| r.int(0)).unwrap()[0];
+        cache.test_hooks.before_transaction = Some(Box::new(move || {
+            other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]).unwrap();
+        }));
+        let reply = run_db_task(http("DELETE", &format!("/api/actions/{}", f), ""), &db, &mut cache);
+        assert_eq!(status_of(reply), "409 Conflict");
+        assert!(db.render_all_bspec().unwrap().contains("action F("), "F was deleted while G calls it");
+    }
+
+    /// While a task runs, from the check for external writes until it ends, no other process
+    /// can commit: neither during a write (whose checks would be stale) nor during a read
+    /// (whose response would mix two DB versions).
+    #[test]
+    fn other_processes_cannot_commit_while_a_task_runs() {
+        let file = TempDb::new("no-commit-inside");
+        let db = file.open_with(TWO_ACTIONS);
+        let mut cache = StateCache::default();
+        let tasks = [
+            ("GET", "/api/state", String::new()),
+            ("POST", "/api/rules", "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}".to_string()),
+        ];
+        for (method, path, body) in tasks {
+            let other = file.other_process();
+            let attempt = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let record = std::rc::Rc::clone(&attempt);
+            cache.test_hooks.inside_transaction = Some(Box::new(move || {
+                let outcome = other.execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]);
+                *record.borrow_mut() = Some((outcome, other.take_contention()));
+            }));
+            assert_eq!(status_of(run_db_task(http(method, path, &body), &db, &mut cache)), "state", "{} {}", method, path);
+            let (outcome, contended) = attempt.borrow_mut().take().expect("hook ran");
+            assert!(outcome.is_err() && contended, "{} {}: {:?}", method, path, outcome);
+        }
+        assert!(!db.render_all_bspec().unwrap().contains("calls F"));
+        file.other_process().execute("UPDATE actions SET calls_csv = 'F' WHERE name = 'G'", &[]).expect("unlocked after the tasks");
+    }
+
+    /// A write that cannot get the DB's lock because another process holds it is answered
+    /// 503 ("not applied, retry"), not 400 as if the request were wrong; reads still work.
+    #[test]
+    fn writes_blocked_by_another_process_are_answered_not_applied() {
+        let file = TempDb::new("blocked-write");
+        let db = file.open_with(TWO_ACTIONS);
+        db.exec("PRAGMA busy_timeout = 50;").unwrap();
+        let mut cache = StateCache::default();
+        let other = file.other_process();
+        other.begin_write().unwrap();
+
+        let rule = "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}";
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "503 Service Unavailable");
+        let spec = db::parse_source("t.bspec", "layer base\n").unwrap();
+        let scratch = Db::open(":memory:").unwrap();
+        scratch.store_exactly(&spec).unwrap();
+        let prepared = Box::new(PreparedImport { spec, stored_source: scratch.render_all_bspec().unwrap() });
+        let import = DbTask::ApplyImport { prepared, shown_layer: None, base: ImportBase::CheckStartedAt(0) };
+        assert_eq!(status_of(run_db_task(import, &db, &mut cache)), "503 Service Unavailable");
+        assert_eq!(status_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), "state");
+
+        other.rollback();
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "state");
+    }
+
+    /// A request whose text looks like the old contention marker is still a bad request:
+    /// contention used to be read from the error message, which quotes the request.
+    #[test]
+    fn request_text_cannot_make_an_error_look_like_lock_contention() {
+        let file = TempDb::new("forged-contention");
+        let db = file.open_with(TWO_ACTIONS);
+        let mut cache = StateCache::default();
+        let rule = "{\"layer_id\":1,\"name\":\"x [lock contention]\",\"body\":\"no_such_name > 0\"}";
+        let reply = run_db_task(http("POST", "/api/rules", rule), &db, &mut cache);
+        assert_eq!(status_of(reply), "400 Bad Request");
+    }
+
+    fn state_seq_of(reply: Reply) -> u64 {
+        match reply {
+            Reply::State(state) => state.snapshot.seq,
+            other => panic!("expected a state, got {}", status_of(other)),
+        }
+    }
+
+    /// A write whose COMMIT fails (another process is still reading) changed nothing, so the
+    /// `state_seq` must not move: it used to keep the step the write's snapshot took, and the
+    /// next read stepped again, so clients saw two changes where there was none.
+    #[test]
+    fn a_failed_commit_leaves_the_state_sequence_alone() {
+        let file = TempDb::new("failed-commit");
+        let db = file.open_with(TWO_ACTIONS);
+        db.exec("PRAGMA busy_timeout = 50;").unwrap();
+        let mut cache = StateCache::default();
+        let seq = state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache));
+
+        // A reader's shared lock lets the write begin but not commit.
+        let other = file.other_process();
+        other.begin_read().unwrap();
+        other.layer_count().unwrap();
+        let rule = "{\"layer_id\":1,\"name\":\"Mine\",\"body\":\"true\"}";
+        assert_eq!(status_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), "503 Service Unavailable");
+        other.rollback();
+
+        assert_eq!(state_seq_of(run_db_task(http("GET", "/api/state", ""), &db, &mut cache)), seq);
+        assert!(!db.render_all_bspec().unwrap().contains("Mine"), "the write was not committed");
+        // The next real change is the next step.
+        assert_eq!(state_seq_of(run_db_task(http("POST", "/api/rules", rule), &db, &mut cache)), seq + 1);
+    }
+
+    #[test]
+    fn import_bases_are_read_from_the_request() {
+        assert_eq!(import_request("{\"bspec\":\"x\"}").unwrap(), ("x".to_string(), None));
+        assert_eq!(
+            import_request("{\"bspec\":\"x\",\"base_state_seq\":7,\"base_server_id\":9}").unwrap().1,
+            Some(ImportBase::ClientSaw { state_seq: 7, server_id: 9 })
+        );
+        assert!(import_request("{\"bspec\":\"x\",\"base_state_seq\":\"7\",\"base_server_id\":9}").is_err());
     }
 }

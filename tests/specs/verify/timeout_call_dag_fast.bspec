@@ -1,0 +1,44 @@
+// Perf: each action calls the next twice and only the leaf has a timeout. The critical path
+// through callees without timeouts is memoized per action (2^40 ms, saturating arithmetic).
+// expect: finding TIMEOUT_BUDGET_EXCEEDED
+action A40() timeout 1ms { on ResourceUnavailable on Timeout on Ok }
+action A39() { on ResourceUnavailable on Timeout on Ok { call A40() call A40() } }
+action A38() { on ResourceUnavailable on Timeout on Ok { call A39() call A39() } }
+action A37() { on ResourceUnavailable on Timeout on Ok { call A38() call A38() } }
+action A36() { on ResourceUnavailable on Timeout on Ok { call A37() call A37() } }
+action A35() { on ResourceUnavailable on Timeout on Ok { call A36() call A36() } }
+action A34() { on ResourceUnavailable on Timeout on Ok { call A35() call A35() } }
+action A33() { on ResourceUnavailable on Timeout on Ok { call A34() call A34() } }
+action A32() { on ResourceUnavailable on Timeout on Ok { call A33() call A33() } }
+action A31() { on ResourceUnavailable on Timeout on Ok { call A32() call A32() } }
+action A30() { on ResourceUnavailable on Timeout on Ok { call A31() call A31() } }
+action A29() { on ResourceUnavailable on Timeout on Ok { call A30() call A30() } }
+action A28() { on ResourceUnavailable on Timeout on Ok { call A29() call A29() } }
+action A27() { on ResourceUnavailable on Timeout on Ok { call A28() call A28() } }
+action A26() { on ResourceUnavailable on Timeout on Ok { call A27() call A27() } }
+action A25() { on ResourceUnavailable on Timeout on Ok { call A26() call A26() } }
+action A24() { on ResourceUnavailable on Timeout on Ok { call A25() call A25() } }
+action A23() { on ResourceUnavailable on Timeout on Ok { call A24() call A24() } }
+action A22() { on ResourceUnavailable on Timeout on Ok { call A23() call A23() } }
+action A21() { on ResourceUnavailable on Timeout on Ok { call A22() call A22() } }
+action A20() { on ResourceUnavailable on Timeout on Ok { call A21() call A21() } }
+action A19() { on ResourceUnavailable on Timeout on Ok { call A20() call A20() } }
+action A18() { on ResourceUnavailable on Timeout on Ok { call A19() call A19() } }
+action A17() { on ResourceUnavailable on Timeout on Ok { call A18() call A18() } }
+action A16() { on ResourceUnavailable on Timeout on Ok { call A17() call A17() } }
+action A15() { on ResourceUnavailable on Timeout on Ok { call A16() call A16() } }
+action A14() { on ResourceUnavailable on Timeout on Ok { call A15() call A15() } }
+action A13() { on ResourceUnavailable on Timeout on Ok { call A14() call A14() } }
+action A12() { on ResourceUnavailable on Timeout on Ok { call A13() call A13() } }
+action A11() { on ResourceUnavailable on Timeout on Ok { call A12() call A12() } }
+action A10() { on ResourceUnavailable on Timeout on Ok { call A11() call A11() } }
+action A9() { on ResourceUnavailable on Timeout on Ok { call A10() call A10() } }
+action A8() { on ResourceUnavailable on Timeout on Ok { call A9() call A9() } }
+action A7() { on ResourceUnavailable on Timeout on Ok { call A8() call A8() } }
+action A6() { on ResourceUnavailable on Timeout on Ok { call A7() call A7() } }
+action A5() { on ResourceUnavailable on Timeout on Ok { call A6() call A6() } }
+action A4() { on ResourceUnavailable on Timeout on Ok { call A5() call A5() } }
+action A3() { on ResourceUnavailable on Timeout on Ok { call A4() call A4() } }
+action A2() { on ResourceUnavailable on Timeout on Ok { call A3() call A3() } }
+action A1() { on ResourceUnavailable on Timeout on Ok { call A2() call A2() } }
+action A0() timeout 1ms { on ResourceUnavailable on Timeout on Ok { call A1() call A1() } }

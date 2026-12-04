@@ -1,0 +1,30 @@
+// The upsert may update any Account row, a included: after it a.bonus is not the
+// pre-state's, so the assume no longer bounds the value added to b.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b, n) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account, n: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(a, b) {
+            assume a.bonus >= 0
+            let u = upsert Account { bonus: 0 - 5 }
+            b.balance = b.balance + a.bonus
+            a.balance = a.balance - 1
+        }
+    }
+}

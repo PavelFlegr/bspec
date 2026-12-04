@@ -1,0 +1,79 @@
+// Covers that must keep counting: a cascade loop may run zero times (then no Card points at
+// the row); a cascade inside the loop that deletes the visited row; a cascade before a
+// conditional `return`; a callee whose `return` comes after its cascade.
+// expect: no-finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+}
+action DropCards(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+        }
+        if a.balance > 0 {
+            return 0
+        }
+        return 1
+    }
+}
+action CloseAll() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "A" locks(Account, Card) {
+            for x in query Account {
+                for c in query Card by(acct == x) {
+                    delete c
+                }
+                delete x
+            }
+        }
+    }
+}
+action Close(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            if a.balance > 0 {
+                return 0
+            }
+            delete a
+        }
+        return 1
+    }
+}
+action CloseVia(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "V" locks(a, Card) {
+            let n = call DropCards(a)
+            delete a
+        }
+    }
+}

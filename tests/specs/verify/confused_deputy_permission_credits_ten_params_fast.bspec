@@ -1,0 +1,31 @@
+// Perf: ten same-type rows whose credits (+n) only the permission's n > 0 proves. Every write
+// was re-proved per aliasing (9 rows: 2 s, 10: INCONCLUSIVE); now one query with the
+// permission's row atoms relaxed settles the credits, and one with unaliased rows the authority.
+// expect: ok
+subsystem S
+layer test
+group Customer
+resource Account {
+ states { Active }
+ initial Active
+ balance : int
+}
+relation owner(Actor, Account)
+permission P0 on F0(actor, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, n) { actor in Customer and n > 0 and (owner(actor, a0) and a0.balance > 0 or owner(actor, a1) and a1.balance > 1 or owner(actor, a2) and a2.balance > 2 or owner(actor, a3) and a3.balance > 3 or owner(actor, a4) and a4.balance > 4 or owner(actor, a5) and a5.balance > 5 or owner(actor, a6) and a6.balance > 6 or owner(actor, a7) and a7.balance > 7 or owner(actor, a8) and a8.balance > 8 or owner(actor, a9) and a9.balance > 9) }
+action F0(a0: Account, a1: Account, a2: Account, a3: Account, a4: Account, a5: Account, a6: Account, a7: Account, a8: Account, a9: Account, n: int) {
+ on Unauthorized on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+ on Ok {
+ tx locks(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+  a0.balance = a0.balance + n
+  a1.balance = a1.balance + n
+  a2.balance = a2.balance + n
+  a3.balance = a3.balance + n
+  a4.balance = a4.balance + n
+  a5.balance = a5.balance + n
+  a6.balance = a6.balance + n
+  a7.balance = a7.balance + n
+  a8.balance = a8.balance + n
+  a9.balance = a9.balance + n
+ }
+ }
+}

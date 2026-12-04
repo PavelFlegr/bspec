@@ -124,6 +124,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
 
     /* Build read-only lookup table for expression checking */
     let ctx = LookupCtx::from_spec(spec);
+    check_parameter_names(names, &ctx, spec, &mut errors);
 
     /* Check rules */
     for rule in &mut spec.rules {
@@ -143,7 +144,12 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         if let Some(ridx) = ctx.resources.iter().position(|r| r.name == lv.res_name) {
             lv.res_idx = Some(ridx);
             let r = &ctx.resources[ridx];
-            if let Some(sidx) = r.states.iter().position(|s| s == &lv.from_state) {
+            let below = |st: &str| ctx.members.state_only_below(&r.name, st, lv.layer_idx);
+            for st in std::iter::once(&lv.from_state).chain(&lv.target_states).filter(|st| below(st)) {
+                errors.push(fmt_err(names, lv.loc, lower_layer_member_error("state", st)));
+            }
+            if below(&lv.from_state) {
+            } else if let Some(sidx) = r.states.iter().position(|s| s == &lv.from_state) {
                 lv.from_state_idx = Some(sidx);
             } else {
                 errors.push(fmt_err(
@@ -156,7 +162,8 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 ));
             }
             for ts in &lv.target_states {
-                if let Some(tidx) = r.states.iter().position(|s| s == ts) {
+                if below(ts) {
+                } else if let Some(tidx) = r.states.iter().position(|s| s == ts) {
                     lv.target_state_idxs.push(tidx);
                 } else {
                     errors.push(fmt_err(
@@ -214,9 +221,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             continue;
         }
         let mut sc = Scope::new();
-        sc.push(&perm.param_names[0], ValueType::Actor);
+        // Parameters carry no individual location; they are reported at the permission.
+        sc.push(&perm.param_names[0], ValueType::Actor, perm.loc);
         for (i, ty) in expected_params.iter().enumerate() {
-            sc.push(&perm.param_names[i + 1], ty.clone());
+            sc.push(&perm.param_names[i + 1], ty.clone(), perm.loc);
         }
         let ty = check_expr(names, &ctx, &mut sc, &mut perm.body, None, &mut errors);
         if ty != ValueType::Unknown && ty != ValueType::Bool {
@@ -287,10 +295,10 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !br.body.is_empty() {
-                let mut sc = Scope::new();
-                sc.push("actor", ValueType::Actor);
+                let mut sc = Scope::for_flow(br.layer_idx);
+                sc.push("actor", ValueType::Actor, act.loc);
                 for p in &act.params {
-                    sc.push(&p._name, p.ty.clone());
+                    sc.push(&p._name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -340,7 +348,11 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
         });
         for h in &mut ev.handlers {
             if let Some(ridx) = primary_res {
+                let state_below = ctx.members.state_only_below(&ctx.resources[ridx].name, &h.state_name, ev.layer_idx);
                 match ctx.resources[ridx].states.iter().position(|s| s == &h.state_name) {
+                    _ if state_below => {
+                        errors.push(fmt_err(names, h.loc, lower_layer_member_error("state", &h.state_name)))
+                    }
                     Some(sidx) => h.state_idx = Some(sidx),
                     None => errors.push(fmt_err(
                         names,
@@ -383,9 +395,9 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 }
             }
             if !h.body.is_empty() {
-                let mut sc = Scope::new();
+                let mut sc = Scope::for_flow(ev.layer_idx);
                 for p in &ev.params {
-                    sc.push(&p._name, p.ty.clone());
+                    sc.push(&p._name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -447,7 +459,49 @@ fn report_duplicates<'a>(
     }
 }
 
+/// Names the language gives a meaning of its own: the built-in types and the acting party.
+const BUILT_IN_TYPE_NAMES: [&str; 5] = ["int", "bool", "key", "Actor", "actor"];
+
+/// Systems, resources and groups share one namespace: a bare name in an expression or type
+/// (`actor == A`, `x: A`, `actor in A`) must mean one thing, and `Actor` / `int` / `bool` /
+/// `key` / `actor` already mean a built-in type or the acting party (`resource Actor` would
+/// silently be the built-in `Actor` type in every parameter declared with it).
+fn check_type_level_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    let declared = spec
+        .systems
+        .iter()
+        .map(|s| ("system", s.name.as_str(), s.loc))
+        .chain(spec.resources.iter().map(|r| ("resource", r.name.as_str(), r.loc)))
+        .chain(spec.groups.iter().map(|g| ("group", g.name.as_str(), g.loc)));
+    let mut seen: Vec<(&str, &str, SrcLoc)> = Vec::new();
+    for (what, name, loc) in declared {
+        if BUILT_IN_TYPE_NAMES.contains(&name) {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!("{} cannot be named '{}': it is a built-in name; rename it", what, name),
+            ));
+        } else if let Some(&(first_what, _, first_loc)) = seen.iter().find(|(kind, n, _)| *n == name && *kind != what) {
+            // Same-kind duplicates are reported by `check_duplicate_names`.
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "{} '{}' has the name of {} '{}' (declared at {}); systems, resources and groups need distinct names",
+                    what,
+                    name,
+                    first_what,
+                    name,
+                    names.at(first_loc)
+                ),
+            ));
+        }
+        seen.push((what, name, loc));
+    }
+}
+
 fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    check_type_level_names(names, spec, errors);
     report_duplicates(names, "resource", spec.resources.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     for r in &spec.resources {
         // States carry no individual location; report them at the resource.
@@ -469,6 +523,8 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
     report_duplicates(names, "rule", spec.rules.iter().map(|r| (r.name.as_str(), r.loc)), errors);
     report_duplicates(names, "liveness property", spec.liveness.iter().map(|l| (l.name.as_str(), l.loc)), errors);
     report_duplicates(names, "permission", spec.permissions.iter().map(|p| (p.name.as_str(), p.loc)), errors);
+    // Action and event names are canonical (`layers::canonicalize_declared_names`), so `F`
+    // after `system Pay` and `Pay.F` collide here.
     report_duplicates(names, "action", spec.actions.iter().map(|a| (a.name.as_str(), a.loc)), errors);
     report_duplicates(names, "event", spec.events.iter().map(|e| (e.name.as_str(), e.loc)), errors);
     for a in &spec.actions {
@@ -507,6 +563,38 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
             p.param_names.iter().map(|n| (n.as_str(), p.loc)),
             errors,
         );
+    }
+}
+
+/// Parameters must not hide a system, a resource type or `actor` (see `reserved_name_error`).
+/// A permission's first parameter is the acting party, so it alone may be called `actor`.
+fn check_parameter_names(names: &SourceNames, ctx: &LookupCtx, spec: &Spec, errors: &mut Vec<String>) {
+    for act in &spec.actions {
+        for p in &act.params {
+            let what = format!("parameter of action '{}'", act.name);
+            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+                errors.push(fmt_err(names, p.loc, err));
+            }
+        }
+    }
+    for ev in &spec.events {
+        for p in &ev.params {
+            let what = format!("parameter of event '{}'", ev.name);
+            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+                errors.push(fmt_err(names, p.loc, err));
+            }
+        }
+    }
+    for perm in &spec.permissions {
+        for (position, param) in perm.param_names.iter().enumerate() {
+            if position == 0 && param == "actor" {
+                continue;
+            }
+            let what = format!("parameter of permission '{}'", perm.name);
+            if let Some(err) = reserved_name_error(ctx, param, &what) {
+                errors.push(fmt_err(names, perm.loc, err));
+            }
+        }
     }
 }
 
@@ -559,46 +647,66 @@ fn check_relation_param(
     ));
 }
 
+/// Most groups a spec may declare. The group closure is an n×n table (and the verifier
+/// adds membership axioms per pair), so a huge hierarchy would stall `load` and the studio.
+const MAX_GROUPS: usize = 1024;
+
+/// Fills `spec.group_closure[i][j]` = group `i` is `j` or (transitively) inside `j`, and
+/// reports unknown parent groups and cycles. One breadth-first walk up the parent links per
+/// group: O(groups × (groups + links)), so a long `group gK in gK+1` chain stays fast.
 fn compute_group_closure(names: &SourceNames, spec: &mut Spec, errors: &mut Vec<String>) {
     let n = spec.groups.len();
-    let mut closure = vec![vec![false; n]; n];
-    for i in 0..n {
-        closure[i][i] = true;
-        for parent in &spec.groups[i].parents {
-            match spec.groups.iter().position(|g| &g.name == parent) {
-                Some(pidx) => closure[i][pidx] = true,
-                None => errors.push(fmt_err(
-                    names,
-                    spec.groups[i].loc,
-                    format!("unknown parent group '{}'", parent),
-                )),
+    if n > MAX_GROUPS {
+        errors.push(fmt_err(
+            names,
+            spec.groups[MAX_GROUPS].loc,
+            format!("too many groups: {} declared, at most {} are supported", n, MAX_GROUPS),
+        ));
+        spec.group_closure = Vec::new();
+        return;
+    }
+    // The first group of a name wins, like every other lookup (duplicates are errors).
+    let mut index_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, g) in spec.groups.iter().enumerate() {
+        index_of.entry(g.name.as_str()).or_insert(i);
+    }
+    let mut parent_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, g) in spec.groups.iter().enumerate() {
+        for parent in &g.parents {
+            match index_of.get(parent.as_str()) {
+                Some(&pidx) => parent_idxs[i].push(pidx),
+                None => errors.push(fmt_err(names, g.loc, format!("unknown parent group '{}'", parent))),
             }
         }
     }
-    for k in 0..n {
-        for i in 0..n {
-            if !closure[i][k] {
-                continue;
-            }
-            for j in 0..n {
-                if closure[k][j] {
-                    closure[i][j] = true;
+
+    let mut closure = vec![vec![false; n]; n];
+    let mut queue: Vec<usize> = Vec::new();
+    for (start, reachable) in closure.iter_mut().enumerate() {
+        reachable[start] = true;
+        queue.clear();
+        queue.push(start);
+        while let Some(g) = queue.pop() {
+            for &p in &parent_idxs[g] {
+                if !reachable[p] {
+                    reachable[p] = true;
+                    queue.push(p);
                 }
             }
         }
     }
+    // One error per group on a cycle (not one per pair: a 1,000-group ring would print
+    // half a million).
     for i in 0..n {
-        for j in (i + 1)..n {
-            if closure[i][j] && closure[j][i] {
-                errors.push(fmt_err(
-                    names,
-                    spec.groups[i].loc,
-                    format!(
-                        "group hierarchy cycle detected between '{}' and '{}'",
-                        spec.groups[i].name, spec.groups[j].name
-                    ),
-                ));
-            }
+        if let Some(j) = ((i + 1)..n).find(|&j| closure[i][j] && closure[j][i]) {
+            errors.push(fmt_err(
+                names,
+                spec.groups[i].loc,
+                format!(
+                    "group hierarchy cycle detected between '{}' and '{}'",
+                    spec.groups[i].name, spec.groups[j].name
+                ),
+            ));
         }
     }
     spec.group_closure = closure;
@@ -621,6 +729,8 @@ struct LookupCtx {
     systems: Vec<String>,
     resources: Vec<LookupRes>,
     relations: Vec<LookupRel>,
+    /// Which layers declare each field and state (writer-layer rule, see `MemberLayers`).
+    members: MemberLayers,
 }
 
 impl LookupCtx {
@@ -650,6 +760,7 @@ impl LookupCtx {
                     right: r.right_type.clone(),
                 })
                 .collect(),
+            members: spec.member_layers.clone(),
         }
     }
 }
@@ -659,45 +770,123 @@ impl LookupCtx {
 /// deeper nesting makes verification take minutes instead of failing fast.
 const MAX_QUANTIFIER_DEPTH: usize = 4;
 
+struct ScopeItem {
+    name: String,
+    ty: ValueType,
+    /// Where the name was bound, for errors that point at both bindings.
+    loc: SrcLoc,
+}
+
 struct Scope {
-    items: Vec<(String, ValueType)>,
+    items: Vec<ScopeItem>,
     /// Number of quantifiers enclosing the expression being checked.
     quantifier_depth: usize,
+    /// Inside an action branch or event handler: every name bound anywhere in the flow so
+    /// far, including bindings whose block has ended. The verifier resolves a flow's
+    /// variables through one flat per-flow list, so a `t` reused in a sibling block would be
+    /// taken for the first `t` (hiding deadlocks and races on the second one).
+    flow_bindings: Option<Vec<(String, SrcLoc)>>,
+    /// The layer that wrote the flow body being checked (its statements name fields too).
+    writer: usize,
 }
 
 impl Scope {
+    /// A scope for a rule or permission body.
     fn new() -> Self {
         Self {
             items: Vec::new(),
             quantifier_depth: 0,
+            flow_bindings: None,
+            writer: 0,
         }
     }
 
-    fn push(&mut self, name: &str, ty: ValueType) {
-        self.items.push((name.to_string(), ty));
+    /// A scope for one action branch or event handler body.
+    fn for_flow(writer: usize) -> Self {
+        Self {
+            flow_bindings: Some(Vec::new()),
+            writer,
+            ..Self::new()
+        }
+    }
+
+    /// Adds a name the language itself provides (parameters, `actor`); their names were
+    /// checked where they are declared.
+    fn push(&mut self, name: &str, ty: ValueType, loc: SrcLoc) {
+        if let Some(flow) = &mut self.flow_bindings {
+            flow.push((name.to_string(), loc));
+        }
+        self.items.push(ScopeItem {
+            name: name.to_string(),
+            ty,
+            loc,
+        });
     }
 
     /// Binds a variable introduced by a statement or quantifier. Rebinding a name already in
-    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable) is an
-    /// error: the verifier tracks rows, locks and writes by variable name, so a shadowed
-    /// `a` inside `tx locks(a)` would pass for the locked row while naming another one.
-    fn bind(&mut self, names: &SourceNames, loc: SrcLoc, name: &str, ty: ValueType, errors: &mut Vec<String>) {
-        if self.lookup(name).is_some() {
+    /// scope (a parameter, `actor`, an earlier `let`, a loop or quantifier variable), reusing
+    /// a name bound earlier in the same flow, or naming a variable like a system or resource
+    /// type is an error: the verifier tracks rows, locks and writes by variable name, so a
+    /// shadowed `a` inside `tx locks(a)` would pass for the locked row while naming another one.
+    fn bind(
+        &mut self,
+        names: &SourceNames,
+        ctx: &LookupCtx,
+        loc: SrcLoc,
+        name: &str,
+        ty: ValueType,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(first) = self.items.iter().rev().find(|item| item.name == name) {
             errors.push(fmt_err(
                 names,
                 loc,
-                format!("'{}' is already defined in this scope; use a different name instead of shadowing it", name),
+                format!(
+                    "'{}' is already defined in this scope (at {}); use a different name instead of shadowing it",
+                    name,
+                    names.at(first.loc)
+                ),
             ));
+        } else if let Some((_, first_loc)) =
+            self.flow_bindings.as_ref().and_then(|flow| flow.iter().find(|(n, _)| n == name))
+        {
+            errors.push(fmt_err(
+                names,
+                loc,
+                format!(
+                    "'{}' is already bound earlier in this flow (at {}); every variable in an action branch or event handler needs its own name",
+                    name,
+                    names.at(*first_loc)
+                ),
+            ));
+        } else if let Some(err) = reserved_name_error(ctx, name, "variable") {
+            errors.push(fmt_err(names, loc, err));
         }
-        self.push(name, ty);
+        self.push(name, ty, loc);
     }
 
     fn lookup(&self, name: &str) -> Option<&ValueType> {
-        self.items
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| t)
+        self.items.iter().rev().find(|item| item.name == name).map(|item| &item.ty)
+    }
+
+    /// Ends the scopes opened since `len` items were bound.
+    fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+}
+
+/// Why `name` cannot name a variable or parameter (`what`), if it can't: a system or resource
+/// type name would be shadowed by the variable (`actor == Pay`, `tx locks(A)` would silently
+/// mean the variable), and `actor` is the acting party of every action.
+fn reserved_name_error(ctx: &LookupCtx, name: &str, what: &str) -> Option<String> {
+    if name == "actor" {
+        Some(format!("{} cannot be named 'actor': it is reserved for the acting party", what))
+    } else if ctx.systems.iter().any(|s| s == name) {
+        Some(format!("{} '{}' has the name of system '{}'; rename it", what, name, name))
+    } else if ctx.resources.iter().any(|r| r.name == name) {
+        Some(format!("{} '{}' has the name of resource type '{}'; rename it", what, name, name))
+    } else {
+        None
     }
 }
 
@@ -710,6 +899,7 @@ fn check_expr(
     errors: &mut Vec<String>,
 ) -> ValueType {
     let loc = expr.loc;
+    let writer = expr.origin_layer;
     let ty = match &mut expr.kind {
         ExprKind::IntLit(_) => ValueType::Int,
         ExprKind::BoolLit(_) => ValueType::Bool,
@@ -729,8 +919,13 @@ fn check_expr(
             *state_res_idx = None;
             *state_val_idx = None;
             *system_idx = None;
+            // A state only a lower layer adds to the resource is no state in the writer's view.
+            let state_below = |ridx: usize| ctx.members.state_only_below(&ctx.resources[ridx].name, name, writer);
             if let Some(t) = sc.lookup(name) {
                 t.clone()
+            } else if expected_state_res.is_some_and(state_below) {
+                errors.push(fmt_err(names, loc, lower_layer_member_error("state", name)));
+                ValueType::Unknown
             } else if let Some((ridx, sidx)) = hinted_state {
                 *state_res_idx = Some(ridx);
                 *state_val_idx = Some(sidx);
@@ -745,10 +940,15 @@ fn check_expr(
                 let mut found = Vec::new();
                 for (ridx, r) in ctx.resources.iter().enumerate() {
                     if let Some(sidx) = r.states.iter().position(|s| s == name) {
-                        found.push((ridx, sidx));
+                        if !state_below(ridx) {
+                            found.push((ridx, sidx));
+                        }
                     }
                 }
-                if found.len() == 1 {
+                if found.is_empty() && (0..ctx.resources.len()).any(state_below) {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("state", name)));
+                    ValueType::Unknown
+                } else if found.len() == 1 {
                     let (ridx, sidx) = found[0];
                     *state_res_idx = Some(ridx);
                     *state_val_idx = Some(sidx);
@@ -788,6 +988,9 @@ fn check_expr(
                             *field_idx = None;
                             ValueType::State { res_idx: ridx }
                         }
+                    } else if ctx.members.field_only_below(&r.name, field, writer) {
+                        errors.push(fmt_err(names, loc, lower_layer_member_error("field", field)));
+                        ValueType::Unknown
                     } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field) {
                         *field_idx = Some(fidx);
                         r.fields[fidx].1.clone()
@@ -979,6 +1182,7 @@ fn check_expr(
                 let saved = sc.items.len();
                 sc.bind(
                     names,
+                    ctx,
                     loc,
                     var_name,
                     ValueType::Resource {
@@ -990,7 +1194,7 @@ fn check_expr(
                 sc.quantifier_depth += 1;
                 let bt = check_expr(names, ctx, sc, body, None, errors);
                 sc.quantifier_depth -= 1;
-                sc.items.truncate(saved);
+                sc.truncate(saved);
                 if bt != ValueType::Unknown && bt != ValueType::Bool {
                     errors.push(fmt_err(
                         names,
@@ -1095,6 +1299,10 @@ fn check_query_filters(
 ) {
     let r = &ctx.resources[ridx];
     for (i, col) in filter_cols.iter().enumerate() {
+        if ctx.members.field_only_below(&r.name, col, sc.writer) {
+            errors.push(fmt_err(names, loc, lower_layer_member_error("field", col)));
+            continue;
+        }
         let col_ty = if col == "state" {
             Some(ValueType::State { res_idx: ridx })
         } else {
@@ -1141,7 +1349,7 @@ fn check_stmt_block(
         names, ctx, actions, events, expected_return, sc, stmts,
         out_calls, out_spawns, errors,
     );
-    sc.items.truncate(saved);
+    sc.truncate(saved);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,14 +1379,14 @@ fn check_stmt_list(
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
                     match ret_ty {
-                        Some(rt) => sc.bind(names, loc, var_name, rt.clone(), errors),
+                        Some(rt) => sc.bind(names, ctx, loc, var_name, rt.clone(), errors),
                         None => {
                             errors.push(fmt_err(
                                 names,
                                 loc,
                                 format!("cannot bind response of '{}' because it has no return type (`-> Type`)", callee),
                             ));
-                            sc.bind(names, loc, var_name, ValueType::Unknown, errors);
+                            sc.bind(names, ctx, loc, var_name, ValueType::Unknown, errors);
                         }
                     }
                 } else {
@@ -1187,7 +1395,7 @@ fn check_stmt_list(
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
-                    sc.bind(names, loc, var_name, ValueType::Unknown, errors);
+                    sc.bind(names, ctx, loc, var_name, ValueType::Unknown, errors);
                 }
             }
             StmtKind::Call { callee, args, has_arg_list, .. } => {
@@ -1241,6 +1449,8 @@ fn check_stmt_list(
                             format!("invalid state assigned to '{}.state'", target_name),
                         ));
                     }
+                } else if ctx.members.field_only_below(&r.name, field_name, sc.writer) {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("field", field_name)));
                 } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == field_name) {
                     let vt = check_expr(names, ctx, sc, value, None, errors);
                     if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
@@ -1287,6 +1497,8 @@ fn check_stmt_list(
                                     format!("invalid state in create '{}' initializer", res_name),
                                 ));
                             }
+                        } else if ctx.members.field_only_below(&r.name, fname, sc.writer) {
+                            errors.push(fmt_err(names, val.loc, lower_layer_member_error("field", fname)));
                         } else if let Some(fidx) = r.fields.iter().position(|(n, _)| n == fname) {
                             let vt = check_expr(names, ctx, sc, val, None, errors);
                             if vt != ValueType::Unknown && vt != r.fields[fidx].1 {
@@ -1307,6 +1519,7 @@ fn check_stmt_list(
                     if let Some(v) = var_name {
                         sc.bind(
                             names,
+                            ctx,
                             loc,
                             v,
                             ValueType::Resource {
@@ -1323,7 +1536,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in create statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.bind(names, loc, v, ValueType::Unknown, errors);
+                        sc.bind(names, ctx, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1364,6 +1577,7 @@ fn check_stmt_list(
                     if let Some(v) = var_name {
                         sc.bind(
                             names,
+                            ctx,
                             loc,
                             v,
                             ValueType::Resource {
@@ -1380,7 +1594,7 @@ fn check_stmt_list(
                         format!("unknown resource '{}' in query statement", res_name),
                     ));
                     if let Some(v) = var_name {
-                        sc.bind(names, loc, v, ValueType::Unknown, errors);
+                        sc.bind(names, ctx, loc, v, ValueType::Unknown, errors);
                     }
                 }
             }
@@ -1469,6 +1683,7 @@ fn check_stmt_list(
                     let saved = sc.items.len();
                     sc.bind(
                         names,
+                        ctx,
                         loc,
                         var_name,
                         ValueType::Resource {
@@ -1481,7 +1696,7 @@ fn check_stmt_list(
                         names, ctx, actions, events, expected_return, sc, body,
                         out_calls, out_spawns, errors,
                     );
-                    sc.items.truncate(saved);
+                    sc.truncate(saved);
                 } else {
                     errors.push(fmt_err(
                         names,
@@ -1491,5 +1706,44 @@ fn check_stmt_list(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod group_closure_tests {
+    use super::*;
+
+    /// `group g0`, `group g1 in g0`, ... `group g<n-1> in g<n-2>`, resolved and sema-checked.
+    fn check_group_chain(n: usize) -> (Spec, Result<(), Vec<String>>) {
+        let mut src = String::from("group g0\n");
+        for i in 1..n {
+            src.push_str(&format!("group g{} in g{}\n", i, i - 1));
+        }
+        src.push_str("resource A { states { X } }\n");
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec("g.bspec", &src, &mut spec).expect("parses");
+        crate::layers::resolve_layers("g.bspec", &mut spec, None).expect("resolves");
+        let result = sema_check("g.bspec", &mut spec);
+        (spec, result)
+    }
+
+    #[test]
+    fn long_group_chain_closes_transitively_and_quickly() {
+        let started = std::time::Instant::now();
+        let (spec, result) = check_group_chain(MAX_GROUPS);
+        assert!(result.is_ok(), "{:?}", result);
+        // The cubic closure took seconds here (20 s for 4,000 groups).
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        let last = MAX_GROUPS - 1;
+        assert!(spec.group_closure[last][0], "the deepest group is inside the root");
+        assert!(spec.group_closure[last][last]);
+        assert!(!spec.group_closure[0][last], "the root is not inside its descendant");
+    }
+
+    #[test]
+    fn too_many_groups_is_an_error() {
+        let (_, result) = check_group_chain(MAX_GROUPS + 1);
+        let errors = result.expect_err("over the cap");
+        assert!(errors.iter().any(|e| e.contains("too many groups: 1025 declared, at most 1024")), "{:?}", errors);
     }
 }

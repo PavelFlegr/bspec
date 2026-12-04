@@ -1,0 +1,320 @@
+// 24 actions that each call the next twice inside a tx: callee lock summaries are memoized
+// (exponential without; must finish well inside the suite timeout).
+// expect: ok
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action A0(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(a) {
+            a.balance = a.balance + 1
+            call A1(a)
+            call A1(a)
+        }
+    }
+}
+action A1(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(a) {
+            a.balance = a.balance + 1
+            call A2(a)
+            call A2(a)
+        }
+    }
+}
+action A2(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T2" locks(a) {
+            a.balance = a.balance + 1
+            call A3(a)
+            call A3(a)
+        }
+    }
+}
+action A3(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T3" locks(a) {
+            a.balance = a.balance + 1
+            call A4(a)
+            call A4(a)
+        }
+    }
+}
+action A4(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T4" locks(a) {
+            a.balance = a.balance + 1
+            call A5(a)
+            call A5(a)
+        }
+    }
+}
+action A5(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T5" locks(a) {
+            a.balance = a.balance + 1
+            call A6(a)
+            call A6(a)
+        }
+    }
+}
+action A6(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T6" locks(a) {
+            a.balance = a.balance + 1
+            call A7(a)
+            call A7(a)
+        }
+    }
+}
+action A7(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T7" locks(a) {
+            a.balance = a.balance + 1
+            call A8(a)
+            call A8(a)
+        }
+    }
+}
+action A8(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T8" locks(a) {
+            a.balance = a.balance + 1
+            call A9(a)
+            call A9(a)
+        }
+    }
+}
+action A9(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T9" locks(a) {
+            a.balance = a.balance + 1
+            call A10(a)
+            call A10(a)
+        }
+    }
+}
+action A10(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T10" locks(a) {
+            a.balance = a.balance + 1
+            call A11(a)
+            call A11(a)
+        }
+    }
+}
+action A11(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T11" locks(a) {
+            a.balance = a.balance + 1
+            call A12(a)
+            call A12(a)
+        }
+    }
+}
+action A12(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T12" locks(a) {
+            a.balance = a.balance + 1
+            call A13(a)
+            call A13(a)
+        }
+    }
+}
+action A13(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T13" locks(a) {
+            a.balance = a.balance + 1
+            call A14(a)
+            call A14(a)
+        }
+    }
+}
+action A14(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T14" locks(a) {
+            a.balance = a.balance + 1
+            call A15(a)
+            call A15(a)
+        }
+    }
+}
+action A15(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T15" locks(a) {
+            a.balance = a.balance + 1
+            call A16(a)
+            call A16(a)
+        }
+    }
+}
+action A16(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T16" locks(a) {
+            a.balance = a.balance + 1
+            call A17(a)
+            call A17(a)
+        }
+    }
+}
+action A17(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T17" locks(a) {
+            a.balance = a.balance + 1
+            call A18(a)
+            call A18(a)
+        }
+    }
+}
+action A18(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T18" locks(a) {
+            a.balance = a.balance + 1
+            call A19(a)
+            call A19(a)
+        }
+    }
+}
+action A19(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T19" locks(a) {
+            a.balance = a.balance + 1
+            call A20(a)
+            call A20(a)
+        }
+    }
+}
+action A20(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T20" locks(a) {
+            a.balance = a.balance + 1
+            call A21(a)
+            call A21(a)
+        }
+    }
+}
+action A21(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T21" locks(a) {
+            a.balance = a.balance + 1
+            call A22(a)
+            call A22(a)
+        }
+    }
+}
+action A22(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T22" locks(a) {
+            a.balance = a.balance + 1
+            call A23(a)
+            call A23(a)
+        }
+    }
+}
+action A23(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T23" locks(a) {
+            a.balance = a.balance + 1
+        }
+    }
+}

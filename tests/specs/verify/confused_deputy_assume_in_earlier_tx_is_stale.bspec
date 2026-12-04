@@ -1,0 +1,30 @@
+// The assume ran in an earlier tx: other flows may change a.bonus before "Move" starts.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+group Customer
+group Staff
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    bonus : int
+}
+relation owner(Actor, Account)
+permission P on Move(actor, a, b) { actor in Customer and owner(actor, a) }
+action Move(a: Account, b: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Check" locks(a) {
+            assume a.bonus >= 0
+        }
+        tx "Move" locks(a, b) {
+            a.balance = 0
+            b.balance = b.balance + a.bonus
+        }
+    }
+}

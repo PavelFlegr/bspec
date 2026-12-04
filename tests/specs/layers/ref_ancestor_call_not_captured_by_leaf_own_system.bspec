@@ -1,0 +1,13 @@
+// Base's `call F` from system Pay means the only visible `F`, the external `Vendor.F`. Leaf
+// `eng` adding an internal `Pay.F` used to win ("own system first") and hide the egress.
+// expect: finding PII_EGRESS
+layer base
+group InternalSystem
+system Pay in InternalSystem
+system Vendor
+resource A { states { X } ssn : pii int }
+action Vendor.F(n: int) { on NotFound on ResourceUnavailable on Timeout on Ok }
+action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a.ssn) } }
+layer eng refines base
+system Pay
+action F(n: int) { on NotFound on ResourceUnavailable on Timeout on Ok }

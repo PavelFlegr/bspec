@@ -1,0 +1,29 @@
+// The debit-then-remote-call path is the second `on Ok` branch; it needs compensation too.
+// expect: finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+system Core
+system Rail
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Rail.Send(n: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+action Core.Pay(a: Account, n: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok("quick")
+    on Ok("full") {
+        tx "D" locks(a) {
+            a.balance = a.balance - n
+        }
+        call Rail.Send(n)
+    }
+}

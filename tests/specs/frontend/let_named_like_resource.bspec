@@ -1,0 +1,7 @@
+// `let A = ...` made `tx locks(A)` lock the row instead of the whole table.
+// expect: error variable 'A' has the name of resource type 'A'
+resource A { states { X } v: int k: int index(k) }
+action F(a: A) { on NotFound on ResourceUnavailable on Timeout on ConcurrencyConflict on Ok {
+  let A = query A by(k == 1)
+  tx locks(A) { A.v = 1 }
+} }

@@ -1,0 +1,26 @@
+// expect: finding INVARIANT_VIOLATION
+// Writing a.note in T1 does not keep a.balance fresh: another flow may debit a before T2.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, amt: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(a) {
+            assume amt > 0 and a.balance >= amt
+            a.note = 1
+        }
+        tx "T2" locks(a) {
+            a.balance = a.balance - amt
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// expect: finding INVARIANT_VIOLATION
+// The returned path commits a.balance - 100; the later assume does not apply to it.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            if a.note == 1 {
+                a.balance = a.balance - 100
+                return 0
+            }
+            assume a.balance >= 0
+            a.note = 2
+        }
+    }
+}

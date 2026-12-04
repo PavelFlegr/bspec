@@ -1,0 +1,32 @@
+// Moving o to Done looks like idempotency by dispatch, but ReopenAll (called after) moves
+// every Order, o included, back to Pending: redelivery runs the handler again.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+action ReopenAll() idempotent {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        for x in query Order {
+            tx "R" locks(x) {
+                x.state = Pending
+            }
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = o.count + 1
+            o.state = Done
+        }
+        call ReopenAll()
+    }
+    on Done
+}

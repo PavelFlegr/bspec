@@ -1,0 +1,39 @@
+// expect: finding NON_IDEMPOTENT_MUTATION
+// The spawned event's query may find no row: it stops there, before writing count = 7, so
+// the first delivery may leave count = 9 and the duplicate writes 7.
+subsystem S
+layer test
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+    note : int
+    index (note)
+}
+rule NotePos { forall x: Order => x.note >= 0 }
+event Fix(o: Order) idempotent {
+    on Pending
+    on Done {
+        tx "F1" locks(o) {
+            o.count = 9
+        }
+        tx "F2" locks(o) {
+            let q = query Order by(note == o.count - 10)
+            o.count = 7
+        }
+    }
+}
+event Process(o: Order) idempotent {
+    on Pending {
+        tx "P" locks(o) {
+            o.count = 7
+            o.state = Done
+            spawn Fix(o)
+        }
+    }
+    on Done {
+        tx "P2" locks(o) {
+            o.count = 7
+        }
+    }
+}

@@ -393,18 +393,82 @@ fn layer_count_and_import_size_are_capped() {
     assert_eq!(status, 400, "{}", body);
 }
 
+/// `"elapsed_ms"` of every layer, in order (`null` while a layer is not verified yet).
+fn verify_timings(state: &str) -> Vec<String> {
+    state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
+}
+
+/// Polls until every layer has been verified (the shown one on demand, the others in the
+/// background) and returns that state.
+fn state_when_all_verified(server: &Server, path: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let (status, state) = server.send_raw(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, server.host()).as_bytes());
+        assert_eq!(status, 200, "{}", state);
+        if !state.contains("\"status\":\"pending\"") {
+            return state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "layers stay pending: {}", state);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Verification results are reused until the spec changes, so repeated GETs do not
 /// re-verify (the cached report keeps its original timing).
 #[test]
 fn state_reads_reuse_cached_verification() {
     let server = Server::start();
-    let timings = |state: &str| -> Vec<String> {
-        state.split("\"elapsed_ms\":").skip(1).map(|t| t.split(',').next().unwrap().to_string()).collect()
-    };
-    let first = timings(&server.get_state().1);
-    let second = timings(&server.get_state().1);
+    let first = verify_timings(&state_when_all_verified(&server, "/api/state"));
+    let second = verify_timings(&server.get_state().1);
     assert_eq!(first.len(), 3);
     assert_eq!(first, second);
+}
+
+/// Only the layer named by `?layer=` carries errors and findings; the others are summaries.
+#[test]
+fn state_details_only_the_requested_layer() {
+    let server = Server::start();
+    let state = state_when_all_verified(&server, "/api/state?layer=analysis");
+    let details: Vec<&str> = state.split("\"details\":").skip(1).map(|t| &t[..4]).collect();
+    assert_eq!(details, ["fals", "true", "fals"], "{}", state);
+    let state = state_when_all_verified(&server, "/api/state?layer=no_such_layer");
+    let details: Vec<&str> = state.split("\"details\":").skip(1).map(|t| &t[..4]).collect();
+    assert_eq!(details, ["true", "fals", "fals"], "unknown layers fall back to the first: {}", state);
+}
+
+/// A 64-layer spec whose every view has many findings: the state response must stay small
+/// (only the shown layer's findings, capped) and come back promptly.
+#[test]
+fn many_layers_with_many_findings_give_a_bounded_state() {
+    let server = Server::start();
+    let mut source = String::from("layer l0\\nresource R { states { A, B } initial A v: int }\\n");
+    for i in 0..40 {
+        // No NotFound/Unauthorized handling and an unguarded decrement: several findings each.
+        source.push_str(&format!("action Act{}(r: R) {{ on Ok {{ tx locks(r) {{ r.v = r.v - 1 }} }} }}\\n", i));
+    }
+    source.push_str("rule Pos { forall r: R => r.v >= 0 }\\n");
+    for i in 1..64 {
+        source.push_str(&format!("layer l{} refines l{}\\n", i, i - 1));
+    }
+    let started = std::time::Instant::now();
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{{\"bspec\":\"{}\"}}", source));
+    assert_eq!(status, 200, "{}", body);
+    // Only the shown layer is waited for: the others may be left to verify on demand.
+    let state = loop {
+        let (status, state) = server.send_raw(format!("GET /api/state?layer=l63 HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+        assert_eq!(status, 200, "{}", state);
+        if state.split("\"name\":\"l63\"").nth(1).unwrap().contains("\"details\":true") {
+            break state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "l63 stays pending");
+    };
+    assert!(started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+
+    let shown = state.split("\"name\":\"l63\"").nth(1).unwrap();
+    let count: usize = shown.split("\"finding_count\":").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+    assert!(count > 50, "expected many findings, got {}", count);
+    assert_eq!(state.matches("\"kind\":").count(), 50, "only the shown layer's first 50 findings are sent");
+    assert!(state.len() < 200_000, "state is {} bytes", state.len());
 }
 
 #[test]
@@ -414,4 +478,665 @@ fn responses_forbid_framing() {
     let head = response.split("\r\n\r\n").next().unwrap();
     assert!(head.contains("X-Frame-Options: DENY"), "{}", head);
     assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'"), "{}", head);
+}
+
+/// An import request for a spec whose one action has `10 * size` `if` arms writing two rows
+/// that may be the same row; with 160 its checks run for over a minute in the debug build the
+/// tests use (about 15 s in release), well past the 10 s view and 20 s optimize budgets.
+fn slow_spec_json(size: usize) -> String {
+    let mut source = String::from(
+        "layer base\\nresource Account { states { Active } initial Active balance: int note: int }\\n\
+         rule NonNeg { forall a: Account => a.balance >= 0 }\\n\
+         action W(a: Account, c: Account) {\\n on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\\n on Ok {\\n  tx \\\"T\\\" locks(a, c) {\\n",
+    );
+    for i in 0..10 * size {
+        source.push_str(&format!("   if a.note == {} {{ a.balance = a.balance + 1 c.balance = c.balance - 1 }}\\n", i));
+    }
+    source.push_str("  }\\n }\\n}\\n");
+    format!("{{\"bspec\":\"{}\"}}", source)
+}
+
+/// The first layer's `"status"`.
+fn first_layer_status(state: &str) -> String {
+    state.split("\"verify\":{\"status\":\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+}
+
+/// A view whose checks would run for minutes is reported as `budget_exceeded` once its 10 s
+/// budget is spent, and a newer version of the spec does not wait for the old one.
+#[test]
+fn a_slow_view_stops_at_its_budget_and_newer_versions_are_verified_promptly() {
+    let server = Server::start();
+    let started = std::time::Instant::now();
+    let (status, body) = server.send_json("POST", "/api/import", &slow_spec_json(160));
+    assert_eq!(status, 200, "{}", body);
+    let state = loop {
+        let (_, state) = server.get_state();
+        if first_layer_status(&state) != "pending" {
+            break state;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "still pending after {:?}", started.elapsed());
+    };
+    assert_eq!(first_layer_status(&state), "budget_exceeded");
+    assert!(started.elapsed() < Duration::from_secs(20), "budget overrun: {:?}", started.elapsed());
+
+    // A new slow version starts verifying; the trivial one right after it must not wait.
+    let (status, _) = server.send_json("POST", "/api/import", &slow_spec_json(161));
+    assert_eq!(status, 200);
+    let started = std::time::Instant::now();
+    let (status, state) = server.send_json("POST", "/api/import", "{\"bspec\":\"layer base\\nresource R { states { A } initial A }\\n\"}");
+    assert_eq!(status, 200, "{}", state);
+    let state = if first_layer_status(&state) == "pending" { state_when_all_verified(&server, "/api/state") } else { state };
+    assert_eq!(first_layer_status(&state), "verified");
+    assert!(started.elapsed() < Duration::from_secs(5), "the new version waited {:?}", started.elapsed());
+}
+
+/// `/api/optimize` verifies off the DB thread: while it works on a slow spec, other requests
+/// are served, and it gives up after its budget without changing anything.
+#[test]
+fn optimizing_does_not_hold_up_other_requests() {
+    let server = Server::start();
+    // The optimizer verifies the spec twice within its 20 s budget: at size 160 one release
+    // verification takes about 10 s, so both can finish in time on a quiet machine and the
+    // optimization succeeds. At 240 one verification alone outlasts the budget.
+    assert_eq!(server.send_json("POST", "/api/import", &slow_spec_json(240)).0, 200);
+    let port = server.port;
+    let optimizer = std::thread::spawn(move || {
+        let request = format!(
+            "POST /api/optimize HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            port
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let (status, _) = server.send_raw(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+        assert_eq!(status, 200);
+        assert!(started.elapsed() < Duration::from_secs(2), "a GET waited {:?} for the optimizer", started.elapsed());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let response = optimizer.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{}", response);
+    assert!(response.contains("time budget"), "{}", response);
+}
+
+#[test]
+fn optimizing_the_example_reports_its_changes() {
+    let server = Server::start();
+    let (status, body) = server.send_json("POST", "/api/optimize", "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("\"opt_changes\":["), "{}", body);
+}
+
+/// A system that still owns actions cannot be deleted: its `system X` line before them would
+/// declare it again, so the delete would "succeed" while the system stayed.
+#[test]
+fn systems_that_own_flows_cannot_be_deleted() {
+    let server = Server::start();
+    let (_, state) = server.get_state();
+    let ledger = id_named(&state, "systems", "Ledger");
+    let (status, body) = server.send_json("DELETE", &format!("/api/systems/{}", ledger), "{}");
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("still owns"), "{}", body);
+
+    let layer_id = server.first_layer_id();
+    let (_, state) = server.send_json("POST", "/api/systems", &format!("{{\"layer_id\":{},\"name\":\"Idle\"}}", layer_id));
+    let idle = id_named(&state, "systems", "Idle");
+    let (status, body) = server.send_json("DELETE", &format!("/api/systems/{}", idle), "{}");
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("Idle"), "{}", body);
+}
+
+#[test]
+fn head_responses_have_no_body_and_bad_ids_are_not_found() {
+    let server = Server::start();
+    let response = server.send_raw_full(format!("HEAD /api/state HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
+    assert!(!head.contains("Content-Length: 0\r"), "the length of the GET body is announced: {}", head);
+    assert!(body.is_empty(), "HEAD response has a body of {} bytes", body.len());
+
+    assert_eq!(server.send_raw(format!("GET /api/layers/abc HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes()).0, 404);
+    assert_eq!(server.send_json("DELETE", "/api/rules/abc", "{}").0, 404);
+}
+
+/// Another process's connection holding an exclusive lock on a DB file until dropped.
+struct ExclusiveLock(*mut std::ffi::c_void);
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open(filename: *const std::ffi::c_char, db: *mut *mut std::ffi::c_void) -> i32;
+    fn sqlite3_exec(db: *mut std::ffi::c_void, sql: *const std::ffi::c_char, cb: usize, arg: usize, err: usize) -> i32;
+    fn sqlite3_close(db: *mut std::ffi::c_void) -> i32;
+}
+
+impl ExclusiveLock {
+    fn take(path: &std::path::Path) -> ExclusiveLock {
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: valid C strings; the handle is closed on drop.
+        unsafe {
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut handle), 0, "open the DB");
+            let lock = ExclusiveLock(handle);
+            assert_eq!(sqlite3_exec(handle, c"BEGIN EXCLUSIVE;".as_ptr(), 0, 0, 0), 0, "lock the DB");
+            lock
+        }
+    }
+}
+
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from sqlite3_open; closing rolls the transaction back.
+        unsafe { sqlite3_close(self.0) };
+    }
+}
+
+/// The studio page is static, so it loads at once even while another process holds the DB
+/// locked (it used to be served by the DB thread, inside a transaction: 503 after the
+/// lock timeout).
+#[test]
+fn the_page_loads_while_another_process_locks_the_db() {
+    let server = Server::start();
+    let _lock = ExclusiveLock::take(&server.db_path);
+    for target in ["/", "/index.html"] {
+        let started = std::time::Instant::now();
+        let (status, body) = server.send_raw(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", target, server.host()).as_bytes());
+        assert_eq!(status, 200, "{}: {}", target, body);
+        assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "{}: not the page", target);
+        // Well under the server's 5 s busy timeout, so the DB was not waited for.
+        assert!(started.elapsed() < Duration::from_secs(2), "{} took {:?}", target, started.elapsed());
+    }
+    let head = server.send_raw_full(format!("HEAD / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host()).as_bytes());
+    assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"), "{}", head);
+}
+
+/// Every state response carries a sequence number that grows with every write, so a client
+/// can drop a response overtaken by a later one.
+#[test]
+fn state_responses_are_ordered_by_a_sequence_number() {
+    let server = Server::start();
+    let seq = |state: &str| -> u64 { state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap() };
+    let (_, first) = server.get_state();
+    let (_, again) = server.get_state();
+    assert_eq!(seq(&first), seq(&again));
+    let layer_id = server.first_layer_id();
+    let (_, written) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Seq\",\"body\":\"true\"}}", layer_id));
+    assert!(seq(&written) > seq(&first), "{}", written);
+}
+
+/// The JSON string starting at `text` (just after its opening quote), decoded; enough for
+/// the escapes the server writes.
+fn decode_json_string(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return out,
+            '\\' => match chars.next().expect("escape") {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).expect("BMP escape"));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    panic!("unterminated JSON string");
+}
+
+/// The whole spec the studio shows: every layer's `"bspec"`, in order.
+fn studio_spec(state: &str) -> String {
+    state.split(",\"bspec\":\"").skip(1).map(decode_json_string).collect()
+}
+
+/// Runs `bspec-rs diff --layer <layer> old new` and returns (exit code, stdout).
+fn run_diff(layer: &str, old: &std::path::Path, new: &std::path::Path) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["diff", "--layer", layer])
+        .arg(old)
+        .arg(new)
+        .output()
+        .expect("run diff");
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The seeded example, and the one `/api/reset` restores, is the banking example of
+/// `examples/layered`: `diff` finds no breaking change either way, for every layer's file.
+/// The seed used to store `on X("")` for every `on X`, which `diff` reported as 43 changes.
+#[test]
+fn the_seeded_and_reset_example_is_the_layered_example() {
+    let server = Server::start();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/layered");
+    let dir = std::env::temp_dir().join(format!("bspec-web-seed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let seeded = server.get_state().1;
+    let (status, reset) = server.send_json("POST", "/api/reset", "{}");
+    assert_eq!(status, 200, "{}", reset);
+    for (name, state) in [("seeded", seeded), ("reset", reset)] {
+        let studio = dir.join(format!("{}.bspec", name));
+        std::fs::write(&studio, studio_spec(&state)).unwrap();
+        for layer in ["product", "analysis", "engineering"] {
+            let example = examples.join(format!("{}.bspec", layer));
+            for (old, new) in [(&example, &studio), (&studio, &example)] {
+                let (code, stdout) = run_diff(layer, old, new);
+                assert_eq!(code, Some(0), "{} vs {}:\n{}", old.display(), new.display(), stdout);
+                assert!(stdout.contains("no breaking changes"), "{}", stdout);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The studio stores a single document and does not read the files an `import` line names,
+/// so such an import is refused with a reason instead of storing the spec without them.
+#[test]
+fn imports_with_import_lines_are_refused() {
+    let server = Server::start();
+    let json = "{\"bspec\":\"import \\\"analysis.bspec\\\"\\nlayer eng refines analysis\\n\"}";
+    let (status, body) = server.send_json("POST", "/api/import", json);
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("import \\\"analysis.bspec\\\"") && body.contains("single document"), "{}", body);
+    let (_, state) = server.get_state();
+    assert!(state.contains("\"name\":\"analysis\""), "seed data was replaced: {}", state);
+}
+
+/// Ids of every JSON object in `section` whose `"name"` member is `name`, in order.
+fn ids_named(state: &str, section: &str, name: &str) -> Vec<i64> {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let pieces: Vec<&str> = tail.split(&format!("\"name\":\"{}\"", name)).collect();
+    pieces[..pieces.len() - 1]
+        .iter()
+        .map(|before| before.rsplit("\"id\":").next().unwrap().split(',').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+fn import_json(source: &str) -> String {
+    format!("{{\"bspec\":\"{}\"}}", source.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+}
+
+/// Actions and events can be deleted (with their outcomes), so a system owning them can be
+/// emptied and deleted too. An action a child still refines is not deleted (409). `action
+/// S.H` after a `system T` line is S's, not T's: T owns nothing and can be deleted right away.
+#[test]
+fn actions_and_events_can_be_deleted_and_then_their_system() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\nsystem S\nsystem T\n\
+                  action S.H(r: R) { on Ok }\nevent S.E(r: R) { on A }\n\
+                  layer child refines base\nrefine action S.H { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    assert!(state.contains("\"system_name\":\"S\",\"name\":\"S.H\""), "{}", state);
+
+    let delete = |path: String| server.send_json("DELETE", &path, "{}");
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "T")));
+    assert_eq!(status, 200, "T owns nothing: {}", body);
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "S")));
+    assert_eq!(status, 409, "{}", body);
+
+    let [base_action, refinement] = ids_named(&state, "actions", "S.H")[..] else { panic!("{}", state) };
+    let (status, body) = delete(format!("/api/actions/{}", base_action));
+    assert_eq!(status, 409, "the child still refines it: {}", body);
+    assert!(body.contains("refine action S.H (layer child)"), "{}", body);
+    assert_eq!(delete(format!("/api/actions/{}", refinement)).0, 200);
+    let (status, body) = delete(format!("/api/actions/{}", base_action));
+    assert_eq!(status, 200, "{}", body);
+    assert!(!body.contains("S.H"), "{}", body);
+    assert_eq!(delete(format!("/api/actions/{}", base_action)).0, 404);
+    assert_eq!(delete("/api/actions/abc".to_string()).0, 404);
+
+    let event = id_named(&state, "events", "S.E");
+    assert_eq!(delete(format!("/api/events/{}", event)).0, 200);
+    assert_eq!(delete(format!("/api/events/{}", event)).0, 404);
+    let (status, body) = delete(format!("/api/systems/{}", id_named(&state, "systems", "S")));
+    assert_eq!(status, 200, "{}", body);
+}
+
+/// The studio sends the `state_seq` it filled the import dialog from: an import based on a
+/// spec that was written since is refused (409) instead of discarding that write. Without a
+/// base, the response says how many writes it replaced.
+#[test]
+fn imports_based_on_an_old_spec_are_refused() {
+    let server = Server::start();
+    let member = |state: &str, key: &str| -> u64 {
+        state.split(&format!("\"{}\":", key)).nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+    };
+    let (_, opened) = server.get_state();
+    let layer_id = server.first_layer_id();
+    let (status, _) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer_id));
+    assert_eq!(status, 200);
+
+    let source = "layer base\nresource R { states { A } initial A }\n";
+    let based_on = |state: &str| {
+        let json = import_json(source);
+        format!(
+            "{},\"base_state_seq\":{},\"base_server_id\":{}}}",
+            &json[..json.len() - 1],
+            member(state, "state_seq"),
+            member(state, "server_id")
+        )
+    };
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&opened));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("changed since you opened the import dialog"), "{}", body);
+    assert!(server.get_state().1.contains("\"name\":\"Mine\""), "the refused import replaced the spec");
+
+    let (status, body) = server.send_json("POST", "/api/import", &based_on(&server.get_state().1));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+    let (status, body) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", body);
+    assert_eq!(member(&body, "overwritten_writes"), 0);
+}
+
+/// A refused write changes nothing, so it does not move `state_seq` either: the server keeps
+/// the state it had (and what it knows about it) instead of reading the spec again.
+#[test]
+fn refused_writes_leave_the_state_sequence_alone() {
+    let server = Server::start();
+    let seq = |state: &str| -> u64 { state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap() };
+    let (_, before) = server.get_state();
+    let (status, body) = server.send_json("POST", "/api/layers", "{\"name\":\"selfy\",\"parent_name\":\"selfy\"}");
+    assert_eq!(status, 400, "{}", body);
+    let (_, after) = server.get_state();
+    assert_eq!(seq(&after), seq(&before));
+}
+
+/// The `state_seq` member of a state response.
+fn state_seq(state: &str) -> u64 {
+    state.split("\"state_seq\":").nth(1).unwrap().split(['}', ',']).next().unwrap().parse().unwrap()
+}
+
+/// The JSON object (as text, up to its first nested array) of the `section` entry named `name`.
+fn object_named<'s>(state: &'s str, section: &str, name: &str) -> &'s str {
+    let tail = state.split(&format!("\"{}\":[", section)).nth(1).expect("section");
+    let start = tail.find(&format!("\"name\":\"{}\"", name)).unwrap_or_else(|| panic!("no {} named {}: {}", section, name, state));
+    let object = &tail[start..];
+    &object[..object.find("\"branches\":[").or_else(|| object.find('}')).unwrap()]
+}
+
+/// A reference means what it means in the layer that wrote it: the base layer's `calls F`
+/// is `Vendor.F` (the only `F` the base sees) in every view, even below a leaf that adds an
+/// unowned `F`. The state carries those resolved targets, so the studio's graphs need not
+/// (and must not) guess them from the names of the displayed view.
+#[test]
+fn state_carries_references_resolved_in_the_layer_that_wrote_them() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok spawns E { call F(r) } }\n\
+                  layer leaf refines base\ngroup G\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\nrefine action Caller { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let caller = object_named(&state, "actions", "Caller");
+    assert!(caller.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\",\"calls\":[\"Vendor.F\"]}"), "{}", caller);
+    assert!(state.contains("\"resolved\":{\"calls\":[\"Vendor.F\"],\"spawns\":[\"Vendor.E\"]}"), "{}", state);
+    assert!(state.contains("\"action_name\":\"Vendor.F\",\"resolved_action\":\"Vendor.F\""), "{}", state);
+    let leaf_f = &state[state.rfind("\"name\":\"F\"").unwrap()..];
+    assert!(leaf_f.starts_with("\"name\":\"F\",\"is_refinement\":false"), "{}", leaf_f);
+    assert!(leaf_f.contains("\"resolved\":{\"canonical_name\":\"F\""), "{}", leaf_f);
+    let refinement = &state[state.rfind("\"name\":\"Caller\"").unwrap()..];
+    assert!(refinement.contains("\"is_refinement\":true"), "{}", refinement);
+    assert!(refinement.contains("\"resolved\":{\"canonical_name\":\"Pay.Caller\""), "{}", refinement);
+}
+
+/// `bspec-rs load` into the DB of a running studio (another SQLite connection) is noticed:
+/// the studio shows the loaded spec, `state_seq` moves on, and an import based on the state
+/// shown before the load is refused instead of overwriting the loaded spec.
+#[test]
+fn specs_loaded_by_another_process_are_picked_up() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    let spec_path = server.db_path.with_extension("loaded.bspec");
+    std::fs::write(&spec_path, "layer outside\nresource Loaded { states { A } initial A }\n").unwrap();
+    let load = Command::new(env!("CARGO_BIN_EXE_bspec-rs")).arg("load").arg("--db").arg(&server.db_path).arg(&spec_path).output().expect("run load");
+    let _ = std::fs::remove_file(&spec_path);
+    assert!(load.status.success(), "{}", String::from_utf8_lossy(&load.stderr));
+
+    let (_, after) = server.get_state();
+    assert!(after.contains("\"name\":\"Loaded\"") && !after.contains("\"name\":\"Account\""), "{}", after);
+    assert!(state_seq(&after) > state_seq(&before), "{}", after);
+
+    let server_id = before.split("\"server_id\":").nth(1).unwrap().split([',', '}']).next().unwrap();
+    let json = import_json("layer stale\n");
+    let stale = format!("{},\"base_state_seq\":{},\"base_server_id\":{}}}", &json[..json.len() - 1], state_seq(&before), server_id);
+    let (status, body) = server.send_json("POST", "/api/import", &stale);
+    assert_eq!(status, 409, "{}", body);
+
+    // Writes go to the loaded spec's rows.
+    let layer = id_named(&after, "layers", "outside");
+    let (status, body) = server.send_json("POST", "/api/rules", &format!("{{\"layer_id\":{},\"name\":\"Mine\",\"body\":\"true\"}}", layer));
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("\"name\":\"Loaded\"") && body.contains("\"name\":\"Mine\""), "{}", body);
+}
+
+/// An action or event still referenced elsewhere (call, spawn, header list, permission,
+/// refinement, delegation) is not deleted: 409 lists the referrers. References are resolved
+/// in the layer that wrote them, so a leaf's own `F` that no reference means can go.
+#[test]
+fn referenced_actions_and_events_are_not_deleted() {
+    let server = Server::start();
+    let source = "layer base\ngroup G\nresource R { states { A } initial A }\n\
+                  system Vendor\naction F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  system Pay\naction Caller(r: R) calls F { on Ok }\n\
+                  layer leaf refines base\nsystem Cli\naction F(r: R) { on Ok }\n\
+                  permission P on Vendor.F(actor, r) { actor in G }\n\
+                  action User(r: R) { on Ok { spawn Vendor.E(r) } }\n\
+                  delegate to base { event Vendor.E }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let [vendor_f, leaf_f] = ids_named(&state, "actions", "F")[..] else { panic!("{}", state) };
+    let delete = |path: String| server.send_json("DELETE", &path, "{}");
+
+    let (status, body) = delete(format!("/api/actions/{}", vendor_f));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Vendor.F' is still referenced"), "{}", body);
+    assert!(body.contains("header calls in action Pay.Caller (layer base)") && body.contains("permission P (layer leaf)"), "{}", body);
+    let (status, body) = delete(format!("/api/events/{}", id_named(&state, "events", "E")));
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("spawn in action Cli.User (layer leaf)") && body.contains("delegation to base (layer leaf)"), "{}", body);
+
+    let (status, body) = delete(format!("/api/actions/{}", leaf_f));
+    assert_eq!(status, 200, "the base's `calls F` means Vendor.F: {}", body);
+    let (_, state) = server.get_state();
+    assert_eq!(ids_named(&state, "actions", "F"), [vendor_f], "the refused deletes changed nothing");
+}
+
+/// `state_seq` moves only when the state changes: a delete of a missing row or a request to
+/// an unknown path changes nothing.
+#[test]
+fn writes_that_change_nothing_keep_the_state_sequence() {
+    let server = Server::start();
+    let (_, before) = server.get_state();
+    assert_eq!(server.send_json("DELETE", "/api/rules/999999", "{}").0, 404);
+    assert_eq!(server.send_json("POST", "/api/nothing", "{}").0, 404);
+    assert_eq!(server.send_json("PUT", "/api/rules/999999", "{\"name\":\"R\",\"body\":\"true\"}").0, 404);
+    let (_, after) = server.get_state();
+    assert_eq!(state_seq(&after), state_seq(&before));
+}
+
+/// A `refine action` has no return type in the language, so setting one is refused rather
+/// than stored and never rendered. Spawn lists accept qualified names like call lists do.
+/// An import base without `base_state_seq` names no state to compare with, and one without
+/// `base_server_id` may match a restarted server's restarted sequence: both refused.
+#[test]
+fn edits_are_validated_like_the_language() {
+    let server = Server::start();
+    let source = "layer base\nresource R { states { A } initial A }\nsystem Pay\n\
+                  action F(r: R) { on Ok }\nevent E(r: R) { on A }\n\
+                  layer leaf refines base\nrefine action Pay.F { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let (action, refinement) = (id_named(&state, "actions", "F"), id_named(&state, "actions", "Pay.F"));
+    let (status, body) = server.send_json("PUT", &format!("/api/actions/{}/return_type", refinement), "{\"return_type\":\"int\"}");
+    assert_eq!(status, 400, "{}", body);
+    assert_eq!(server.send_json("PUT", &format!("/api/actions/{}/return_type", action), "{\"return_type\":\"int\"}").0, 200);
+
+    let branch = format!("{{\"action_id\":{},\"category\":\"Timeout\",\"spawns_csv\":\"Pay.E\"}}", action);
+    let (status, body) = server.send_json("POST", "/api/action_branches", &branch);
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("on Timeout spawns Pay.E"), "{}", body);
+    let event = id_named(&state, "events", "E");
+    let handler = format!("{{\"event_id\":{},\"state_name\":\"A\",\"spawns_csv\":\"Pay.E\"}}", event);
+    let (status, body) = server.send_json("POST", "/api/event_handlers", &handler);
+    assert_eq!(status, 200, "{}", body);
+
+    let json = import_json(source);
+    let (status, body) = server.send_json("POST", "/api/import", &format!("{},\"base_server_id\":1}}", &json[..json.len() - 1]));
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("'base_server_id' needs 'base_state_seq'"), "{}", body);
+    let (_, current) = server.get_state();
+    let seq_only = format!("{},\"base_state_seq\":{}}}", &json[..json.len() - 1], state_seq(&current));
+    let (status, body) = server.send_json("POST", "/api/import", &seq_only);
+    assert_eq!(status, 400, "{}", body);
+    assert!(body.contains("'base_state_seq' needs 'base_server_id'"), "{}", body);
+}
+
+/// Runs the studio's graph and flow-diagram code (`src/ui.html`) in node on a state and
+/// returns what it prints; `None` (test skipped) without node.
+fn run_ui_script(state: &str, script: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("bspec-web-ui-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    std::fs::write(&state_path, state).unwrap();
+    let harness = format!(
+        r#"
+const fs = require('fs');
+const html = fs.readFileSync({ui:?}, 'utf8');
+var STATE = JSON.parse(fs.readFileSync({state:?}, 'utf8'));
+const grab = (start, end) => {{ const i = html.indexOf(start); return html.slice(i, html.indexOf(end, i)); }};
+var GRAPH_SIM = {{ nodes: new Map(), systems: [], edges: [] }};
+var ACTIVE_FLOW_ITEM = null, FLOW_CAM = {{ x: 0, y: 0, k: 1 }};
+for (const stub of ['initCleanLayout', 'fitGraphCamera', 'wireGraphInteractions', 'drawGraphSvg', 'startGraphLoop', 'fitFlowCamera', 'wireFlowPanZoom'])
+  globalThis[stub] = () => {{}};
+for (const [start, end] of [['function getLayerByName', '// One delegated handler'], ['function canonicalMemberName', '// Compound layout'],
+                            ['function parseFlowStmts', 'function applyFlowCamera']])
+  (0, eval)(grab(start, end).replace(/^const /gm, 'var '));
+{script}
+"#,
+        ui = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.html"),
+        state = state_path.to_str().unwrap(),
+        script = script
+    );
+    let output = Command::new("node").arg("-e").arg(&harness).output();
+    let _ = std::fs::remove_dir_all(&dir);
+    match output {
+        Err(_) => {
+            eprintln!("node not found; skipping the UI check");
+            None
+        }
+        Ok(output) => {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            Some(String::from_utf8(output.stdout).unwrap())
+        }
+    }
+}
+
+/// The studio's system graph draws the edges layer resolution sees (the base layer's
+/// `calls F` goes to `Vendor.F`, not to the leaf's unowned `F`) through all 40 layers of the
+/// stack (it used to stop after 32), and its flow diagram keeps `on Timeout("")` and
+/// `on Timeout` apart, as layer resolution does. A `refine action` branch replaces the
+/// declared branch with the same outcome in the graph too: the leaf's `on Ok { }` drops the
+/// base's `call F`, so the leaf view has no `Pay.G -> Vendor.F` edge (it used to draw the
+/// calls of both branches).
+#[test]
+fn studio_graphs_follow_layer_resolution() {
+    let server = Server::start();
+    let mut source = String::from(
+        "layer l0\nresource R { states { A } initial A }\nsystem Vendor\naction F(r: R) { on Timeout(\"\") on Ok }\n\
+         system Pay\naction Caller(r: R) calls F { on Ok }\n",
+    );
+    for i in 1..40 {
+        source.push_str(&format!("layer l{} refines l{}\n", i, i - 1));
+    }
+    source.push_str("action F(r: R) { on Ok }\nrefine action Vendor.F { on Timeout }\n");
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(&source));
+    assert_eq!(status, 200, "{}", state);
+
+    let script = r#"
+const leaf = getLayerByName('l39');
+renderSystemGraph(leaf, {});
+console.log('chain', getChainIds('l39').length);
+for (const e of GRAPH_SIM.edges) console.log('edge', e.from, e.to);
+ACTIVE_FLOW_ITEM = 'act:Vendor.F';
+const flow = {};
+renderFlowDiagram(leaf, flow);
+console.log('flow', flow.innerHTML.includes('>on Timeout(&quot;&quot;)<'), flow.innerHTML.includes('>on Timeout<'));
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("chain 40\n"), "{}", printed);
+    assert!(printed.contains("edge act:Pay.Caller act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("edge act:Pay.Caller act:F\n"), "{}", printed);
+    assert!(printed.contains("flow true true\n"), "{}", printed);
+
+    let refined = "layer base\ngroup InternalSystem\nsystem Pay in InternalSystem\nsystem Vendor\n\
+                   resource A { states { X } initial X }\n\
+                   action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call Pay.G(a) } }\n\
+                   action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n\
+                   layer leaf refines base\nrefine action Pay.G { on Ok { } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(refined));
+    assert_eq!(status, 200, "{}", state);
+    let script = r#"
+for (const view of ['base', 'leaf']) {
+  renderSystemGraph(getLayerByName(view), {});
+  for (const e of GRAPH_SIM.edges) console.log(view, 'edge', e.from, e.to);
+}
+"#;
+    let Some(printed) = run_ui_script(&state, script) else { return };
+    assert!(printed.contains("base edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(!printed.contains("leaf edge act:Pay.G act:Vendor.F\n"), "{}", printed);
+    assert!(printed.contains("leaf edge act:Vendor.F act:Pay.G\n"), "{}", printed);
+}
+
+/// Inline handlers (`onclick="..."`) of the studio may only interpolate row ids and numbers:
+/// HTML entities are decoded before the handler's JS runs, so `esc(name)` inside one does not
+/// stop a name from breaking out of its string literal. Names go through `data-*` attributes
+/// and the delegated click handler instead (the Delete buttons of actions and events did not).
+#[test]
+fn studio_inline_handlers_interpolate_no_names() {
+    let html = include_str!("../src/ui.html");
+    // Locals that hold numbers computed by the studio itself.
+    const NUMERIC_LOCALS: [&str; 2] = ["canvasW", "canvasH"];
+    let mut offenders = Vec::new();
+    for attribute in html.split("onclick=\"").skip(1) {
+        let handler = &attribute[..attribute.find('"').unwrap_or(attribute.len())];
+        for interpolation in handler.split("${").skip(1) {
+            let expr = interpolation.split('}').next().unwrap_or("").trim();
+            let is_id = expr.split_once('.').is_some_and(|(row, field)| field == "id" && row.chars().all(|c| c.is_ascii_alphanumeric()));
+            if !is_id && !NUMERIC_LOCALS.contains(&expr) {
+                offenders.push(handler.to_string());
+            }
+        }
+    }
+    // The comment that states the rule quotes a bad example.
+    offenders.retain(|handler| !handler.starts_with("...'"));
+    assert!(offenders.is_empty(), "inline handlers interpolating non-ids: {:#?}", offenders);
+    assert!(html.contains("case 'delete-declaration': deleteDeclaration(d.path, d.what)"));
+}
+
+/// A reference is not re-resolved when its target is deleted: `Pay.G`'s `call F` means
+/// `Pay.F`, so deleting `Pay.F` is refused even though `Vendor.F` would answer `F` afterwards;
+/// allowing it would silently redirect the call to another action.
+#[test]
+fn deletes_never_redirect_references_to_another_declaration() {
+    let server = Server::start();
+    let source = "layer base\nsystem Vendor\nsystem Pay\nresource A { states { X } initial X }\n\
+                  action Vendor.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.F(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  action Pay.G(a: A) { on NotFound on ResourceUnavailable on Timeout on Ok { call F(a) } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let pay_f = ids_named(&state, "actions", "Pay.F")[0];
+    let (status, body) = server.send_json("DELETE", &format!("/api/actions/{}", pay_f), "{}");
+    assert_eq!(status, 409, "{}", body);
+    assert!(body.contains("action 'Pay.F' is still referenced") && body.contains("call in action Pay.G"), "{}", body);
 }

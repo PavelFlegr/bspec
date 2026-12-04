@@ -1,0 +1,27 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: finding INCONCLUSIVE
+// One write breaks NonNeg, and whether it keeps Big is undecided (coefficients beyond the
+// solver's arithmetic). The undecided check of Big used to be hidden behind the NonNeg
+// violation at the same location, as if Big were proven. tests/check_output.rs checks that
+// the INCONCLUSIVE at the write names rule 'Big'.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule Big { forall a: Account => a.balance * 4000000000000000000 + a.note * 4000000000000000000 <= 4000000000000000000 * 3 }
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            a.balance = k
+        }
+    }
+}

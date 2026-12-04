@@ -1,0 +1,34 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output rule 'NonNeg'
+// The write outside any tx is final where the query finds no row (the flow ends there, like
+// at a `return`): a.balance = k < 0 must be checked.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Hold, Closed }
+    initial Live
+    limit : int
+    boss : ref Owner
+    main : ref Account
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+    index (note)
+}
+rule OwnerPos { forall o: Owner => o.limit >= 0 }
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action W(a: Account, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        a.balance = k
+        let p = query Owner by(limit == k)
+    }
+}

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::rat::{Overflow, Rat};
 use super::LinExpr;
@@ -45,24 +45,65 @@ struct Tableau {
     val: Vec<Rat>,
     lower: Vec<Option<Rat>>,
     upper: Vec<Option<Rat>>,
+    /// Index of the input constraint that set each bound (for infeasibility explanations);
+    /// `None` for bounds added by branch-and-bound.
+    lower_origin: Vec<Option<usize>>,
+    upper_origin: Vec<Option<usize>>,
+    /// After `check_lra` answered Infeasible: the basic variable whose row cannot reach its
+    /// bound, and whether that bound is its lower one.
+    stuck_row: Option<(usize, bool)>,
+    /// Every basic variable outside its bounds is in here (and maybe others): the ones whose
+    /// value or bounds changed since `check_lra` last saw them within bounds.
+    maybe_violated: BTreeSet<usize>,
+}
+
+/// Result of building a tableau: contradictory bounds are already an explanation.
+enum Built {
+    Tableau(Tableau),
+    /// Indices of input constraints that are infeasible together.
+    Contradiction(Vec<usize>),
+}
+
+/// Tightens `bound` to `candidate` when it is stricter (`stricter(candidate, old)`), recording
+/// the constraint it came from.
+fn tighten_bound(
+    bound: &mut Option<Rat>,
+    origin: &mut Option<usize>,
+    candidate: Rat,
+    from: usize,
+    stricter: impl Fn(Rat, Rat) -> bool,
+) {
+    if bound.is_none_or(|old| stricter(candidate, old)) {
+        *bound = Some(candidate);
+        *origin = Some(from);
+    }
 }
 
 impl Tableau {
-    /// Builds the tableau; `Ok(None)` means the bounds alone are already contradictory.
-    fn from_constraints(num_vars: usize, constraints: &[LinConstraint]) -> Result<Option<Self>, Overflow> {
+    /// Builds the tableau, or reports which constraints' bounds alone are contradictory.
+    fn from_constraints(num_vars: usize, constraints: &[LinConstraint]) -> Result<Built, Overflow> {
         let mut lower: Vec<Option<Rat>> = vec![None; num_vars];
         let mut upper: Vec<Option<Rat>> = vec![None; num_vars];
+        let mut lower_origin: Vec<Option<usize>> = vec![None; num_vars];
+        let mut upper_origin: Vec<Option<usize>> = vec![None; num_vars];
 
         // Group multi-term constraints by canonical LHS so `e <= c` and `-e <= d` share one slack.
         let mut slack_map: HashMap<Vec<(usize, i64)>, usize> = HashMap::new();
         let mut slack_terms: Vec<Vec<(usize, i64)>> = Vec::new();
         let mut slack_lower: Vec<Option<Rat>> = Vec::new();
         let mut slack_upper: Vec<Option<Rat>> = Vec::new();
+        let mut slack_lower_origin: Vec<Option<usize>> = Vec::new();
+        let mut slack_upper_origin: Vec<Option<usize>> = Vec::new();
+        let contradiction = |lower: Option<usize>, upper: Option<usize>| {
+            let mut core: Vec<usize> = lower.into_iter().chain(upper).collect();
+            core.sort_unstable();
+            Built::Contradiction(core)
+        };
 
-        for c in constraints {
+        for (index, c) in constraints.iter().enumerate() {
             if c.terms.is_empty() {
                 if 0 > c.rhs {
-                    return Ok(None); // Trivially UNSAT: 0 <= negative
+                    return Ok(Built::Contradiction(vec![index])); // 0 <= negative
                 }
                 continue;
             }
@@ -70,14 +111,14 @@ impl Tableau {
                 let (var, coeff) = c.terms[0];
                 let bound = Rat::new(c.rhs, coeff as i128)?;
                 if coeff > 0 {
-                    upper[var] = Some(upper[var].map_or(bound, |old| old.min(bound)));
+                    tighten_bound(&mut upper[var], &mut upper_origin[var], bound, index, |new, old| new < old);
                 } else {
                     // coeff < 0: coeff * x <= rhs  <=>  x >= rhs / coeff
-                    lower[var] = Some(lower[var].map_or(bound, |old| old.max(bound)));
+                    tighten_bound(&mut lower[var], &mut lower_origin[var], bound, index, |new, old| new > old);
                 }
                 if let (Some(lo), Some(hi)) = (lower[var], upper[var]) {
                     if lo > hi {
-                        return Ok(None);
+                        return Ok(contradiction(lower_origin[var], upper_origin[var]));
                     }
                 }
                 continue;
@@ -99,20 +140,22 @@ impl Tableau {
                 slack_terms.push(key);
                 slack_lower.push(None);
                 slack_upper.push(None);
+                slack_lower_origin.push(None);
+                slack_upper_origin.push(None);
                 idx
             };
 
             if flip {
                 // -s <= rhs  <=>  s >= -rhs
                 let bound = -Rat::new(c.rhs, 1)?;
-                slack_lower[s_idx] = Some(slack_lower[s_idx].map_or(bound, |old| old.max(bound)));
+                tighten_bound(&mut slack_lower[s_idx], &mut slack_lower_origin[s_idx], bound, index, |new, old| new > old);
             } else {
                 let bound = Rat::new(c.rhs, 1)?;
-                slack_upper[s_idx] = Some(slack_upper[s_idx].map_or(bound, |old| old.min(bound)));
+                tighten_bound(&mut slack_upper[s_idx], &mut slack_upper_origin[s_idx], bound, index, |new, old| new < old);
             }
             if let (Some(lo), Some(hi)) = (slack_lower[s_idx], slack_upper[s_idx]) {
                 if lo > hi {
-                    return Ok(None);
+                    return Ok(contradiction(slack_lower_origin[s_idx], slack_upper_origin[s_idx]));
                 }
             }
         }
@@ -125,6 +168,8 @@ impl Tableau {
 
         lower.extend(slack_lower);
         upper.extend(slack_upper);
+        lower_origin.extend(slack_lower_origin);
+        upper_origin.extend(slack_upper_origin);
 
         // Initialize non-basic original variables inside their bounds (prefer 0 when valid).
         for v in 0..num_vars {
@@ -153,7 +198,7 @@ impl Tableau {
             val[b] = sum;
         }
 
-        Ok(Some(Self {
+        Ok(Built::Tableau(Self {
             num_orig_vars: num_vars,
             total_vars,
             is_basic,
@@ -161,6 +206,10 @@ impl Tableau {
             val,
             lower,
             upper,
+            lower_origin,
+            upper_origin,
+            stuck_row: None,
+            maybe_violated: (num_vars..total_vars).collect(),
         }))
     }
 
@@ -168,28 +217,34 @@ impl Tableau {
     /// Every iteration (one pivot, or the final feasibility scan) consumes one unit of `work`.
     fn check_lra(&mut self, work: &mut usize) -> LraResult {
         for _ in 0..MAX_PIVOTS {
-            if *work == 0 {
+            if *work == 0 || super::cancellation::should_stop_at(*work) {
+                *work = 0;
                 return LraResult::Unknown;
             }
             *work -= 1;
-            // Find smallest-index basic variable violating a bound.
+            // Find smallest-index basic variable violating a bound (`maybe_violated` holds
+            // all of them); the ones found within bounds leave the set.
             let mut violating: Option<(usize, bool, Rat)> = None; // (basic_var, is_below_lower, target)
-            for b in 0..self.total_vars {
-                if !self.is_basic[b] {
-                    continue;
-                }
-                if let Some(lo) = self.lower[b] {
-                    if self.val[b] < lo {
-                        violating = Some((b, true, lo));
-                        break;
+            let mut fine = Vec::new();
+            for &b in &self.maybe_violated {
+                if self.is_basic[b] {
+                    if let Some(lo) = self.lower[b] {
+                        if self.val[b] < lo {
+                            violating = Some((b, true, lo));
+                            break;
+                        }
+                    }
+                    if let Some(hi) = self.upper[b] {
+                        if self.val[b] > hi {
+                            violating = Some((b, false, hi));
+                            break;
+                        }
                     }
                 }
-                if let Some(hi) = self.upper[b] {
-                    if self.val[b] > hi {
-                        violating = Some((b, false, hi));
-                        break;
-                    }
-                }
+                fine.push(b);
+            }
+            for b in fine {
+                self.maybe_violated.remove(&b);
             }
 
             let Some((b, below_lower, target)) = violating else {
@@ -212,6 +267,7 @@ impl Tableau {
             }
 
             let Some((n, coeff)) = chosen else {
+                self.stuck_row = Some((b, below_lower));
                 return LraResult::Infeasible;
             };
 
@@ -220,6 +276,25 @@ impl Tableau {
             }
         }
         LraResult::Unknown
+    }
+
+    /// After `check_lra` answered Infeasible: input constraints that are infeasible together
+    /// (a Farkas certificate). The stuck row `b = sum(a_n * n)` must reach a bound of `b`, but
+    /// every `n` already sits at the bound that limits `b` in that direction, so `b`'s bound
+    /// and those bounds of the `n` contradict the row, which is a consequence of the slack
+    /// definitions alone. `None` if a bound came from branch-and-bound.
+    fn infeasibility_explanation(&self) -> Option<Vec<usize>> {
+        let (b, below_lower) = self.stuck_row?;
+        let mut core = vec![if below_lower { self.lower_origin[b] } else { self.upper_origin[b] }?];
+        for &(n, coeff) in &self.rows[b] {
+            // Raising `b` needs `n` up when `coeff > 0` (blocked by its upper bound) and down
+            // when `coeff < 0` (blocked by its lower bound); lowering `b` the other way round.
+            let blocked_by_upper = coeff.is_pos() == below_lower;
+            core.push(if blocked_by_upper { self.upper_origin[n] } else { self.lower_origin[n] }?);
+        }
+        core.sort_unstable();
+        core.dedup();
+        Some(core)
     }
 
     fn pivot_and_update(&mut self, b: usize, n: usize, a_bn: Rat, target_b: Rat) -> Result<(), Overflow> {
@@ -249,6 +324,7 @@ impl Tableau {
             };
             let a_rn = self.rows[r][pos].1;
             self.val[r] = self.val[r].checked_add(a_rn.checked_mul(theta)?)?;
+            self.maybe_violated.insert(r);
 
             // Remove `n` from row `r`, then add `a_rn * new_row_n`.
             self.rows[r].swap_remove(pos);
@@ -266,6 +342,7 @@ impl Tableau {
         self.is_basic[b] = false;
         self.is_basic[n] = true;
         self.rows[n] = new_row_n;
+        self.maybe_violated.insert(n);
         Ok(())
     }
 
@@ -279,6 +356,7 @@ impl Tableau {
         if !self.is_basic[var] && self.val[var] > hi {
             self.update_non_basic(var, hi)?;
         }
+        self.maybe_violated.insert(var);
         Ok(true)
     }
 
@@ -292,6 +370,7 @@ impl Tableau {
         if !self.is_basic[var] && self.val[var] < lo {
             self.update_non_basic(var, lo)?;
         }
+        self.maybe_violated.insert(var);
         Ok(true)
     }
 
@@ -304,6 +383,7 @@ impl Tableau {
             }
             if let Some(&(_, coeff)) = self.rows[r].iter().find(|&&(v, _)| v == n) {
                 self.val[r] = self.val[r].checked_add(coeff.checked_mul(delta)?)?;
+                self.maybe_violated.insert(r);
             }
         }
         Ok(())
@@ -373,10 +453,38 @@ pub fn check_lra(num_vars: usize, constraints: &[LinConstraint]) -> LraResult {
 /// Rational feasibility check (used for pruning partial boolean assignments), charging its
 /// simplex pivots to a caller-owned work budget so a solver can bound the total work.
 pub fn check_lra_within(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -> LraResult {
+    match explain_lra_within(num_vars, constraints, work) {
+        LraExplained::Feasible => LraResult::Feasible,
+        LraExplained::Infeasible(_) => LraResult::Infeasible,
+        LraExplained::Unknown => LraResult::Unknown,
+    }
+}
+
+/// Outcome of `explain_lra_within`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LraExplained {
+    Feasible,
+    /// Indices (ascending) of a subset of the input constraints that is already infeasible.
+    /// Usually small, but not necessarily minimal.
+    Infeasible(Vec<usize>),
+    Unknown,
+}
+
+/// `check_lra_within` that also explains infeasibility, so a caller can learn a small lemma
+/// without re-checking subsets.
+pub fn explain_lra_within(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -> LraExplained {
     match Tableau::from_constraints(num_vars, constraints) {
-        Ok(Some(mut tab)) => tab.check_lra(work),
-        Ok(None) => LraResult::Infeasible,
-        Err(Overflow) => LraResult::Unknown,
+        Ok(Built::Tableau(mut tab)) => match tab.check_lra(work) {
+            LraResult::Feasible => LraExplained::Feasible,
+            LraResult::Unknown => LraExplained::Unknown,
+            LraResult::Infeasible => {
+                let core = tab.infeasibility_explanation();
+                debug_assert!(core.is_some(), "input bounds always have an origin");
+                LraExplained::Infeasible(core.unwrap_or_else(|| (0..constraints.len()).collect()))
+            }
+        },
+        Ok(Built::Contradiction(core)) => LraExplained::Infeasible(core),
+        Err(Overflow) => LraExplained::Unknown,
     }
 }
 
@@ -410,7 +518,7 @@ fn solve_lia(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -
         let rhs = -(e.constant as i128);
         tableau_constraints.push(tighten(&LinConstraint { terms: e.terms.clone(), rhs }));
     }
-    let Some(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
+    let Built::Tableau(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
         return Ok(None);
     };
     let Some(mut values) = tableau.branch_and_bound(work)? else {
@@ -607,6 +715,226 @@ fn eval_affine(e: &LinExpr, values: &[i128]) -> Result<i128, Overflow> {
     Ok(sum)
 }
 
+/// How asserting one constraint changes the incremental tableau: a bound on one variable (an
+/// original one, or the slack of a multi-term form).
+#[derive(Debug, Clone, Copy)]
+pub enum BoundSpec {
+    /// The constraint has no variables and holds (`0 <= rhs`) or not.
+    Constant(bool),
+    Bound { var: usize, upper: bool, value: Rat },
+}
+
+/// LRA feasibility of a changing set of constraints drawn from a fixed pool (the theory atoms
+/// of one query), as in Dutertre and de Moura's DPLL(T) simplex: the tableau holds one slack
+/// per distinct multi-term form of the pool, and asserting a constraint only tightens a bound.
+/// Checks warm-start from the previous basis, and retracting bounds (backtracking) keeps the
+/// current assignment valid, so each check typically costs a few pivots instead of rebuilding
+/// the whole tableau.
+///
+/// Bounds carry a caller-chosen origin id, which infeasibility explanations report.
+/// After an arithmetic overflow the tableau may be half-updated: it reports itself `broken`,
+/// and the caller must stop using it.
+pub struct IncrementalLra {
+    tableau: Tableau,
+    /// Old bound values to restore on `backtrack`, newest last.
+    undo: Vec<BoundUndo>,
+    /// Non-basic variables whose new bound their value may violate; `check` moves them all
+    /// into bounds in one pass over the rows (asserting a query's facts one by one would
+    /// otherwise pass over every row per fact).
+    pending_moves: Vec<usize>,
+    broken: bool,
+}
+
+struct BoundUndo {
+    var: usize,
+    upper: bool,
+    old: Option<Rat>,
+    old_origin: Option<usize>,
+}
+
+impl IncrementalLra {
+    /// A tableau over `num_vars` original variables and the slacks the `pool` needs, with no
+    /// bounds asserted, plus how to assert each pool constraint.
+    pub fn new(num_vars: usize, pool: &[&LinConstraint]) -> Result<(Self, Vec<BoundSpec>), Overflow> {
+        let mut slack_of: HashMap<Vec<(usize, i64)>, usize> = HashMap::new();
+        let mut slack_terms: Vec<Vec<(usize, i64)>> = Vec::new();
+        let mut specs = Vec::with_capacity(pool.len());
+        for c in pool {
+            let spec = match c.terms.as_slice() {
+                [] => BoundSpec::Constant(c.rhs >= 0),
+                &[(var, coeff)] => BoundSpec::Bound { var, upper: coeff > 0, value: Rat::new(c.rhs, coeff as i128)? },
+                terms => {
+                    // Same canonical form as `from_constraints`: first coefficient positive.
+                    let flip = terms[0].1 < 0;
+                    let key: Vec<(usize, i64)> = if flip { terms.iter().map(|&(v, k)| (v, -k)).collect() } else { terms.to_vec() };
+                    let slack = *slack_of.entry(key.clone()).or_insert_with(|| {
+                        slack_terms.push(key);
+                        num_vars + slack_terms.len() - 1
+                    });
+                    let rhs = Rat::new(c.rhs, 1)?;
+                    // `-s <= rhs` is `s >= -rhs`.
+                    if flip {
+                        BoundSpec::Bound { var: slack, upper: false, value: -rhs }
+                    } else {
+                        BoundSpec::Bound { var: slack, upper: true, value: rhs }
+                    }
+                }
+            };
+            specs.push(spec);
+        }
+
+        let total_vars = num_vars + slack_terms.len();
+        let mut is_basic = vec![false; total_vars];
+        let mut rows = vec![Vec::new(); total_vars];
+        for (i, terms) in slack_terms.into_iter().enumerate() {
+            is_basic[num_vars + i] = true;
+            rows[num_vars + i] = terms.into_iter().map(|(v, k)| Ok((v, Rat::new(k as i128, 1)?))).collect::<Result<_, Overflow>>()?;
+        }
+        let tableau = Tableau {
+            num_orig_vars: num_vars,
+            total_vars,
+            is_basic,
+            rows,
+            val: vec![Rat::ZERO; total_vars], // all zero: consistent with every row
+            lower: vec![None; total_vars],
+            upper: vec![None; total_vars],
+            lower_origin: vec![None; total_vars],
+            upper_origin: vec![None; total_vars],
+            stuck_row: None,
+            maybe_violated: BTreeSet::new(), // no bounds yet
+        };
+        Ok((Self { tableau, undo: Vec::new(), pending_moves: Vec::new(), broken: false }, specs))
+    }
+
+    pub fn broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Position to `backtrack` to.
+    pub fn checkpoint(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Retracts every bound asserted since `checkpoint`. The assignment stays valid: it
+    /// satisfies every row, and non-basic values stay within the (looser) bounds.
+    pub fn backtrack(&mut self, checkpoint: usize) {
+        while self.undo.len() > checkpoint {
+            let undo = self.undo.pop().expect("non-empty");
+            let t = &mut self.tableau;
+            if undo.upper {
+                t.upper[undo.var] = undo.old;
+                t.upper_origin[undo.var] = undo.old_origin;
+            } else {
+                t.lower[undo.var] = undo.old;
+                t.lower_origin[undo.var] = undo.old_origin;
+            }
+        }
+    }
+
+    /// Asserts one pool constraint. Returns the origins of an immediate contradiction with an
+    /// opposite bound (or `[origin]` for a false constant constraint), without any pivoting.
+    pub fn assert(&mut self, spec: BoundSpec, origin: usize) -> Option<Vec<usize>> {
+        let (var, upper, value) = match spec {
+            BoundSpec::Constant(true) => return None,
+            BoundSpec::Constant(false) => return Some(vec![origin]),
+            BoundSpec::Bound { var, upper, value } => (var, upper, value),
+        };
+        let t = &mut self.tableau;
+        let (bound, bound_origin) = if upper { (&mut t.upper[var], &mut t.upper_origin[var]) } else { (&mut t.lower[var], &mut t.lower_origin[var]) };
+        let tighter = bound.is_none_or(|old| if upper { value < old } else { value > old });
+        if !tighter {
+            return None;
+        }
+        self.undo.push(BoundUndo { var, upper, old: *bound, old_origin: *bound_origin });
+        *bound = Some(value);
+        *bound_origin = Some(origin);
+        t.maybe_violated.insert(var);
+
+        let (lower, upper_bound) = (t.lower[var], t.upper[var]);
+        if let (Some(lo), Some(hi)) = (lower, upper_bound) {
+            if lo > hi {
+                let mut core = vec![t.lower_origin[var].expect("asserted"), t.upper_origin[var].expect("asserted")];
+                core.sort_unstable();
+                return Some(core);
+            }
+        }
+        // A non-basic variable must be within its bounds when `check` pivots; basic ones are
+        // what the pivoting fixes.
+        if !t.is_basic[var] && (if upper { t.val[var] > value } else { t.val[var] < value }) {
+            self.pending_moves.push(var);
+        }
+        None
+    }
+
+    /// Moves the non-basic variables of `pending_moves` into their current bounds and updates
+    /// every basic variable once for all of them.
+    fn move_pending_into_bounds(&mut self) -> Result<(), Overflow> {
+        let t = &mut self.tableau;
+        let mut delta: Vec<Option<Rat>> = Vec::new();
+        for var in self.pending_moves.drain(..) {
+            let current = t.val[var];
+            let mut target = current;
+            if let Some(lo) = t.lower[var] {
+                target = target.max(lo);
+            }
+            if let Some(hi) = t.upper[var] {
+                target = target.min(hi);
+            }
+            if target != current && !t.is_basic[var] {
+                if delta.is_empty() {
+                    delta = vec![None; t.total_vars];
+                }
+                let change = target.checked_sub(current)?;
+                delta[var] = Some(delta[var].map_or(Ok(change), |d| d.checked_add(change))?);
+                t.val[var] = target;
+            }
+        }
+        if delta.is_empty() {
+            return Ok(());
+        }
+        for b in 0..t.total_vars {
+            if !t.is_basic[b] {
+                continue;
+            }
+            let mut change = Rat::ZERO;
+            for &(n, coeff) in &t.rows[b] {
+                if let Some(d) = delta[n] {
+                    change = change.checked_add(coeff.checked_mul(d)?)?;
+                }
+            }
+            if !change.is_zero() {
+                t.val[b] = t.val[b].checked_add(change)?;
+                t.maybe_violated.insert(b);
+            }
+        }
+        Ok(())
+    }
+
+    /// Feasibility of the asserted bounds, warm-started from the current basis. Infeasibility
+    /// is explained by the origins of the bounds involved (an irredundant set: see
+    /// `Tableau::infeasibility_explanation`).
+    pub fn check(&mut self, work: &mut usize) -> LraExplained {
+        if self.broken || self.move_pending_into_bounds().is_err() {
+            self.broken = true;
+            return LraExplained::Unknown;
+        }
+        self.tableau.stuck_row = None;
+        match self.tableau.check_lra(work) {
+            LraResult::Feasible => LraExplained::Feasible,
+            LraResult::Infeasible => match self.tableau.infeasibility_explanation() {
+                Some(core) => LraExplained::Infeasible(core),
+                None => LraExplained::Unknown, // unreachable: every bound here has an origin
+            },
+            LraResult::Unknown => {
+                // A pivot may have overflowed half-way; out of work leaves a valid state, but
+                // telling the two apart is not worth it this late in a query.
+                self.broken = true;
+                LraExplained::Unknown
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +1060,106 @@ mod tests {
                 LiaResult::Unknown => panic!("unexpected Unknown for {cs:?}"),
             }
         }
+    }
+
+    #[test]
+    fn infeasibility_explanations_are_infeasible_subsets() {
+        // Random systems over three vars (box bounds listed in random places): every explained
+        // core must itself be infeasible, and no integer point of the box may satisfy it.
+        let mut seed: u64 = 0x5851_f42d_4c95_7f2d;
+        let mut next = |range: i64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % range as u64) as i64
+        };
+        let mut explained = 0;
+        for _ in 0..2000 {
+            let mut cs = Vec::new();
+            for _ in 0..2 + next(6) {
+                let mut terms = Vec::new();
+                for v in 0..3 {
+                    let k = next(9) - 4;
+                    if k != 0 && next(3) > 0 {
+                        terms.push((v, k));
+                    }
+                }
+                if !terms.is_empty() {
+                    cs.push(le(&terms, next(13) - 6));
+                }
+                if next(3) == 0 {
+                    let v = next(3) as usize;
+                    cs.push(le(&[(v, if next(2) == 0 { 1 } else { -1 })], 3));
+                }
+            }
+            let LraExplained::Infeasible(core) = explain_lra_within(3, &cs, &mut usize::MAX.clone()) else { continue };
+            explained += 1;
+            assert!(!core.is_empty() && core.windows(2).all(|w| w[0] < w[1]) && core.iter().all(|&i| i < cs.len()));
+            let subset: Vec<LinConstraint> = core.iter().map(|&i| cs[i].clone()).collect();
+            assert_eq!(check_lra(3, &subset), LraResult::Infeasible, "core {core:?} of {cs:?}");
+            let integer_point = (-3..=3).any(|a| (-3..=3).any(|b| (-3..=3).any(|c| subset.iter().all(|con| holds(&[a, b, c], con)))));
+            assert!(!integer_point, "core {core:?} of {cs:?} has an integer point");
+        }
+        assert!(explained > 200, "too few infeasible systems: {explained}");
+    }
+
+    #[test]
+    fn incremental_lra_agrees_with_from_scratch_checks() {
+        // Random assert / check / backtrack sequences over a pool of constraints on three vars:
+        // every verdict must match a from-scratch check of the asserted set, and every
+        // explanation must name an infeasible subset of it.
+        let mut seed: u64 = 0x1405_7b7e_f767_814f;
+        let mut next = |range: i64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % range as u64) as i64
+        };
+        let mut infeasible_seen = 0;
+        for _ in 0..300 {
+            let mut pool = Vec::new();
+            for _ in 0..12 {
+                let mut terms = Vec::new();
+                for v in 0..3 {
+                    let k = next(7) - 3;
+                    if k != 0 && next(2) == 0 {
+                        terms.push((v, k));
+                    }
+                }
+                pool.push(le(&terms, next(11) - 5));
+            }
+            let refs: Vec<&LinConstraint> = pool.iter().collect();
+            let (mut lra, specs) = IncrementalLra::new(3, &refs).expect("small numbers");
+            // Asserted pool indices, each with the checkpoint taken before asserting it.
+            let mut asserted: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..30 {
+                if !asserted.is_empty() && next(3) == 0 {
+                    let keep = next(asserted.len() as i64) as usize;
+                    lra.backtrack(asserted[keep].1);
+                    asserted.truncate(keep);
+                    continue;
+                }
+                let index = next(pool.len() as i64) as usize;
+                asserted.push((index, lra.checkpoint()));
+                let origin = asserted.len() - 1;
+                let outcome = match lra.assert(specs[index], origin) {
+                    Some(core) => LraExplained::Infeasible(core),
+                    None => lra.check(&mut usize::MAX.clone()),
+                };
+                let current: Vec<LinConstraint> = asserted.iter().map(|&(i, _)| pool[i].clone()).collect();
+                let scratch = check_lra(3, &current);
+                match outcome {
+                    LraExplained::Feasible => assert_eq!(scratch, LraResult::Feasible, "{current:?}"),
+                    LraExplained::Infeasible(core) => {
+                        infeasible_seen += 1;
+                        assert_eq!(scratch, LraResult::Infeasible, "{current:?}");
+                        let subset: Vec<LinConstraint> = core.iter().map(|&o| current[o].clone()).collect();
+                        assert_eq!(check_lra(3, &subset), LraResult::Infeasible, "core {core:?} of {current:?}");
+                        // Infeasible: retract the last bound, as the solver's backjump would.
+                        let (_, checkpoint) = asserted.pop().unwrap();
+                        lra.backtrack(checkpoint);
+                    }
+                    LraExplained::Unknown => panic!("unexpected Unknown for {current:?}"),
+                }
+                assert!(!lra.broken());
+            }
+        }
+        assert!(infeasible_seen > 100, "too few conflicts: {infeasible_seen}");
     }
 }

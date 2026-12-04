@@ -1,0 +1,36 @@
+// expect: finding INVARIANT_VIOLATION
+// A call's writes are visible to the caller: Debit(a) takes 5 after the check, so Twice can end at -5.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Debit(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            assume a.balance >= 5
+            a.balance = a.balance - 5
+        }
+    }
+}
+action Twice(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(a) {
+            assume a.balance >= 10
+            call Debit(a)
+            a.balance = a.balance - 10
+        }
+    }
+}

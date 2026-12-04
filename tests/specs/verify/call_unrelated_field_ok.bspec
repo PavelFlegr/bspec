@@ -1,0 +1,35 @@
+// expect: ok
+// The callee only writes note, so the caller's check of balance still holds after the call.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+action Touch(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "N" locks(a) {
+            a.note = a.note + 1
+        }
+    }
+}
+action Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "P" locks(a) {
+            assume a.balance >= 10
+            call Touch(a)
+            a.balance = a.balance - 10
+        }
+    }
+}

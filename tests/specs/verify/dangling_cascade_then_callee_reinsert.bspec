@@ -1,0 +1,51 @@
+// expect: finding DANGLING_REFERENCE
+// DropCards' cascade is followed by its header call to Issue, which creates a card that may
+// point at a again: the call is no cascade covering Close's delete.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : Account
+    index (acct)
+}
+action Issue(x: Account) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "I" {
+            create Card { acct: x }
+        }
+    }
+}
+action DropCards(a: Account) calls Issue {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(a) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+        }
+    }
+}
+action Close(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a) {
+            call DropCards(a)
+            delete a
+        }
+    }
+}

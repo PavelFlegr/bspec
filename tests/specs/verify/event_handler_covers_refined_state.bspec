@@ -1,0 +1,23 @@
+// Retrying is a refinement of Pending (map Retrying -> Pending): the product-layer
+// `on Pending` handler also receives Retrying rows in the leaf view.
+// expect: ok
+subsystem S
+layer product
+resource Order {
+    states { Pending, Done }
+    initial Pending
+    count : int
+}
+event Process(o: Order) {
+    on Pending {
+        tx "P" locks(o) {
+            o.state = Done
+        }
+    }
+    on Done
+}
+layer eng refines product
+refine resource Order {
+    states { Retrying }
+    map Retrying -> Pending
+}

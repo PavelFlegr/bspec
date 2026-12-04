@@ -1,0 +1,22 @@
+// Locking a row while the whole Account table is locked takes nothing new.
+// expect: ok
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Pay(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Account) {
+            tx "R" locks(a) {
+                a.balance = a.balance + 1
+            }
+        }
+    }
+}

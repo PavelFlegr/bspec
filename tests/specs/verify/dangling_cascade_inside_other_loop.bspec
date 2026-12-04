@@ -1,0 +1,37 @@
+// A cascade loop nested in a loop over other rows (by(tag == t)) runs only if that loop runs
+// at least once, so it does not cover the delete. (A cascade loop itself running zero times is fine.)
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+resource Tag {
+    states { Active }
+    initial Active
+    n : int
+}
+resource Card {
+    states { Active }
+    initial Active
+    acct : ref Account index(acct)
+    tag : ref Tag index(tag)
+}
+action Close(a: Account, t: Tag) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "C" locks(a, Card) {
+            for x in query Card by(tag == t) {
+                for c in query Card by(acct == a) {
+                    delete c
+                }
+            }
+            delete a
+        }
+    }
+}

@@ -1,0 +1,22 @@
+// expect: finding INVARIANT_VIOLATION
+// An empty upsert may insert a row in the initial state (Active) without the funding the rule
+// requires of Active rows.
+subsystem S
+layer test
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+}
+rule ActiveFunded { forall a: Account => a.state == Frozen or a.balance >= 10 }
+action Open(amt: int) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "W" {
+            upsert Account { }
+        }
+    }
+}

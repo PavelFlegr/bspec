@@ -1,0 +1,47 @@
+// expect: ok
+// An Account reached two references deep (Hold -> tr Transfer -> src Account) did not get
+// the reference-following rule Lim assumed on its pre-state, yet was checked against it
+// when an Owner limit changed. Raising a queried limit by k >= 0 keeps Lim on every row.
+subsystem S
+layer test
+resource Owner {
+    states { Live, Closed }
+    initial Live
+    limit : int
+    index (limit)
+}
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+    note : int
+    owner : ref Owner
+}
+resource Transfer {
+    states { Pending, Done }
+    initial Pending
+    src : ref Account
+    amount : int
+}
+resource Hold {
+    states { Open }
+    initial Open
+    tr : ref Transfer
+    amount : int
+}
+rule Lim { forall a: Account => a.owner.limit >= a.note }
+rule Cover { forall t: Transfer => t.src.balance >= t.amount }
+rule HoldOk { forall h: Hold => h.tr.amount >= h.amount }
+action W(h: Hold, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Owner, Hold) {
+            assume k >= 0
+            let y = query Owner by(limit == 3)
+            y.limit = y.limit + k
+        }
+    }
+}

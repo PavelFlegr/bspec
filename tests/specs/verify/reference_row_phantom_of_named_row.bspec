@@ -1,0 +1,37 @@
+// expect: finding INVARIANT_VIOLATION
+// u.src == b: the reference row bound for u.src when assuming rule R is a stale duplicate of b
+// (a phantom). Once the query's write to some Account made it an option, u.dst.balance could
+// read it and the phantom at once, hiding that b.balance = u.dst.balance (u.dst may be b, just
+// set to the arbitrary k) breaks NonNeg. Same spec without the assume: r3b, always reported.
+subsystem S
+layer test
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+    note : int
+    index (note)
+}
+resource Transfer {
+    states { Pending }
+    initial Pending
+    src : ref Account
+    dst : ref Account
+}
+rule NonNeg { forall a: Account => a.balance >= 0 }
+rule R { forall t: Transfer => t.src.note >= 0 and t.dst.note >= 0 }
+action W(b: Account, u: Transfer, k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Transfer) {
+            assume u.src == b
+            let q = query Account by(note == 1)
+            q.note = 2
+            b.balance = k
+            b.balance = u.dst.balance
+        }
+    }
+}
