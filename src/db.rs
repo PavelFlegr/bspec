@@ -147,17 +147,47 @@ impl Db {
                 "INSERT INTO resources (layer_id, name, is_refinement, initial_state) VALUES (?, ?, 1, '')",
                 &[BindVal::Int(lid_for(rr.layer_idx)), BindVal::Text(&rr.name)],
             )?;
+            // Pair each added state with at most one matching `map` clause, recording that
+            // clause's authored position in `map_order` so `map` lines render back in their
+            // original order even when it differs from `states { ... }`. Any remaining
+            // standalone `map` clauses (not paired with an `added_states` entry) are stored
+            // with `is_state = 0` so `store_exactly` preserves them verbatim too.
+            let mut claimed_maps = vec![false; rr.state_maps.len()];
             for st in &rr.added_states {
-                let mapped = rr
+                let matched = rr
                     .state_maps
                     .iter()
-                    .find(|m| &m.child_state == st)
-                    .map(|m| m.parent_state.as_str())
-                    .unwrap_or("");
+                    .enumerate()
+                    .find(|(idx, m)| !claimed_maps[*idx] && &m.child_state == st);
+                let (mapped, map_order) = match matched {
+                    Some((idx, m)) => {
+                        claimed_maps[idx] = true;
+                        (m.parent_state.as_str(), Some(idx as i64))
+                    }
+                    None => ("", None),
+                };
                 self.execute(
-                    "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
-                    &[BindVal::Int(rid), BindVal::Text(st), BindVal::Text(mapped)],
+                    "INSERT INTO resource_states (resource_id, name, mapped_to, is_state, map_order) VALUES (?, ?, ?, 1, ?)",
+                    &[
+                        BindVal::Int(rid),
+                        BindVal::Text(st),
+                        BindVal::Text(mapped),
+                        BindVal::OptInt(map_order),
+                    ],
                 )?;
+            }
+            for (idx, m) in rr.state_maps.iter().enumerate() {
+                if !claimed_maps[idx] {
+                    self.execute(
+                        "INSERT INTO resource_states (resource_id, name, mapped_to, is_state, map_order) VALUES (?, ?, ?, 0, ?)",
+                        &[
+                            BindVal::Int(rid),
+                            BindVal::Text(&m.child_state),
+                            BindVal::Text(&m.parent_state),
+                            BindVal::OptInt(Some(idx as i64)),
+                        ],
+                    )?;
+                }
             }
             for f in &rr.added_fields {
                 let fty = if f.is_pii {
@@ -1410,5 +1440,77 @@ mod persistence_tests {
         assert_eq!(check(agreeing), Ok(()));
         let none = "layer l1\nresource R { states { A } initial A }\nlayer l2 refines l1\n";
         assert_eq!(import(none).unwrap(), ["Main", "Main"]);
+    }
+
+    #[test]
+    fn init_schema_always_restores_foreign_keys_on_success_and_failure() {
+        let fk_enabled = |db: &Db| db.query("PRAGMA foreign_keys", &[], |r| r.int(0)).unwrap()[0];
+
+        // 1. Fresh connection: `init_schema` leaves `PRAGMA foreign_keys = 1`.
+        let fresh = Db::connect(":memory:").unwrap();
+        fresh.init_schema().unwrap();
+        assert_eq!(fk_enabled(&fresh), 1);
+
+        // 2. Existing connection hitting a mid-transaction upgrade failure (`events` lacks its PK):
+        //    `init_schema` rolls back AND restores `PRAGMA foreign_keys = 1`.
+        let path = temp_db_path("fk-restore");
+        {
+            let corrupt = Db::connect(path.to_str().unwrap()).unwrap();
+            corrupt.exec(include_str!("../tests/db_schemas/76fcec8.sql")).unwrap();
+            corrupt
+                .exec("DROP TABLE events; CREATE TABLE events (layer_id INTEGER NOT NULL, name TEXT NOT NULL, params_decl TEXT NOT NULL);")
+                .unwrap();
+            corrupt.exec("PRAGMA foreign_keys = ON;").unwrap();
+            assert_eq!(fk_enabled(&corrupt), 1);
+            assert!(corrupt.init_schema().is_err());
+            assert_eq!(fk_enabled(&corrupt), 1, "foreign_keys remained OFF after failed upgrade");
+        }
+
+        // 3. Existing connection hitting `SQLITE_BUSY` on `begin_write`:
+        //    `init_schema` preserves contention AND restores `PRAGMA foreign_keys = 1`.
+        let holder = Db::connect(path.to_str().unwrap()).unwrap();
+        holder.exec("BEGIN EXCLUSIVE;").unwrap();
+        let contender = Db::connect(path.to_str().unwrap()).unwrap();
+        contender.exec("PRAGMA busy_timeout = 0; PRAGMA foreign_keys = ON;").unwrap();
+        assert!(contender.init_schema().is_err());
+        assert!(contender.take_contention());
+        assert_eq!(fk_enabled(&contender), 1, "foreign_keys remained OFF after contended begin_write");
+        holder.rollback();
+        drop(contender);
+        drop(holder);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refine_resource_state_maps_preserve_order_and_standalone_entries() {
+        let source = "layer base\n\
+                      resource Account { states { Active, Inactive } initial Active }\n\
+                      layer child refines base\n\
+                      refine resource Account {\n\
+                          states { Frozen, Closed }\n\
+                          map Closed -> Inactive\n\
+                          map Frozen -> Active\n\
+                      }\n";
+        let spec = parse_source("maps.bspec", source).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        db.import_checked("maps.bspec", &spec, || parse_source("maps.bspec", source))
+            .expect("reordered state_maps must round-trip with exact stored_copy fidelity");
+        let rendered = db.render_all_bspec().unwrap();
+        let closed_pos = rendered.find("map Closed -> Inactive").expect("Closed map present");
+        let frozen_pos = rendered.find("map Frozen -> Active").expect("Frozen map present");
+        assert!(closed_pos < frozen_pos, "expected Closed map before Frozen map:\n{}", rendered);
+
+        // Unchecked ASTs passed to `store_exactly` with standalone or repeated `map` clauses
+        // also survive without silent dropping or reordering.
+        let standalone = "layer base\n\
+                          resource Account { states { Active, Inactive } initial Active }\n\
+                          layer child refines base\n\
+                          refine resource Account {\n\
+                              states { Frozen }\n\
+                              map Extra -> Inactive\n\
+                              map Frozen -> Active\n\
+                          }\n";
+        let standalone_spec = parse_source("standalone.bspec", standalone).unwrap();
+        db.store_exactly(&standalone_spec).expect("standalone state_maps preserved by store_exactly");
     }
 }

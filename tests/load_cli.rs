@@ -68,3 +68,24 @@ fn load_pairs_subsystem_lines_with_layers_across_files() {
     assert!(stderr.contains(&format!("`subsystem Ledger` ({} line 2) is not right before a `layer` line", misplaced)), "{}", stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn load_preserves_reordered_refine_resource_state_maps() {
+    let dir = scratch_dir("state-maps");
+    let spec = write(
+        &dir,
+        "maps.bspec",
+        "layer base\n\
+         resource Account { states { Active, Inactive } initial Active }\n\
+         layer child refines base\n\
+         refine resource Account {\n\
+             states { Frozen, Closed }\n\
+             map Closed -> Inactive\n\
+             map Frozen -> Active\n\
+         }\n",
+    );
+    let output = load(&dir.join("maps.db"), &[spec]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("Loaded 2 layer(s)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

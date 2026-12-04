@@ -280,6 +280,9 @@ fn malformed_json_is_rejected() {
         format!("{{\"layer_id\":{}.5,\"name\":\"R\",\"body\":\"true\"}}", layer_id),
         "{\"layer_id\":tXYZ,\"name\":\"R\",\"body\":\"true\"}".to_string(),
         format!("{{\"layer_id\":{},\"name\":\"R\",\"body\":\"true\"}} trailing", layer_id),
+        "{\"layer_id\":01,\"name\":\"R\",\"body\":\"true\"}".to_string(),
+        "{\"layer_id\":007,\"name\":\"R\",\"body\":\"true\"}".to_string(),
+        "{\"layer_id\":-00,\"name\":\"R\",\"body\":\"true\"}".to_string(),
     ] {
         assert_eq!(server.send_json("POST", "/api/rules", &bad).0, 400, "accepted {:?}", bad);
     }
@@ -478,6 +481,15 @@ fn responses_forbid_framing() {
     let head = response.split("\r\n\r\n").next().unwrap();
     assert!(head.contains("X-Frame-Options: DENY"), "{}", head);
     assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'"), "{}", head);
+    for directive in [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+    ] {
+        assert!(head.contains(directive), "missing CSP directive {:?} in:\n{}", directive, head);
+    }
 }
 
 /// An import request for a spec whose one action has `10 * size` `if` arms writing two rows
@@ -1425,4 +1437,309 @@ globalThis.selectLayer = name => { ACTIVE_LAYER = name; };
 "#;
     let Some(printed) = run_ui_script(&state, script) else { return };
     assert!(printed.contains("ui-checks-ok\n"), "{}", printed);
+}
+
+#[test]
+fn import_preserves_reordered_refine_resource_state_maps() {
+    let server = Server::start();
+    let source = "layer base\n\
+                  resource Account { states { Active, Inactive } initial Active }\n\
+                  layer child refines base\n\
+                  refine resource Account {\n\
+                      states { Frozen, Closed }\n\
+                      map Closed -> Inactive\n\
+                      map Frozen -> Active\n\
+                  }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let rendered = studio_spec(&state);
+    let states_pos = rendered.find("states { Frozen, Closed }").expect("added states order preserved");
+    let closed_pos = rendered.find("map Closed -> Inactive").expect("Closed map preserved");
+    let frozen_pos = rendered.find("map Frozen -> Active").expect("Frozen map preserved");
+    assert!(states_pos < closed_pos && closed_pos < frozen_pos, "{}", rendered);
+}
+
+#[test]
+fn http_routes_idempotency_and_locks_are_semantically_validated() {
+    let server = Server::start();
+    let source = "layer base\n\
+                  resource R { states { A } initial A }\n\
+                  system Pay\n\
+                  action Send(r: R, req_id: key, flag: bool) {\n\
+                      on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                      on Ok\n\
+                  }\n\
+                  action Cancel(r: R, cancel_id: key) {\n\
+                      on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                      on Ok\n\
+                  }\n\
+                  event Tick(r: R, req_id: key) { on A }\n\
+                  system Audit\n\
+                  action Audit.Send(r: R, req_id: key) {\n\
+                      on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout\n\
+                      on Ok\n\
+                  }\n\
+                  layer leaf refines base\n\
+                  refine action Pay.Send { on Ok }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+
+    // Note: in `base`, `Send` is declared unqualified under `system Pay` (`actions.name == "Send"`).
+    let base_send = ids_named(&state, "actions", "Send")[0];
+    let refine_send = ids_named(&state, "actions", "Pay.Send")[0];
+    let cancel = id_named(&state, "actions", "Cancel");
+    let audit_send = id_named(&state, "actions", "Audit.Send");
+    let tick = id_named(&state, "events", "Tick");
+
+    // 1. Malformed `{param}` syntax, unknown parameters, and `bool` parameters are rejected on both action & refine action.
+    for bad_path in [
+        "/v1/{unclosed",
+        "/v1/stray}",
+        "/v1/{nested{x}}",
+        "/v1/{}",
+        "/v1/{123}",
+        "/v1/{layer}",
+        "/v1/{req_id}/dup/{req_id}",
+        "/v1/{unknown_param}",
+        "/v1/{flag}",
+    ] {
+        let payload = format!("{{\"http_method\":\"POST\",\"http_path\":\"{}\"}}", bad_path);
+        let (st1, b1) = server.send_json("PUT", &format!("/api/actions/{}/http", base_send), &payload);
+        assert_eq!(st1, 400, "base accepted {:?}: {}", bad_path, b1);
+        let (st2, b2) = server.send_json("PUT", &format!("/api/actions/{}/http", refine_send), &payload);
+        assert_eq!(st2, 400, "refine accepted {:?}: {}", bad_path, b2);
+        let (st3, b3) = server.send_json("PUT", &format!("/api/actions/{}", base_send), &payload);
+        assert_eq!(st3, 400, "metadata PUT accepted {:?}: {}", bad_path, b3);
+    }
+
+    // 2. Valid `{req_id}` route succeeds, duplicate `(system, method, route_shape)` in `Pay` is rejected,
+    //    while the same route shape in another system (`Audit`) succeeds.
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", base_send), "{\"http_method\":\"POST\",\"http_path\":\"/v1/items/{req_id}\"}").0,
+        200
+    );
+    let (dup_status, dup_body) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/http", cancel),
+        "{\"http_method\":\"POST\",\"http_path\":\"/v1/items/{cancel_id}\"}",
+    );
+    assert_eq!(dup_status, 400, "duplicate route shape accepted: {}", dup_body);
+    assert!(dup_body.contains("duplicate HTTP route"), "{}", dup_body);
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", audit_send), "{\"http_method\":\"POST\",\"http_path\":\"/v1/items/{req_id}\"}").0,
+        200
+    );
+    // Child `refine action` overriding to a route already claimed by `Cancel` in `base` is also rejected.
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", cancel), "{\"http_method\":\"DELETE\",\"http_path\":\"/v1/items/{cancel_id}\"}").0,
+        200
+    );
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", refine_send), "{\"http_method\":\"DELETE\",\"http_path\":\"/v1/items/{req_id}\"}").0,
+        400
+    );
+
+    // 3. Setting `idempotent: false` clears `idempotency_key` to `""` on both actions and events.
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/idempotent", base_send), "{\"idempotent\":true,\"idempotency_key\":\"req_id\"}").0,
+        200
+    );
+    let (status, off_act) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/idempotent", base_send),
+        "{\"idempotent\":false,\"idempotency_key\":\"req_id\"}",
+    );
+    assert_eq!(status, 200, "{}", off_act);
+    assert!(object_named(&off_act, "actions", "Send").contains("\"idempotent\":false,\"idempotency_key\":\"\""), "{}", off_act);
+
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/events/{}/idempotent", tick), "{\"idempotent\":true,\"idempotency_key\":\"req_id\"}").0,
+        200
+    );
+    let (status, off_ev) = server.send_json(
+        "PUT",
+        &format!("/api/events/{}/idempotent", tick),
+        "{\"idempotent\":false,\"idempotency_key\":\"req_id\"}",
+    );
+    assert_eq!(status, 200, "{}", off_ev);
+    assert!(object_named(&off_ev, "events", "Tick").contains("\"idempotent\":false,\"idempotency_key\":\"\""), "{}", off_ev);
+
+    // 4. Bare `"serialized": true` on system-owned `Send` / `Tick` stores `"self:Send"` / `"self:Tick"`
+    //    (rendering bare `serialized`), while explicit `"distributed_lock"` preserves the lock key verbatim.
+    let (status, ser_act) = server.send_json("PUT", &format!("/api/actions/{}", base_send), "{\"serialized\":true,\"timeout_ms\":0}");
+    assert_eq!(status, 200, "{}", ser_act);
+    assert!(object_named(&ser_act, "actions", "Send").contains("\"distributed_lock\":\"self:Send\",\"timeout_ms\":0"), "{}", ser_act);
+    assert!(studio_spec(&ser_act).contains("action Send(r: R, req_id: key, flag: bool) serialized timeout 0ms"), "{}", studio_spec(&ser_act));
+
+    let (status, exp_act) = server.send_json("PUT", &format!("/api/actions/{}", base_send), "{\"distributed_lock\":\"explicit-key\"}");
+    assert_eq!(status, 200, "{}", exp_act);
+    assert!(studio_spec(&exp_act).contains("serialized(\"explicit-key\")"), "{}", studio_spec(&exp_act));
+
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}", base_send), "{\"serialized\":true,\"distributed_lock\":\"k\"}").0,
+        400
+    );
+
+    let (status, ser_ev) = server.send_json("PUT", &format!("/api/events/{}", tick), "{\"serialized\":true}");
+    assert_eq!(status, 200, "{}", ser_ev);
+    assert!(object_named(&ser_ev, "events", "Tick").contains("\"distributed_lock\":\"self:Tick\""), "{}", ser_ev);
+    assert!(studio_spec(&ser_ev).contains("event Tick(r: R, req_id: key) serialized {"), "{}", studio_spec(&ser_ev));
+
+    let (status, clr_ev) = server.send_json("PUT", &format!("/api/events/{}", tick), "{\"serialized\":false}");
+    assert_eq!(status, 200, "{}", clr_ev);
+    assert!(object_named(&clr_ev, "events", "Tick").contains("\"distributed_lock\":null"), "{}", clr_ev);
+    assert_eq!(server.send_json("PUT", "/api/events/999999", "{\"serialized\":true}").0, 404);
+}
+
+#[test]
+fn excess_connections_receive_fast_503_without_stalling_accept_loop() {
+    let server = Server::start();
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let mut s = TcpStream::connect(("127.0.0.1", server.port)).expect("open slot");
+        s.write_all(b"GET /api/state HTTP/1.1\r\n").unwrap();
+        held.push(s);
+    }
+    // Give the accept thread a brief moment to register all 64 slots.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let started = std::time::Instant::now();
+    let (status, body) = server.get_state();
+    assert_eq!(status, 503, "{}", body);
+    assert!(body.contains("too many open connections"), "{}", body);
+    assert!(started.elapsed() < Duration::from_millis(500), "503 took {:?}", started.elapsed());
+
+    drop(held);
+    // Once the idle sockets close, connection slots are returned and normal requests succeed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _) = server.get_state();
+        if status == 200 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "slots did not recover");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn studio_ui_guards_cycle_edges_flow_serialized_and_edit_controls() {
+    let server = Server::start();
+    let source = "layer base\n\
+                  resource R { states { Open } initial Open }\n\
+                  action Post(r: R) { on NotFound on ResourceUnavailable on Timeout on Ok { call Transfer(r) } }\n\
+                  action Transfer(r: R) { on NotFound on ResourceUnavailable on Timeout on Ok }\n\
+                  event Ping(r: R) { on Open { spawn Pong(r) } }\n\
+                  event Pong(r: R) { on Open }\n\
+                  system Pay\n\
+                  system Audit\n\
+                  action Pay.PostTransfer(r: R) serialized { on NotFound on ResourceUnavailable on Timeout on Ok { call Audit.TransferCheck(r) } }\n\
+                  action Audit.TransferCheck(r: R) serialized(\"audit-lock\") timeout 90ms best_effort { on NotFound on ResourceUnavailable on Timeout on Ok { call Pay.PostTransfer(r) } }\n\
+                  event Pay.PingPong(r: R) serialized { on Open { spawn Audit.PongPing(r) } }\n\
+                  event Audit.PongPing(r: R) { on Open { spawn Pay.PingPong(r) } }\n";
+    let (status, state) = server.send_json("POST", "/api/import", &import_json(source));
+    assert_eq!(status, 200, "{}", state);
+    let verified_state = state_when_all_verified(&server, "/api/state?layer=base");
+
+    let script = r#"
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+const els = new Map();
+globalThis.document = {
+  getElementById: id => {
+    if (!els.has(id)) els.set(id, { innerHTML: '', textContent: '', classList: { add() {}, remove() {} } });
+    return els.get(id);
+  },
+  addEventListener: () => {},
+};
+var ACTIVE_LAYER = 'base', VIEW_MODE = 'owned', FLOW_MODE = 'technical';
+var SELECTED_NODE = null, SELECTED_EDGE = null, HOVERED_EDGE = null;
+globalThis.renderVerifyPanel = () => {};
+(0, eval)(grab('function render()', 'function canonicalMemberName').replace(/^const /gm, 'var '));
+(0, eval)(grab('function updateGraphInspector()', 'function toggleGraphLabels').replace(/^const /gm, 'var '));
+(0, eval)(grab('function editRule(', 'let FLOW_EDIT = null;').replace(/^const /gm, 'var '));
+
+// 1. Null guards: missing row ids never throw TypeError across any edit helper.
+let apiCalls = [];
+globalThis.api = async (method, path, body) => { apiCalls.push({ method, path, body }); return true; };
+globalThis.prompt = () => { throw new Error('prompt must not be called when item is missing'); };
+for (const fn of [
+  () => editRule(999999),
+  () => editIdempotency('actions', 999999),
+  () => editIdempotency('events', 999999),
+  () => editSerialized('actions', 999999),
+  () => editSerialized('events', 999999),
+  () => editActionTimeout(999999),
+  () => editActionBestEffort(999999),
+  () => editActionReturnType(999999),
+  () => editActionHttp(999999),
+  () => editActionCalls(999999),
+  () => editActionFaults(999999),
+]) {
+  fn();
+}
+assert(apiCalls.length === 0, 'missing row id must not call api');
+
+// 2. Exact cycle-edge matching: substring lookalikes ("Post" -> "Transfer", "Ping" -> "Pong") stay non-error.
+const baseLayer = getLayerByName('base');
+renderSystemGraph(baseLayer, {});
+const edgeErr = (from, to) => {
+  const e = GRAPH_SIM.edges.find(x => x.from === from && x.to === to);
+  assert(e, `missing edge ${from} -> ${to}`);
+  return e.error;
+};
+assert(edgeErr('act:Pay.PostTransfer', 'act:Audit.TransferCheck') === true, 'real action cycle hop 1 should be red');
+assert(edgeErr('act:Audit.TransferCheck', 'act:Pay.PostTransfer') === true, 'real action cycle hop 2 should be red');
+assert(edgeErr('act:Post', 'act:Transfer') === false, 'unrelated Post -> Transfer falsely marked as cycle error');
+assert(edgeErr('ev:Pay.PingPong', 'ev:Audit.PongPing') === true, 'real event cycle hop 1 should be red');
+assert(edgeErr('ev:Audit.PongPing', 'ev:Pay.PingPong') === true, 'real event cycle hop 2 should be red');
+assert(edgeErr('ev:Ping', 'ev:Pong') === false, 'unrelated Ping -> Pong falsely marked as cycle error');
+
+// 3. updateGraphInspector falls back to edge endpoint id if node is absent from GRAPH_SIM.nodes.
+GRAPH_SIM.edges.push({ id: 'act:Post-->act:Ghost', from: 'act:Post', to: 'act:Ghost', items: [{ label: 'calls' }], label: 'calls' });
+SELECTED_NODE = 'act:Post';
+updateGraphInspector();
+const inspHtml = els.get('graphInspector').innerHTML;
+assert(inspHtml.includes('act:Ghost') && !inspHtml.includes('undefined'), 'missing node title leaked undefined: ' + inspHtml);
+
+// 4. Flow diagram Technical View entrySub displays both bare `serialized` and `serialized("...")`.
+ACTIVE_FLOW_ITEM = 'act:Pay.PostTransfer';
+const flowBare = {};
+renderFlowDiagram(baseLayer, flowBare);
+assert(flowBare.innerHTML.includes('Pay · serialized<') || flowBare.innerHTML.includes('Pay · serialized '), 'bare serialized missing in action flow subtitle: ' + flowBare.innerHTML);
+assert(!flowBare.innerHTML.includes('self:'), 'raw self: lock leaked into flow subtitle: ' + flowBare.innerHTML);
+
+ACTIVE_FLOW_ITEM = 'act:Audit.TransferCheck';
+const flowNamed = {};
+renderFlowDiagram(baseLayer, flowNamed);
+assert(flowNamed.innerHTML.includes('serialized(&quot;audit-lock&quot;)'), 'named serialized lock missing in flow subtitle: ' + flowNamed.innerHTML);
+
+ACTIVE_FLOW_ITEM = 'ev:Pay.PingPong';
+const flowEv = {};
+renderFlowDiagram(baseLayer, flowEv);
+assert(flowEv.innerHTML.includes('Pay · serialized'), 'bare serialized missing in event flow subtitle: ' + flowEv.innerHTML);
+
+// 5. Card edit controls render and send expected PUT requests for serialized, timeout_ms, and best_effort.
+render();
+const cards = els.get('content').innerHTML;
+assert(cards.includes('Serialized</button>') && cards.includes('Timeout</button>') && cards.includes('Best-Effort</button>'), 'missing new edit buttons on cards');
+
+const postTransferRow = STATE.actions.find(a => a.name === 'Pay.PostTransfer');
+const pingPongRow = STATE.events.find(e => e.name === 'Pay.PingPong');
+globalThis.prompt = () => 'self';
+editSerialized('events', pingPongRow.id);
+globalThis.prompt = () => 'shared-lock';
+editSerialized('actions', postTransferRow.id);
+globalThis.prompt = () => '350ms';
+editActionTimeout(postTransferRow.id);
+editActionBestEffort(postTransferRow.id);
+
+assert(apiCalls.length === 4, 'expected 4 api calls, got ' + JSON.stringify(apiCalls));
+assert(apiCalls[0].path === `/api/events/${pingPongRow.id}` && apiCalls[0].body.serialized === true, 'event bare serialized call mismatch');
+assert(apiCalls[1].path === `/api/actions/${postTransferRow.id}` && apiCalls[1].body.distributed_lock === 'shared-lock', 'action named lock call mismatch');
+assert(apiCalls[2].path === `/api/actions/${postTransferRow.id}` && apiCalls[2].body.timeout_ms === 350, 'action timeout call mismatch');
+assert(apiCalls[3].path === `/api/actions/${postTransferRow.id}` && apiCalls[3].body.best_effort === true, 'action best_effort toggle mismatch');
+console.log('hardening-ui-ok');
+"#;
+    let Some(printed) = run_ui_script(&verified_state, script) else { return };
+    assert!(printed.contains("hardening-ui-ok\n"), "{}", printed);
 }
