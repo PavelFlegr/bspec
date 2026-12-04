@@ -1743,3 +1743,182 @@ console.log('hardening-ui-ok');
     let Some(printed) = run_ui_script(&verified_state, script) else { return };
     assert!(printed.contains("hardening-ui-ok\n"), "{}", printed);
 }
+
+#[test]
+fn standalone_resource_state_maps_and_refine_action_http_clear_are_validated_and_clean() {
+    let server = Server::start();
+    let exec_sqlite = |sql: &str| {
+        let path_c = std::ffi::CString::new(server.db_path.to_str().unwrap()).unwrap();
+        let sql_c = std::ffi::CString::new(sql).unwrap();
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: valid C strings; handle closed before returning.
+        unsafe {
+            assert_eq!(sqlite3_open(path_c.as_ptr(), &mut handle), 0);
+            let rc = sqlite3_exec(handle, sql_c.as_ptr(), 0, 0, 0);
+            sqlite3_close(handle);
+            assert_eq!(rc, 0, "sqlite3_exec failed for: {}", sql);
+        }
+    };
+
+    // 1. Standalone `is_state = 0` map visibility in GET /api/state + UI pill rendering + PUT clear deletion.
+    let valid_base = "layer base\n\
+                      resource R { states { Open, Closed } initial Open }\n\
+                      layer leaf refines base\n\
+                      refine resource R {\n\
+                          states { Hold }\n\
+                          map Hold -> Open\n\
+                      }\n";
+    assert_eq!(server.send_json("POST", "/api/import", &import_json(valid_base)).0, 200);
+    exec_sqlite(
+        "INSERT INTO resource_states (resource_id, name, mapped_to, is_state) \
+         SELECT id, 'SubOpen', 'Open', 0 FROM resources WHERE is_refinement = 1;",
+    );
+    let (status, state) = server.get_state();
+    assert_eq!(status, 200, "{}", state);
+    assert!(
+        state.contains("\"name\":\"SubOpen\",\"mapped_to\":\"Open\",\"is_state\":false"),
+        "GET /api/state must expose standalone is_state=0 map rows: {}",
+        state
+    );
+
+    if let Some(printed) = run_ui_script(
+        &state,
+        r#"
+const els = new Map();
+globalThis.document = {
+  getElementById: id => {
+    if (!els.has(id)) els.set(id, { innerHTML: '', textContent: '', classList: { add() {}, remove() {} } });
+    return els.get(id);
+  },
+  addEventListener: () => {},
+};
+var ACTIVE_LAYER = 'leaf', VIEW_MODE = 'owned', FLOW_MODE = 'technical';
+var SELECTED_NODE = null, SELECTED_EDGE = null, HOVERED_EDGE = null;
+globalThis.renderVerifyPanel = () => {};
+(0, eval)(grab('function render()', 'function canonicalMemberName').replace(/^const /gm, 'var '));
+render();
+const cardsHtml = els.get('content').innerHTML;
+if (!cardsHtml.includes('map SubOpen -&gt; Open')) throw new Error('missing standalone map pill: ' + cardsHtml);
+console.log('standalone-map-ui-ok');
+"#,
+    ) {
+        assert!(printed.contains("standalone-map-ui-ok\n"), "{}", printed);
+    }
+
+    let standalone_id: i64 = state
+        .split("{\"id\":")
+        .find(|chunk| chunk.starts_with(|c: char| c.is_ascii_digit()) && chunk.contains("\"name\":\"SubOpen\",\"mapped_to\":\"Open\",\"is_state\":false"))
+        .expect("find SubOpen state object")
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Clearing `mapped_to` to `""` on an `is_state = 0` row deletes that row cleanly (healing the spec!).
+    let (put_st, after_clear) = server.send_json(
+        "PUT",
+        &format!("/api/resource_states/{}", standalone_id),
+        "{\"name\":\"SubOpen\",\"mapped_to\":\"\"}",
+    );
+    assert_eq!(put_st, 200, "{}", after_clear);
+    assert!(
+        !after_clear.contains("\"is_state\":false") && !after_clear.contains("SubOpen"),
+        "clearing mapped_to on standalone map row must delete it: {}",
+        after_clear
+    );
+
+    // 2. Promoting an `is_state = 0` row via `POST /api/resource_states` (keeping existing `mapped_to`
+    //    without inserting a duplicate `map`) + deleting `is_state = 1` cleans up duplicate `is_state = 0`.
+    exec_sqlite(
+        "INSERT INTO resource_states (resource_id, name, mapped_to, is_state) \
+         SELECT id, 'Frozen', 'Closed', 0 FROM resources WHERE is_refinement = 1;",
+    );
+    let (_, promo_state) = server.get_state();
+    let leaf_res_id: i64 = promo_state
+        .split("\"resources\":[")
+        .nth(1)
+        .unwrap()
+        .split("{\"id\":")
+        .find(|chunk| chunk.contains("\"is_refinement\":true"))
+        .expect("find leaf refine resource R")
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (post_st, promoted) = server.send_json(
+        "POST",
+        "/api/resource_states",
+        &format!("{{\"resource_id\":{},\"name\":\"Frozen\",\"mapped_to\":\"\"}}", leaf_res_id),
+    );
+    assert_eq!(post_st, 200, "{}", promoted);
+    assert!(
+        promoted.contains("\"name\":\"Frozen\",\"mapped_to\":\"Closed\",\"is_state\":true")
+            && !promoted.contains("\"is_state\":false"),
+        "POST must promote existing is_state=0 row while keeping mapped_to: {}",
+        promoted
+    );
+    assert_eq!(
+        studio_spec(&promoted).matches("map Frozen -> Closed").count(),
+        1,
+        "must not emit duplicate map:\n{}",
+        studio_spec(&promoted)
+    );
+
+    // Seed a duplicate `is_state = 0` row for `Frozen` and verify `DELETE` on the `is_state = 1` row cleans up both!
+    let frozen_id: i64 = promoted
+        .split("{\"id\":")
+        .find(|chunk| chunk.starts_with(|c: char| c.is_ascii_digit()) && chunk.contains("\"name\":\"Frozen\",\"mapped_to\":\"Closed\",\"is_state\":true"))
+        .expect("find promoted Frozen id")
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    exec_sqlite(
+        "INSERT INTO resource_states (resource_id, name, mapped_to, is_state) \
+         SELECT id, 'Frozen', 'Open', 0 FROM resources WHERE is_refinement = 1;",
+    );
+    let (del_st, after_del) = server.send_json("DELETE", &format!("/api/resource_states/{}", frozen_id), "{}");
+    assert_eq!(del_st, 200, "{}", after_del);
+    assert!(
+        !after_del.contains("Frozen"),
+        "DELETE on is_state=1 row must also delete orphan is_state=0 rows: {}",
+        after_del
+    );
+
+    // 3. Clearing `refine action` HTTP override when it uncovers a parent route colliding in child layer MUST fail (400),
+    //    and `{unknown_param}` / `{flag}` (`bool`) on `refine action` is rejected even when `resolve_layers` fails!
+    let route_source = "layer base\n\
+                        resource R { states { A } initial A }\n\
+                        system Pay\n\
+                        action Send(r: R, req_id: key, flag: bool) http POST \"/v1/items/{req_id}\" {\n\
+                            on NotFound on ResourceUnavailable on Timeout on Ok\n\
+                        }\n\
+                        layer leaf refines base\n\
+                        refine action Pay.Send http POST \"/v2/send/{req_id}\" { on Ok }\n\
+                        action Pay.CreateItem(r: R, item_id: key) http POST \"/v1/items/{item_id}\" {\n\
+                            on NotFound on ResourceUnavailable on Timeout on Ok\n\
+                        }\n";
+    let (st, rstate) = server.send_json("POST", "/api/import", &import_json(route_source));
+    assert_eq!(st, 200, "{}", rstate);
+    let refine_send_id = ids_named(&rstate, "actions", "Pay.Send")[0];
+    let (clr_st, clr_body) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/http", refine_send_id),
+        "{\"http_method\":null,\"http_path\":null}",
+    );
+    assert_eq!(clr_st, 400, "clearing refine action HTTP override must catch uncovered parent route collision: {}", clr_body);
+    assert!(clr_body.contains("duplicate HTTP route"), "{}", clr_body);
+
+    exec_sqlite(
+        "INSERT INTO actions (layer_id, system_name, name, is_refinement) \
+         SELECT id, '', 'Ghost', 1 FROM layers WHERE name = 'leaf';",
+    );
+    for bad_path in ["/v1/{unknown_param}", "/v1/{flag}"] {
+        let payload = format!("{{\"http_method\":\"POST\",\"http_path\":\"{}\"}}", bad_path);
+        let (bad_st, bad_body) = server.send_json("PUT", &format!("/api/actions/{}/http", refine_send_id), &payload);
+        assert_eq!(bad_st, 400, "accepted {} on unresolved view: {}", bad_path, bad_body);
+    }
+}

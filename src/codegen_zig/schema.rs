@@ -71,10 +71,12 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
                 .initial_state
                 .as_deref()
                 .unwrap_or_else(|| r.states[0].as_str());
+            let chk_name = state_check_sql_name(&tbl_raw);
             col_defs.push((
                 format!(
-                    "\"state\" TEXT NOT NULL DEFAULT {} CHECK (\"state\" IN ({}))",
+                    "\"state\" TEXT NOT NULL DEFAULT {} CONSTRAINT \"{}\" CHECK (\"state\" IN ({}))",
                     sql_str_lit(def),
+                    chk_name,
                     quoted.join(", ")
                 ),
                 None,
@@ -105,13 +107,7 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
             let raw_cols: Vec<String> = ix.columns.iter().map(|c| res_col_sql_raw(r, c)).collect();
             let ddl_cols: Vec<String> = ix.columns.iter().map(|c| res_col_ddl_quote(r, c)).collect();
             let uniq = if ix.is_unique { "UNIQUE " } else { "" };
-            let raw_idx_name = format!(
-                "{}_{}_{}",
-                if ix.is_unique { "uidx" } else { "idx" },
-                tbl_raw,
-                raw_cols.join("_")
-            );
-            let idx_name = format!("\"{}\"", cap_pg_ident(&raw_idx_name));
+            let idx_name = format!("\"{}\"", idx_sql_name(&tbl_raw, &raw_cols, ix.is_unique));
             out.push_str(&format!(
                 "CREATE {}INDEX IF NOT EXISTS {} ON {} ({});\n",
                 uniq,
@@ -124,7 +120,7 @@ pub fn gen_schema_sql(spec: &Spec) -> String {
     }
 
     for rel in &spec.relations {
-        let rel_tbl_raw = cap_pg_ident(&format!("rel_{}", rel_fn_slug(spec, &rel.name)));
+        let rel_tbl_raw = rel_sql_table(spec, &rel.name);
         let tbl = format!("\"{}\"", rel_tbl_raw);
         out.push_str(&format!(
             "CREATE TABLE IF NOT EXISTS {} (\n    \"left_id\"  TEXT NOT NULL,\n    \"right_id\" TEXT NOT NULL,\n    PRIMARY KEY (\"left_id\", \"right_id\")\n);\n\n",

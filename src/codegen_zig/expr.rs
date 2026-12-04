@@ -1,6 +1,35 @@
+use std::cell::Cell;
+
 use crate::ast::*;
 
 use super::naming::*;
+
+struct PermScope<'a> {
+    nf_var: &'a str,
+    seq: Cell<usize>,
+}
+
+impl<'a> PermScope<'a> {
+    fn next_id(&self) -> usize {
+        let id = self.seq.get();
+        self.seq.set(id + 1);
+        id
+    }
+}
+
+fn wrap_perm_atomic(perm: Option<&PermScope>, can_fail: bool, inner: String) -> String {
+    let Some(ps) = perm else {
+        return inner;
+    };
+    if !can_fail {
+        return inner;
+    }
+    let id = ps.next_id();
+    let nf = ps.nf_var;
+    format!(
+        "blk_ap_{id}: {{ const __snf_{id} = {nf}; {nf} = false; const __apv_{id} = {inner}; const __apnf_{id} = {nf}; {nf} = __snf_{id}; break :blk_ap_{id} (!__apnf_{id} and __apv_{id}); }}"
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct BoundVar {
@@ -509,6 +538,15 @@ pub fn emit_rule_expr(
 /// Emits a Zig struct value/pointer expression for `e` of `ValueType::Resource`.
 /// When `e` is a `ref` field (`a.b` or `a.b.c`), loads the referenced row from PostgreSQL via `self.load_<res>`.
 pub fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+    emit_res_struct_expr_inner(e, ctx, None, spec)
+}
+
+fn emit_res_struct_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     match &e.kind {
         ExprKind::Ident { name, .. } => {
             if let Some(bv) = ctx.vars.iter().rev().find(|v| v.bspec_name == *name) {
@@ -520,11 +558,26 @@ pub fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             if let ValueType::Resource { name: rname, .. } = infer_expr_type(e, ctx.vars, spec) {
                 let slug = res_sql_table(spec, &rname);
                 let rp = res_type_ident(spec, &rname);
-                let fk_id = emit_str_id_expr(e, ctx, spec);
+                let fk_id = emit_str_id_expr_inner(e, ctx, perm, spec);
                 if ctx.use_zig_try {
                     return format!(
                         "(self.load_{}(arena, {}, {}) catch |__le| switch (__le) {{ error.NotFound => return false, else => return pg.PgError.QueryError }})",
                         slug, ctx.tx_conn_expr, fk_id
+                    );
+                } else if let Some(ps) = perm {
+                    // Inside a `permission`, missing `ref` targets evaluate the enclosing atomic
+                    // predicate to `false` rather than aborting the whole action with 404 NotFound;
+                    // real DB/OOM errors still record `__perm_ee` -> 503 ResourceUnavailable.
+                    let lid = ps.next_id();
+                    if let Some(ev) = ctx.eval_err_var {
+                        return format!(
+                            "(self.load_{slug}(arena, {}, {fk_id}) catch |__le| blk_ld_{lid}: {{ if (__le == TxFail.NotFound) {{ {} = true; }} else if ({ev} == null) {{ {ev} = __le; }} break :blk_ld_{lid} {rp}{{}}; }})",
+                            ctx.tx_conn_expr, ps.nf_var
+                        );
+                    }
+                    return format!(
+                        "(self.load_{slug}(arena, {}, {fk_id}) catch |__le| blk_ld_{lid}: {{ if (__le == TxFail.NotFound) {{ {} = true; }} break :blk_ld_{lid} {rp}{{}}; }})",
+                        ctx.tx_conn_expr, ps.nf_var
                     );
                 } else if let Some(ev) = ctx.eval_err_var {
                     return format!(
@@ -538,9 +591,9 @@ pub fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                     );
                 }
             }
-            emit_str_id_expr(e, ctx, spec)
+            emit_str_id_expr_inner(e, ctx, perm, spec)
         }
-        _ => emit_str_id_expr(e, ctx, spec),
+        _ => emit_str_id_expr_inner(e, ctx, perm, spec),
     }
 }
 
@@ -552,6 +605,15 @@ fn target_zig_field(target: &Expr, res_idx: Option<usize>, field: &str, ctx: &Ex
 }
 
 pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+    emit_str_id_expr_inner(e, ctx, None, spec)
+}
+
+fn emit_str_id_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     match &e.kind {
         ExprKind::Ident {
             name,
@@ -582,7 +644,7 @@ pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             res_idx,
             ..
         } => {
-            let base = emit_res_struct_expr(target, ctx, spec);
+            let base = emit_res_struct_expr_inner(target, ctx, perm, spec);
             let r_opt = resolve_target_res(target, *res_idx, ctx.vars, spec);
             if let Some(r) = r_opt {
                 if field == "state" && !r.states.is_empty() {
@@ -610,15 +672,24 @@ pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             }
         }
         _ => match infer_expr_type(e, ctx.vars, spec) {
-            ValueType::Int => format!("fmtInt(arena, {})", emit_i64_expr(e, ctx, spec)),
-            ValueType::Bool => format!("fmtBool({})", emit_bool_expr(e, ctx, spec)),
-            ValueType::State { .. } => format!("({}).asStr()", emit_state_expr(e, ctx, spec)),
+            ValueType::Int => format!("fmtInt(arena, {})", emit_i64_expr_inner(e, ctx, perm, spec)),
+            ValueType::Bool => format!("fmtBool({})", emit_bool_expr_inner(e, ctx, perm, false, spec)),
+            ValueType::State { .. } => format!("({}).asStr()", emit_state_expr_inner(e, ctx, perm, spec)),
             _ => "\"\"".to_string(),
         },
     }
 }
 
 pub fn emit_state_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+    emit_state_expr_inner(e, ctx, None, spec)
+}
+
+fn emit_state_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     match &e.kind {
         ExprKind::Ident {
             name,
@@ -645,7 +716,7 @@ pub fn emit_state_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             res_idx,
             ..
         } => {
-            let base = emit_res_struct_expr(target, ctx, spec);
+            let base = emit_res_struct_expr_inner(target, ctx, perm, spec);
             let zf = target_zig_field(target, *res_idx, field, ctx, spec);
             format!("{}.{}", base, zf)
         }
@@ -653,7 +724,12 @@ pub fn emit_state_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
     }
 }
 
-pub fn emit_int128_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+fn emit_int128_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     let ov_ref = ctx
         .ov_var
         .map(|v| format!("&{}", v))
@@ -673,7 +749,7 @@ pub fn emit_int128_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             res_idx,
             ..
         } => {
-            let base = emit_res_struct_expr(target, ctx, spec);
+            let base = emit_res_struct_expr_inner(target, ctx, perm, spec);
             let zf = target_zig_field(target, *res_idx, field, ctx, spec);
             format!("@as(i128, {}.{})", base, zf)
         }
@@ -683,13 +759,13 @@ pub fn emit_int128_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
         } => {
             format!(
                 "checkedNeg({}, {})",
-                emit_int128_expr(operand, ctx, spec),
+                emit_int128_expr_inner(operand, ctx, perm, spec),
                 ov_ref
             )
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let l = emit_int128_expr(lhs, ctx, spec);
-            let r = emit_int128_expr(rhs, ctx, spec);
+            let l = emit_int128_expr_inner(lhs, ctx, perm, spec);
+            let r = emit_int128_expr_inner(rhs, ctx, perm, spec);
             match op {
                 BinaryOp::Add => format!("checkedAdd({}, {}, {})", l, r, ov_ref),
                 BinaryOp::Sub => format!("checkedSub({}, {}, {})", l, r, ov_ref),
@@ -702,6 +778,15 @@ pub fn emit_int128_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
 }
 
 pub fn emit_i64_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+    emit_i64_expr_inner(e, ctx, None, spec)
+}
+
+fn emit_i64_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     match &e.kind {
         ExprKind::IntLit(n) => format!("@as(i64, {})", n),
         ExprKind::Ident { name, .. } => {
@@ -717,7 +802,7 @@ pub fn emit_i64_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             res_idx,
             ..
         } => {
-            let base = emit_res_struct_expr(target, ctx, spec);
+            let base = emit_res_struct_expr_inner(target, ctx, perm, spec);
             let zf = target_zig_field(target, *res_idx, field, ctx, spec);
             format!("{}.{}", base, zf)
         }
@@ -726,7 +811,11 @@ pub fn emit_i64_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                 .ov_var
                 .map(|v| format!("&{}", v))
                 .unwrap_or_else(|| "null".to_string());
-            format!("checkedToI64({}, {})", emit_int128_expr(e, ctx, spec), ov_ref)
+            format!(
+                "checkedToI64({}, {})",
+                emit_int128_expr_inner(e, ctx, perm, spec),
+                ov_ref
+            )
         }
     }
 }
@@ -764,6 +853,25 @@ pub fn emit_typed_value_expr(
 }
 
 pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+    emit_bool_expr_inner(e, ctx, None, false, spec)
+}
+
+pub fn emit_perm_bool_expr(e: &Expr, ctx: &ExprCtx, nf_var: &str, spec: &Spec) -> String {
+    let scope = PermScope {
+        nf_var,
+        seq: Cell::new(0),
+    };
+    emit_bool_expr_inner(e, ctx, Some(&scope), false, spec)
+}
+
+fn emit_bool_expr_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    in_bool_cmp_field: bool,
+    spec: &Spec,
+) -> String {
+    let can_fail = perm.is_some() && expr_can_fail(e, false);
     match &e.kind {
         ExprKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
         ExprKind::Ident { name, .. } => {
@@ -779,23 +887,29 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             res_idx,
             ..
         } => {
-            let base = emit_res_struct_expr(target, ctx, spec);
+            let base = emit_res_struct_expr_inner(target, ctx, perm, spec);
             let zf = target_zig_field(target, *res_idx, field, ctx, spec);
-            format!("{}.{}", base, zf)
+            let raw = format!("{}.{}", base, zf);
+            if in_bool_cmp_field {
+                raw
+            } else {
+                wrap_perm_atomic(perm, can_fail, raw)
+            }
         }
         ExprKind::InGroup {
             actor,
             group_name,
             ..
         } => {
-            format!(
+            let raw = format!(
                 "self.checkGroup({}, {}, {}, .{}, {})",
-                emit_str_id_expr(actor, ctx, spec),
+                emit_str_id_expr_inner(actor, ctx, perm, spec),
                 ctx.caller_actor_expr,
                 ctx.caller_is_system_expr,
                 group_enum_member(spec, group_name),
                 ctx.jwt_groups_expr
-            )
+            );
+            wrap_perm_atomic(perm, can_fail, raw)
         }
         ExprKind::RelCall {
             name,
@@ -804,48 +918,58 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             ..
         } => {
             let rsn = rel_fn_slug(spec, name);
-            let a0 = emit_str_id_expr(arg0, ctx, spec);
-            let a1 = emit_str_id_expr(arg1, ctx, spec);
-            if ctx.use_zig_try {
+            let a0 = emit_str_id_expr_inner(arg0, ctx, perm, spec);
+            let a1 = emit_str_id_expr_inner(arg1, ctx, perm, spec);
+            let raw = if ctx.use_zig_try {
                 format!(
                     "(try self.checkRel_{}(arena, {}, {}, {}))",
                     rsn, ctx.tx_conn_expr, a0, a1
                 )
             } else if let Some(ev) = ctx.eval_err_var {
-                format!(
-                    "(self.checkRel_{}(arena, {}, {}, {}) catch blk_rel: {{ if ({} == null) {} = TxFail.Db; break :blk_rel false; }})",
-                    rsn, ctx.tx_conn_expr, a0, a1, ev, ev
-                )
+                if let Some(ps) = perm {
+                    let rid = ps.next_id();
+                    let nf = ps.nf_var;
+                    format!(
+                        "(blk_rel_{rid}: {{ const __ra0_{rid} = {a0}; const __ra1_{rid} = {a1}; if ({nf}) break :blk_rel_{rid} false; break :blk_rel_{rid} self.checkRel_{rsn}(arena, {}, __ra0_{rid}, __ra1_{rid}) catch {{ if ({ev} == null) {ev} = TxFail.Db; break :blk_rel_{rid} false; }}; }})",
+                        ctx.tx_conn_expr
+                    )
+                } else {
+                    format!(
+                        "(self.checkRel_{}(arena, {}, {}, {}) catch blk_rel: {{ if ({} == null) {} = TxFail.Db; break :blk_rel false; }})",
+                        rsn, ctx.tx_conn_expr, a0, a1, ev, ev
+                    )
+                }
             } else {
                 format!(
                     "(self.checkRel_{}(arena, {}, {}, {}) catch false)",
                     rsn, ctx.tx_conn_expr, a0, a1
                 )
-            }
+            };
+            wrap_perm_atomic(perm, can_fail, raw)
         }
         ExprKind::Unary {
             op: UnaryOp::Not,
             operand,
-        } => format!("!({})", emit_bool_expr(operand, ctx, spec)),
+        } => format!("!({})", emit_bool_expr_inner(operand, ctx, perm, false, spec)),
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::And => format!(
                 "(({}) and ({}))",
-                emit_bool_expr(lhs, ctx, spec),
-                emit_bool_expr(rhs, ctx, spec)
+                emit_bool_expr_inner(lhs, ctx, perm, false, spec),
+                emit_bool_expr_inner(rhs, ctx, perm, false, spec)
             ),
             BinaryOp::Or => format!(
                 "(({}) or ({}))",
-                emit_bool_expr(lhs, ctx, spec),
-                emit_bool_expr(rhs, ctx, spec)
+                emit_bool_expr_inner(lhs, ctx, perm, false, spec),
+                emit_bool_expr_inner(rhs, ctx, perm, false, spec)
             ),
             BinaryOp::Implies => format!(
                 "(!({}) or ({}))",
-                emit_bool_expr(lhs, ctx, spec),
-                emit_bool_expr(rhs, ctx, spec)
+                emit_bool_expr_inner(lhs, ctx, perm, false, spec),
+                emit_bool_expr_inner(rhs, ctx, perm, false, spec)
             ),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                let l = emit_int128_expr(lhs, ctx, spec);
-                let r = emit_int128_expr(rhs, ctx, spec);
+                let l = emit_int128_expr_inner(lhs, ctx, perm, spec);
+                let r = emit_int128_expr_inner(rhs, ctx, perm, spec);
                 let sym = match op {
                     BinaryOp::Lt => "<",
                     BinaryOp::Le => "<=",
@@ -853,17 +977,17 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                     BinaryOp::Ge => ">=",
                     _ => unreachable!(),
                 };
-                format!("({} {} {})", l, sym, r)
+                wrap_perm_atomic(perm, can_fail, format!("({} {} {})", l, sym, r))
             }
             BinaryOp::Eq | BinaryOp::Neq => {
                 let lty = infer_expr_type(lhs, ctx.vars, spec);
                 let rty = infer_expr_type(rhs, ctx.vars, spec);
                 let ty = if lty != ValueType::Unknown { lty } else { rty };
                 let is_eq = *op == BinaryOp::Eq;
-                match ty {
+                let raw = match ty {
                     ValueType::Int => {
-                        let l = emit_int128_expr(lhs, ctx, spec);
-                        let r = emit_int128_expr(rhs, ctx, spec);
+                        let l = emit_int128_expr_inner(lhs, ctx, perm, spec);
+                        let r = emit_int128_expr_inner(rhs, ctx, perm, spec);
                         if is_eq {
                             format!("({} == {})", l, r)
                         } else {
@@ -871,8 +995,10 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                         }
                     }
                     ValueType::Bool => {
-                        let l = emit_bool_expr(lhs, ctx, spec);
-                        let r = emit_bool_expr(rhs, ctx, spec);
+                        let lhs_is_field = matches!(lhs.kind, ExprKind::Field { .. });
+                        let rhs_is_field = matches!(rhs.kind, ExprKind::Field { .. });
+                        let l = emit_bool_expr_inner(lhs, ctx, perm, lhs_is_field, spec);
+                        let r = emit_bool_expr_inner(rhs, ctx, perm, rhs_is_field, spec);
                         if is_eq {
                             format!("({} == {})", l, r)
                         } else {
@@ -880,8 +1006,8 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                         }
                     }
                     ValueType::State { .. } => {
-                        let l = emit_state_expr(lhs, ctx, spec);
-                        let r = emit_state_expr(rhs, ctx, spec);
+                        let l = emit_state_expr_inner(lhs, ctx, perm, spec);
+                        let r = emit_state_expr_inner(rhs, ctx, perm, spec);
                         if is_state_lit(rhs) && !is_state_lit(lhs) {
                             if is_eq {
                                 format!("{}.matches({})", l, r)
@@ -901,8 +1027,8 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                         }
                     }
                     _ => {
-                        let l = emit_str_id_expr(lhs, ctx, spec);
-                        let r = emit_str_id_expr(rhs, ctx, spec);
+                        let l = emit_str_id_expr_inner(lhs, ctx, perm, spec);
+                        let r = emit_str_id_expr_inner(rhs, ctx, perm, spec);
                         let caller_vs_sys = (is_caller_actor_var(lhs, ctx) && is_system_lit(rhs))
                             || (is_caller_actor_var(rhs, ctx) && is_system_lit(lhs));
                         if caller_vs_sys {
@@ -923,11 +1049,15 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                             format!("!std.mem.eql(u8, {}, {})", l, r)
                         }
                     }
-                }
+                };
+                wrap_perm_atomic(perm, can_fail, raw)
             }
             _ => "false".to_string(),
         },
-        ExprKind::Quant { .. } => emit_quant_sql_call(e, ctx, spec),
+        ExprKind::Quant { .. } => {
+            let raw = emit_quant_sql_call_inner(e, ctx, perm, spec);
+            wrap_perm_atomic(perm, can_fail, raw)
+        }
         _ => "false".to_string(),
     }
 }
@@ -941,15 +1071,16 @@ struct QuantAlias {
     sql_alias: String,
 }
 
-struct SqlBuilder<'a, 'b> {
+struct SqlBuilder<'a, 'b, 'p> {
     ctx: &'a ExprCtx<'b>,
+    perm: Option<&'p PermScope<'p>>,
     spec: &'a Spec,
     qvars: Vec<QuantAlias>,
     params: Vec<String>,
     next_alias: usize,
 }
 
-impl<'a, 'b> SqlBuilder<'a, 'b> {
+impl<'a, 'b, 'p> SqlBuilder<'a, 'b, 'p> {
     fn add_param(&mut self, zig_str_expr: String) -> String {
         self.params.push(zig_str_expr);
         format!("${}", self.params.len())
@@ -1102,7 +1233,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
             match &e.kind {
                 ExprKind::IntLit(n) => return format!("({}::numeric)", n),
                 _ => {
-                    let i128_s = emit_int128_expr(e, self.ctx, self.spec);
+                    let i128_s = emit_int128_expr_inner(e, self.ctx, self.perm, self.spec);
                     let p = self.add_param(format!("fmtInt128(arena, {})", i128_s));
                     return format!("({}::numeric)", p);
                 }
@@ -1147,7 +1278,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                 let st = &self.spec.resources[*ri].states[*si];
                 return format!("'{}'", st.replace('\'', "''"));
             }
-            let zig_s = emit_str_id_expr(e, self.ctx, self.spec);
+            let zig_s = emit_str_id_expr_inner(e, self.ctx, self.perm, self.spec);
             return self.add_param(zig_s);
         }
         match &e.kind {
@@ -1171,7 +1302,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
 
     fn emit_sql_bool(&mut self, e: &Expr) -> String {
         if !self.expr_uses_qvar(e) && !matches!(e.kind, ExprKind::Quant { .. }) {
-            let zb = emit_bool_expr(e, self.ctx, self.spec);
+            let zb = emit_bool_expr_inner(e, self.ctx, self.perm, false, self.spec);
             let p = self.add_param(format!("fmtBool({})", zb));
             return format!("({}::boolean)", p);
         }
@@ -1407,9 +1538,15 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
     }
 }
 
-pub fn emit_quant_sql_call(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+fn emit_quant_sql_call_inner(
+    e: &Expr,
+    ctx: &ExprCtx,
+    perm: Option<&PermScope>,
+    spec: &Spec,
+) -> String {
     let mut builder = SqlBuilder {
         ctx,
+        perm,
         spec,
         qvars: Vec::new(),
         params: Vec::new(),
@@ -1437,10 +1574,19 @@ pub fn emit_quant_sql_call(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             ctx.tx_conn_expr, sql, params_str
         )
     } else if let Some(ev) = ctx.eval_err_var {
-        format!(
-            "(self.evalSqlBool(arena, {}, \"{}\", {}) catch blk_sql: {{ if ({} == null) {} = TxFail.Db; break :blk_sql false; }})",
-            ctx.tx_conn_expr, sql, params_str, ev, ev
-        )
+        if let Some(ps) = perm {
+            let sid = ps.next_id();
+            let nf = ps.nf_var;
+            format!(
+                "(blk_sql_{sid}: {{ const __sp_{sid}: []const ?[]const u8 = {params_str}; if ({nf}) break :blk_sql_{sid} false; break :blk_sql_{sid} self.evalSqlBool(arena, {}, \"{sql}\", __sp_{sid}) catch {{ if ({ev} == null) {ev} = TxFail.Db; break :blk_sql_{sid} false; }}; }})",
+                ctx.tx_conn_expr
+            )
+        } else {
+            format!(
+                "(self.evalSqlBool(arena, {}, \"{}\", {}) catch blk_sql: {{ if ({} == null) {} = TxFail.Db; break :blk_sql false; }})",
+                ctx.tx_conn_expr, sql, params_str, ev, ev
+            )
+        }
     } else {
         format!(
             "(self.evalSqlBool(arena, {}, \"{}\", {}) catch false)",

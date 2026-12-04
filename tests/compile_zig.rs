@@ -457,6 +457,7 @@ system Pay_Gate in Ops_Team
 
 resource Vault {
     val : int
+    owner : Actor
     secret_tag : pii key
 }
 
@@ -564,6 +565,50 @@ action Do_Work(big: int) -> bool {
     }
 }
 
+permission P_HOLDER_VAULT_OWNER_OR_OPS on CallerSys.ManageHolder(actor, h) {
+    (h.b.owner == actor or h.b.owner != actor) or actor in OpsTeam
+}
+
+permission P_HOLDER_BACKUP_ADMIN on CallerSys.ManageHolder(actor, h) {
+    actor == CallerSys
+}
+
+action CallerSys.ManageHolder(h: Holder) -> int faults { card_declined } {
+    on Unauthorized
+    on NotFound
+    on card_declined
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        return h.fooBar + 1
+    }
+}
+
+action CallerSys.DeletePing(item_id: key) -> int http DELETE "/items/{item_id}" {
+    on ResourceUnavailable
+    on Ok {
+        return 77
+    }
+}
+
+action CallerSys.CancelConversion(h: Holder) serialized("shedlock:fx:cancel") {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        h.fooBar = h.fooBar + 1
+    }
+}
+
+event ProcessPendingCancellations(h: Holder) serialized("shedlock:fx:cancel") {
+    on Active {
+        let missing = query Vault by(val == -999999)
+        h.fooBar = h.fooBar + missing.val
+    }
+    on Closed
+}
+
 event ScalarFirstEv(seq: int, note: key, h: Holder) idempotent by(seq) serialized("lock:scalar_ev") {
     on Active {
         if seq > 0 {
@@ -616,6 +661,36 @@ event ScalarFirstEv(seq: int, note: key, h: Holder) idempotent by(seq) serialize
     assert!(
         app_zig.contains("p_2_h.state == HolderState.Active"),
         "Scalar-first event handler must dispatch state on 3rd param p_2_h"
+    );
+    // Global distributed_lock key parity + post-lock parameter reload + advisory lock OOM hygiene + AMQP backoff
+    assert_eq!(
+        app_zig.matches("const __lock_key: []const u8 = \"shedlock:fx:cancel\";").count(),
+        2,
+        "Action CancelConversion and event ProcessPendingCancellations declaring serialized(\"shedlock:fx:cancel\") must acquire the exact same lock key"
+    );
+    assert!(
+        app_zig.contains("const __rl_q = __adv_conn.query(arena, \"SELECT * FROM \\\"holder\\\" WHERE \\\"id\\\" = $1\""),
+        "serialized action and event must reload resource parameters after acquireAdvisoryLock"
+    );
+    assert!(
+        app_zig.contains("if (__qr.rows.len == 0) break :__body_blk true;"),
+        "Event handler query NotFound must cleanly break :__body_blk true (ACK, never DLQ redelivery loop)"
+    );
+    assert!(
+        app_zig.contains("conn.broken = true;\n            self.pg_pool.release(conn);\n            return null;")
+            || app_zig.contains("conn.broken = true;"),
+        "acquireAdvisoryLock must mark conn.broken = true before releasing on query/OOM failure"
+    );
+    assert!(
+        app_zig.contains("self.amqp_client.topology_ready.store(false, .release);")
+            && app_zig.contains("fromMilliseconds(500)")
+            && app_zig.contains("fromMilliseconds(200)"),
+        "runEventConsumer must reset topology_ready and sleep on basicQos/basicConsume/consume errors"
+    );
+    let amqp_zig = fs::read_to_string(out_dir.join("src/amqp.zig")).expect("read amqp.zig");
+    assert!(
+        amqp_zig.contains("if (!self.topology_ready.load(.acquire) or self.pub_conn == null or !self.pub_conn.?.connected) {\n            try self.setupLocked(self.event_queues);"),
+        "AmqpClient.publish must run full setupLocked(self.event_queues) on reconnect"
     );
 
     // Append end-to-end Zig unit test exercising handleHttp in ReleaseSafe:
@@ -726,6 +801,75 @@ test "hardening end-to-end HTTP dispatch: bodiless POST, internal token vs JWT s
         _ = rt.handleHttp(&req);
         try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 422"));
         try std.testing.expect(std.mem.indexOf(u8, ow.written(), "\"outcome\":\"RuleViolation\"") != null);
+    }
+
+    // 5) Keep-alive smuggling defense: a body-carrying `GET /healthz` (`Content-Length: 45`
+    //    containing a smuggled `POST /actions/...` request) MUST return `false` from `handleHttp`
+    //    (closing the connection so the smuggled body is NEVER dispatched as a second request)!
+    {
+        const smuggled = "POST /actions/CallerSys.DoWork HTTP/1.1\r\n\r\n{}";
+        try std.testing.expectEqual(@as(usize, 45), smuggled.len);
+        const raw = try std.fmt.allocPrint(
+            a,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 45\r\n\r\n{s}",
+            .{smuggled},
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        const keep_alive = rt.handleHttp(&req);
+        try std.testing.expect(!keep_alive);
+        try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, ow.written(), "connection: close") != null);
+    }
+
+    // 6) Action route on a bodiless HTTP method (`DELETE /items/abc`) sent with `Content-Length: 2` (`{}`)
+    //    succeeds cleanly with 200 OK while returning `false` from `handleHttp` to close keep-alive!
+    {
+        const raw = try std.fmt.allocPrint(
+            a,
+            "DELETE /items/abc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{spoof_jwt},
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        const keep_alive = rt.handleHttp(&req);
+        try std.testing.expect(!keep_alive);
+        try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, ow.written(), "\"value\":77") != null);
+    }
+
+    // 7) Custom fault Outcome.fromStr matches BOTH `@tagName(Outcome.CardDeclined)` AND raw `"card_declined"`!
+    try std.testing.expectEqual(
+        CallerSysManageHolderOutcome.CardDeclined,
+        CallerSysManageHolderOutcome.fromStr(@tagName(CallerSysManageHolderOutcome.CardDeclined)).?,
+    );
+    try std.testing.expectEqual(
+        CallerSysManageHolderOutcome.CardDeclined,
+        CallerSysManageHolderOutcome.fromStr("card_declined").?,
+    );
+
+    // 8) Chained `ref` `NotFound` inside `permission` expressions (`h.b == ""`):
+    //    - Unauthorized caller gets `.Unauthorized` (403), NEVER `.NotFound` (404), and `h.b.owner != actor`
+    //      evaluates to `false` rather than `true` on dummy `Vault{}`!
+    //    - Caller in `OpsTeam` (`or actor in OpsTeam`) succeeds with `.Ok`!
+    //    - Subsequent `permission` block (`actor == CallerSys` with `caller_is_system = true`) also runs and succeeds!
+    {
+        const tc = nextTraceCtx(threaded.io(), null);
+        var h: Holder = .{ .id = "h-empty-ref", .b = "", .foo_bar = 41 };
+        const unauth_res = rt.action_caller_sys__manage_holder(a, &tc, "intruder", false, &.{}, null, &h);
+        try std.testing.expectEqual(CallerSysManageHolderOutcome.Unauthorized, unauth_res.outcome);
+
+        const ops_res = rt.action_caller_sys__manage_holder(a, &tc, "ops-member", false, &.{.OpsTeam}, null, &h);
+        try std.testing.expectEqual(CallerSysManageHolderOutcome.Ok, ops_res.outcome);
+        try std.testing.expectEqual(@as(?i64, 42), ops_res.value);
+
+        const sys_res = rt.action_caller_sys__manage_holder(a, &tc, SYSTEM_CALLER_SYS, true, &.{}, null, &h);
+        try std.testing.expectEqual(CallerSysManageHolderOutcome.Ok, sys_res.outcome);
+        try std.testing.expectEqual(@as(?i64, 42), sys_res.value);
     }
 }
 "#;

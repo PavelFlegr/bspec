@@ -958,13 +958,82 @@ fn validate_http_routes_in_affected_views(db: &Db, layer_id: i64) -> Result<(), 
     Ok(())
 }
 
+/// Looks up the base `action`'s `params_decl` across ancestor layers in SQLite for a
+/// `refine action` row so `{param}` validation works even when `resolve_layers` fails
+/// due to an unrelated semantic error elsewhere in the spec.
+fn find_ancestor_base_action_params(
+    db: &Db,
+    layer_id: i64,
+    system_name: &str,
+    action_name: &str,
+) -> Result<Option<String>, String> {
+    let layers = db.load_layers()?;
+    let mut ancestor_ids = Vec::new();
+    let mut cur_parent = layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .and_then(|l| l.parent_name.as_deref());
+    for _ in 0..=layers.len() {
+        let Some(pname) = cur_parent else { break };
+        let Some(parent_row) = layers.iter().find(|l| l.name == pname) else { break };
+        if ancestor_ids.contains(&parent_row.id) {
+            break;
+        }
+        ancestor_ids.push(parent_row.id);
+        cur_parent = parent_row.parent_name.as_deref();
+    }
+    if ancestor_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for aid in ancestor_ids {
+        let rows = db.query(
+            "SELECT system_name, name, params_decl FROM actions WHERE layer_id = ? AND is_refinement = 0 ORDER BY id",
+            &[BindVal::Int(aid)],
+            |r| (r.text(0), r.text(1), r.text(2)),
+        )?;
+        for (bsys, bname, pdecl) in rows {
+            let canon = if !bname.contains('.') && !bsys.trim().is_empty() {
+                format!("{}.{}", bsys.trim(), bname)
+            } else {
+                bname
+            };
+            candidates.push((canon, pdecl));
+        }
+    }
+    if action_name.contains('.') {
+        return Ok(candidates
+            .into_iter()
+            .find(|(canon, _)| canon == action_name)
+            .map(|(_, pdecl)| pdecl));
+    }
+    if !system_name.trim().is_empty() {
+        let qual = format!("{}.{}", system_name.trim(), action_name);
+        if let Some((_, pdecl)) = candidates.iter().find(|(canon, _)| *canon == qual) {
+            return Ok(Some(pdecl.clone()));
+        }
+    }
+    if let Some((_, pdecl)) = candidates.iter().find(|(canon, _)| canon == action_name) {
+        return Ok(Some(pdecl.clone()));
+    }
+    let suffix_matches: Vec<&str> = candidates
+        .iter()
+        .filter(|(canon, _)| canon.rsplit_once('.').map(|(_, s)| s) == Some(action_name))
+        .map(|(_, pdecl)| pdecl.as_str())
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Ok(Some(suffix_matches[0].to_string()));
+    }
+    Ok(None)
+}
+
 /// Validates and updates (or clears) `http_method` and `http_path` on an `action` or `refine action` row.
 fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
-    let Some((layer_id, is_ref, action_name, params_decl)) = db
+    let Some((layer_id, is_ref, system_name, action_name, params_decl)) = db
         .query(
-            "SELECT layer_id, is_refinement, name, params_decl FROM actions WHERE id = ?",
+            "SELECT layer_id, is_refinement, system_name, name, params_decl FROM actions WHERE id = ?",
             &[BindVal::Int(id)],
-            |r| (r.int(0), r.int(1) != 0, r.text(2), r.text(3)),
+            |r| (r.int(0), r.int(1) != 0, r.text(2), r.text(3), r.text(4)),
         )?
         .into_iter()
         .next()
@@ -999,6 +1068,10 @@ fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Resul
             let (_, placeholders) = parse_http_path_template(&p)?;
             if !is_ref {
                 check_placeholders_against_params_decl(&action_name, &params_decl, &placeholders)?;
+            } else if let Some(base_params_decl) =
+                find_ancestor_base_action_params(db, layer_id, &system_name, &action_name)?
+            {
+                check_placeholders_against_params_decl(&action_name, &base_params_decl, &placeholders)?;
             }
             (Some(upper), Some(p))
         }
@@ -1007,7 +1080,9 @@ fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Resul
         "UPDATE actions SET http_method = ?, http_path = ? WHERE id = ?",
         &[BindVal::OptText(method.as_deref()), BindVal::OptText(path.as_deref()), BindVal::Int(id)],
     )?;
-    if method.is_some() {
+    // Clearing a `refine action`'s HTTP override uncovers its ancestor's route, which can
+    // collide with another action in the child layer, so validate views whenever `is_ref` too.
+    if method.is_some() || is_ref {
         validate_http_routes_in_affected_views(db, layer_id)?;
     }
     Ok(Routed::State)
@@ -1250,10 +1325,36 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
         let mapped_to = opt_str(&obj, "mapped_to").unwrap_or_default();
         validate::identifier("name", &name)?;
         validate::optional_identifier("mapped_to", &mapped_to)?;
-        db.execute(
-            "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
-            &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(&mapped_to)],
-        )?;
+        let trimmed_map = mapped_to.trim();
+        let existing_map = db
+            .query(
+                "SELECT id, mapped_to FROM resource_states WHERE resource_id = ? AND name = ? AND is_state = 0 ORDER BY id LIMIT 1",
+                &[BindVal::Int(res_id), BindVal::Text(&name)],
+                |r| (r.int(0), r.text(1)),
+            )?
+            .into_iter()
+            .next();
+        // Promote an existing standalone `is_state = 0` map row instead of inserting a duplicate map.
+        if let Some((existing_id, prev_mapped)) = existing_map {
+            let eff_mapped = if trimmed_map.is_empty() {
+                prev_mapped.as_str()
+            } else {
+                trimmed_map
+            };
+            db.execute(
+                "UPDATE resource_states SET is_state = 1, mapped_to = ? WHERE id = ?",
+                &[BindVal::Text(eff_mapped), BindVal::Int(existing_id)],
+            )?;
+            db.execute(
+                "DELETE FROM resource_states WHERE resource_id = ? AND name = ? AND is_state = 0",
+                &[BindVal::Int(res_id), BindVal::Text(&name)],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO resource_states (resource_id, name, mapped_to) VALUES (?, ?, ?)",
+                &[BindVal::Int(res_id), BindVal::Text(&name), BindVal::Text(trimmed_map)],
+            )?;
+        }
         return Ok(Routed::State);
     }
     if let Some(id_s) = path.strip_prefix("/api/resource_states/") {
@@ -1264,15 +1365,48 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
             let mapped_to = opt_str(&obj, "mapped_to").unwrap_or_default();
             validate::identifier("name", &name)?;
             validate::optional_identifier("mapped_to", &mapped_to)?;
+            let Some(is_state) = db
+                .query(
+                    "SELECT is_state FROM resource_states WHERE id = ?",
+                    &[BindVal::Int(id)],
+                    |r| r.int(0) != 0,
+                )?
+                .into_iter()
+                .next()
+            else {
+                return Ok(Routed::NotFound("no row with that id".to_string()));
+            };
+            let trimmed_map = mapped_to.trim();
+            if !is_state && trimmed_map.is_empty() {
+                db.execute("DELETE FROM resource_states WHERE id = ?", &[BindVal::Int(id)])?;
+                return Ok(Routed::State);
+            }
             db.execute(
                 "UPDATE resource_states SET name = ?, mapped_to = ?, map_order = CASE WHEN ? = '' THEN NULL ELSE map_order END WHERE id = ?",
-                &[BindVal::Text(&name), BindVal::Text(&mapped_to), BindVal::Text(mapped_to.trim()), BindVal::Int(id)],
+                &[BindVal::Text(&name), BindVal::Text(trimmed_map), BindVal::Text(trimmed_map), BindVal::Int(id)],
             )?;
-            return Ok(changed_or_not_found(db));
+            return Ok(Routed::State);
         }
         if method == "DELETE" {
+            let Some((res_id, st_name, is_state)) = db
+                .query(
+                    "SELECT resource_id, name, is_state FROM resource_states WHERE id = ?",
+                    &[BindVal::Int(id)],
+                    |r| (r.int(0), r.text(1), r.int(2) != 0),
+                )?
+                .into_iter()
+                .next()
+            else {
+                return Ok(Routed::NotFound("no row with that id".to_string()));
+            };
             db.execute("DELETE FROM resource_states WHERE id = ?", &[BindVal::Int(id)])?;
-            return Ok(changed_or_not_found(db));
+            if is_state {
+                db.execute(
+                    "DELETE FROM resource_states WHERE resource_id = ? AND name = ? AND is_state = 0",
+                    &[BindVal::Int(res_id), BindVal::Text(&st_name)],
+                )?;
+            }
+            return Ok(Routed::State);
         }
     }
 
@@ -2003,15 +2137,15 @@ fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<St
             id, lid, json_escape_str(name), is_ref, json_escape_str(init_st)
         ));
         let states = db.query(
-            "SELECT id, name, mapped_to FROM resource_states WHERE resource_id = ? AND is_state != 0 ORDER BY id",
+            "SELECT id, name, mapped_to, is_state FROM resource_states WHERE resource_id = ? AND (is_state != 0 OR TRIM(mapped_to) != '') ORDER BY id",
             &[BindVal::Int(*id)],
-            |r| (r.int(0), r.text(1), r.text(2)),
+            |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0),
         )?;
-        for (si, (sid, sn, sm)) in states.iter().enumerate() {
+        for (si, (sid, sn, sm, is_st)) in states.iter().enumerate() {
             if si > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"id\":{},\"name\":{},\"mapped_to\":{}}}",
-                sid, json_escape_str(sn), json_escape_str(sm)
+                "{{\"id\":{},\"name\":{},\"mapped_to\":{},\"is_state\":{}}}",
+                sid, json_escape_str(sn), json_escape_str(sm), is_st
             ));
         }
         out.push_str("],\"fields\":[");
@@ -2569,5 +2703,88 @@ mod tests {
             Some(ImportBase::ClientSaw { state_seq: 7, server_id: 9 })
         );
         assert!(import_request("{\"bspec\":\"x\",\"base_state_seq\":\"7\",\"base_server_id\":9}").is_err());
+    }
+
+    #[test]
+    fn refine_action_http_validates_ancestor_params_even_when_layers_fail_and_resource_states_promote_cleanly() {
+        let src = "layer base\n\
+                   resource R { states { Open, Closed } initial Open }\n\
+                   system Pay\n\
+                   action Send(r: R, req_id: key, flag: bool) { on Ok }\n\
+                   layer leaf refines base\n\
+                   refine resource R { states { Hold } map Hold -> Open }\n\
+                   refine action Pay.Send { on Ok }\n";
+        let file = TempDb::new("unresolved-refine-http");
+        let db = file.open_with(src);
+
+        // Break `resolve_layers` by inserting a dangling `refine action Ghost` in `leaf`,
+        // then verify `update_action_http` STILL rejects `{unknown_param}` and `{flag}` (`bool`)
+        // on `refine action Pay.Send` via SQLite ancestor `params_decl` lookup!
+        let leaf_lid = db.query("SELECT id FROM layers WHERE name = 'leaf'", &[], |r| r.int(0)).unwrap()[0];
+        db.execute(
+            "INSERT INTO actions (layer_id, system_name, name, is_refinement) VALUES (?, '', 'Ghost', 1)",
+            &[BindVal::Int(leaf_lid)],
+        )
+        .unwrap();
+        let refine_id = db
+            .query("SELECT id FROM actions WHERE name = 'Pay.Send' AND is_refinement = 1", &[], |r| r.int(0))
+            .unwrap()[0];
+
+        let mut cache = StateCache::default();
+        for bad_path in ["/v1/{unknown_param}", "/v1/{flag}"] {
+            let body = format!("{{\"http_method\":\"POST\",\"http_path\":\"{}\"}}", bad_path);
+            let reply = run_db_task(http("PUT", &format!("/api/actions/{}/http", refine_id), &body), &db, &mut cache);
+            assert_eq!(status_of(reply), "400 Bad Request", "accepted {} despite unresolved layer", bad_path);
+        }
+
+        // Remove the broken row, then test `is_state = 0` promotion on POST and orphan cleanup on DELETE.
+        db.execute("DELETE FROM actions WHERE name = 'Ghost'", &[]).unwrap();
+        let leaf_res_id = db
+            .query("SELECT id FROM resources WHERE layer_id = ? AND name = 'R'", &[BindVal::Int(leaf_lid)], |r| r.int(0))
+            .unwrap()[0];
+        // Seed an `is_state = 0` row (`Frozen -> Closed`) and promote it via `POST /api/resource_states` with empty `mapped_to`.
+        db.execute(
+            "INSERT INTO resource_states (resource_id, name, mapped_to, is_state) VALUES (?, 'Frozen', 'Closed', 0)",
+            &[BindVal::Int(leaf_res_id)],
+        )
+        .unwrap();
+        let mut cache2 = StateCache::default();
+        let post_body = format!("{{\"resource_id\":{},\"name\":\"Frozen\",\"mapped_to\":\"\"}}", leaf_res_id);
+        assert_eq!(
+            status_of(run_db_task(http("POST", "/api/resource_states", &post_body), &db, &mut cache2)),
+            "state"
+        );
+        let frozen_rows = db
+            .query(
+                "SELECT id, is_state, mapped_to FROM resource_states WHERE resource_id = ? AND name = 'Frozen'",
+                &[BindVal::Int(leaf_res_id)],
+                |r| (r.int(0), r.int(1), r.text(2)),
+            )
+            .unwrap();
+        assert_eq!(frozen_rows.len(), 1, "POST must promote existing is_state=0 row instead of duplicating");
+        assert_eq!((frozen_rows[0].1, frozen_rows[0].2.as_str()), (1, "Closed"));
+
+        // Seed an extra `is_state = 0` row alongside the `is_state = 1` `Frozen` row and verify DELETE removes both!
+        db.execute(
+            "INSERT INTO resource_states (resource_id, name, mapped_to, is_state) VALUES (?, 'Frozen', 'Open', 0)",
+            &[BindVal::Int(leaf_res_id)],
+        )
+        .unwrap();
+        assert_eq!(
+            status_of(run_db_task(
+                http("DELETE", &format!("/api/resource_states/{}", frozen_rows[0].0), ""),
+                &db,
+                &mut cache2
+            )),
+            "state"
+        );
+        let rem = db
+            .query(
+                "SELECT COUNT(*) FROM resource_states WHERE resource_id = ? AND name = 'Frozen'",
+                &[BindVal::Int(leaf_res_id)],
+                |r| r.int(0),
+            )
+            .unwrap()[0];
+        assert_eq!(rem, 0, "DELETE on is_state=1 row must also remove orphan is_state=0 rows");
     }
 }

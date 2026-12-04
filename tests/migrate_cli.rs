@@ -70,8 +70,11 @@ action Place() idempotent {
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS \"fx_order\""), "{sql}");
     assert!(sql.contains("\"order\" BIGINT NOT NULL DEFAULT 0,"), "{sql}");
     assert!(sql.contains("\"limit\" TEXT NOT NULL DEFAULT '',"), "{sql}");
-    assert!(sql.contains("\"user\" TEXT NOT NULL CONSTRAINT \"fk_fx_order_user\" REFERENCES \"user\"(\"id\"),"), "{sql}");
-    // Matches schema.sql's `version BIGINT NOT NULL DEFAULT 1`.
+    assert!(sql.contains("\"user\" TEXT NOT NULL DEFAULT '',"), "{sql}");
+    assert!(!sql.contains("FOREIGN KEY") && !sql.contains("REFERENCES"), "ref columns must match schema.sql without non-nullable FK:\n{sql}");
+    // Matches schema.sql's `version BIGINT NOT NULL DEFAULT 1` and maps user `ID`/`version` to `f_id`/`f_version`.
+    assert!(sql.contains("\"f_id\" BIGINT NOT NULL DEFAULT 0,"), "{sql}");
+    assert!(sql.contains("\"f_version\" BIGINT NOT NULL DEFAULT 0,"), "{sql}");
     assert!(sql.contains("\"version\" BIGINT NOT NULL DEFAULT 1"), "{sql}");
     // Guard against duplicate `"id"` and `"version"` columns when fields collide with system cols,
     // and ensure commas in CREATE TABLE are never swallowed by `--` comments!
@@ -125,7 +128,7 @@ fn unique_index_upgrade_keeps_new_unique_index_and_drops_old_non_unique() {
 }
 
 #[test]
-fn adding_ref_column_uses_three_stage_not_valid_fk_flow() {
+fn adding_ref_column_matches_schema_sql_without_fk_or_arbitrary_backfill() {
     let old = "resource Owner { states { Live } initial Live }\n\
                resource Item { states { Open } initial Open }\n";
     let new = "resource Owner { states { Live } initial Live }\n\
@@ -133,15 +136,18 @@ fn adding_ref_column_uses_three_stage_not_valid_fk_flow() {
     let run = run_migrate("add-ref-col", old, new);
     assert_eq!(run.exit_code, Some(0), "{}{}", run.stdout, run.stderr);
     let stages: Vec<&str> = run.stdout.split("-- STAGE ").collect();
-    // Stage 1 adds nullable/defaulted column without immediate FK failure on existing rows.
-    assert!(stages[1].contains("ALTER TABLE \"item\" ADD COLUMN IF NOT EXISTS \"owner\" TEXT NOT NULL DEFAULT '';"), "{}", run.stdout);
-    assert!(!stages[1].contains("REFERENCES"), "Stage 1 must not enforce FK before backfill:\n{}", stages[1]);
-    // Stage 2 backfills existing rows before FK validation.
-    assert!(stages[2].contains("Backfill new reference column \"item\".\"owner\""), "{}", stages[2]);
-    // Stage 3 drops temporary default, adds NOT VALID FK, and validates it.
-    assert!(stages[3].contains("ALTER TABLE \"item\" ALTER COLUMN \"owner\" DROP DEFAULT;"), "{}", stages[3]);
-    assert!(stages[3].contains("ADD CONSTRAINT \"fk_item_owner\" FOREIGN KEY (\"owner\") REFERENCES \"owner\"(\"id\") NOT VALID;"), "{}", stages[3]);
-    assert!(stages[3].contains("ALTER TABLE \"item\" VALIDATE CONSTRAINT \"fk_item_owner\";"), "{}", stages[3]);
+    assert!(
+        stages[1].contains("ALTER TABLE \"item\" ADD COLUMN IF NOT EXISTS \"owner\" TEXT NOT NULL DEFAULT '';"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains("REFERENCES")
+            && !run.stdout.contains("FOREIGN KEY")
+            && !run.stdout.contains("ORDER BY \"id\" LIMIT 1"),
+        "ref column migration must match codegen_zig schema.sql without FK or arbitrary LIMIT 1 backfill:\n{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -241,7 +247,7 @@ resource VeryLongEnterpriseFinancialSettlementLedgerRecordEntryTable {
     assert_eq!(idx_lines.len(), 2, "{}", long_run.stdout);
     assert_ne!(idx_lines[0], idx_lines[1], "capped index names collided!");
 
-    // 2. Mutual FK cycle (`Chicken` <-> `Egg`) emits `DEFERRABLE INITIALLY DEFERRED`.
+    // 2. Mutual `ref` cycle (`Chicken` <-> `Egg`) uses `TEXT NOT NULL DEFAULT ''` matching `schema.sql`.
     let cyclic_new = r#"
 resource Seed { states { A } initial A }
 resource Chicken { egg : ref Egg }
@@ -249,12 +255,9 @@ resource Egg { chicken : ref Chicken }
 "#;
     let cyc_run = run_migrate("cyclic-fk", old_empty, cyclic_new);
     assert_eq!(cyc_run.exit_code, Some(0), "{}{}", cyc_run.stdout, cyc_run.stderr);
-    assert_eq!(
-        cyc_run.stdout.matches("DEFERRABLE INITIALLY DEFERRED").count(),
-        2,
-        "{}",
-        cyc_run.stdout
-    );
+    assert!(cyc_run.stdout.contains("\"egg\" TEXT NOT NULL DEFAULT ''"), "{}", cyc_run.stdout);
+    assert!(cyc_run.stdout.contains("\"chicken\" TEXT NOT NULL DEFAULT ''"), "{}", cyc_run.stdout);
+    assert!(!cyc_run.stdout.contains("FOREIGN KEY"), "{}", cyc_run.stdout);
 
     // 3. `user_id` -> `userId` shares SQL column `"user_id"` and must NOT drop `"user_id"` or its index!
     let old_snake = "resource Acct { user_id : key  index(user_id) }\n";
@@ -272,4 +275,147 @@ resource Egg { chicken : ref Chicken }
     let new_layer_run = run_migrate_with_args("new-layer", &["--layer", "new_leaf"], old_layered, new_layered);
     assert_eq!(new_layer_run.exit_code, Some(0), "{}{}", new_layer_run.stdout, new_layer_run.stderr);
     assert!(new_layer_run.stdout.contains("ADD COLUMN IF NOT EXISTS \"extra\" BIGINT"), "{}", new_layer_run.stdout);
+}
+
+#[test]
+fn empty_to_full_stage1_expand_matches_codegen_zig_schema_sql_100_percent() {
+    let dir = std::env::temp_dir().join(format!("bspec-ddl-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let empty_src = "subsystem ParitySvc\nlayer main\n";
+    let full_src = r#"
+subsystem ParitySvc
+layer main
+
+system Sys
+
+resource OutboxEvents {
+    tag : pii key
+}
+
+resource IdempotencyKeys {
+    code : key
+}
+
+resource EnterpriseSettlementLedgerVerificationRecordEntryAlpha {
+    states { PendingReview, Settled }
+    initial PendingReview
+
+    id       : int
+    version  : bool
+    fooBar   : int
+    foo_bar  : int
+    parent   : ref OutboxEvents
+    idem_ref : ref IdempotencyKeys
+
+    unique index(fooBar)
+    index(foo_bar, id)
+}
+
+relation ownerOf(Actor, OutboxEvents)
+relation owner_of(Actor, IdempotencyKeys)
+
+action Sys.Exec(r: EnterpriseSettlementLedgerVerificationRecordEntryAlpha) idempotent {
+    on DuplicateRequest
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+event Sys.Changed(r: EnterpriseSettlementLedgerVerificationRecordEntryAlpha) {
+    on PendingReview
+    on Settled
+}
+"#;
+
+    let empty_path = dir.join("empty.bspec");
+    let full_path = dir.join("full.bspec");
+    let mig_dir = dir.join("mig_out");
+    let zig_dir = dir.join("zig_out");
+    std::fs::write(&empty_path, empty_src).unwrap();
+    std::fs::write(&full_path, full_src).unwrap();
+
+    let mig_out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "migrate",
+            "--out",
+            mig_dir.to_str().unwrap(),
+            empty_path.to_str().unwrap(),
+            full_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bspec-rs migrate --out");
+    assert!(
+        mig_out.status.success(),
+        "migrate failed:\n{}{}",
+        String::from_utf8_lossy(&mig_out.stdout),
+        String::from_utf8_lossy(&mig_out.stderr)
+    );
+
+    let zig_out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "compile",
+            "--target",
+            "zig",
+            "--out",
+            zig_dir.to_str().unwrap(),
+            "--pkg",
+            "parity_svc",
+            "--force",
+            full_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bspec-rs compile --target zig");
+    assert!(
+        zig_out.status.success(),
+        "compile --target zig failed:\n{}{}",
+        String::from_utf8_lossy(&zig_out.stdout),
+        String::from_utf8_lossy(&zig_out.stderr)
+    );
+
+    let expand_sql = std::fs::read_to_string(mig_dir.join("01_expand.sql")).unwrap();
+    let backfill_sql = std::fs::read_to_string(mig_dir.join("02_backfill.sql")).unwrap();
+    let contract_sql = std::fs::read_to_string(mig_dir.join("03_contract.sql")).unwrap();
+    let schema_sql = std::fs::read_to_string(zig_dir.join("schema.sql")).unwrap();
+
+    assert!(backfill_sql.contains("-- No backfill operations required."), "{backfill_sql}");
+    assert!(contract_sql.contains("-- No contract operations required."), "{contract_sql}");
+
+    // Normalize DDL statements (strip header comments, normalize `INDEX CONCURRENTLY` -> `INDEX`,
+    // and sort statements deterministically since `migrate` topologically sorts `CREATE TABLE`s).
+    fn extract_ddl_statements(sql: &str) -> Vec<String> {
+        let filtered: String = sql
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--") && !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut stmts: Vec<String> = filtered
+            .split(';')
+            .map(|s| s.trim().replace("CREATE INDEX CONCURRENTLY ", "CREATE INDEX "))
+            .filter(|s| !s.is_empty())
+            .collect();
+        stmts.sort();
+        stmts
+    }
+
+    let mig_stmts = extract_ddl_statements(&expand_sql);
+    let zig_stmts = extract_ddl_statements(&schema_sql);
+    assert_eq!(
+        mig_stmts, zig_stmts,
+        "Stage 1 01_expand.sql DDL must match codegen_zig schema.sql 100%!\n--- 01_expand.sql ---\n{expand_sql}\n--- schema.sql ---\n{schema_sql}"
+    );
+
+    // Spot-check key collision/capping invariants explicitly:
+    assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS \"outbox_events_2\""));
+    assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS \"idempotency_keys_2\""));
+    assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS \"rel_owner_of\""));
+    assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS \"rel_owner_of_2\""));
+    assert!(schema_sql.contains("\"f_id\" BIGINT NOT NULL DEFAULT 0"));
+    assert!(schema_sql.contains("\"f_version\" BOOLEAN NOT NULL DEFAULT FALSE"));
+    assert!(schema_sql.contains("\"foo_bar\" BIGINT NOT NULL DEFAULT 0"));
+    assert!(schema_sql.contains("\"foo_bar_2\" BIGINT NOT NULL DEFAULT 0"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

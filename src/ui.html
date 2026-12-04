@@ -496,7 +496,7 @@ function render() {
       </div>
       <div style="margin-top:7px;">
         <span class="muted">States: </span>
-        ${r.states.map(s => `<span class="badge">${esc(s.name)}${s.mapped_to ? ` → ${esc(s.mapped_to)}` : ''}
+        ${r.states.map(s => `<span class="badge">${s.is_state === false ? `map ${esc(s.name)} -&gt; ${esc(s.mapped_to)}` : `${esc(s.name)}${s.mapped_to ? ` → ${esc(s.mapped_to)}` : ''}`}
           <a href="#" style="color:var(--err);text-decoration:none;margin-left:4px;" onclick="delItem('/api/resource_states/${s.id}');return false;">×</a></span>`).join('')}
       </div>
       <div style="margin-top:6px;">

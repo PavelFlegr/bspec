@@ -25,25 +25,31 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20       }\n\n\
          \x20       const req_method = req.head.method;\n\
          \x20       const req_keep_alive = req.head.keep_alive;\n\
-         \x20       const early_keep_alive = req_keep_alive and !req_method.requestHasBody();\n\
+         \x20       // Methods like GET/DELETE/HEAD/OPTIONS return false from `requestHasBody()` in Zig 0.17,\n\
+         \x20       // so neither `readerExpectContinue` nor `req.respond` drains `Content-Length > 0` or\n\
+         \x20       // `Transfer-Encoding` bytes on those methods. Close keep-alive whenever an unconsumed\n\
+         \x20       // wire body is present so leftover body bytes can never smuggle a pipelined HTTP request.\n\
+         \x20       const has_wire_body = req_method.requestHasBody() or (req.head.content_length != null and req.head.content_length.? > 0) or req.head.transfer_encoding != .none;\n\
+         \x20       const safe_early_keep_alive = req_keep_alive and !has_wire_body;\n\
+         \x20       const safe_body_keep_alive = req_keep_alive and (req_method.requestHasBody() or !has_wire_body);\n\
          \x20       const full_target = arena.dupe(u8, req.head.target) catch return false;\n\
          \x20       const q_pos = std.mem.indexOfScalar(u8, full_target, '?');\n\
          \x20       const path = if (q_pos) |qp| full_target[0..qp] else full_target;\n\
          \x20       const query = if (q_pos) |qp| full_target[qp + 1 ..] else \"\";\n\n\
          \x20       // Probes & Prometheus metrics (never drain unread request bodies on early return)\n\
          \x20       if (std.mem.eql(u8, path, \"/healthz\")) {\n\
-         \x20           req.respond(\"ok\", .{ .status = .ok, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
-         \x20           return early_keep_alive;\n\
+         \x20           req.respond(\"ok\", .{ .status = .ok, .keep_alive = safe_early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
+         \x20           return safe_early_keep_alive;\n\
          \x20       }\n\
          \x20       if (std.mem.eql(u8, path, \"/readyz\")) {\n\
          \x20           const ready = self.isReady();\n\
-         \x20           req.respond(if (ready) \"ready\" else \"not ready\", .{ .status = if (ready) .ok else .service_unavailable, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
-         \x20           return early_keep_alive;\n\
+         \x20           req.respond(if (ready) \"ready\" else \"not ready\", .{ .status = if (ready) .ok else .service_unavailable, .keep_alive = safe_early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
+         \x20           return safe_early_keep_alive;\n\
          \x20       }\n\
          \x20       if (std.mem.eql(u8, path, \"/metrics\")) {\n\
          \x20           const body = self.metrics.renderPrometheus(arena) catch \"\";\n\
-         \x20           req.respond(body, .{ .status = .ok, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain; version=0.0.4\" }} }) catch return false;\n\
-         \x20           return early_keep_alive;\n\
+         \x20           req.respond(body, .{ .status = .ok, .keep_alive = safe_early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain; version=0.0.4\" }} }) catch return false;\n\
+         \x20           return safe_early_keep_alive;\n\
          \x20       }\n\n\
          \x20       _ = self.metrics.http_inflight.fetchAdd(1, .release);\n\
          \x20       defer _ = self.metrics.http_inflight.fetchSub(1, .release);\n\n\
@@ -88,8 +94,8 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20                   const tok = std.mem.trim(u8, ah[7..], \" \\t\");\n\
          \x20                   if (tok.len == 0) {\n\
          \x20                       if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                           return early_keep_alive;\n\
+         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                           return safe_early_keep_alive;\n\
          \x20                       }\n\
          \x20                   } else if (self.oidc_verifier.verifyBearer(arena, &self.http_client, tok)) |vt| {\n\
          \x20                       verified_actor = vt.actor;\n\
@@ -99,26 +105,26 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20                       }\n\
          \x20                   } else |_| {\n\
          \x20                       if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                           return early_keep_alive;\n\
+         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                           return safe_early_keep_alive;\n\
          \x20                       }\n\
          \x20                   }\n\
          \x20               } else if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20                   req.respond(\"{\\\"error\\\":\\\"invalid_authorization_header\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                   return early_keep_alive;\n\
+         \x20                   req.respond(\"{\\\"error\\\":\\\"invalid_authorization_header\\\"}\", .{ .status = .unauthorized, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                   return safe_early_keep_alive;\n\
          \x20               }\n\
          \x20           }\n\
          \x20       }\n\
          \x20       if (verified_actor == null) {\n\
          \x20           if (self.oidc_verifier.cfg.enabled and !self.oidc_verifier.cfg.dev_allow_x_actor) {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20               return early_keep_alive;\n\
+         \x20               req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20               return safe_early_keep_alive;\n\
          \x20           }\n\
          \x20           const allow_dev_sys = !self.oidc_verifier.cfg.enabled and self.oidc_verifier.cfg.dev_allow_x_actor and self.internal_token == null;\n\
          \x20           if (x_actor) |xa| {\n\
          \x20               if (isDeclaredSystem(xa) and !allow_dev_sys) {\n\
-         \x20                   req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                   return early_keep_alive;\n\
+         \x20                   req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                   return safe_early_keep_alive;\n\
          \x20               }\n\
          \x20               verified_actor = xa;\n\
          \x20               verified_is_system = allow_dev_sys and isDeclaredSystem(xa);\n\
@@ -145,19 +151,19 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20       var json_obj: ?std.json.ObjectMap = null;\n\
          \x20       if (trimmed_body.len > 0) {\n\
          \x20           const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed_body, .{}) catch {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"invalid_json\\\"}\", .{ .status = .bad_request, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20               return req_keep_alive;\n\
+         \x20               req.respond(\"{\\\"error\\\":\\\"invalid_json\\\"}\", .{ .status = .bad_request, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20               return safe_body_keep_alive;\n\
          \x20           };\n\
          \x20           if (parsed.value != .object) {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"invalid_json_object\\\"}\", .{ .status = .bad_request, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20               return req_keep_alive;\n\
+         \x20               req.respond(\"{\\\"error\\\":\\\"invalid_json_object\\\"}\", .{ .status = .bad_request, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20               return safe_body_keep_alive;\n\
          \x20           }\n\
          \x20           json_obj = parsed.value.object;\n\
          \x20       }\n\n",
     );
 
     out.push_str(
-        "        _ = .{ req_method, query, json_obj, verified_actor, verified_is_system, jwt_groups, idemp_key };\n",
+        "        _ = .{ req_method, query, json_obj, verified_actor, verified_is_system, jwt_groups, idemp_key, safe_body_keep_alive };\n",
     );
     for act in &spec.actions {
         let asn = act_fn_slug(spec, &act.name);
@@ -210,8 +216,8 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
         if has_res_params {
             out.push_str(
                 "            const __load_conn = self.pg_pool.acquire() catch {\n\
-                 \x20               req.respond(\"{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}\", .{ .status = .service_unavailable, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-                 \x20               return req_keep_alive;\n\
+                 \x20               req.respond(\"{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}\", .{ .status = .service_unavailable, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+                 \x20               return safe_body_keep_alive;\n\
                  \x20           };\n",
             );
         }
@@ -283,13 +289,13 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                          \x20           var {}: {} = blk_p_{}: {{\n\
                          \x20               const lq = __load_conn.query(arena, \"SELECT * FROM {} WHERE \\\"id\\\" = $1\", &.{{ {}_id }}) catch {{\n\
                          \x20                   self.pg_pool.release(__load_conn);\n\
-                         \x20                   req.respond(\"{{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}}\", .{{ .status = .service_unavailable, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch return false;\n\
-                         \x20                   return req_keep_alive;\n\
+                         \x20                   req.respond(\"{{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}}\", .{{ .status = .service_unavailable, .keep_alive = safe_body_keep_alive, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch return false;\n\
+                         \x20                   return safe_body_keep_alive;\n\
                          \x20               }};\n\
                          \x20               if (lq.rows.len == 0) {{\n\
                          \x20                   self.pg_pool.release(__load_conn);\n\
-                         \x20                   req.respond(\"{{\\\"outcome\\\":\\\"NotFound\\\"}}\", .{{ .status = .not_found, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch return false;\n\
-                         \x20                   return req_keep_alive;\n\
+                         \x20                   req.respond(\"{{\\\"outcome\\\":\\\"NotFound\\\"}}\", .{{ .status = .not_found, .keep_alive = safe_body_keep_alive, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch return false;\n\
+                         \x20                   return safe_body_keep_alive;\n\
                          \x20               }}\n\
                          \x20               break :blk_p_{} {}.fromRow(lq.rows[0]);\n\
                          \x20           }};\n",
@@ -363,15 +369,15 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
 
         out.push_str(
             "            rw.writer.writeByte('}') catch {};\n\
-             \x20           req.respond(rw.written(), .{ .status = st, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-             \x20           return req_keep_alive;\n\
+             \x20           req.respond(rw.written(), .{ .status = st, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+             \x20           return safe_body_keep_alive;\n\
              \x20       }\n",
         );
     }
 
     out.push_str(
-        "        req.respond(\"{\\\"error\\\":\\\"not_found\\\"}\", .{ .status = .not_found, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20       return req_keep_alive;\n\
+        "        req.respond(\"{\\\"error\\\":\\\"not_found\\\"}\", .{ .status = .not_found, .keep_alive = safe_early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20       return safe_early_keep_alive;\n\
          \x20   }\n\n\
          \x20   fn matchPathTemplate(path: []const u8, tmpl: []const u8) bool {\n\
          \x20       var pi = std.mem.splitScalar(u8, std.mem.trim(u8, path, \"/\"), '/');\n\
