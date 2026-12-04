@@ -3,7 +3,7 @@
 
 use super::symexec::{
     collect_read_types, fmt_row_snapshot, fmt_value, state_name, val_equal, Cell, Checkpoint, EventDispatch, Flow,
-    InvariantRule, RuleCheck, SymExec,
+    Hypotheses, InvariantRule, RuleCheck, SymExec,
 };
 use super::{json_escape_str, Val, Verifier};
 use crate::ast::*;
@@ -150,23 +150,47 @@ impl<'a> Verifier<'a> {
     /// From any pre-state satisfying the rules, can a flow reach a commit point (with the
     /// `assume`s made so far holding on the taken path) where some row violates a rule? Loops
     /// are checked per iteration.
+    ///
+    /// Callees are checked before their callers: a `call` keeps the rules its callee was
+    /// proven to preserve (`Hypotheses`). A loop is trusted to keep every rule within its own
+    /// flow (its iteration check is the inductive step); where that check fails for a rule,
+    /// the flow is run again without assuming the rule across that loop.
     pub(super) fn verify_inductive_invariants(&mut self) {
         let rules = self.invariant_rules();
         let unencodable = self.unencodable_rules();
         if rules.is_empty() && unencodable.is_empty() {
             return;
         }
-        let mut findings = Vec::new();
+        let flows = self.collect_flows();
+        let mut findings_per_flow: Vec<Vec<PendingFinding>> = flows.iter().map(|_| Vec::new()).collect();
+        let mut hypotheses = Hypotheses::default();
         let mut mutated_types = Vec::new();
-        for flow in self.collect_flows() {
+        for idx in callees_first(&flows) {
+            let flow = &flows[idx];
             // Budgeted runs (the studio) stop between flows; what was found so far is reported.
             if self.out_of_time() {
                 break;
             }
-            let mut ex = SymExec::new(self, &rules);
-            ex.check_rules = true;
-            ex.run(&flow);
+            let ex = loop {
+                let mut ex = SymExec::new(self, &rules);
+                ex.check_rules = true;
+                ex.hypotheses = Some(std::rc::Rc::new(hypotheses.clone()));
+                ex.run(flow);
+                if ex.loop_breaks_found.is_empty() || ex.saw_nonlinear {
+                    break ex;
+                }
+                hypotheses.loop_breaks.extend(ex.loop_breaks_found.iter().copied());
+            };
             mutated_types.extend(ex.mutated_types.iter().copied());
+            let preserved: Vec<bool> = (0..rules.len())
+                .map(|r| !ex.saw_nonlinear && ex.rule_checks.iter().all(|c| c.rule != r || matches!(c.result, SatResult::Unsat)))
+                .collect();
+            match hypotheses.preserved_by_action.get_mut(&flow.subject) {
+                Some(all) => all.iter_mut().zip(preserved).for_each(|(a, p)| *a &= p),
+                None => {
+                    hypotheses.preserved_by_action.insert(flow.subject.clone(), preserved);
+                }
+            }
             if ex.saw_nonlinear {
                 self.nonlinear_seen.set(true);
                 continue;
@@ -178,7 +202,7 @@ impl<'a> Verifier<'a> {
                 let rule_name = rules[check.rule].name.as_str();
                 match &check.result {
                     SatResult::Sat(m) => {
-                        violations.push(self.invariant_finding(&flow, &rules[check.rule], check, m));
+                        violations.push(self.invariant_finding(flow, &rules[check.rule], check, m));
                         violated.push((rule_name, check.loc));
                     }
                     SatResult::Unknown => undecided.push((rule_name, check.loc, check.rules_cut)),
@@ -189,16 +213,18 @@ impl<'a> Verifier<'a> {
             // undecided check of the same rule there adds nothing. An undecided check of a
             // different rule stays: the violation says nothing about that rule.
             undecided.retain(|&(rule_name, loc, _)| !violated.contains(&(rule_name, loc)));
+            let findings = &mut findings_per_flow[idx];
             findings.extend(violations);
             findings.extend(undecided.into_iter().map(|(rule_name, loc, rules_cut)| {
                 let check = format!("invariant preservation check of rule '{}'", rule_name);
                 if rules_cut {
-                    inconclusive_rows_cut(&flow, loc, &check)
+                    inconclusive_rows_cut(flow, loc, &check)
                 } else {
-                    inconclusive(&flow, loc, &check)
+                    inconclusive(flow, loc, &check)
                 }
             }));
         }
+        let findings: Vec<PendingFinding> = findings_per_flow.into_iter().flatten().collect();
         self.report_pending(findings);
 
         // Never pass a rule silently: say which ones these checks could not prove.
@@ -588,4 +614,43 @@ fn reads_only_own_fields(e: &Expr, var: &str) -> bool {
         ExprKind::Quant { .. } => false,
         ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident { .. } => true,
     }
+}
+
+/// The flows' indices, every action's flows before the flows calling it (depth first, in
+/// declaration order otherwise; in a call cycle the action reached first goes last).
+fn callees_first(flows: &[Flow]) -> Vec<usize> {
+    fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => out.push(callee),
+                StmtKind::If { then_body, else_body, .. } => {
+                    collect_calls(then_body, out);
+                    collect_calls(else_body, out);
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => collect_calls(body, out),
+                _ => {}
+            }
+        }
+    }
+    fn visit<'a>(subject: &'a str, flows: &'a [Flow], visited: &mut Vec<&'a str>, order: &mut Vec<usize>) {
+        if visited.contains(&subject) {
+            return;
+        }
+        visited.push(subject);
+        let own: Vec<usize> = (0..flows.len()).filter(|&i| flows[i].subject == subject).collect();
+        for &i in &own {
+            let mut calls = Vec::new();
+            collect_calls(&flows[i].body, &mut calls);
+            for callee in calls {
+                visit(callee, flows, visited, order);
+            }
+        }
+        order.extend(own);
+    }
+    let mut visited = Vec::new();
+    let mut order = Vec::with_capacity(flows.len());
+    for flow in flows {
+        visit(&flow.subject, flows, &mut visited, &mut order);
+    }
+    order
 }
