@@ -1,0 +1,27 @@
+// In `--layer leaf`, `tx locks(item)` on parameter `item: Account` is not misreported as
+// `unknown resource type 'item': only a lower layer declares it`; instead sema reports the
+// genuine parameter-vs-resource-type collision in `leaf`.
+// args: --layer leaf
+// expect: error parameter of action 'Touch' 'item' has the name of resource type 'item'
+layer base
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Touch(item: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "t" locks(item) {
+            item.balance = item.balance + 1
+        }
+    }
+}
+layer leaf refines base
+resource item {
+    states { Open }
+    initial Open
+}

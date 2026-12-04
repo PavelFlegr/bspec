@@ -1,0 +1,3 @@
+// Duplicate `http` clause on the same action is rejected by the parser.
+// expect: error duplicate 'http' clause
+action Fetch(id: key) http GET "/a/{id}" http POST "/b/{id}" { on Ok }

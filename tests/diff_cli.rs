@@ -546,3 +546,71 @@ fn moving_a_permission_below_a_child_state_is_breaking() {
     assert_breaking(&run, &["[BREAKING_TIGHTENED_PERMISSION] (Core.Thaw)"]);
     assert_not_breaking(&run_diff_in_layer("perm-moved-up", "analysis", &spec("", perm), &spec(perm, "")));
 }
+
+#[test]
+fn http_route_changes_and_removals_are_breaking_including_refinements() {
+    let old = "action Remove(id: key) http delete \"/v1/items/{id}\" { on Ok }\n\
+               action Update(id: key) http PUT \"/v1/items/{id}\" { on Ok }\n";
+    let new = "action Remove(id: key) { on Ok }\n\
+               action Update(id: key) http PATCH \"/v1/items/{id}\" { on Ok }\n";
+    let run = run_diff("http-route", old, new);
+    assert_breaking(
+        &run,
+        &[
+            "[BREAKING_REMOVED_HTTP_ROUTE] (Remove)",
+            "[BREAKING_CHANGED_HTTP_ROUTE] (Update)",
+        ],
+    );
+
+    // Adding an HTTP route or refining an unrouted action with `http` is non-breaking, while
+    // changing a refined HTTP route in a leaf view is breaking.
+    let layered = |leaf_http: &str| {
+        format!(
+            "layer base\naction Fetch(id: key) {{ on Ok }}\n\
+             layer api refines base\nrefine action Fetch {leaf_http} {{ }}\n"
+        )
+    };
+    assert_not_breaking(&run_diff("http-added", "action Fetch(id: key) { on Ok }\n", "action Fetch(id: key) http GET \"/v1/f/{id}\" { on Ok }\n"));
+    let refined_change = run_diff(
+        "http-refined-change",
+        &layered("http GET \"/v1/fetch/{id}\""),
+        &layered("http GET \"/v2/fetch/{id}\""),
+    );
+    assert_breaking(&refined_change, &["[BREAKING_CHANGED_HTTP_ROUTE] (Fetch)"]);
+}
+
+#[test]
+fn outcome_subcodes_canonical_serialized_and_uninhabited_old_resources() {
+    // Removing two distinct subcodes of the same category reports BOTH removals instead of deduplicating one away.
+    let two_subcodes = "action Check(n: int) { on Ok on RuleViolation(\"MIN\") on RuleViolation(\"MAX\") }\n";
+    let no_subcodes = "action Check(n: int) { on Ok }\n";
+    let run = run_diff("subcodes-removed", two_subcodes, no_subcodes);
+    assert_breaking(
+        &run,
+        &[
+            "Outcome `on RuleViolation(\"MIN\")`",
+            "Outcome `on RuleViolation(\"MAX\")`",
+        ],
+    );
+    assert_eq!(run.stdout.matches("[BREAKING_REMOVED_OUTCOME] (Check)").count(), 2, "{}", run.stdout);
+
+    // Bare `serialized` under `system Pay` and `action Pay.Charge() serialized` share canonical lock `"self:Pay.Charge"`.
+    let sys_block = "system Pay\naction Charge(n: int) serialized { on Ok }\n";
+    let qualified = "system Pay\naction Pay.Charge(n: int) serialized { on Ok }\n";
+    assert_not_breaking(&run_diff("canonical-serialized", sys_block, qualified));
+
+    // Contradictory universal rules on an unrelated/uninhabited old resource `Card` must NOT make
+    // old hypotheses globally UNSAT and vacuously excuse a breaking rule on `Acct`!
+    let old_with_empty_card = format!(
+        "{ACCT}resource Card {{ limit : int }}\n\
+         rule EmptyCard {{ forall c: Card => c.limit > 0 and c.limit < 0 }}\n\
+         rule Pos {{ forall a: Acct => a.n >= 0 }}\n"
+    );
+    let new_tighter_acct = format!(
+        "{ACCT}resource Card {{ limit : int }}\n\
+         rule EmptyCard {{ forall c: Card => c.limit > 0 and c.limit < 0 }}\n\
+         rule Pos {{ forall a: Acct => a.n >= 100 }}\n"
+    );
+    let run = run_diff("uninhabited-card", &old_with_empty_card, &new_tighter_acct);
+    assert_breaking(&run, &["[BREAKING_TIGHTENED_RULE] (Pos)"]);
+}

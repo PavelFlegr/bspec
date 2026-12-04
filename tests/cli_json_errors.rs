@@ -86,3 +86,30 @@ fn double_dash_ends_options() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty(), "no JSON report: --json after -- is a file name");
 }
+
+#[test]
+fn optimize_and_load_report_missing_files_and_unwritable_stdout_exits_2() {
+    for subcmd in ["optimize", "load"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+            .arg(subcmd)
+            .output()
+            .expect("run bspec-rs");
+        assert_eq!(out.status.code(), Some(2), "{subcmd} without files should exit 2");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error: no .bspec files given"), "{subcmd}: {stderr}");
+    }
+
+    if let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") {
+        let dir = std::env::temp_dir().join(format!("bspec-cli-stdout-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("ok.bspec");
+        std::fs::write(&spec, "resource A { states { X } initial X }\n").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+            .args(["check", spec.to_str().unwrap()])
+            .stdout(full)
+            .output()
+            .expect("run check > /dev/full");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(2), "stdout ENOSPC must exit 2");
+    }
+}

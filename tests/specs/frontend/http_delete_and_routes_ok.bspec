@@ -1,0 +1,11 @@
+// Valid HTTP routes including lowercase `delete` keyword and int/key/Actor/Resource path params.
+// expect: ok
+resource Item {
+    states { Active }
+    initial Active
+}
+action GetItem(item: Item) http GET "/v1/items/{item}" { on NotFound on ResourceUnavailable on Timeout on Ok }
+action CreateItem(k: key) http POST "/v1/items/{k}" { on ResourceUnavailable on Timeout on Ok }
+action ReplaceItem(n: int) http PUT "/v1/items/{n}" { on ResourceUnavailable on Timeout on Ok }
+action PatchItem(who: Actor) http PATCH "/v1/actors/{who}" { on ResourceUnavailable on Timeout on Ok }
+action DeleteItem(k: key) http delete "/v1/items/{k}" { on ResourceUnavailable on Timeout on Ok }

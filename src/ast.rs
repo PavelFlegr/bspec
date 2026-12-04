@@ -119,7 +119,7 @@ pub enum BinaryOp {
     Implies,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expr {
     pub loc: SrcLoc,
     pub kind: ExprKind,
@@ -128,7 +128,7 @@ pub struct Expr {
     pub origin_layer: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind {
     IntLit(i64),
     BoolLit(bool),
@@ -175,7 +175,7 @@ pub enum ExprKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -189,7 +189,7 @@ pub struct SystemDecl {
     pub redeclared_at: Vec<SrcLoc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -197,7 +197,7 @@ pub struct GroupDecl {
     pub parents: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -205,21 +205,21 @@ pub struct FieldDecl {
     pub is_pii: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateMapEntry {
     pub child_state: String,
     pub parent_state: String,
     pub loc: SrcLoc,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDecl {
     pub is_unique: bool,
     pub columns: Vec<String>,
     pub loc: SrcLoc,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefineResourceDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -230,7 +230,7 @@ pub struct RefineResourceDecl {
     pub layer_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefineActionDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -239,13 +239,15 @@ pub struct RefineActionDecl {
     pub distributed_lock: Option<String>,
     pub best_effort: bool,
     pub timeout_ms: Option<u64>,
+    pub http_method: Option<String>,
+    pub http_path: Option<String>,
     pub declared_faults: Vec<String>,
     pub calls: Vec<String>,
     pub branches: Vec<Branch>,
     pub layer_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateItem {
     ActionCategories {
         action_name: String,
@@ -263,7 +265,7 @@ pub enum DelegateItem {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegateDecl {
     pub from_layer: usize,
     pub target_layer_name: String,
@@ -274,7 +276,7 @@ pub struct DelegateDecl {
 
 /// A `subsystem X` line. It names the subsystem of the layer whose `layer` line comes right
 /// after it (the studio stores one subsystem per layer and renders each layer that way).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubsystemDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -283,7 +285,7 @@ pub struct SubsystemDecl {
     pub layer_idx: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerDecl {
     pub name: String,
     pub parent_name: Option<String>,
@@ -293,7 +295,7 @@ pub struct LayerDecl {
     pub is_implicit: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -310,7 +312,7 @@ pub struct ResourceDecl {
     pub refined_at: Vec<SrcLoc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -319,7 +321,7 @@ pub struct RelationDecl {
     pub right_type: ValueType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -327,7 +329,7 @@ pub struct RuleDecl {
     pub body: Expr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -340,14 +342,14 @@ pub struct LivenessDecl {
     pub target_state_idxs: Vec<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDecl {
     pub _name: String,
     pub loc: SrcLoc,
     pub ty: ValueType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -358,7 +360,7 @@ pub struct PermissionDecl {
     pub body: Expr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StmtKind {
     LetCall {
         var_name: String,
@@ -435,13 +437,13 @@ pub enum StmtKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stmt {
     pub loc: SrcLoc,
     pub kind: StmtKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
     pub loc: SrcLoc,
     /// The layer that wrote the branch (an action's, or a `refine action`'s that added it).
@@ -452,7 +454,7 @@ pub struct Branch {
     pub body: Vec<Stmt>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventHandler {
     pub loc: SrcLoc,
     pub state_name: String,
@@ -462,7 +464,7 @@ pub struct EventHandler {
     pub body: Vec<Stmt>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -493,7 +495,7 @@ pub struct ActionDecl {
     pub refined_at: Vec<SrcLoc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventDecl {
     pub name: String,
     pub loc: SrcLoc,
@@ -507,7 +509,7 @@ pub struct EventDecl {
     pub handlers: Vec<EventHandler>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Spec {
     /// Paths of all parsed files, indexed by `SrcLoc::file`.
     pub source_files: Vec<String>,
@@ -536,10 +538,11 @@ pub struct Spec {
 /// Which layers declare a resource's fields and states: its declaration and every `refine
 /// resource` of it. Keyed by resource name, then member name. Sema checks with it that a
 /// reference names a member its writer's layer (or an ancestor) declares.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MemberLayers {
     pub fields: std::collections::HashMap<(String, String), Vec<usize>>,
     pub states: std::collections::HashMap<(String, String), Vec<usize>>,
+    pub systems: std::collections::HashMap<String, Vec<usize>>,
     /// Per layer, its entry and exit time in a depth-first walk of the layer tree: layer `v`
     /// sees layer `d` (its own or an ancestor) iff `d`'s interval contains `v`'s.
     pub layer_span: Vec<(usize, usize)>,
@@ -566,6 +569,10 @@ impl MemberLayers {
 
     pub fn state_only_below(&self, res: &str, state: &str, writer: usize) -> bool {
         self.only_below(self.states.get(&(res.to_string(), state.to_string())), writer)
+    }
+
+    pub fn system_only_below(&self, sys: &str, writer: usize) -> bool {
+        self.only_below(self.systems.get(sys), writer)
     }
 }
 

@@ -226,6 +226,12 @@ pub fn resolve_layers(
             if let Some(t) = ra.timeout_ms {
                 spec.actions[aidx].timeout_ms = Some(t);
             }
+            if let Some(ref m) = ra.http_method {
+                spec.actions[aidx].http_method = Some(m.clone());
+            }
+            if let Some(ref p) = ra.http_path {
+                spec.actions[aidx].http_path = Some(p.clone());
+            }
             for f in &ra.declared_faults {
                 if !spec.actions[aidx].declared_faults.contains(f) {
                     spec.actions[aidx].declared_faults.push(f.clone());
@@ -308,16 +314,20 @@ pub fn resolve_layers(
 /// Done here rather than in the parser so the stored (DB) copy keeps the spelling written.
 fn canonicalize_declared_names(spec: &mut Spec) {
     let systems = &spec.systems;
-    let qualify = |name: &mut String, system_idx: Option<usize>| {
+    let qualify = |name: &mut String, distributed_lock: &mut Option<String>, system_idx: Option<usize>| {
         if let (false, Some(system)) = (name.contains('.'), system_idx.and_then(|i| systems.get(i))) {
+            let prev_self_lock = format!("self:{}", name);
             *name = format!("{}.{}", system.name, name);
+            if distributed_lock.as_deref() == Some(prev_self_lock.as_str()) {
+                *distributed_lock = Some(format!("self:{}", name));
+            }
         }
     };
     for a in &mut spec.actions {
-        qualify(&mut a.name, a.system_idx);
+        qualify(&mut a.name, &mut a.distributed_lock, a.system_idx);
     }
     for e in &mut spec.events {
-        qualify(&mut e.name, e.system_idx);
+        qualify(&mut e.name, &mut e.distributed_lock, e.system_idx);
     }
 }
 
@@ -558,8 +568,14 @@ fn canonicalize_reference(
 /// events of its own layer and that layer's ancestors (the declarations it may target).
 fn canonicalize_layer_references(names: &SourceNames, spec: &mut Spec, members: &LayerMembers, errors: &mut Vec<String>) {
     for ra in &mut spec.refine_actions {
+        let prev_name = ra.name.clone();
         let visible = members.actions_of(ra.layer_idx);
         canonicalize_reference(names, "action", &mut ra.name, None, visible, None, ra.loc, errors);
+        if ra.name != prev_name
+            && ra.distributed_lock.as_deref() == Some(format!("self:{}", prev_name).as_str())
+        {
+            ra.distributed_lock = Some(format!("self:{}", ra.name));
+        }
     }
     for d in &mut spec.delegates {
         for item in &mut d.items {
@@ -1454,6 +1470,8 @@ struct ReferenceCollector<'s, 'c> {
     chain: &'c [usize],
     /// The layer of the declaration being collected.
     layer: usize,
+    /// Parameter and local variable names currently in scope inside a flow body.
+    bound_vars: Vec<&'s str>,
     found: Vec<NameReference<'s>>,
 }
 
@@ -1521,13 +1539,20 @@ impl<'s> ReferenceCollector<'s, '_> {
     fn stmts(&mut self, body: &'s [Stmt]) {
         for stmt in body {
             match &stmt.kind {
-                StmtKind::LetCall { args, .. } | StmtKind::Call { args, .. } | StmtKind::Spawn { args, .. } => {
+                StmtKind::LetCall { var_name, args, .. } => {
+                    args.iter().for_each(|a| self.expr(a));
+                    self.bound_vars.push(var_name);
+                }
+                StmtKind::Call { args, .. } | StmtKind::Spawn { args, .. } => {
                     args.iter().for_each(|a| self.expr(a));
                 }
                 StmtKind::Assign { value, .. } | StmtKind::Return { value } => self.expr(value),
-                StmtKind::Create { res_name, fields, .. } | StmtKind::Upsert { res_name, fields, .. } => {
+                StmtKind::Create { var_name, res_name, fields } | StmtKind::Upsert { var_name, res_name, fields } => {
                     self.add(DeclKind::ResourceType, res_name, stmt.loc);
                     fields.iter().for_each(|(_, v)| self.expr(v));
+                    if let Some(v) = var_name {
+                        self.bound_vars.push(v);
+                    }
                 }
                 StmtKind::Delete { target_name, by_key } => {
                     // `delete R by(key)` names a resource; `delete x` a row variable.
@@ -1536,25 +1561,37 @@ impl<'s> ReferenceCollector<'s, '_> {
                         self.expr(key);
                     }
                 }
-                StmtKind::Query { res_name, filter_values, .. } => {
+                StmtKind::Query { var_name, res_name, filter_values, .. } => {
                     self.add(DeclKind::ResourceType, res_name, stmt.loc);
                     filter_values.iter().flatten().for_each(|v| self.expr(v));
+                    if let Some(v) = var_name {
+                        self.bound_vars.push(v);
+                    }
                 }
-                StmtKind::ForQuery { res_name, filter_values, body, .. } => {
+                StmtKind::ForQuery { var_name, res_name, filter_values, body, .. } => {
                     self.add(DeclKind::ResourceType, res_name, stmt.loc);
                     filter_values.iter().flatten().for_each(|v| self.expr(v));
+                    let saved = self.bound_vars.len();
+                    self.bound_vars.push(var_name);
                     self.stmts(body);
+                    self.bound_vars.truncate(saved);
                 }
                 StmtKind::Assume { cond } => self.expr(cond),
                 StmtKind::If { cond, then_body, else_body } => {
                     self.expr(cond);
+                    let saved = self.bound_vars.len();
                     self.stmts(then_body);
+                    self.bound_vars.truncate(saved);
                     self.stmts(else_body);
+                    self.bound_vars.truncate(saved);
                 }
-                // A lock is a row variable or, naming a resource, its whole table; variables
-                // cannot be named like a resource type, so a resource name is a table lock.
+                // A lock is a row variable in scope or, when unbound, a resource table lock.
                 StmtKind::Tx { locks, body, .. } => {
-                    locks.iter().for_each(|l| self.add(DeclKind::ResourceType, l, stmt.loc));
+                    for l in locks {
+                        if !self.bound_vars.contains(&l.as_str()) {
+                            self.add(DeclKind::ResourceType, l, stmt.loc);
+                        }
+                    }
                     self.stmts(body);
                 }
             }
@@ -1564,8 +1601,8 @@ impl<'s> ReferenceCollector<'s, '_> {
 
 /// Every resource, group, relation and system name the declarations of the layers in `chain`
 /// refer to, each with the layer that wrote it.
-fn name_references_in_chain<'s>(spec: &'s Spec, chain: &[usize]) -> Vec<NameReference<'s>> {
-    let mut collector = ReferenceCollector { chain, layer: 0, found: Vec::new() };
+fn name_references_in_chain<'s>(spec: &'s Spec, tree: &LayerTree, chain: &[usize]) -> Vec<NameReference<'s>> {
+    let mut collector = ReferenceCollector { chain, layer: 0, bound_vars: Vec::new(), found: Vec::new() };
     for r in &spec.resources {
         if let Some(c) = collector.written_in(r.layer_idx) {
             c.fields(&r.fields);
@@ -1614,27 +1651,56 @@ fn name_references_in_chain<'s>(spec: &'s Spec, chain: &[usize]) -> Vec<NameRefe
             if let Some(ty) = &act.return_type {
                 c.value_type(ty, act.loc);
             }
-            act.branches.iter().for_each(|b| c.stmts(&b.body));
+            c.bound_vars.clear();
+            c.bound_vars.push("actor");
+            c.bound_vars.extend(act.params.iter().map(|p| p._name.as_str()));
+            let base_len = c.bound_vars.len();
+            for b in &act.branches {
+                c.bound_vars.truncate(base_len);
+                c.stmts(&b.body);
+            }
+            c.bound_vars.clear();
         }
     }
     for ra in &spec.refine_actions {
+        let target_act = spec
+            .actions
+            .iter()
+            .find(|a| a.name == ra.name && tree.sees(ra.layer_idx, a.layer_idx));
         if let Some(c) = collector.written_in(ra.layer_idx) {
-            ra.branches.iter().for_each(|b| c.stmts(&b.body));
+            c.bound_vars.clear();
+            c.bound_vars.push("actor");
+            if let Some(act) = target_act {
+                c.bound_vars.extend(act.params.iter().map(|p| p._name.as_str()));
+            }
+            let base_len = c.bound_vars.len();
+            for b in &ra.branches {
+                c.bound_vars.truncate(base_len);
+                c.stmts(&b.body);
+            }
+            c.bound_vars.clear();
         }
     }
     for ev in &spec.events {
         if let Some(c) = collector.written_in(ev.layer_idx) {
             c.qualified_owner(&ev.name, ev.loc);
             c.params(&ev.params);
-            ev.handlers.iter().for_each(|h| c.stmts(&h.body));
+            c.bound_vars.clear();
+            c.bound_vars.extend(ev.params.iter().map(|p| p._name.as_str()));
+            let base_len = c.bound_vars.len();
+            for h in &ev.handlers {
+                c.bound_vars.truncate(base_len);
+                c.stmts(&h.body);
+            }
+            c.bound_vars.clear();
         }
     }
     collector.found
 }
 
-/// Which layers declare each field and state of each resource name, over the whole spec (see
-/// `MemberLayers`). Sema checks field and state references against it, where their types are
-/// known: like a resource name, a member only a lower layer declares is an error.
+/// Which layers declare each field, state and system name, over the whole spec (see
+/// `MemberLayers`). Sema checks field, state and bare system references against it: like a
+/// resource name, a member only a lower layer declares is an error.
 fn member_layers(spec: &Spec, tree: &LayerTree) -> MemberLayers {
     let mut members = MemberLayers {
         layer_span: tree.entered.iter().copied().zip(tree.exited.iter().copied()).collect(),
@@ -1653,6 +1719,9 @@ fn member_layers(spec: &Spec, tree: &LayerTree) -> MemberLayers {
     }
     for rr in &spec.refine_resources {
         add(&rr.name, &rr.added_fields, &rr.added_states, rr.layer_idx);
+    }
+    for s in &spec.systems {
+        members.systems.entry(s.name.clone()).or_default().push(s.layer_idx);
     }
     members
 }
@@ -1693,7 +1762,7 @@ fn check_references_visible_to_writer(names: &SourceNames, spec: &Spec, tree: &L
     for (kind, name, layer) in declarations {
         declared_in.entry((kind, name)).or_default().push(layer);
     }
-    for reference in name_references_in_chain(spec, chain) {
+    for reference in name_references_in_chain(spec, tree, chain) {
         // A name no layer declares (or a lock naming a row variable) is left to sema.
         let Some(layers) = declared_in.get(&(reference.kind, reference.name)) else { continue };
         let visible = layers.iter().any(|&d| tree.sees(reference.layer, d));

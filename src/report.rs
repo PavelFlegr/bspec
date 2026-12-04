@@ -6,7 +6,10 @@
 //! declarations: see `finding_context`) is printed and counted once, in the first view that
 //! finds it.
 
-use crate::ast::{Expr, ExprKind, ParamDecl, SrcLoc, Spec, Stmt, StmtKind, ValueType};
+use crate::ast::{
+    ActionDecl, BinaryOp, Branch, DelegateItem, EventDecl, Expr, ExprKind, ParamDecl,
+    RefineActionDecl, Spec, SrcLoc, Stmt, StmtKind, UnaryOp, ValueType,
+};
 use crate::verify::{json_escape_str, permission_dead_under, rules_satisfiable, VerifyFinding};
 use std::collections::{HashMap, HashSet};
 use std::cell::Cell;
@@ -1004,11 +1007,671 @@ pub fn json_error_report(entry_path: &str, layer: Option<&str>, scope: usize, er
 }
 
 /// Writes `text` to stdout. If stdout is closed early (`bspec-rs check ... | head`), stops
-/// quietly with `status` instead of panicking on the broken pipe.
+/// quietly with `status` instead of panicking on the broken pipe; any other write/flush error
+/// (such as `ENOSPC` on `/dev/full`) is reported to stderr and exits with `2`.
 pub fn write_stdout_or_exit(text: &str, status: i32) {
     let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(text.as_bytes()).and_then(|_| stdout.flush()).is_err() {
-        std::process::exit(status);
+    if let Err(e) = stdout.write_all(text.as_bytes()).and_then(|_| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(status);
+        }
+        let _ = writeln!(std::io::stderr().lock(), "error: failed to write stdout: {}", e);
+        std::process::exit(2);
+    }
+}
+
+/* ==================== Canonical .bspec Source Renderer ==================== */
+
+/// Renders a `Spec` (unresolved multi-layer or resolved single-view) back into valid `.bspec`
+/// source text, preserving subsystems, layers, refinements, delegations, and HTTP clauses.
+pub fn render_bspec(spec: &Spec) -> String {
+    let mut out = String::new();
+    let unlayered = spec.layers.is_empty()
+        || (spec.layers.len() == 1 && spec.layers[0].is_implicit && spec.layers[0].parent_name.is_none());
+
+    if unlayered {
+        for sub in &spec.subsystems {
+            let _ = writeln!(out, "subsystem {}", sub.name);
+        }
+        if !spec.subsystems.is_empty() {
+            out.push('\n');
+        }
+        render_layer_contents(spec, None, &mut out);
+    } else {
+        for (lidx, layer) in spec.layers.iter().enumerate() {
+            for sub in spec.subsystems.iter().filter(|s| s.layer_idx == Some(lidx)) {
+                let _ = writeln!(out, "subsystem {}", sub.name);
+            }
+            match &layer.parent_name {
+                Some(parent) => {
+                    let _ = writeln!(out, "layer {} refines {}\n", layer.name, parent);
+                }
+                None => {
+                    let _ = writeln!(out, "layer {}\n", layer.name);
+                }
+            }
+            render_layer_contents(spec, Some(lidx), &mut out);
+        }
+    }
+    out
+}
+
+fn render_layer_contents(spec: &Spec, layer_filter: Option<usize>, out: &mut String) {
+    let in_layer = |l: usize| layer_filter.is_none_or(|target| l == target);
+
+    for g in spec.groups.iter().filter(|g| in_layer(g.layer_idx)) {
+        if g.parents.is_empty() {
+            let _ = writeln!(out, "group {}", g.name);
+        } else {
+            let _ = writeln!(out, "group {} in {}", g.name, g.parents.join(", "));
+        }
+    }
+    if spec.groups.iter().any(|g| in_layer(g.layer_idx)) {
+        out.push('\n');
+    }
+
+    for d in spec.delegates.iter().filter(|d| in_layer(d.from_layer)) {
+        let _ = writeln!(out, "delegate to {} {{", d.target_layer_name);
+        for item in &d.items {
+            match item {
+                DelegateItem::ActionCategories { action_name, categories, .. } => {
+                    let cats: Vec<&str> = categories.iter().map(|c| c.as_str()).collect();
+                    let _ = writeln!(out, "    action {} {{ {} }}", action_name, cats.join(", "));
+                }
+                DelegateItem::Event { event_name, .. } => {
+                    let _ = writeln!(out, "    event {}", event_name);
+                }
+                DelegateItem::State { res_name, state_name, .. } => {
+                    let _ = writeln!(out, "    state {}.{}", res_name, state_name);
+                }
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    for r in spec.resources.iter().filter(|r| in_layer(r.layer_idx)) {
+        let _ = writeln!(out, "resource {} {{", r.name);
+        if !r.states.is_empty() {
+            let _ = writeln!(out, "    states {{ {} }}", r.states.join(", "));
+        }
+        if let Some(ref init) = r.initial_state {
+            let _ = writeln!(out, "    initial {}", init);
+        }
+        for f in &r.fields {
+            let pii = if f.is_pii { "pii " } else { "" };
+            let _ = writeln!(out, "    {} : {}{}", f.name, pii, format_field_type(&f.ty));
+        }
+        for ix in &r.indexes {
+            let uniq = if ix.is_unique { "unique " } else { "" };
+            let _ = writeln!(out, "    {}index ({})", uniq, ix.columns.join(", "));
+        }
+        out.push_str("}\n\n");
+    }
+
+    for rr in spec.refine_resources.iter().filter(|rr| in_layer(rr.layer_idx)) {
+        let _ = writeln!(out, "refine resource {} {{", rr.name);
+        if !rr.added_states.is_empty() {
+            let _ = writeln!(out, "    states {{ {} }}", rr.added_states.join(", "));
+        }
+        for m in &rr.state_maps {
+            let _ = writeln!(out, "    map {} -> {}", m.child_state, m.parent_state);
+        }
+        for f in &rr.added_fields {
+            let pii = if f.is_pii { "pii " } else { "" };
+            let _ = writeln!(out, "    {} : {}{}", f.name, pii, format_field_type(&f.ty));
+        }
+        for ix in &rr.added_indexes {
+            let uniq = if ix.is_unique { "unique " } else { "" };
+            let _ = writeln!(out, "    {}index ({})", uniq, ix.columns.join(", "));
+        }
+        out.push_str("}\n\n");
+    }
+
+    for rel in spec.relations.iter().filter(|r| in_layer(r.layer_idx)) {
+        let _ = writeln!(
+            out,
+            "relation {}({}, {})",
+            rel.name,
+            format_field_type(&rel.left_type),
+            format_field_type(&rel.right_type)
+        );
+    }
+    if spec.relations.iter().any(|r| in_layer(r.layer_idx)) {
+        out.push('\n');
+    }
+
+    for rule in spec.rules.iter().filter(|r| in_layer(r.layer_idx)) {
+        let _ = writeln!(out, "rule {} {{\n    {}\n}}\n", rule.name, format_expr(&rule.body));
+    }
+
+    for lv in spec.liveness.iter().filter(|l| in_layer(l.layer_idx)) {
+        let _ = writeln!(
+            out,
+            "liveness {} {{\n    {}: {} ~> {}\n}}\n",
+            lv.name,
+            lv.res_name,
+            lv.from_state,
+            lv.target_states.join(" | ")
+        );
+    }
+
+    for perm in spec.permissions.iter().filter(|p| in_layer(p.layer_idx)) {
+        let _ = writeln!(
+            out,
+            "permission {} on {}({}) {{\n    {}\n}}\n",
+            perm.name,
+            perm.action_name,
+            perm.param_names.join(", "),
+            format_expr(&perm.body)
+        );
+    }
+
+    // Emit unowned actions/events BEFORE `system` lines so a `system X` line never captures them.
+    let is_owned = |name: &str, sys_idx: Option<usize>| name.contains('.') || sys_idx.is_some();
+    for act in spec.actions.iter().filter(|a| in_layer(a.layer_idx) && !is_owned(&a.name, a.system_idx)) {
+        render_action_decl(spec, act, out);
+    }
+    for ra in spec.refine_actions.iter().filter(|ra| in_layer(ra.layer_idx)) {
+        render_refine_action_decl(ra, out);
+    }
+    for ev in spec.events.iter().filter(|e| in_layer(e.layer_idx) && !is_owned(&e.name, e.system_idx)) {
+        render_event_decl(spec, ev, out);
+    }
+
+    for sys in spec.systems.iter().filter(|s| in_layer(s.layer_idx)) {
+        if sys.groups.is_empty() {
+            let _ = writeln!(out, "system {}", sys.name);
+        } else {
+            let _ = writeln!(out, "system {} in {}", sys.name, sys.groups.join(", "));
+        }
+    }
+    if spec.systems.iter().any(|s| in_layer(s.layer_idx)) {
+        out.push('\n');
+    }
+
+    for act in spec.actions.iter().filter(|a| in_layer(a.layer_idx) && is_owned(&a.name, a.system_idx)) {
+        render_action_decl(spec, act, out);
+    }
+    for ev in spec.events.iter().filter(|e| in_layer(e.layer_idx) && is_owned(&e.name, e.system_idx)) {
+        render_event_decl(spec, ev, out);
+    }
+}
+
+fn push_owner_if_unqualified(spec: &Spec, name: &str, system_idx: Option<usize>, out: &mut String) {
+    if !name.contains('.') {
+        if let Some(sys) = system_idx.and_then(|i| spec.systems.get(i)) {
+            let _ = writeln!(out, "system {}", sys.name);
+        }
+    }
+}
+
+fn format_serialized_clause(decl_name: &str, canon_name: Option<&str>, dlock: Option<&str>) -> String {
+    match dlock {
+        None => String::new(),
+        Some(lock)
+            if lock == format!("self:{}", decl_name)
+                || canon_name.is_some_and(|c| lock == format!("self:{}", c)) =>
+        {
+            " serialized".to_string()
+        }
+        Some(lock) => format!(" serialized({})", format_string_literal(lock)),
+    }
+}
+
+fn render_action_decl(spec: &Spec, act: &ActionDecl, out: &mut String) {
+    push_owner_if_unqualified(spec, &act.name, act.system_idx, out);
+    let canon = if !act.name.contains('.') {
+        act.system_idx
+            .and_then(|i| spec.systems.get(i))
+            .map(|s| format!("{}.{}", s.name, act.name))
+    } else {
+        None
+    };
+    let params = act
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ret = act
+        .return_type
+        .as_ref()
+        .map(|t| format!(" -> {}", format_param_type(t)))
+        .unwrap_or_default();
+    let idem = match (act.idempotent, &act.idempotency_key) {
+        (true, Some(k)) if !k.is_empty() => format!(" idempotent by({})", k),
+        (true, _) => " idempotent".to_string(),
+        (false, _) => String::new(),
+    };
+    let ser = format_serialized_clause(&act.name, canon.as_deref(), act.distributed_lock.as_deref());
+    let be = if act.best_effort { " best_effort" } else { "" };
+    let to = act.timeout_ms.map(|ms| format!(" timeout {}ms", ms)).unwrap_or_default();
+    let http = match (&act.http_method, &act.http_path) {
+        (Some(m), Some(p)) => format!(" http {} {}", m, format_string_literal(p)),
+        _ => String::new(),
+    };
+    let faults = if act.declared_faults.is_empty() {
+        String::new()
+    } else {
+        format!(" faults {{ {} }}", act.declared_faults.join(", "))
+    };
+    let calls = if act.calls.is_empty() {
+        String::new()
+    } else {
+        format!(" calls {}", act.calls.join(", "))
+    };
+    let _ = writeln!(out, "action {}({}){}{}{}{}{}{}{}{} {{", act.name, params, ret, idem, ser, be, to, http, faults, calls);
+    render_branches(&act.branches, out);
+    out.push_str("}\n\n");
+}
+
+fn render_refine_action_decl(ra: &RefineActionDecl, out: &mut String) {
+    let idem = match (ra.idempotent, &ra.idempotency_key) {
+        (true, Some(k)) if !k.is_empty() => format!(" idempotent by({})", k),
+        (true, _) => " idempotent".to_string(),
+        (false, _) => String::new(),
+    };
+    let ser = format_serialized_clause(&ra.name, None, ra.distributed_lock.as_deref());
+    let be = if ra.best_effort { " best_effort" } else { "" };
+    let to = ra.timeout_ms.map(|ms| format!(" timeout {}ms", ms)).unwrap_or_default();
+    let http = match (&ra.http_method, &ra.http_path) {
+        (Some(m), Some(p)) => format!(" http {} {}", m, format_string_literal(p)),
+        _ => String::new(),
+    };
+    let faults = if ra.declared_faults.is_empty() {
+        String::new()
+    } else {
+        format!(" faults {{ {} }}", ra.declared_faults.join(", "))
+    };
+    let calls = if ra.calls.is_empty() {
+        String::new()
+    } else {
+        format!(" calls {}", ra.calls.join(", "))
+    };
+    let _ = writeln!(out, "refine action {}{}{}{}{}{}{}{} {{", ra.name, idem, ser, be, to, http, faults, calls);
+    render_branches(&ra.branches, out);
+    out.push_str("}\n\n");
+}
+
+fn render_branches(branches: &[Branch], out: &mut String) {
+    for br in branches {
+        let _ = write!(out, "    on {}", br.category.as_str());
+        if let Some(ref sub) = br.subcode {
+            let _ = write!(out, "({})", format_string_literal(sub));
+        }
+        if !br.spawns.is_empty() {
+            let _ = write!(out, " spawns {}", br.spawns.join(", "));
+        }
+        if !br.body.is_empty() {
+            out.push_str(" {\n");
+            let body_txt = format_stmts(&br.body, 2);
+            if !body_txt.is_empty() {
+                out.push_str(&body_txt);
+                out.push('\n');
+            }
+            out.push_str("    }");
+        }
+        out.push('\n');
+    }
+}
+
+fn render_event_decl(spec: &Spec, ev: &EventDecl, out: &mut String) {
+    push_owner_if_unqualified(spec, &ev.name, ev.system_idx, out);
+    let canon = if !ev.name.contains('.') {
+        ev.system_idx
+            .and_then(|i| spec.systems.get(i))
+            .map(|s| format!("{}.{}", s.name, ev.name))
+    } else {
+        None
+    };
+    let params = ev
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let idem = match (ev.idempotent, &ev.idempotency_key) {
+        (true, Some(k)) if !k.is_empty() => format!(" idempotent by({})", k),
+        (true, _) => " idempotent".to_string(),
+        (false, _) => String::new(),
+    };
+    let ser = format_serialized_clause(&ev.name, canon.as_deref(), ev.distributed_lock.as_deref());
+    let calls = if ev.calls.is_empty() {
+        String::new()
+    } else {
+        format!(" calls {}", ev.calls.join(", "))
+    };
+    let _ = writeln!(out, "event {}({}){}{}{} {{", ev.name, params, idem, ser, calls);
+    for h in &ev.handlers {
+        let _ = write!(out, "    on {}", h.state_name);
+        if !h.calls.is_empty() {
+            let _ = write!(out, " calls {}", h.calls.join(", "));
+        }
+        if !h.spawns.is_empty() {
+            let _ = write!(out, " spawns {}", h.spawns.join(", "));
+        }
+        if !h.body.is_empty() {
+            out.push_str(" {\n");
+            let body_txt = format_stmts(&h.body, 2);
+            if !body_txt.is_empty() {
+                out.push_str(&body_txt);
+                out.push('\n');
+            }
+            out.push_str("    }");
+        }
+        out.push('\n');
+    }
+    out.push_str("}\n\n");
+}
+
+fn format_string_literal(text: &str) -> String {
+    let body: String = text.chars().map(|c| if c == '"' || c == '\n' || c == '\r' { '?' } else { c }).collect();
+    format!("\"{}\"", body)
+}
+
+fn format_field_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::Int => "int".to_string(),
+        ValueType::Bool => "bool".to_string(),
+        ValueType::Key => "key".to_string(),
+        ValueType::Actor => "ref Actor".to_string(),
+        ValueType::Resource { name, .. } => format!("ref {}", name),
+        _ => "int".to_string(),
+    }
+}
+
+fn format_param_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::Int => "int".to_string(),
+        ValueType::Bool => "bool".to_string(),
+        ValueType::Key => "key".to_string(),
+        ValueType::Actor => "Actor".to_string(),
+        ValueType::Resource { name, .. } => name.clone(),
+        _ => "int".to_string(),
+    }
+}
+
+fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
+    let mut lines = Vec::new();
+    let pad = "    ".repeat(indent);
+    for st in stmts {
+        match &st.kind {
+            StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list } => {
+                let t_pfx = if *best_effort { "try " } else { "" };
+                let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
+                if !has_arg_list {
+                    lines.push(format!("{}let {} = {}call {}{}", pad, var_name, t_pfx, callee, r_sfx));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}let {} = {}call {}({}){}", pad, var_name, t_pfx, callee, a.join(", "), r_sfx));
+                }
+            }
+            StmtKind::Call { callee, args, retries, best_effort, has_arg_list } => {
+                let t_pfx = if *best_effort { "try " } else { "" };
+                let r_sfx = if *retries > 0 { format!(" retries {}", retries) } else { String::new() };
+                if !has_arg_list {
+                    lines.push(format!("{}{}call {}{}", pad, t_pfx, callee, r_sfx));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}{}call {}({}){}", pad, t_pfx, callee, a.join(", "), r_sfx));
+                }
+            }
+            StmtKind::Spawn { event_name, args, has_arg_list } => {
+                if !has_arg_list {
+                    lines.push(format!("{}spawn {}", pad, event_name));
+                } else {
+                    let a: Vec<String> = args.iter().map(format_expr).collect();
+                    lines.push(format!("{}spawn {}({})", pad, event_name, a.join(", ")));
+                }
+            }
+            StmtKind::Assign { target_name, field_name, value } => {
+                lines.push(format!("{}{}.{} = {}", pad, target_name, field_name, format_expr(value)));
+            }
+            StmtKind::Create { var_name, res_name, fields } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = create {}", pad, v, res_name),
+                    None => format!("{}create {}", pad, res_name),
+                };
+                if fields.is_empty() {
+                    lines.push(prefix);
+                } else {
+                    let fstr: Vec<String> = fields.iter().map(|(k, v)| format!("{}: {}", k, format_expr(v))).collect();
+                    lines.push(format!("{} {{ {} }}", prefix, fstr.join(", ")));
+                }
+            }
+            StmtKind::Upsert { var_name, res_name, fields } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = upsert {}", pad, v, res_name),
+                    None => format!("{}upsert {}", pad, res_name),
+                };
+                if fields.is_empty() {
+                    lines.push(prefix);
+                } else {
+                    let fstr: Vec<String> = fields.iter().map(|(k, v)| format!("{}: {}", k, format_expr(v))).collect();
+                    lines.push(format!("{} {{ {} }}", prefix, fstr.join(", ")));
+                }
+            }
+            StmtKind::Delete { target_name, by_key } => match by_key {
+                Some(k) => lines.push(format!("{}delete {} by({})", pad, target_name, format_expr(k))),
+                None => lines.push(format!("{}delete {}", pad, target_name)),
+            },
+            StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
+                let prefix = match var_name {
+                    Some(v) => format!("{}let {} = query {}", pad, v, res_name),
+                    None => format!("{}query {}", pad, res_name),
+                };
+                lines.push(format!("{}{}", prefix, format_query_filter(filter_cols, filter_values)));
+            }
+            StmtKind::Assume { cond } => {
+                lines.push(format!("{}assume {}", pad, format_expr(cond)));
+            }
+            StmtKind::Return { value } => {
+                lines.push(format!("{}return {}", pad, format_expr(value)));
+            }
+            StmtKind::Tx { label, locks, body } => {
+                let lock_clause = if locks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" locks({})", locks.join(", "))
+                };
+                let mut block = match label {
+                    Some(lbl) => format!("{}tx {}{} {{\n", pad, format_string_literal(lbl), lock_clause),
+                    None => format!("{}tx{} {{\n", pad, lock_clause),
+                };
+                let tb = format_stmts(body, indent + 1);
+                if !tb.is_empty() {
+                    block.push_str(&tb);
+                    block.push('\n');
+                }
+                block.push_str(&format!("{}}}", pad));
+                lines.push(block);
+            }
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => {
+                let by_cl = format_query_filter(filter_cols, filter_values);
+                let mut block = format!("{}for {} in query {}{} {{\n", pad, var_name, res_name, by_cl);
+                let fb = format_stmts(body, indent + 1);
+                if !fb.is_empty() {
+                    block.push_str(&fb);
+                    block.push('\n');
+                }
+                block.push_str(&format!("{}}}", pad));
+                lines.push(block);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                let mut block = format!("{}if {} {{\n", pad, format_expr(cond));
+                let tb = format_stmts(then_body, indent + 1);
+                if !tb.is_empty() {
+                    block.push_str(&tb);
+                    block.push('\n');
+                }
+                if else_body.is_empty() {
+                    block.push_str(&format!("{}}}", pad));
+                } else {
+                    block.push_str(&format!("{}}} else {{\n", pad));
+                    let eb = format_stmts(else_body, indent + 1);
+                    if !eb.is_empty() {
+                        block.push_str(&eb);
+                        block.push('\n');
+                    }
+                    block.push_str(&format!("{}}}", pad));
+                }
+                lines.push(block);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_query_filter(filter_cols: &[String], filter_values: &[Option<Expr>]) -> String {
+    if filter_cols.is_empty() {
+        return String::new();
+    }
+    let filters: Vec<String> = filter_cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| match filter_values.get(i) {
+            Some(Some(value)) => format!("{} == {}", col, format_expr(value)),
+            _ => col.clone(),
+        })
+        .collect();
+    format!(" by({})", filters.join(", "))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Prec {
+    Implies,
+    Or,
+    And,
+    Compare,
+    Add,
+    Mul,
+    Unary,
+    Postfix,
+}
+
+#[derive(Clone, Copy)]
+struct ExprSlot {
+    min_prec: Prec,
+    rightmost: bool,
+}
+
+impl ExprSlot {
+    const WHOLE: ExprSlot = ExprSlot { min_prec: Prec::Implies, rightmost: true };
+
+    fn left(min_prec: Prec) -> ExprSlot {
+        ExprSlot { min_prec, rightmost: false }
+    }
+
+    fn right(self, min_prec: Prec) -> ExprSlot {
+        ExprSlot { min_prec, rightmost: self.rightmost }
+    }
+}
+
+fn format_expr(e: &Expr) -> String {
+    let mut out = String::new();
+    write_expr(&mut out, e, ExprSlot::WHOLE);
+    out
+}
+
+fn write_expr(out: &mut String, e: &Expr, slot: ExprSlot) {
+    let is_quant = matches!(e.kind, ExprKind::Quant { .. });
+    let prec = match &e.kind {
+        ExprKind::Binary { op, .. } => binary_prec(*op),
+        ExprKind::InGroup { .. } => Prec::Compare,
+        ExprKind::Unary { .. } => Prec::Unary,
+        ExprKind::IntLit(n) if *n < 0 => Prec::Unary,
+        _ => Prec::Postfix,
+    };
+    if prec < slot.min_prec || (is_quant && !slot.rightmost) {
+        out.push('(');
+        write_expr_bare(out, e, ExprSlot::WHOLE);
+        out.push(')');
+    } else {
+        write_expr_bare(out, e, slot);
+    }
+}
+
+fn binary_prec(op: BinaryOp) -> Prec {
+    match op {
+        BinaryOp::Implies => Prec::Implies,
+        BinaryOp::Or => Prec::Or,
+        BinaryOp::And => Prec::And,
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Prec::Compare,
+        BinaryOp::Add | BinaryOp::Sub => Prec::Add,
+        BinaryOp::Mul => Prec::Mul,
+    }
+}
+
+fn write_expr_bare(out: &mut String, e: &Expr, slot: ExprSlot) {
+    match &e.kind {
+        ExprKind::IntLit(n) => {
+            let _ = write!(out, "{}", n);
+        }
+        ExprKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        ExprKind::Ident { name, .. } => out.push_str(name),
+        ExprKind::Field { target, field, .. } => {
+            write_expr(out, target, ExprSlot::left(Prec::Postfix));
+            out.push('.');
+            out.push_str(field);
+        }
+        ExprKind::RelCall { name, arg0, arg1, .. } => {
+            out.push_str(name);
+            out.push('(');
+            write_expr(out, arg0, ExprSlot::WHOLE);
+            out.push_str(", ");
+            write_expr(out, arg1, ExprSlot::WHOLE);
+            out.push(')');
+        }
+        ExprKind::InGroup { actor, group_name, .. } => {
+            write_expr(out, actor, ExprSlot::left(Prec::Add));
+            out.push_str(" in ");
+            out.push_str(group_name);
+        }
+        ExprKind::Unary { op: UnaryOp::Not, operand } => {
+            out.push('!');
+            write_expr(out, operand, slot.right(Prec::Unary));
+        }
+        ExprKind::Unary { op: UnaryOp::Neg, operand } => {
+            out.push('-');
+            let min = if matches!(operand.kind, ExprKind::IntLit(n) if n >= 0) {
+                Prec::Postfix
+            } else {
+                Prec::Unary
+            };
+            write_expr(out, operand, slot.right(min));
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (lp, rp) = match binary_prec(*op) {
+                Prec::Implies => (Prec::Or, Prec::Implies),
+                Prec::Or => (Prec::Or, Prec::And),
+                Prec::And => (Prec::And, Prec::Compare),
+                Prec::Compare => (Prec::Add, Prec::Add),
+                Prec::Add => (Prec::Add, Prec::Mul),
+                _ => (Prec::Mul, Prec::Unary),
+            };
+            let sym = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Eq => "==",
+                BinaryOp::Neq => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                BinaryOp::And => "and",
+                BinaryOp::Or => "or",
+                BinaryOp::Implies => "->",
+            };
+            write_expr(out, lhs, ExprSlot::left(lp));
+            let _ = write!(out, " {} ", sym);
+            write_expr(out, rhs, slot.right(rp));
+        }
+        ExprKind::Quant { is_forall, var_name, res_name, body, .. } => {
+            let kw = if *is_forall { "forall" } else { "exists" };
+            let _ = write!(out, "{} {}: {} => ", kw, var_name, res_name);
+            write_expr(out, body, slot.right(Prec::Implies));
+        }
     }
 }
 
