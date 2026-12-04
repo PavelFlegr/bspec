@@ -30,7 +30,7 @@ pub fn compile_to_zig(
         ("schema.sql".to_string(), gen_schema_sql(spec)),
         ("src/pg.zig".to_string(), ZIG_RT_PG.to_string()),
         ("src/amqp.zig".to_string(), ZIG_RT_AMQP.to_string()),
-        ("src/rabbitmq_c.h".to_string(), "#include <rabbitmq-c/amqp.h>\n#include <rabbitmq-c/tcp_socket.h>\n".to_string()),
+        ("src/rabbitmq_c.h".to_string(), "#include <sys/time.h>\n#include <rabbitmq-c/amqp.h>\n#include <rabbitmq-c/tcp_socket.h>\n".to_string()),
         ("src/oidc.zig".to_string(), ZIG_RT_OIDC.to_string()),
         ("src/app.zig".to_string(), gen_app_zig(spec, &pkg)),
         ("src/main.zig".to_string(), gen_main_zig(spec, &pkg)),
@@ -858,7 +858,7 @@ fn gen_app_zig(spec: &Spec, pkg: &str) -> String {
          \x20       return .{\n\
          \x20           .gpa = gpa,\n\
          \x20           .io = io,\n\
-         \x20           .pg_pool = pg.PgPool.init(gpa, io, db_url, 32),\n\
+         \x20           .pg_pool = pg.PgPool.init(gpa, io, db_url, 64),\n\
          \x20           .amqp_client = amqp.AmqpClient.init(gpa, io, amqp_url, amqp_exchange),\n\
          \x20           .http_client = .{ .allocator = gpa, .io = io },\n\
          \x20           .urls = urls,\n\
@@ -1117,32 +1117,62 @@ fn gen_app_zig(spec: &Spec, pkg: &str) -> String {
 
     if !spec.events.is_empty() {
         out.push_str(
-            "    pub fn runEventConsumer(self: *Runtime, queue_name: []const u8) void {\n\
+            "    pub const AckMsg = struct { delivery_tag: u64, ok: bool };\n\
+             \x20   pub const EventJob = struct {\n\
+             \x20       queue_name: []const u8,\n\
+             \x20       delivery_tag: u64,\n\
+             \x20       body: []u8,\n\
+             \x20       ack_q: *Io.Queue(AckMsg),\n\
+             \x20   };\n\n\
+             \x20   /// Shared M:N work-stealing event runtime: N RabbitMQ queue readers (prefetch=32)\n\
+             \x20   /// push deliveries into one shared Io.Queue(EventJob), drained concurrently by M workers.\n\
+             \x20   pub fn runEventWorker(self: *Runtime, job_q: *Io.Queue(EventJob)) void {\n\
+             \x20       while (!self.draining.load(.monotonic)) {\n\
+             \x20           const job = job_q.getOneUncancelable(self.io) catch break;\n\
+             \x20           defer self.gpa.free(job.body);\n\
+             \x20           var arena = std.heap.ArenaAllocator.init(self.gpa);\n\
+             \x20           defer arena.deinit();\n\
+             \x20           _ = self.metrics.events_inflight.fetchAdd(1, .monotonic);\n\
+             \x20           const ok = self.dispatchEvent(arena.allocator(), job.queue_name, job.body);\n\
+             \x20           _ = self.metrics.events_inflight.fetchSub(1, .monotonic);\n\
+             \x20           if (ok) _ = self.metrics.events_ok.fetchAdd(1, .monotonic) else _ = self.metrics.events_err.fetchAdd(1, .monotonic);\n\
+             \x20           job.ack_q.putOneUncancelable(self.io, .{ .delivery_tag = job.delivery_tag, .ok = ok }) catch {};\n\
+             \x20       }\n\
+             \x20   }\n\n\
+             \x20   pub fn runEventConsumer(self: *Runtime, queue_name: []const u8, job_q: *Io.Queue(EventJob)) void {\n\
+             \x20       var ack_buf: [64]AckMsg = undefined;\n\
+             \x20       var ack_q: Io.Queue(AckMsg) = .init(&ack_buf);\n\
              \x20       while (!self.draining.load(.monotonic)) {\n\
              \x20           const conn = amqp.AmqpConn.connect(self.gpa, self.amqp_client.url) catch {\n\
              \x20               self.io.sleep(Io.Duration.fromMilliseconds(500), .awake) catch {};\n\
              \x20               continue;\n\
              \x20           };\n\
              \x20           defer conn.close();\n\
+             \x20           conn.basicQos(32) catch continue;\n\
              \x20           conn.basicConsume(queue_name, queue_name) catch continue;\n\
              \x20           while (!self.draining.load(.monotonic)) {\n\
-             \x20               var arena = std.heap.ArenaAllocator.init(self.gpa);\n\
-             \x20               const a = arena.allocator();\n\
-             \x20               const del = conn.nextDelivery(a) catch {\n\
-             \x20                   arena.deinit();\n\
-             \x20                   break;\n\
-             \x20               };\n\
-             \x20               _ = self.metrics.events_inflight.fetchAdd(1, .monotonic);\n\
-             \x20               const ok = self.dispatchEvent(a, queue_name, del.body);\n\
-             \x20               _ = self.metrics.events_inflight.fetchSub(1, .monotonic);\n\
-             \x20               if (ok) {\n\
-             \x20                   _ = self.metrics.events_ok.fetchAdd(1, .monotonic);\n\
-             \x20                   conn.basicAck(del.delivery_tag) catch {};\n\
-             \x20               } else {\n\
-             \x20                   _ = self.metrics.events_err.fetchAdd(1, .monotonic);\n\
-             \x20                   conn.basicNack(del.delivery_tag) catch {};\n\
+             \x20               // Drain any completed worker acks/nacks non-blockingly\n\
+             \x20               var drain_buf: [16]AckMsg = undefined;\n\
+             \x20               while (true) {\n\
+             \x20                   const n = ack_q.getUncancelable(self.io, &drain_buf, 0) catch break;\n\
+             \x20                   if (n == 0) break;\n\
+             \x20                   for (drain_buf[0..n]) |a| {\n\
+             \x20                       if (a.ok) conn.basicAck(a.delivery_tag) catch {} else conn.basicNack(a.delivery_tag) catch {};\n\
+             \x20                   }\n\
              \x20               }\n\
-             \x20               arena.deinit();\n\
+             \x20               const maybe_del = conn.nextDeliveryTimeout(self.gpa, 10) catch break;\n\
+             \x20               if (maybe_del) |del| {\n\
+             \x20                   self.gpa.free(del.routing_key);\n\
+             \x20                   job_q.putOneUncancelable(self.io, .{\n\
+             \x20                       .queue_name = queue_name,\n\
+             \x20                       .delivery_tag = del.delivery_tag,\n\
+             \x20                       .body = @constCast(del.body),\n\
+             \x20                       .ack_q = &ack_q,\n\
+             \x20                   }) catch {\n\
+             \x20                       self.gpa.free(del.body);\n\
+             \x20                       break;\n\
+             \x20                   };\n\
+             \x20               }\n\
              \x20           }\n\
              \x20       }\n\
              \x20   }\n\n\
@@ -2671,9 +2701,15 @@ fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
     ));
     if has_events {
         out.push_str(
-            "    try bg_group.concurrent(io, app.Runtime.runOutboxRelay, .{&rt});\n\
+            "    var event_job_buf: [256]app.Runtime.EventJob = undefined;\n\
+             \x20   var event_job_q: Io.Queue(app.Runtime.EventJob) = .init(&event_job_buf);\n\
+             \x20   const event_workers = std.fmt.parseInt(usize, env.get(\"EVENT_WORKERS\") orelse \"8\", 10) catch 8;\n\
+             \x20   try bg_group.concurrent(io, app.Runtime.runOutboxRelay, .{&rt});\n\
+             \x20   for (0..event_workers) |_| {\n\
+             \x20       try bg_group.concurrent(io, app.Runtime.runEventWorker, .{ &rt, &event_job_q });\n\
+             \x20   }\n\
              \x20   for (app.SPEC_EVENT_QUEUES) |q| {\n\
-             \x20       try bg_group.concurrent(io, app.Runtime.runEventConsumer, .{ &rt, q });\n\
+             \x20       try bg_group.concurrent(io, app.Runtime.runEventConsumer, .{ &rt, q, &event_job_q });\n\
              \x20   }\n",
         );
     }

@@ -207,6 +207,15 @@ pub const AmqpConn = struct {
         }
     }
 
+    pub fn basicQos(self: *AmqpConn, prefetch_count: u16) AmqpError!void {
+        _ = c.amqp_basic_qos(self.state, 1, 0, prefetch_count, 0);
+        const r = c.amqp_get_rpc_reply(self.state);
+        if (r.reply_type != c.AMQP_RESPONSE_NORMAL) {
+            self.connected = false;
+            return AmqpError.ProtocolError;
+        }
+    }
+
     pub fn basicConsume(self: *AmqpConn, queue: []const u8, tag: []const u8) AmqpError!void {
         _ = c.amqp_basic_consume(
             self.state,
@@ -223,6 +232,40 @@ pub const AmqpConn = struct {
             self.connected = false;
             return AmqpError.ProtocolError;
         }
+    }
+
+    pub fn nextDeliveryTimeout(self: *AmqpConn, alloc: Allocator, timeout_ms: i64) AmqpError!?Delivery {
+        c.amqp_maybe_release_buffers(self.state);
+        var env: c.amqp_envelope_t = undefined;
+        var tv: c.struct_timeval = .{
+            .tv_sec = @divTrunc(timeout_ms, 1000),
+            .tv_usec = @rem(timeout_ms, 1000) * 1000,
+        };
+        const r = c.amqp_consume_message(self.state, &env, &tv, 0);
+        if (r.reply_type == c.AMQP_RESPONSE_LIBRARY_EXCEPTION and r.library_error == c.AMQP_STATUS_TIMEOUT) {
+            return null;
+        }
+        if (r.reply_type != c.AMQP_RESPONSE_NORMAL) {
+            self.connected = false;
+            return AmqpError.ConnectionFailed;
+        }
+        defer c.amqp_destroy_envelope(&env);
+
+        const rk_slice: []const u8 = if (env.routing_key.len > 0 and env.routing_key.bytes != null)
+            @as([*]const u8, @ptrCast(env.routing_key.bytes))[0..env.routing_key.len]
+        else
+            "";
+        const body_slice: []const u8 = if (env.message.body.len > 0 and env.message.body.bytes != null)
+            @as([*]const u8, @ptrCast(env.message.body.bytes))[0..env.message.body.len]
+        else
+            "";
+
+        return .{
+            .delivery_tag = env.delivery_tag,
+            .routing_key = alloc.dupe(u8, rk_slice) catch return AmqpError.OutOfMemory,
+            .body = alloc.dupe(u8, body_slice) catch return AmqpError.OutOfMemory,
+            .traceparent = null,
+        };
     }
 
     pub fn nextDelivery(self: *AmqpConn, arena: Allocator) AmqpError!Delivery {
