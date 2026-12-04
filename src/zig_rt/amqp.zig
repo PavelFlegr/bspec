@@ -1,12 +1,14 @@
 //! Official RabbitMQ `librabbitmq-c` bindings for Zig.
 //! Supports amqp:// URL parsing, durable topic/direct exchanges, DLX/DLQ queues,
-//! publisher confirms, persistent delivery + traceparent headers, and Basic.Consume/Ack/Nack.
+//! bounded-timeout publisher confirms, persistent delivery + traceparent propagation, and Basic.Consume/Ack/Nack.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const c = @import("rabbitmq_c");
+
+const PUBLISH_CONFIRM_TIMEOUT_SEC: isize = 5;
 
 fn dupeZ(a: Allocator, s: []const u8) Allocator.Error![:0]u8 {
     const buf = try a.allocSentinel(u8, s.len, 0);
@@ -26,6 +28,12 @@ pub const Delivery = struct {
     routing_key: []const u8,
     body: []const u8,
     traceparent: ?[]const u8,
+
+    pub fn deinit(self: Delivery, alloc: Allocator) void {
+        alloc.free(self.routing_key);
+        alloc.free(self.body);
+        if (self.traceparent) |tp| alloc.free(tp);
+    }
 };
 
 fn amqpBytes(s: []const u8) c.amqp_bytes_t {
@@ -33,6 +41,29 @@ fn amqpBytes(s: []const u8) c.amqp_bytes_t {
         .len = s.len,
         .bytes = if (s.len > 0) @constCast(@ptrCast(s.ptr)) else null,
     };
+}
+
+fn amqpBytesSlice(b: c.amqp_bytes_t) []const u8 {
+    return if (b.len > 0 and b.bytes != null)
+        @as([*]const u8, @ptrCast(b.bytes))[0..b.len]
+    else
+        "";
+}
+
+pub fn extractTraceparent(props: *const c.amqp_basic_properties_t) ?[]const u8 {
+    if ((props._flags & c.AMQP_BASIC_HEADERS_FLAG) == 0) return null;
+    if (props.headers.num_entries <= 0 or props.headers.entries == null) return null;
+    const count: usize = @intCast(props.headers.num_entries);
+    const entries = @as([*]const c.amqp_table_entry_t, @ptrCast(props.headers.entries))[0..count];
+    for (entries) |entry| {
+        if (std.mem.eql(u8, amqpBytesSlice(entry.key), "traceparent")) {
+            if (entry.value.kind == c.AMQP_FIELD_KIND_UTF8 or entry.value.kind == c.AMQP_FIELD_KIND_BYTES) {
+                const val = amqpBytesSlice(entry.value.value.bytes);
+                if (val.len > 0) return val;
+            }
+        }
+    }
+    return null;
 }
 
 pub const AmqpConn = struct {
@@ -54,7 +85,8 @@ pub const AmqpConn = struct {
         errdefer _ = c.amqp_destroy_connection(state);
 
         const sock = c.amqp_tcp_socket_new(state) orelse return AmqpError.ConnectionFailed;
-        if (c.amqp_socket_open(sock, info.host, info.port) != 0) {
+        var open_tv: c.struct_timeval = .{ .tv_sec = 5, .tv_usec = 0 };
+        if (c.amqp_socket_open_noblock(sock, info.host, info.port, &open_tv) != 0) {
             return AmqpError.ConnectionFailed;
         }
 
@@ -84,9 +116,11 @@ pub const AmqpConn = struct {
     }
 
     pub fn close(self: *AmqpConn) void {
-        self.connected = false;
-        _ = c.amqp_channel_close(self.state, 1, c.AMQP_REPLY_SUCCESS);
-        _ = c.amqp_connection_close(self.state, c.AMQP_REPLY_SUCCESS);
+        if (self.connected) {
+            self.connected = false;
+            _ = c.amqp_channel_close(self.state, 1, c.AMQP_REPLY_SUCCESS);
+            _ = c.amqp_connection_close(self.state, c.AMQP_REPLY_SUCCESS);
+        }
         _ = c.amqp_destroy_connection(self.state);
         self.gpa.destroy(self);
     }
@@ -166,6 +200,8 @@ pub const AmqpConn = struct {
     }
 
     pub fn basicPublish(self: *AmqpConn, exchange: []const u8, routing_key: []const u8, body: []const u8, traceparent: ?[]const u8) AmqpError!void {
+        defer c.amqp_maybe_release_buffers(self.state);
+
         var props: c.amqp_basic_properties_t = std.mem.zeroes(c.amqp_basic_properties_t);
         props._flags = c.AMQP_BASIC_DELIVERY_MODE_FLAG;
         props.delivery_mode = 2; // persistent
@@ -192,10 +228,17 @@ pub const AmqpConn = struct {
             self.connected = false;
             return AmqpError.ConnectionFailed;
         }
-        // Wait for publisher confirm (Basic.Ack or Basic.Nack)
+
+        // Wait for publisher confirm (Basic.Ack or Basic.Nack) with bounded timeout
+        // so a dead TCP blackhole or channel/connection close never hangs the mutex forever.
         var frame: c.amqp_frame_t = undefined;
-        while (true) {
-            const st = c.amqp_simple_wait_frame(self.state, &frame);
+        var frames_seen: usize = 0;
+        while (frames_seen < 64) : (frames_seen += 1) {
+            var tv: c.struct_timeval = .{
+                .tv_sec = PUBLISH_CONFIRM_TIMEOUT_SEC,
+                .tv_usec = 0,
+            };
+            const st = c.amqp_simple_wait_frame_noblock(self.state, &frame, &tv);
             if (st != 0) {
                 self.connected = false;
                 return AmqpError.ConnectionFailed;
@@ -203,8 +246,16 @@ pub const AmqpConn = struct {
             if (frame.frame_type == c.AMQP_FRAME_METHOD) {
                 if (frame.payload.method.id == c.AMQP_BASIC_ACK_METHOD) return;
                 if (frame.payload.method.id == c.AMQP_BASIC_NACK_METHOD) return AmqpError.Nacked;
+                if (frame.payload.method.id == c.AMQP_CHANNEL_CLOSE_METHOD or
+                    frame.payload.method.id == c.AMQP_CONNECTION_CLOSE_METHOD)
+                {
+                    self.connected = false;
+                    return AmqpError.ProtocolError;
+                }
             }
         }
+        self.connected = false;
+        return AmqpError.ProtocolError;
     }
 
     pub fn basicQos(self: *AmqpConn, prefetch_count: u16) AmqpError!void {
@@ -234,12 +285,32 @@ pub const AmqpConn = struct {
         }
     }
 
+    fn copyEnvelopeDelivery(alloc: Allocator, env: *const c.amqp_envelope_t) AmqpError!Delivery {
+        const rk_slice = amqpBytesSlice(env.routing_key);
+        const body_slice = amqpBytesSlice(env.message.body);
+        const tp_slice = extractTraceparent(&env.message.properties);
+
+        const rk = alloc.dupe(u8, rk_slice) catch return AmqpError.OutOfMemory;
+        errdefer alloc.free(rk);
+        const body = alloc.dupe(u8, body_slice) catch return AmqpError.OutOfMemory;
+        errdefer alloc.free(body);
+        const tp = if (tp_slice) |s| (alloc.dupe(u8, s) catch return AmqpError.OutOfMemory) else null;
+
+        return .{
+            .delivery_tag = env.delivery_tag,
+            .routing_key = rk,
+            .body = body,
+            .traceparent = tp,
+        };
+    }
+
     pub fn nextDeliveryTimeout(self: *AmqpConn, alloc: Allocator, timeout_ms: i64) AmqpError!?Delivery {
         c.amqp_maybe_release_buffers(self.state);
         var env: c.amqp_envelope_t = undefined;
+        const clamped_ms = @max(@as(i64, 0), timeout_ms);
         var tv: c.struct_timeval = .{
-            .tv_sec = @divTrunc(timeout_ms, 1000),
-            .tv_usec = @rem(timeout_ms, 1000) * 1000,
+            .tv_sec = @intCast(@divTrunc(clamped_ms, 1000)),
+            .tv_usec = @intCast(@rem(clamped_ms, 1000) * 1000),
         };
         const r = c.amqp_consume_message(self.state, &env, &tv, 0);
         if (r.reply_type == c.AMQP_RESPONSE_LIBRARY_EXCEPTION and r.library_error == c.AMQP_STATUS_TIMEOUT) {
@@ -250,22 +321,7 @@ pub const AmqpConn = struct {
             return AmqpError.ConnectionFailed;
         }
         defer c.amqp_destroy_envelope(&env);
-
-        const rk_slice: []const u8 = if (env.routing_key.len > 0 and env.routing_key.bytes != null)
-            @as([*]const u8, @ptrCast(env.routing_key.bytes))[0..env.routing_key.len]
-        else
-            "";
-        const body_slice: []const u8 = if (env.message.body.len > 0 and env.message.body.bytes != null)
-            @as([*]const u8, @ptrCast(env.message.body.bytes))[0..env.message.body.len]
-        else
-            "";
-
-        return .{
-            .delivery_tag = env.delivery_tag,
-            .routing_key = alloc.dupe(u8, rk_slice) catch return AmqpError.OutOfMemory,
-            .body = alloc.dupe(u8, body_slice) catch return AmqpError.OutOfMemory,
-            .traceparent = null,
-        };
+        return try copyEnvelopeDelivery(alloc, &env);
     }
 
     pub fn nextDelivery(self: *AmqpConn, arena: Allocator) AmqpError!Delivery {
@@ -277,22 +333,7 @@ pub const AmqpConn = struct {
             return AmqpError.ConnectionFailed;
         }
         defer c.amqp_destroy_envelope(&env);
-
-        const rk_slice: []const u8 = if (env.routing_key.len > 0 and env.routing_key.bytes != null)
-            @as([*]const u8, @ptrCast(env.routing_key.bytes))[0..env.routing_key.len]
-        else
-            "";
-        const body_slice: []const u8 = if (env.message.body.len > 0 and env.message.body.bytes != null)
-            @as([*]const u8, @ptrCast(env.message.body.bytes))[0..env.message.body.len]
-        else
-            "";
-
-        return .{
-            .delivery_tag = env.delivery_tag,
-            .routing_key = arena.dupe(u8, rk_slice) catch return AmqpError.OutOfMemory,
-            .body = arena.dupe(u8, body_slice) catch return AmqpError.OutOfMemory,
-            .traceparent = null,
-        };
+        return try copyEnvelopeDelivery(arena, &env);
     }
 
     pub fn basicAck(self: *AmqpConn, delivery_tag: u64) AmqpError!void {
@@ -327,19 +368,36 @@ pub const AmqpClient = struct {
         };
     }
 
+    pub fn deinit(self: *AmqpClient) void {
+        self.mutex.lockUncancelable(self.io);
+        if (self.pub_conn) |conn| {
+            conn.close();
+            self.pub_conn = null;
+        }
+        self.mutex.unlock(self.io);
+    }
+
     pub fn connectAndSetup(self: *AmqpClient, event_queues: []const []const u8) AmqpError!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+
+        if (self.pub_conn) |old| {
+            old.close();
+            self.pub_conn = null;
+        }
+
         const conn = try AmqpConn.connect(self.gpa, self.url);
         errdefer conn.close();
         try conn.confirmSelect();
         try conn.exchangeDeclare(self.exchange, "topic");
-        var dlx_buf: [256]u8 = undefined;
-        const dlx = std.fmt.bufPrint(&dlx_buf, "{s}.dlx", .{self.exchange}) catch return AmqpError.OutOfMemory;
+
+        const dlx = std.fmt.allocPrint(self.gpa, "{s}.dlx", .{self.exchange}) catch return AmqpError.OutOfMemory;
+        defer self.gpa.free(dlx);
         try conn.exchangeDeclare(dlx, "direct");
+
         for (event_queues) |ev| {
-            var dlq_buf: [256]u8 = undefined;
-            const dlq = std.fmt.bufPrint(&dlq_buf, "{s}.dlq", .{ev}) catch return AmqpError.OutOfMemory;
+            const dlq = std.fmt.allocPrint(self.gpa, "{s}.dlq", .{ev}) catch return AmqpError.OutOfMemory;
+            defer self.gpa.free(dlq);
             try conn.queueDeclare(dlq, null, null);
             try conn.queueBind(dlq, dlx, ev);
             try conn.queueDeclare(ev, dlx, ev);
@@ -352,10 +410,14 @@ pub const AmqpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.pub_conn == null or !self.pub_conn.?.connected) {
-            if (self.pub_conn) |old| old.close();
+            if (self.pub_conn) |old| {
+                old.close();
+                self.pub_conn = null;
+            }
             const conn = try AmqpConn.connect(self.gpa, self.url);
             errdefer conn.close();
             try conn.confirmSelect();
+            try conn.exchangeDeclare(self.exchange, "topic");
             self.pub_conn = conn;
         }
         return self.pub_conn.?.basicPublish(self.exchange, routing_key, body, traceparent);
@@ -367,3 +429,25 @@ pub const AmqpClient = struct {
         return self.pub_conn != null and self.pub_conn.?.connected;
     }
 };
+
+test "AMQP traceparent extraction from BasicProperties headers" {
+    var entry: [2]c.amqp_table_entry_t = .{
+        .{
+            .key = amqpBytes("x-other"),
+            .value = .{ .kind = c.AMQP_FIELD_KIND_UTF8, .value = .{ .bytes = amqpBytes("ignored") } },
+        },
+        .{
+            .key = amqpBytes("traceparent"),
+            .value = .{ .kind = c.AMQP_FIELD_KIND_UTF8, .value = .{ .bytes = amqpBytes("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") } },
+        },
+    };
+    var props: c.amqp_basic_properties_t = std.mem.zeroes(c.amqp_basic_properties_t);
+    try std.testing.expectEqual(@as(?[]const u8, null), extractTraceparent(&props));
+
+    props._flags = c.AMQP_BASIC_HEADERS_FLAG;
+    props.headers = .{ .num_entries = 2, .entries = &entry };
+    try std.testing.expectEqualStrings(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        extractTraceparent(&props).?,
+    );
+}
