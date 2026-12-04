@@ -2107,7 +2107,7 @@ function renderFlowDiagram(cur, container) {
     || allItems[0];
   ACTIVE_FLOW_ITEM = selected.key;
 
-  const isBiz = FLOW_MODE === 'business';
+  const isBiz = typeof FLOW_MODE !== 'undefined' && FLOW_MODE === 'business';
 
   // Build SVG layout for the selected action/event
   const richBranches = [];
