@@ -137,9 +137,11 @@ BSPEC_Z3=/opt/z3/bin/z3 BSPEC_SOLVER=z3 ./target/release/bspec-rs serve --port 8
   The studio's time budget and cancellation also stop a running z3 query (the process is killed
   and restarted).
 - **When to use it:** as a second opinion on a spec with `INCONCLUSIVE` findings (z3 decides
-  some integer problems the built-in branch-and-bound gives up on), and as a reference oracle
-  when testing the built-in solver (`src/smt/z3/tests.rs`). It is usually slower: most bspec
-  queries are tiny, and a z3 round trip costs more than solving them in-process.
+  most integer problems the built-in branch-and-bound gives up on), and as a reference oracle
+  when testing the built-in solver (`src/smt/z3/tests.rs`; debug builds also check every z3
+  model against the query). It is not the default because it is slower on bspec's queries:
+  thousands of small, easy problems per spec, where z3's own solving time (not the pipe)
+  exceeds the built-in solver's — about 6-10x on a typical spec.
 - `BSPEC_Z3_LOG=<file>` appends every query's SMT-LIB2 text to `<file>`, for replaying a run's
   queries in z3 alone.
 
