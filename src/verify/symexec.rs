@@ -674,7 +674,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let spec = self.verifier.spec;
         let summaries = self.summaries();
         let outer: Vec<(String, usize)> =
-            params.iter().filter_map(|p| Some((p._name.clone(), resource_type(&p.ty)?))).collect();
+            params.iter().filter_map(|p| Some((p.name.clone(), resource_type(&p.ty)?))).collect();
         let mut may_change = vec![false; spec.resources.len()];
         for body in bodies {
             let effects = effects::loop_body_effects(spec, &summaries, outer.clone(), body);
@@ -693,10 +693,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         for p in &flow.params {
             let binding = match resource_type(&p.ty) {
-                Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p._name, true, &BoolExpr::True)),
+                Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p.name, true, &BoolExpr::True)),
                 None => Binding::Scalar(self.fresh_value(&p.ty)),
             };
-            self.bindings.push((p._name.clone(), binding));
+            self.bindings.push((p.name.clone(), binding));
         }
         if let Some((pname, handled)) = &flow.entry_state {
             if let Some(Val::Int(st)) = self.lookup_row(pname).and_then(|h| self.read_cell(h, Cell::State)) {
@@ -775,10 +775,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 }
                 (_, Some(binding)) => binding.clone(),
                 // A header `spawns X` passes no arguments: the event may be about any row.
-                (Some(ridx), None) => Binding::Row(self.bind_existing_row(ridx, &p._name, true, &spawn.guard)),
+                (Some(ridx), None) => Binding::Row(self.bind_existing_row(ridx, &p.name, true, &spawn.guard)),
                 (None, None) => Binding::Scalar(self.fresh_value(&p.ty)),
             };
-            self.bindings.push((p._name.clone(), binding));
+            self.bindings.push((p.name.clone(), binding));
         }
         if let Some(Val::Int(state)) = self.lookup_row(&dispatch.primary).and_then(|h| self.read_cell(h, Cell::State)) {
             let arms = dispatch.handlers.iter().map(|(s, _)| BoolExpr::eq_lin(&state, &LinExpr::constant(*s as i64))).collect();
@@ -1413,7 +1413,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let replay_no_op = if self.replaying {
             call_key.and_then(|k| self.call_replays.get(&k).cloned()).and_then(|replay| {
                 if let Some(key_name) = &spec.actions[cidx].idempotency_key {
-                    let key_idx = params.iter().position(|p| p._name == *key_name)?;
+                    let key_idx = params.iter().position(|p| p.name == *key_name)?;
                     let (v1, v2) = (replay.args.get(key_idx)?, arg_vals.get(key_idx)?);
                     Some(self.store.named(BoolExpr::and(vec![replay.ran, val_equal(v1, v2)])))
                 } else if arg_vals.len() == params.len() && replay.args.len() == arg_vals.len() {
@@ -2472,7 +2472,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         });
         match kind {
             // Created rows do not exist before the `create` runs: omitted fields are unconstrained
-            // arbitrary values and must NOT inherit pre-state invariant assumptions (`F-04`).
+            // arbitrary values and must NOT inherit pre-state invariant assumptions.
             SlotKind::Created => {
                 let initial_state = self.verifier.spec.resources[ridx].initial_state_idx;
                 let slot = &mut self.slots[idx];

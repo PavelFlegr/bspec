@@ -116,7 +116,7 @@ impl<'a> Verifier<'a> {
 
     /// Program-order scan for the first strict cross-system call made after a committed `tx`
     /// write. A branch ending in `return` does NOT leak `seen_tx_write = true` to statements
-    /// after an enclosing `if` (`F-08`).
+    /// after an enclosing `if`.
     fn find_cross_call_after(&self, stmts: &[Stmt], owner_sys: Option<usize>, seen_tx_write: &mut bool) -> SagaScan {
         let mut returned_after_write = false;
         for st in stmts {
@@ -218,7 +218,7 @@ impl<'a> Verifier<'a> {
 
     /// Whether calling `callee` from a flow owned by `owner_sys` (`None` for an unowned local
     /// flow) reaches an action owned by another system (`target.system_idx.is_some() &&
-    /// owner_sys != target.system_idx`, `F-08`).
+    /// owner_sys != target.system_idx`).
     pub(super) fn reaches_cross_system_call(
         &self,
         callee: &str,
@@ -254,7 +254,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// Row variables written and resource types created (directly or via `callee.creates`,
-    /// `F-08`) along the success path.
+    /// ) along the success path.
     fn success_path_writes(&self, stmts: &[Stmt]) -> SuccessWrites {
         let mut written = SuccessWrites::default();
         let resource_named = |name: &str| self.spec.resources.iter().position(|r| r.name == name);
@@ -400,7 +400,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// Finds the first `pii` field read anywhere inside `e`, recursing into `RelCall`,
-    /// `InGroup`, and `Quant` as well as field, unary, and binary expressions (`F-21`).
+    /// `InGroup`, and `Quant` as well as field, unary, and binary expressions.
     fn find_pii_in_expr(&self, e: &Expr) -> Option<(String, String)> {
         match &e.kind {
             ExprKind::Field {

@@ -1,4 +1,4 @@
-// F-03: `upsert` on replay after the first run deleted the row resets `.state` to `initial`,
+// `upsert` on replay after the first run deleted the row resets `.state` to `initial`,
 // catching NON_IDEMPOTENT_MUTATION when the flow branches on the upserted row's state.
 // expect: finding NON_IDEMPOTENT_MUTATION
 subsystem S

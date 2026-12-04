@@ -98,7 +98,7 @@ pub fn verify_spec_collect_until(
 
 /// Whether the rules `rule_indices` of `spec` can hold together in a state with at least one
 /// row of every resource at bounded `scope`. If `budget` is given, consumes one query from it
-/// and returns `None` once the budget reaches zero (`F-22`).
+/// and returns `None` once the budget reaches zero.
 pub fn rules_satisfiable_at_scope(
     spec: &Spec,
     rule_indices: &[usize],
@@ -115,23 +115,6 @@ pub fn rules_satisfiable_at_scope(
         SatResult::Sat(_) => Some(true),
         SatResult::Unsat => Some(false),
         SatResult::Unknown => None,
-    }
-}
-
-/// Compatibility wrapper around `rules_satisfiable_at_scope` at default `scope = 3`, with an
-/// optional wall-clock `deadline` for cooperative solver cancellation.
-pub fn rules_satisfiable(spec: &Spec, rule_idxs: &[usize], deadline: Option<std::time::Instant>) -> Option<bool> {
-    let check = || rules_satisfiable_at_scope(spec, rule_idxs, None, 3);
-    let Some(deadline) = deadline else { return check() };
-    if std::time::Instant::now() >= deadline {
-        return None;
-    }
-    let never_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (result, gave_up) = crate::smt::cancellation::run_cancellable(deadline, never_cancelled, check);
-    if gave_up {
-        None
-    } else {
-        result
     }
 }
 
@@ -181,7 +164,7 @@ impl<'a> Verifier<'a> {
             pre.push(Self::alloc_res_vars(&mut solver, r, scope, actor_count));
         }
 
-        // Referential integrity (`F-01`): every live row's `ref B` field points at a live `B`
+        // Referential integrity: every live row's `ref B` field points at a live `B`
         // row (`exists_A[i] && a[i].f == j => exists_B[j]`), so global `forall b: B` rules hold
         // on referenced rows in rule consistency, permission, deputy, and event reachability checks.
         for (a_idx, r) in spec.resources.iter().enumerate() {
@@ -372,7 +355,7 @@ impl<'a> Verifier<'a> {
 
     pub(self) fn event_primary_param(ev: &EventDecl) -> Option<(String, usize)> {
         ev.params.iter().find_map(|p| match p.ty {
-            ValueType::Resource { res_idx: Some(r), .. } => Some((p._name.clone(), r)),
+            ValueType::Resource { res_idx: Some(r), .. } => Some((p.name.clone(), r)),
             _ => None,
         })
     }
@@ -531,7 +514,7 @@ pub(self) fn canonical_cycle_key(nodes: &[usize]) -> Vec<usize> {
 }
 
 /// Collects every distinct back-edge cycle across all components of `adj` in `O(V + E)` time,
-/// deduplicating rotations of the same cycle (`F-18`).
+/// deduplicating rotations of the same cycle.
 pub(self) fn collect_all_cycles(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     fn dfs(
         u: usize,

@@ -1185,11 +1185,21 @@ fn state_exposes_and_updates_action_and_event_metadata() {
     assert!(updated.contains("\"http_method\":\"DELETE\",\"http_path\":\"/v2/send/item\""), "{}", updated);
     assert!(updated.contains("\"timeout_ms\":500"), "{}", updated);
 
-    // Invalid updates (on `refine action`, partial route, bad method, bad path, missing id) are rejected cleanly.
-    assert_eq!(
-        server.send_json("PUT", &format!("/api/actions/{}/http", refine_send), "{\"http_method\":\"GET\",\"http_path\":\"/x\"}").0,
-        400
+    // `refine action` can also attach/override an HTTP route in a child layer and clear it.
+    let (r_status, r_updated) = server.send_json(
+        "PUT",
+        &format!("/api/actions/{}/http", refine_send),
+        "{\"http_method\":\"GET\",\"http_path\":\"/v3/send\"}",
     );
+    assert_eq!(r_status, 200, "{}", r_updated);
+    assert!(studio_spec(&r_updated).contains("refine action Pay.Send"), "{}", studio_spec(&r_updated));
+    assert!(studio_spec(&r_updated).contains("http GET \"/v3/send\""), "{}", studio_spec(&r_updated));
+    assert_eq!(
+        server.send_json("PUT", &format!("/api/actions/{}/http", refine_send), "{\"http_method\":null,\"http_path\":null}").0,
+        200
+    );
+
+    // Invalid updates (partial route, bad method, bad path, missing id) are rejected cleanly.
     assert_eq!(
         server.send_json("PUT", &format!("/api/actions/{}/http", base_send), "{\"http_method\":\"GET\"}").0,
         400

@@ -1,4 +1,4 @@
-// F-20 & F-21: Branch subcodes (`on Ok("fast")`) are preserved in static check labels, and
+// Branch subcodes (`on Ok("fast")`) are preserved in static check labels, and
 // `find_pii_in_expr` detects `pii` fields nested inside `Quant` / `RelCall`.
 // expect: finding UNINDEXED_QUERY
 // expect: output on Ok("fast")

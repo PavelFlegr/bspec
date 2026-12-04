@@ -1,4 +1,4 @@
-// F-02: A `for` loop running an `idempotent` callee only on the second execution mutates
+// A `for` loop running an `idempotent` callee only on the second execution mutates
 // unbound rows via `havoc_type_cells` and is caught as NON_IDEMPOTENT_MUTATION.
 // expect: finding NON_IDEMPOTENT_MUTATION
 // expect: output Card.state

@@ -116,7 +116,7 @@ fn scan_action(spec: &Spec, flows: &SpecSummary, summaries: &[BodyEffects], idx:
     let mut scope: Vec<(String, Origin)> = Vec::new();
     for (i, p) in action.params.iter().enumerate() {
         if resource_type(&p.ty).is_some() {
-            scope.push((p._name.clone(), Origin::Param(i)));
+            scope.push((p.name.clone(), Origin::Param(i)));
         }
     }
     let mut effects = BodyEffects::default();

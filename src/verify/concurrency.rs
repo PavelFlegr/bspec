@@ -361,7 +361,7 @@ impl<'a> Verifier<'a> {
                         let target_idem_key = target_act.idempotency_key.clone();
                         let target_key_idx = target_idem_key
                             .as_ref()
-                            .and_then(|k| target_act.params.iter().position(|p| &p._name == k));
+                            .and_then(|k| target_act.params.iter().position(|p| &p.name == k));
 
                         if let Some(tx_name) = active_tx {
                             let remote = self.reaches_cross_system_call(callee, owner_sys, false, &mut Vec::new());
@@ -433,7 +433,7 @@ impl<'a> Verifier<'a> {
                         let ev_idem_key = ev.idempotency_key.clone();
                         let ev_key_idx = ev_idem_key
                             .as_ref()
-                            .and_then(|k| ev.params.iter().position(|p| &p._name == k));
+                            .and_then(|k| ev.params.iter().position(|p| &p.name == k));
                         if is_idem && !ev_is_idem {
                             self.check_idempotent_spawn(subject, branch, st.loc, event_name);
                         }
@@ -728,7 +728,7 @@ impl<'a> Verifier<'a> {
 
     fn other_state_writes(&self, eidx: usize, hidx: usize, primary_var: &str) -> bool {
         let ev = &self.spec.events[eidx];
-        let Some(primary) = ev.params.iter().position(|p| p._name == primary_var) else { return true };
+        let Some(primary) = ev.params.iter().position(|p| p.name == primary_var) else { return true };
         let Some(primary_type) = summary::row_type(self.spec, &ev.params, summary::RowRef::Param(primary)) else { return true };
         let effects = self.summary.summarize_branch(self.spec, &ev.params, self.summary.handler(eidx, hidx));
         let is_primary_type = |row| summary::row_type(self.spec, &ev.params, row) == Some(primary_type);

@@ -27,9 +27,27 @@ cargo build --release
 A flag value cannot start with `-` (`check --layer --json` is a usage error); `--` ends the
 options, so later arguments are file paths even if they start with `-`.
 
-Exit status of `check`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
+Exit status of `check`, `compile`, `diff`, `load` and `optimize`: `0` clean, `1` the spec needs attention
 (findings, breaking changes, or a rejected optimization), `2` the command could not run (usage,
 I/O, parse, layer-resolution or semantic errors).
+
+### Zig Service Compilation, Zero-Downtime SQL Migrations & OpenAPI Import
+```bash
+# Compile a verified spec into a standalone Zig 0.17 service (PostgreSQL + RabbitMQ + OIDC + OTLP)
+./target/release/bspec-rs compile --out generated examples/layered/engineering.bspec
+(cd generated && zig build test && zig build)
+
+# Generate a 3-stage expand / backfill / contract PostgreSQL migration plan
+./target/release/bspec-rs migrate old.bspec new.bspec --out migrations
+
+# Import an OpenAPI 3.0 / 3.1 JSON or YAML spec into .bspec
+./target/release/bspec-rs import-openapi openapi.yaml --system Payments --out payments.bspec
+
+# Rewrite a spec with verified flow/index optimizations
+./target/release/bspec-rs optimize --out optimized.bspec examples/layered/engineering.bspec
+```
+
+Actions and `refine action` blocks can bind HTTP routes with `http <GET|POST|PUT|PATCH|DELETE> "/path/{param}"`, where each `{param}` names a non-`bool` parameter of the action. `compile` refuses specs with verification findings (`1`) unless `--force` is given.
 
 `diff [--layer <name>] <old.bspec> <new.bspec>` compares one layer view with `--layer` (an
 unlayered side is compared as a whole; a layer neither spec declares is an error, exit `2`). A
@@ -297,7 +315,7 @@ guarantees, per layer view (exit `1` if any; see `diff --layer` above):
 - **Signatures**: removed resources, states, fields, actions, events, relations, groups and
   systems; changed parameter or field types; parameters that kept their names but moved
   (`BREAKING_REORDERED_PARAMS`, since calls are positional); changed initial states and state maps;
-  dropped or newly unique indexes.
+  dropped or newly unique indexes; removed or changed action HTTP routes (`BREAKING_REMOVED_HTTP_ROUTE` / `BREAKING_CHANGED_HTTP_ROUTE`).
 - **Behavioural guarantees** callers rely on: lost idempotency (or idempotency key) on actions and
   events, lost or renamed `serialized` locks, tighter timeouts, removed outcomes and new error
   outcomes, faults callers must now handle (`BREAKING_ADDED_CALLER_FAULT`: the action dropped

@@ -6,7 +6,7 @@ use crate::smt::{BoolExpr, LinExpr, SatResult, Solver};
 
 /// How an action writes one of its arguments, ordered by lattice severity (`None < Credit <
 /// Undecided < Debit`). `Undecided` arises only when an SMT query answers `SatResult::Unknown`
-/// (`F-05`) and no aliasing proves a real `Debit`.
+/// and no aliasing proves a real `Debit`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum ArgWrite {
     None,
@@ -478,7 +478,7 @@ impl<'a> Verifier<'a> {
                 }
                 // Upper bound (`Undecided` treated as `Debit`): if clean under `definite` but a
                 // requirement induced by an `Undecided` write is satisfiable/unknown, report
-                // `INCONCLUSIVE` instead of fabricating `CONFUSED_DEPUTY` (`F-05`).
+                // `INCONCLUSIVE` instead of fabricating `CONFUSED_DEPUTY`.
                 if exposed_args.is_empty() && typed.iter().any(|(_, w)| *w == ArgWrite::Undecided) {
                     for unowned in deputy_requirements(&typed, true) {
                         if definite_requirements.contains(&unowned) {
@@ -536,11 +536,11 @@ impl<'a> Verifier<'a> {
 
     fn arg_row_name(&self, params: &[ParamDecl], row: ArgRow) -> String {
         match row {
-            ArgRow::Param(k) => params[k]._name.clone(),
+            ArgRow::Param(k) => params[k].name.clone(),
             ArgRow::ParamRef(k, f) => {
                 let field =
                     self.arg_row_type(params, ArgRow::Param(k)).map(|t| self.spec.resources[t].fields[f].name.clone());
-                format!("{}.{}", params[k]._name, field.unwrap_or_default())
+                format!("{}.{}", params[k].name, field.unwrap_or_default())
             }
         }
     }
@@ -613,7 +613,7 @@ impl<'a> Verifier<'a> {
             .map(|k| (ArgRow::Param(k), ArgWrite::None))
             .collect();
         for w in own_writes {
-            if let Some(k) = act.params.iter().position(|p| p._name == w.row) {
+            if let Some(k) = act.params.iter().position(|p| p.name == w.row) {
                 join_arg_write(&mut writes, ArgRow::Param(k), w.write);
             }
         }
@@ -708,7 +708,7 @@ impl<'a> Verifier<'a> {
         for param in target_params.iter().skip(args.len()) {
             args.push(match param.ty {
                 ValueType::Resource { res_idx: Some(t), .. } => {
-                    DeputyArg::Selected(t, format!("any row as {}.{} (no argument passed)", target_name, param._name))
+                    DeputyArg::Selected(t, format!("any row as {}.{} (no argument passed)", target_name, param.name))
                 }
                 _ => DeputyArg::Other,
             });
@@ -719,7 +719,7 @@ impl<'a> Verifier<'a> {
         let row_param = |name: &str| {
             params
                 .iter()
-                .position(|p| p._name == name && matches!(p.ty, ValueType::Resource { res_idx: Some(_), .. }))
+                .position(|p| p.name == name && matches!(p.ty, ValueType::Resource { res_idx: Some(_), .. }))
         };
         match &arg.kind {
             ExprKind::Ident { name, .. } => {
@@ -761,7 +761,7 @@ impl<'a> Verifier<'a> {
                 selected.extend(self.selected_row_bindings(body));
             }
             for w in self.classify_row_writes(owner, false) {
-                if let Some(k) = params.iter().position(|p| p._name == w.row) {
+                if let Some(k) = params.iter().position(|p| p.name == w.row) {
                     join_arg_write(&mut own.args, ArgRow::Param(k), w.write);
                 } else if matches!(w.write, ArgWrite::Debit | ArgWrite::Undecided) {
                     let selected_type = selected
@@ -915,7 +915,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// Asserts that row `row_val` of resource `ridx` exists in `self.pre`, so global `forall`
-    /// rules constrain live parameter, queried, `let call`, and loop rows (`F-01`).
+    /// rules constrain live parameter, queried, `let call`, and loop rows.
     fn assert_row_exists(&mut self, ridx: usize, row_val: &Val) {
         if let Val::Int(row) = row_val {
             let exists = self.at_row(row, |slot| self.pre[ridx].exists[slot].clone());
@@ -942,7 +942,7 @@ impl<'a> Verifier<'a> {
                     self.assert_row_exists(ridx, &val);
                 }
             }
-            env.push(&p._name, val.clone());
+            env.push(&p.name, val.clone());
             arg_vals.push(val);
         }
         run.fresh_permission = None;
@@ -1505,7 +1505,7 @@ impl<'a> Verifier<'a> {
             };
         }
         let reads_param = |k: usize| {
-            let name = &params[k]._name;
+            let name = &params[k].name;
             name == target
                 || Self::expr_mentions_ident(value, name)
                 || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
@@ -1521,7 +1521,7 @@ impl<'a> Verifier<'a> {
                     if let ValueType::Resource { res_idx: Some(param_ridx), .. } = params[k].ty {
                         let slot = rows[k];
                         self.solver.assert(self.pre[param_ridx].exists[slot].clone());
-                        env.push(&params[k]._name, Val::Int(LinExpr::constant(slot as i64)));
+                        env.push(&params[k].name, Val::Int(LinExpr::constant(slot as i64)));
                     }
                 }
                 let result = self.write_can_decrease(env, &conditions, value, &old_value);

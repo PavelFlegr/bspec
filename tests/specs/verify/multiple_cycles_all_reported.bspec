@@ -1,4 +1,4 @@
-// F-18: Cycle checks report all distinct cycles in ACTION_CALL_CYCLE, EVENT_SPAWN_CYCLE, and
+// Cycle checks report all distinct cycles in ACTION_CALL_CYCLE, EVENT_SPAWN_CYCLE, and
 // LOCK_ORDER_DEADLOCK instead of stopping after the first cycle.
 // expect: finding ACTION_CALL_CYCLE
 // expect: output A1 -> A2 -> A1

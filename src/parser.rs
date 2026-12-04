@@ -953,7 +953,7 @@ impl<'a, 's> Parser<'a, 's> {
                 let name = self.expect_ident()?;
                 self.expect(&TokenKind::Colon)?;
                 let ty = self.expect_type()?;
-                params.push(ParamDecl { _name: name, loc, ty });
+                params.push(ParamDecl { name, loc, ty });
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }

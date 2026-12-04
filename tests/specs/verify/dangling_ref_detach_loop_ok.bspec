@@ -1,4 +1,4 @@
-// F-07: Detaching referencing rows (`c.acct = backup` under a dominating `a != backup`) in the
+// Detaching referencing rows (`c.acct = backup` under a dominating `a != backup`) in the
 // same `tx` satisfies foreign-key integrity without deleting the referencing rows.
 // expect: ok
 subsystem S

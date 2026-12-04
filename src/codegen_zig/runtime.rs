@@ -1068,9 +1068,9 @@ fn emit_http_call_method(spec: &Spec, act: &ActionDecl, out: &mut String) {
     ];
     let mut param_vars = Vec::new();
     for (pi, p) in act.params.iter().enumerate() {
-        let pn = format!("p_{}_{}", pi, to_snake_raw(&p._name));
+        let pn = format!("p_{}_{}", pi, to_snake_raw(&p.name));
         params_sig.push(format!("{}: {}", pn, zig_param_type(spec, &p.ty, false)));
-        param_vars.push((&p._name, pn, &p.ty));
+        param_vars.push((&p.name, pn, &p.ty));
     }
 
     out.push_str(&format!(

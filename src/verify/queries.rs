@@ -139,7 +139,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// Collects secondary-index queries (`query` and `for ... in query`). Primary-key `delete R
-    /// by(key)` looks up the row by primary key rather than scanning secondary columns (`F-17`).
+    /// by(key)` looks up the row by primary key rather than scanning secondary columns.
     fn collect_queries(
         subject: &str,
         branch: &str,

@@ -369,7 +369,7 @@ impl SpecSummary {
             }
             let param = match &site.target {
                 None => None,
-                Some(name) => match params.iter().position(|p| p._name == *name && resource_type(&p.ty).is_some()) {
+                Some(name) => match params.iter().position(|p| p.name == *name && resource_type(&p.ty).is_some()) {
                     Some(k) => Some(k),
                     None => continue, // a row the flow found itself: callers cannot name it
                 },
@@ -765,7 +765,7 @@ impl<'s> BodyScanner<'s> {
         let mut scope = HashMap::new();
         for (i, p) in params.iter().enumerate() {
             if resource_type(&p.ty).is_some() {
-                scope.insert(p._name.as_str(), RowRef::Param(i));
+                scope.insert(p.name.as_str(), RowRef::Param(i));
             }
         }
         BodyScanner { summary, spec, params, scope, out: FlowSummary::default() }
@@ -1027,7 +1027,7 @@ impl EgressRoutes {
                     let Some((target_base, target_params, target_system)) = routes.target_of(spec, st, target) else { return };
                     let external = target_system.is_some_and(|s| is_external_system(spec, s));
                     for (i, arg) in args.iter().enumerate() {
-                        for (p, _) in params.iter().enumerate().filter(|(_, param)| mentions_ident(arg, &param._name)) {
+                        for (p, _) in params.iter().enumerate().filter(|(_, param)| mentions_ident(arg, &param.name)) {
                             let source = base + p;
                             if external {
                                 if next_hop[source].is_none() {
@@ -1250,7 +1250,7 @@ pub(super) fn flow_row_vars(spec: &Spec, params: &[ParamDecl], stmts: &[Stmt]) -
     let mut rows = Vec::new();
     for p in params {
         if let Some(ridx) = resource_type(&p.ty) {
-            rows.push((p._name.clone(), ridx));
+            rows.push((p.name.clone(), ridx));
         }
     }
     let res_idx = |name: &str| spec.resources.iter().position(|r| r.name == name);

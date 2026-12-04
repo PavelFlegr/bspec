@@ -344,7 +344,7 @@ pub struct LivenessDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDecl {
-    pub _name: String,
+    pub name: String,
     pub loc: SrcLoc,
     pub ty: ValueType,
 }

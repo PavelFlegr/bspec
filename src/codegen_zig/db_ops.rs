@@ -751,7 +751,7 @@ pub(super) fn emit_spawn_stmt(
             if ai > 0 {
                 out.push_str(&format!("{}    __arr_w.writer.writeAll(\",\") catch {{}};\n", ind));
             }
-            emit_forwarded_json_elem(&p._name, &p.ty, var_types, &format!("{}    ", ind), out);
+            emit_forwarded_json_elem(&p.name, &p.ty, var_types, &format!("{}    ", ind), out);
         }
     }
     out.push_str(&format!("{}    __arr_w.writer.writeAll(\"]\") catch {{}};\n", ind));
@@ -993,7 +993,7 @@ pub(super) fn emit_call_arg_bindings(
             let matched = var_types
                 .iter()
                 .rev()
-                .find(|v| v.bspec_name == p._name && v.ty == p.ty)
+                .find(|v| v.bspec_name == p.name && v.ty == p.ty)
                 .or_else(|| var_types.iter().rev().find(|v| v.ty == p.ty));
             if let Some(bv) = matched {
                 if matches!(p.ty, ValueType::Resource { .. }) && !bv.is_ptr {

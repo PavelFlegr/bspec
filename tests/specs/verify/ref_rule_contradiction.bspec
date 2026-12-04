@@ -1,4 +1,4 @@
-// F-01: Referential integrity in bounded Verifier forces a.b to exist when a exists,
+// Referential integrity in bounded Verifier forces a.b to exist when a exists,
 // catching cross-ref rule contradictions.
 // expect: finding RULE_CONTRADICTION
 subsystem S

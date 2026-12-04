@@ -1,4 +1,4 @@
-// F-05: Undecided write-classification query (due to integer overflow) in CONFUSED_DEPUTY
+// Undecided write-classification query (due to integer overflow) in CONFUSED_DEPUTY
 // reports INCONCLUSIVE rather than a fabricated CONFUSED_DEPUTY finding.
 // expect: finding INCONCLUSIVE
 // expect: no-finding CONFUSED_DEPUTY

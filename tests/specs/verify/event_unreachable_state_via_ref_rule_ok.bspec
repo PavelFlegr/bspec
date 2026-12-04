@@ -1,4 +1,4 @@
-// F-01: Event state reachability excludes states forbidden via referenced-row rules.
+// Event state reachability excludes states forbidden via referenced-row rules.
 // expect: ok
 subsystem S
 layer test

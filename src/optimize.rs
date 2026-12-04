@@ -164,7 +164,7 @@ fn dispatch_check_parts(
     ev: &EventDecl,
     handler: &EventHandler,
 ) -> Option<Stmt> {
-    let (row, res_name) = ev.params.iter().find_map(|p| Some((&p._name, call_effects::row_type_of(&p.ty)?)))?;
+    let (row, res_name) = ev.params.iter().find_map(|p| Some((&p.name, call_effects::row_type_of(&p.ty)?)))?;
     let ridx = resources.iter().position(|r| r.name == res_name)?;
     let res = &resources[ridx];
     let sidx = res.states.iter().position(|s| *s == handler.state_name)?;
@@ -765,7 +765,7 @@ fn resource_typed_params(params: &[ParamDecl]) -> HashMap<String, String> {
     params
         .iter()
         .filter_map(|p| match &p.ty {
-            ValueType::Resource { name, .. } => Some((p._name.clone(), name.clone())),
+            ValueType::Resource { name, .. } => Some((p.name.clone(), name.clone())),
             _ => None,
         })
         .collect()

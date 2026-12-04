@@ -154,7 +154,7 @@ impl<'a> Verifier<'a> {
             self.check_dangling_deletes(subject, branch_label, &rows, body);
         }
 
-        // Report every distinct cycle in the global lock-acquisition graph (`F-18`).
+        // Report every distinct cycle in the global lock-acquisition graph.
         for cyc in collect_all_cycles(&locks.adj) {
             let names: Vec<&str> = cyc
                 .iter()
@@ -344,7 +344,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Maps every held lock into the callee's parameter namespace (`F-18`: when a caller passes
+    /// Maps every held lock into the callee's parameter namespace (when a caller passes
     /// the same locked row `a` for multiple callee parameters `call Sub(a, a)`, *every* matching
     /// parameter is marked held so re-locking either parameter inside `Sub` is recognized as a
     /// no-op re-lock rather than `SameTypeNested`).
@@ -364,7 +364,7 @@ impl<'a> Verifier<'a> {
                 .iter()
                 .zip(&callee_act.params)
                 .filter_map(|(arg, param)| match &arg.kind {
-                    ExprKind::Ident { name, .. } if name == var => Some(param._name.clone()),
+                    ExprKind::Ident { name, .. } if name == var => Some(param.name.clone()),
                     _ => None,
                 })
                 .collect();

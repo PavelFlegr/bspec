@@ -10,7 +10,7 @@ use crate::ast::{
     ActionDecl, BinaryOp, Branch, DelegateItem, EventDecl, Expr, ExprKind, ParamDecl,
     RefineActionDecl, Spec, SrcLoc, Stmt, StmtKind, UnaryOp, ValueType,
 };
-use crate::verify::{json_escape_str, permission_dead_under, rules_satisfiable, VerifyFinding};
+use crate::verify::{json_escape_str, permission_dead_under, rules_satisfiable_at_scope, VerifyFinding};
 use std::collections::{HashMap, HashSet};
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -204,7 +204,7 @@ impl<'s> FlowRows<'s> {
         let mut row_types: HashMap<&'s str, usize> = HashMap::new();
         for p in params {
             if let ValueType::Resource { res_idx: Some(r), .. } = p.ty {
-                row_types.insert(&p._name, r);
+                row_types.insert(&p.name, r);
             }
         }
         let mut touched: Vec<usize> = Vec::new();
@@ -749,7 +749,7 @@ impl<'s> RuleCores<'s> {
                 cores.take_check()?;
                 // Undecided counts as satisfiable: it keeps rules in the core (more context,
                 // never a wrong merge).
-                Some(rules_satisfiable(spec, rules, None) == Some(false))
+                Some(rules_satisfiable_at_scope(spec, rules, None, cores.scope) == Some(false))
             };
             minimal_contradiction_core(&contradict, blamed)
         })
@@ -1230,7 +1230,7 @@ fn render_action_decl(spec: &Spec, act: &ActionDecl, out: &mut String) {
     let params = act
         .params
         .iter()
-        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
+        .map(|p| format!("{}: {}", p.name, format_param_type(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ");
     let ret = act
@@ -1327,7 +1327,7 @@ fn render_event_decl(spec: &Spec, ev: &EventDecl, out: &mut String) {
     let params = ev
         .params
         .iter()
-        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
+        .map(|p| format!("{}: {}", p.name, format_param_type(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ");
     let idem = match (ev.idempotent, &ev.idempotency_key) {

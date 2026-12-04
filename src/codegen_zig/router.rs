@@ -183,9 +183,9 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
         let mut call_args = Vec::new();
         for (pi, p) in act.params.iter().enumerate() {
             let pvar = format!("__p_{}", pi);
-            let pname_lit = zig_str_lit(&p._name);
+            let pname_lit = zig_str_lit(&p.name);
             let path_extract = tmpl_opt.and_then(|tmpl| {
-                if tmpl.contains(&format!("{{{}}}", p._name)) {
+                if tmpl.contains(&format!("{{{}}}", p.name)) {
                     Some(format!(
                         "extractPathParam(arena, path, {}, {})",
                         zig_str_lit(tmpl),

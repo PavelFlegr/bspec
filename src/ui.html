@@ -564,7 +564,7 @@ function render() {
           <button class="btn small" data-click="flow-diagram" data-key="act:${esc(memberKey(a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
-          ${!a.is_refinement ? `<button class="btn small" onclick="editActionHttp(${a.id})">HTTP Route</button>` : ''}
+          <button class="btn small" onclick="editActionHttp(${a.id})">HTTP Route</button>
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
           <button class="btn small danger" data-click="delete-declaration" data-path="/api/actions/${a.id}" data-what="${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}">Delete</button>

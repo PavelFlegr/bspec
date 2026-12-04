@@ -1,4 +1,4 @@
-// F-02: Unconditional calls to idempotent actions, idempotent loops, and deterministic
+// Unconditional calls to idempotent actions, idempotent loops, and deterministic
 // `delete R by(key)` remain clean under duplicate execution.
 // expect: ok
 subsystem S

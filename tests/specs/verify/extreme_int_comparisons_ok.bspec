@@ -1,4 +1,4 @@
-// F-11: Strict inequality `<` at i64::MIN and `!=` at i64::MAX do not overflow LinExpr.
+// Strict inequality `<` at i64::MIN and `!=` at i64::MAX do not overflow LinExpr.
 // expect: finding DEAD_BRANCH
 // expect: no-finding INCONCLUSIVE
 subsystem S

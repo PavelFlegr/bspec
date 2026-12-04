@@ -79,22 +79,22 @@ fn build_operation_json(
             ValueType::Bool => "boolean",
             _ => "string",
         };
-        if path_params.contains(&p._name) {
+        if path_params.contains(&p.name) {
             params_json.push(format!(
                 "{{\"name\": {}, \"in\": \"path\", \"required\": true, \"schema\": {{\"type\": {}}}}}",
-                json_quote(&p._name),
+                json_quote(&p.name),
                 json_quote(jty)
             ));
         } else if has_body {
             body_props.push(format!(
                 "{}: {{\"type\": {}}}",
-                json_quote(&p._name),
+                json_quote(&p.name),
                 json_quote(jty)
             ));
         } else {
             params_json.push(format!(
                 "{{\"name\": {}, \"in\": \"query\", \"required\": false, \"schema\": {{\"type\": {}}}}}",
-                json_quote(&p._name),
+                json_quote(&p.name),
                 json_quote(jty)
             ));
         }

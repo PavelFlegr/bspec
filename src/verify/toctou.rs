@@ -475,7 +475,7 @@ impl<'a> Verifier<'a> {
             return false;
         }
         stack.push(key);
-        let param_name = param._name.clone();
+        let param_name = param.name.clone();
         let mut has_unguarded = false;
         for stmts in self.summary.branch_stmts(cidx) {
             if stmts.is_empty() {

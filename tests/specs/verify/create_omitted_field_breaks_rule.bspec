@@ -1,4 +1,4 @@
-// F-04: `create Order {}` omitting a rule-constrained field does NOT assume pre-state rules on
+// `create Order {}` omitting a rule-constrained field does NOT assume pre-state rules on
 // the omitted field, properly catching INVARIANT_VIOLATION.
 // expect: finding INVARIANT_VIOLATION
 // expect: output R_MIN_AMOUNT

@@ -1,4 +1,4 @@
-// F-01: Confused-deputy write classification asserts pre-state existence on parameter and
+// Confused-deputy write classification asserts pre-state existence on parameter and
 // queried rows, so global `forall b: Bonus => b.amount >= 0` proves `dst` is only credited
 // while `src` (owned by `actor`) is debited.
 // expect: ok

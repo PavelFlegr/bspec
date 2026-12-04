@@ -92,7 +92,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             resolve_type(names, act.loc, rt, &res_names, &mut errors);
         }
         if let Some(ref k) = act.idempotency_key {
-            if !act.params.iter().any(|p| &p._name == k) {
+            if !act.params.iter().any(|p| &p.name == k) {
                 errors.push(fmt_err(
                     names,
                     act.loc,
@@ -110,7 +110,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             resolve_type(names, p.loc, &mut p.ty, &res_names, &mut errors);
         }
         if let Some(ref k) = ev.idempotency_key {
-            if !ev.params.iter().any(|p| &p._name == k) {
+            if !ev.params.iter().any(|p| &p.name == k) {
                 errors.push(fmt_err(
                     names,
                     ev.loc,
@@ -299,7 +299,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
                 let mut sc = Scope::for_flow(br.layer_idx);
                 sc.push("actor", ValueType::Actor, act.loc);
                 for p in &act.params {
-                    sc.push(&p._name, p.ty.clone(), p.loc);
+                    sc.push(&p.name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -398,7 +398,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             if !h.body.is_empty() {
                 let mut sc = Scope::for_flow(ev.layer_idx);
                 for p in &ev.params {
-                    sc.push(&p._name, p.ty.clone(), p.loc);
+                    sc.push(&p.name, p.ty.clone(), p.loc);
                 }
                 let mut extracted_calls = Vec::new();
                 let mut extracted_spawns = Vec::new();
@@ -532,7 +532,7 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
         report_duplicates(
             names,
             &format!("parameter of action '{}'", a.name),
-            a.params.iter().map(|p| (p._name.as_str(), p.loc)),
+            a.params.iter().map(|p| (p.name.as_str(), p.loc)),
             errors,
         );
     }
@@ -540,7 +540,7 @@ fn check_duplicate_names(names: &SourceNames, spec: &Spec, errors: &mut Vec<Stri
         report_duplicates(
             names,
             &format!("parameter of event '{}'", e.name),
-            e.params.iter().map(|p| (p._name.as_str(), p.loc)),
+            e.params.iter().map(|p| (p.name.as_str(), p.loc)),
             errors,
         );
         // Only the first handler for a state would ever run.
@@ -573,7 +573,7 @@ fn check_parameter_names(names: &SourceNames, ctx: &LookupCtx, spec: &Spec, erro
     for act in &spec.actions {
         for p in &act.params {
             let what = format!("parameter of action '{}'", act.name);
-            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+            if let Some(err) = reserved_name_error(ctx, &p.name, &what) {
                 errors.push(fmt_err(names, p.loc, err));
             }
         }
@@ -581,7 +581,7 @@ fn check_parameter_names(names: &SourceNames, ctx: &LookupCtx, spec: &Spec, erro
     for ev in &spec.events {
         for p in &ev.params {
             let what = format!("parameter of event '{}'", ev.name);
-            if let Some(err) = reserved_name_error(ctx, &p._name, &what) {
+            if let Some(err) = reserved_name_error(ctx, &p.name, &what) {
                 errors.push(fmt_err(names, p.loc, err));
             }
         }
@@ -694,7 +694,7 @@ fn check_http_routes(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>)
             } else {
                 seen_placeholders.push(pname.clone());
             }
-            match act.params.iter().find(|p| p._name == pname) {
+            match act.params.iter().find(|p| p.name == pname) {
                 None => errors.push(fmt_err(
                     names,
                     act.loc,

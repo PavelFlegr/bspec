@@ -1,4 +1,4 @@
-// F-08: Early `return` in an `if` branch after a `tx` write does not leak `seen_tx_write = true`
+// Early `return` in an `if` branch after a `tx` write does not leak `seen_tx_write = true`
 // to statements after the `if`, and `callee.creates` is recognized as compensated by `delete R by(k)`.
 // expect: ok
 subsystem S

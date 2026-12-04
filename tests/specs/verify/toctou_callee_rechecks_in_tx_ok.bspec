@@ -1,4 +1,4 @@
-// F-19: Calling an action whose every write to the passed parameter is dominated by an in-`tx`
+// Calling an action whose every write to the passed parameter is dominated by an in-`tx`
 // state check does NOT trigger a false-positive TOCTOU_INTERLEAVING_BUG.
 // expect: ok
 subsystem S

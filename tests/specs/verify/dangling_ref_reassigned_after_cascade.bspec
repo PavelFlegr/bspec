@@ -1,4 +1,4 @@
-// F-07: Re-assigning a `ref` field (`other_card.acct = a`) after a cascade loop in the same
+// Re-assigning a `ref` field (`other_card.acct = a`) after a cascade loop in the same
 // `tx` invalidates the cascade and triggers DANGLING_REFERENCE.
 // expect: finding DANGLING_REFERENCE
 subsystem S

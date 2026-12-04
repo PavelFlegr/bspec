@@ -785,14 +785,10 @@ fn is_refinement(db: &Db, id: i64) -> Result<Option<bool>, String> {
     Ok(db.query("SELECT is_refinement FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.int(0) != 0)?.into_iter().next())
 }
 
-/// Validates and updates (or clears) `http_method` and `http_path` on an `action` row.
+/// Validates and updates (or clears) `http_method` and `http_path` on an `action` or `refine action` row.
 fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
-    match is_refinement(db, id)? {
-        None => return Ok(no_such("action")),
-        Some(true) => {
-            return Err("a `refine action` has no HTTP route; set it on the action it refines".to_string());
-        }
-        Some(false) => {}
+    if is_refinement(db, id)?.is_none() {
+        return Ok(no_such("action"));
     }
     let raw_method = opt_nullable_str(obj, "http_method")?
         .map(|s| s.trim().to_string())
@@ -807,15 +803,15 @@ fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Resul
         }
         (Some(m), Some(p)) => {
             let upper = m.to_ascii_uppercase();
-            if !matches!(upper.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS") {
+            if !matches!(upper.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
                 return Err(format!(
-                    "http_method must be GET, POST, PUT, PATCH, DELETE, HEAD, or OPTIONS, got {:?}",
+                    "http_method must be GET, POST, PUT, PATCH, or DELETE, got {:?}",
                     m
                 ));
             }
-            if !p.starts_with('/') || p.chars().any(|c| c == '"' || c.is_control() || c.is_whitespace()) {
+            if !p.starts_with('/') || p.chars().any(|c| c == '"' || c == '\\' || c.is_control() || c.is_whitespace()) {
                 return Err(format!(
-                    "http_path must start with '/' and not contain quotes, whitespace, or control characters, got {:?}",
+                    "http_path must start with '/' and not contain quotes, backslashes, whitespace, or control characters, got {:?}",
                     p
                 ));
             }

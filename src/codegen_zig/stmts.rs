@@ -71,7 +71,7 @@ fn collect_callee_effects_rec(
         .iter()
         .filter_map(|p| {
             if let ValueType::Resource { name, .. } = &p.ty {
-                Some((p._name.clone(), name.clone()))
+                Some((p.name.clone(), name.clone()))
             } else {
                 None
             }
@@ -617,10 +617,10 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
     ];
     let mut raw_params: Vec<(String, String, ValueType)> = Vec::new();
     for (pi, p) in act.params.iter().enumerate() {
-        let raw_pn = format!("raw_p_{}_{}", pi, to_snake_raw(&p._name));
+        let raw_pn = format!("raw_p_{}_{}", pi, to_snake_raw(&p.name));
         let is_mut = matches!(p.ty, ValueType::Resource { .. });
         params_sig.push(format!("{}: {}", raw_pn, zig_param_type(spec, &p.ty, is_mut)));
-        raw_params.push((p._name.clone(), raw_pn, p.ty.clone()));
+        raw_params.push((p.name.clone(), raw_pn, p.ty.clone()));
     }
 
     out.push_str(&format!(
@@ -922,7 +922,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
 
     let mut var_types: Vec<BoundVar> = Vec::new();
     for (pi, p) in ev.params.iter().enumerate() {
-        let pn = format!("p_{}_{}", pi, to_snake_raw(&p._name));
+        let pn = format!("p_{}_{}", pi, to_snake_raw(&p.name));
         match &p.ty {
             ValueType::Resource { name: rname, .. } => {
                 let rp = res_type_ident(spec, rname);
@@ -940,7 +940,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     pn, pi, pi, pi, pn, rp, pi, tbl, pn, pi, rp, pn
                 ));
                 var_types.push(BoundVar {
-                    bspec_name: p._name.clone(),
+                    bspec_name: p.name.clone(),
                     zig_ident: pn,
                     ty: p.ty.clone(),
                     is_ptr: false,
@@ -953,7 +953,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     pn, pi, pi, pn
                 ));
                 var_types.push(BoundVar {
-                    bspec_name: p._name.clone(),
+                    bspec_name: p.name.clone(),
                     zig_ident: pn,
                     ty: p.ty.clone(),
                     is_ptr: false,
@@ -966,7 +966,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     pn, pi, pi, pn
                 ));
                 var_types.push(BoundVar {
-                    bspec_name: p._name.clone(),
+                    bspec_name: p.name.clone(),
                     zig_ident: pn,
                     ty: p.ty.clone(),
                     is_ptr: false,
@@ -980,7 +980,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     pn, rp, rp, pi, pi, pi, pn
                 ));
                 var_types.push(BoundVar {
-                    bspec_name: p._name.clone(),
+                    bspec_name: p.name.clone(),
                     zig_ident: pn,
                     ty: p.ty.clone(),
                     is_ptr: false,
@@ -993,7 +993,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
                     pn, pi, pi, pi, pn
                 ));
                 var_types.push(BoundVar {
-                    bspec_name: p._name.clone(),
+                    bspec_name: p.name.clone(),
                     zig_ident: pn,
                     ty: p.ty.clone(),
                     is_ptr: false,

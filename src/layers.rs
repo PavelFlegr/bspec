@@ -1653,7 +1653,7 @@ fn name_references_in_chain<'s>(spec: &'s Spec, tree: &LayerTree, chain: &[usize
             }
             c.bound_vars.clear();
             c.bound_vars.push("actor");
-            c.bound_vars.extend(act.params.iter().map(|p| p._name.as_str()));
+            c.bound_vars.extend(act.params.iter().map(|p| p.name.as_str()));
             let base_len = c.bound_vars.len();
             for b in &act.branches {
                 c.bound_vars.truncate(base_len);
@@ -1671,7 +1671,7 @@ fn name_references_in_chain<'s>(spec: &'s Spec, tree: &LayerTree, chain: &[usize
             c.bound_vars.clear();
             c.bound_vars.push("actor");
             if let Some(act) = target_act {
-                c.bound_vars.extend(act.params.iter().map(|p| p._name.as_str()));
+                c.bound_vars.extend(act.params.iter().map(|p| p.name.as_str()));
             }
             let base_len = c.bound_vars.len();
             for b in &ra.branches {
@@ -1686,7 +1686,7 @@ fn name_references_in_chain<'s>(spec: &'s Spec, tree: &LayerTree, chain: &[usize
             c.qualified_owner(&ev.name, ev.loc);
             c.params(&ev.params);
             c.bound_vars.clear();
-            c.bound_vars.extend(ev.params.iter().map(|p| p._name.as_str()));
+            c.bound_vars.extend(ev.params.iter().map(|p| p.name.as_str()));
             let base_len = c.bound_vars.len();
             for h in &ev.handlers {
                 c.bound_vars.truncate(base_len);

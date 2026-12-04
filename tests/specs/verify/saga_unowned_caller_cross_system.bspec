@@ -1,4 +1,4 @@
-// F-08: An unowned local action (`owner_sys == None`) calling an external `System.Action`
+// An unowned local action (`owner_sys == None`) calling an external `System.Action`
 // triggers CROSS_SYSTEM_TX inside a `tx` and UNCOMPENSATED_PARTIAL_FAILURE after a committed `tx`.
 // expect: finding CROSS_SYSTEM_TX
 // expect: finding UNCOMPENSATED_PARTIAL_FAILURE

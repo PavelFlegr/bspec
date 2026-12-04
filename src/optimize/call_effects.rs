@@ -235,7 +235,7 @@ pub fn call_summaries(spec: &Spec, resolver: &ActionResolver) -> Vec<CallSummary
                 .params
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (p._name.clone(), Origin::Param(i)))
+                .map(|(i, p)| (p.name.clone(), Origin::Param(i)))
                 .collect();
             let mut out = summaries[aidx].clone();
 

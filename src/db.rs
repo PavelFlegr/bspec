@@ -283,7 +283,7 @@ impl Db {
             let dlock = ra.distributed_lock.as_deref();
             let timeout_ms = ra.timeout_ms.map(|ms| ms as i64);
             let aid = self.execute(
-                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, ?, '', '', ?, ?)",
+                "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, http_method, http_path, params_decl, return_type, faults_csv, calls_csv) VALUES (?, '', ?, 1, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)",
                 &[
                     BindVal::Int(lid_for(ra.layer_idx)),
                     BindVal::Text(&ra.name),
@@ -292,6 +292,8 @@ impl Db {
                     BindVal::OptText(dlock),
                     BindVal::OptInt(timeout_ms),
                     BindVal::Int(if ra.best_effort { 1 } else { 0 }),
+                    BindVal::OptText(ra.http_method.as_deref()),
+                    BindVal::OptText(ra.http_path.as_deref()),
                     BindVal::Text(&fcsv),
                     BindVal::Text(&ccsv),
                 ],

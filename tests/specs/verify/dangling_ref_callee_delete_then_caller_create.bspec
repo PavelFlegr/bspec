@@ -1,4 +1,4 @@
-// F-07: A callee that cascades and deletes `a` followed by the caller creating a new `Card`
+// A callee that cascades and deletes `a` followed by the caller creating a new `Card`
 // referencing `a` in the same `tx` triggers DANGLING_REFERENCE.
 // expect: finding DANGLING_REFERENCE
 subsystem S

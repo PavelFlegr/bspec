@@ -1,4 +1,4 @@
-// F-06: An undecided (`Unknown`) liveness transition into a dead-end state is kept in `may`
+// An undecided (`Unknown`) liveness transition into a dead-end state is kept in `may`
 // only, not `must`, so Forward BFS does not fabricate a spurious LIVENESS_VIOLATION.
 // expect: finding INCONCLUSIVE
 // expect: no-finding LIVENESS_VIOLATION

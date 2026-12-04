@@ -494,8 +494,15 @@ fn render_action_slice(
         };
         if a.is_refinement {
             out.push_str(&format!(
-                "refine action {}{}{}{}{}{}{} {{\n",
-                a.name, idem_clause, ser_clause, best_effort_clause, to_clause, faults_clause, calls_clause
+                "refine action {}{}{}{}{}{}{}{} {{\n",
+                a.name,
+                idem_clause,
+                ser_clause,
+                best_effort_clause,
+                to_clause,
+                http_clause,
+                faults_clause,
+                calls_clause
             ));
         } else {
             out.push_str(&format!(
@@ -638,7 +645,7 @@ pub(super) fn format_param_type(ty: &ValueType) -> String {
 pub(super) fn format_params(params: &[ParamDecl]) -> String {
     params
         .iter()
-        .map(|p| format!("{}: {}", p._name, format_param_type(&p.ty)))
+        .map(|p| format!("{}: {}", p.name, format_param_type(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ")
 }

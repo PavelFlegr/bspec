@@ -382,7 +382,7 @@ fn flow_trace(names: &SpecNames, flow: &Flow) -> Vec<Effect> {
             ValueType::Resource { name, .. } => Some(name.clone()),
             _ => None,
         };
-        scope.bind(&p._name, p.loc, row_type);
+        scope.bind(&p.name, p.loc, row_type);
     }
     let mut tracer = Tracer {
         names,

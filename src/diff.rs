@@ -59,8 +59,8 @@ fn diff_param_order(what: &str, name: &str, old: &[ParamDecl], new: &[ParamDecl]
         .iter()
         .enumerate()
         .filter_map(|(i, p)| {
-            let j = new.iter().position(|q| q._name == p._name)?;
-            (j != i).then(|| format!("'{}' {} -> {}", p._name, i + 1, j + 1))
+            let j = new.iter().position(|q| q.name == p.name)?;
+            (j != i).then(|| format!("'{}' {} -> {}", p.name, i + 1, j + 1))
         })
         .collect();
     if !moved.is_empty() {

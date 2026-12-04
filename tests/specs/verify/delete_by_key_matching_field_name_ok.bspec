@@ -1,4 +1,4 @@
-// F-17: Primary-key `delete Res by(param)` does not scan secondary columns even when `param`
+// Primary-key `delete Res by(param)` does not scan secondary columns even when `param`
 // happens to share its name with an unindexed field on `Res`.
 // expect: ok
 subsystem S
