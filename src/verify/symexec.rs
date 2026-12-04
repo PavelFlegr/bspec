@@ -59,6 +59,10 @@ const MAX_ASSUMPTION_DEPTH: usize = 2;
 /// needs them (`confirm_finding`), and the run says so (`assumptions_cut`).
 const MAX_DEEP_ASSUMED_ROWS: usize = 32;
 
+/// How many new rows a rebase may bind re-assuming the rules of rows that only rule
+/// assumptions bound; the remaining such rows' reference-following rules are deferred.
+const MAX_REBASE_BOUND_ROWS: usize = 64;
+
 /// How many more deep rows `confirm_finding` may assume rules on to confirm one finding:
 /// past them the check is reported as undecided rather than as a finding.
 const MAX_CONFIRMATION_ROWS: usize = 256;
@@ -179,10 +183,13 @@ struct RowSlot {
     /// ones): false for rows bound beyond `MAX_ASSUMPTION_DEPTH` until the flow reads them
     /// (`assume_rules_on_rows_read`).
     pre_fully_assumed: bool,
-    /// The run's cap on deep rows (`MAX_DEEP_ASSUMED_ROWS`) skipped the reference-following
-    /// rules of `pre`: a finding involving the row is confirmed with them first
-    /// (`confirm_finding`).
-    rules_cut: bool,
+    /// Why the reference-following rules of `pre` were not assumed although the row's chain
+    /// of types allowed it. Assumed once the flow reads the row; an answer whose question
+    /// involves the row is confirmed with them first (`confirm_finding`).
+    skipped_rules: Option<SkippedRules>,
+    /// Bound while assuming the rules of another row (a row a rule reaches through a
+    /// reference), not by the flow: see `rebase`.
+    bound_by_rules: bool,
     /// Values when the slot was allocated: what an `if` arm that did not allocate it starts from.
     initial: (RowValues, u64),
     /// Where each cell was last assigned or havocked, most recent last (for blame).
@@ -456,8 +463,15 @@ pub(super) struct SymExec<'v, 'a> {
     deep_assumed_rows: usize,
     /// Deep rows `confirm_finding` may still assume rules on past `MAX_DEEP_ASSUMED_ROWS`.
     confirmation_rows_left: usize,
-    /// The cut rows `confirm_finding` assumed the rules of, in order (undone by `rollback`).
-    confirmed_rows: Vec<usize>,
+    /// The rows `confirm_finding` assumed the skipped rules of, in order (undone by
+    /// `rollback`).
+    confirmed_rows: Vec<(usize, SkippedRules)>,
+    /// While a rule check runs (`check_rule_on_once`): the slots it did not bind itself. Their
+    /// deferred rules a confirmation needs are not assumed inside the check (a rollback would
+    /// drop them, and every later check would bind the same rows again) but listed in
+    /// `deferred_rows_needed`, and the check is redone once they are assumed for good.
+    slots_before_check: Option<usize>,
+    deferred_rows_needed: Vec<usize>,
     type_wide_changes: Vec<TypeWideChange>,
     live: BoolExpr,
     pending: PendingChecks,
@@ -545,6 +559,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             deep_assumed_rows: 0,
             confirmation_rows_left: 0,
             confirmed_rows: Vec::new(),
+            slots_before_check: None,
+            deferred_rows_needed: Vec::new(),
             type_wide_changes: Vec::new(),
             live: BoolExpr::True,
             pending: PendingChecks::default(),
@@ -722,9 +738,17 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.bindings.truncate(params_len);
     }
 
-    /// Is `assume`s `[..assumptions_len]` and `goals` satisfiable?
-    pub fn query(&self, assumptions_len: usize, goals: &[BoolExpr]) -> SatResult {
-        self.store.query(&self.assumptions[..assumptions_len], goals)
+    /// Is `assume`s `[..assumptions_len]` and `goals` satisfiable? For questions whose
+    /// UNSAT answer is a finding (a dead branch, a missing transition): a model is confirmed
+    /// under the skipped rules of the rows it involves (`confirm_finding`), so a row the flow
+    /// does not read cannot make an arm look reachable; one that needs more rows than that
+    /// binds stays SAT (the checks err towards reachable).
+    pub fn query(&mut self, assumptions_len: usize, goals: &[BoolExpr]) -> SatResult {
+        let answer = self.store.query(&self.assumptions[..assumptions_len], goals);
+        match self.confirm_finding(assumptions_len, goals, &[], answer.clone()) {
+            (SatResult::Unknown, true) => answer,
+            (confirmed, _) => confirmed,
+        }
     }
 
     /// `query`, with a model that also gives `shown` the values they have (for findings).
@@ -1139,8 +1163,21 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let cells = self.slots[idx].pre.cells();
             self.link_to_earlier_copies(idx, &cells, true);
         }
-        for idx in 0..self.slots.len() {
+        // The rows the flow bound first, then the rows rules bound while the rebase has bound
+        // few new rows: re-assuming the rules of every row binds new rows for each reference
+        // every time, whose rules bind more (42 rows became 249 at one rebase). The others'
+        // rules are deferred (`defer_reference_rules`).
+        let existing = self.slots.len();
+        let (by_rules, by_flow): (Vec<usize>, Vec<usize>) = (0..existing).partition(|&i| self.slots[i].bound_by_rules);
+        for idx in by_flow {
             self.assume_rules_on_pre(idx);
+        }
+        for idx in by_rules {
+            if self.slots.len() - existing >= MAX_REBASE_BOUND_ROWS {
+                self.defer_reference_rules(idx);
+            } else {
+                self.assume_rules_on_pre(idx);
+            }
         }
         // Rows not bound yet are arbitrary valid rows again.
         self.type_wide_changes.clear();
@@ -1972,7 +2009,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             created: matches!(kind, SlotKind::Created | SlotKind::CreatedByCall),
             by_reference,
             pre_fully_assumed: false,
-            rules_cut: false,
+            skipped_rules: None,
+            bound_by_rules: !self.assumption_chain.is_empty(),
             initial: (pre, stamp),
             last_writes: Vec::new(),
             handle_written: Vec::new(),
@@ -2085,7 +2123,21 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         self.assume_rules_on_pre_where(slot, |rule| rule.row_local || follow_references);
         self.slots[slot].pre_fully_assumed = follow_references;
-        self.slots[slot].rules_cut = cut;
+        self.slots[slot].skipped_rules = cut.then_some(SkippedRules::Cut);
+    }
+
+    /// After a rebase, for a row only a rule assumption bound, once the rebase has bound
+    /// `MAX_REBASE_BOUND_ROWS`: its new pre-state values satisfy the row-local rules now, the
+    /// reference-following ones once the flow reads the row or an answer involves it
+    /// (`SkippedRules::Deferred`). The flow has no handle on such a row; assuming its rules at
+    /// once would bind new rows for every reference, with quadratically many links between
+    /// copies.
+    fn defer_reference_rules(&mut self, slot: usize) {
+        let ridx = self.slots[slot].ridx;
+        self.assume_rules_on_pre_where(slot, |rule| rule.row_local);
+        let reads_references = self.rules.iter().any(|r| r.ridx == ridx && !r.row_local);
+        self.slots[slot].pre_fully_assumed = !reads_references;
+        self.slots[slot].skipped_rules = reads_references.then_some(SkippedRules::Deferred);
     }
 
     /// May one more row beyond `MAX_ASSUMPTION_DEPTH` have its reference-following rules
@@ -2105,29 +2157,39 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
     }
 
-    /// A question whose SAT answer is a finding (a rule violation, a non-idempotent write) was
-    /// answered `first`. A model may rely on rows whose reference-following rules the deep-row
-    /// cap skipped (`rules_cut`): values no valid state has. So while the answer is SAT and
-    /// connected to such rows, their rules are assumed (binding the rows those reach, up to
-    /// `MAX_CONFIRMATION_ROWS` more deep rows) and the question asked again. Returns the
-    /// answer, and whether it is `Unknown` because the rows ran out (no finding is reported
-    /// then: it may be one no valid state allows).
+    /// A question was answered `first`; for a SAT answer the model is a finding (a rule
+    /// violation, a non-idempotent write) or proves something reachable. It may rely on rows
+    /// whose reference-following rules were skipped (`skipped_rules`): values no valid state
+    /// has. So while the answer is SAT and depends on such rows, their rules are assumed
+    /// (binding the rows those reach; cut rows count against `MAX_CONFIRMATION_ROWS`) and the
+    /// question asked again. Returns the answer, and whether it is `Unknown` because the rows
+    /// ran out (no finding is reported then: it may be one no valid state allows). Inside a
+    /// rule check, deferred rows the check did not bind are only listed (see
+    /// `slots_before_check`): the answer is then `Unknown`, to be asked again.
     fn confirm_finding(&mut self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val], first: SatResult) -> (SatResult, bool) {
         let mut answer = first;
-        if !self.assumptions_cut {
-            return (answer, false);
-        }
         self.confirmation_rows_left = MAX_CONFIRMATION_ROWS;
         let mut gave_up = false;
         while matches!(answer, SatResult::Sat(_)) {
-            let involved = self.cut_rows_involved(assumptions_len, goals, shown);
+            let involved = self.rows_with_skipped_rules_involved(assumptions_len, goals, shown);
             if involved.is_empty() {
                 break;
             }
-            for slot in involved {
-                if self.may_assume_deep_row() {
+            let before_check = self.slots_before_check.unwrap_or(0);
+            let (outside, inside): (Vec<usize>, Vec<usize>) = involved
+                .into_iter()
+                .partition(|&slot| slot < before_check && self.slots[slot].skipped_rules == Some(SkippedRules::Deferred));
+            if !outside.is_empty() {
+                self.deferred_rows_needed = outside;
+                answer = SatResult::Unknown;
+                break;
+            }
+            for slot in inside {
+                let skipped = self.slots[slot].skipped_rules.expect("involved rows skipped rules");
+                // A deferred row's rules were only put off: no cap applies to them.
+                if skipped == SkippedRules::Deferred || self.may_assume_deep_row() {
                     self.assume_reference_rules_on_pre(slot);
-                    self.confirmed_rows.push(slot);
+                    self.confirmed_rows.push((slot, skipped));
                 } else {
                     gave_up = true;
                 }
@@ -2142,25 +2204,23 @@ impl<'v, 'a> SymExec<'v, 'a> {
         (answer, gave_up)
     }
 
-    /// The rows whose rules the deep-row cap skipped that share a component with the question
-    /// (any other row's rules cannot change its answer: the question's formulas never mention
-    /// their variables, directly or through stored formulas).
-    fn cut_rows_involved(&self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> Vec<usize> {
-        if !self.slots.iter().any(|s| s.rules_cut) {
+    /// The rows with skipped rules (`skipped_rules`) whose values the question
+    /// depends on through stored formulas (`reached_without_links`). The rules of any other
+    /// row cannot change the answer: either the question does not involve the row at all, or
+    /// only as a possible copy of a row it reaches (through links), and that row's own rules
+    /// say the same about the same values.
+    fn rows_with_skipped_rules_involved(&self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val]) -> Vec<usize> {
+        if !self.slots.iter().any(|s| s.skipped_rules.is_some()) {
             return Vec::new();
         }
         let question: Vec<&BoolExpr> = self.assumptions[..assumptions_len].iter().chain(goals).collect();
-        let roots = self.store.components_of(&question, shown);
-        let row_values = |s: &RowSlot| {
-            let mut vals: Vec<Val> = s.pre.cells().into_iter().filter_map(|c| s.pre.get(c)).collect();
-            vals.push(Val::Int(s.id.clone()));
-            vals
-        };
+        let reached = self.store.reached_without_links(&question, shown);
         (0..self.slots.len())
-            .filter(|&slot| self.slots[slot].rules_cut)
+            .filter(|&slot| self.slots[slot].skipped_rules.is_some())
             .filter(|&slot| {
-                let vals = row_values(&self.slots[slot]);
-                self.store.touches_components(&roots, &vals.iter().collect::<Vec<_>>())
+                let pre = &self.slots[slot].pre;
+                let values: Vec<Val> = pre.cells().into_iter().filter_map(|c| pre.get(c)).collect();
+                ConstraintStore::mentions_any(&reached, &values.iter().collect::<Vec<_>>())
             })
             .collect()
     }
@@ -2198,7 +2258,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// parameter (the row-local ones are already assumed).
     fn assume_reference_rules_on_pre(&mut self, slot: usize) {
         self.slots[slot].pre_fully_assumed = true;
-        self.slots[slot].rules_cut = false;
+        self.slots[slot].skipped_rules = None;
         let chain = std::mem::take(&mut self.assumption_chain);
         self.assume_rules_on_pre_where(slot, |rule| !rule.row_local);
         self.assumption_chain = chain;
@@ -2349,6 +2409,34 @@ impl<'v, 'a> SymExec<'v, 'a> {
         loc: SrcLoc,
         mode: CheckMode,
     ) -> Option<(usize, SrcLoc)> {
+        loop {
+            self.slots_before_check = Some(self.slots.len());
+            let outcome = self.check_rule_on_once(rule_idx, slot, checkpoint, guard, loc, mode);
+            self.slots_before_check = None;
+            let needed = std::mem::take(&mut self.deferred_rows_needed);
+            if needed.is_empty() {
+                return outcome;
+            }
+            // The check was abandoned: assume the deferred rules it needs for good, then redo it.
+            for slot in needed {
+                if self.slots[slot].skipped_rules == Some(SkippedRules::Deferred) {
+                    self.assume_reference_rules_on_pre(slot);
+                }
+            }
+        }
+    }
+
+    /// `check_rule_on`, abandoned (rolled back, nothing recorded, `None`) when confirming an
+    /// answer needs deferred rules of rows bound before the check (`deferred_rows_needed`).
+    fn check_rule_on_once(
+        &mut self,
+        rule_idx: usize,
+        slot: Option<usize>,
+        checkpoint: Checkpoint,
+        guard: &BoolExpr,
+        loc: SrcLoc,
+        mode: CheckMode,
+    ) -> Option<(usize, SrcLoc)> {
         let rule = &self.rules[rule_idx];
         let mark = self.mark();
         let unstepped_before = self.pending.changed_without_step.len();
@@ -2375,7 +2463,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let nothing_to_narrow = pinned.is_empty();
                 let mut decided = None;
                 for narrowing in [pinned, distinct] {
-                    if decided.is_some() || narrowing.is_empty() {
+                    if decided.is_some() || narrowing.is_empty() || !self.deferred_rows_needed.is_empty() {
                         continue;
                     }
                     let mut narrowed = narrowing;
@@ -2388,7 +2476,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                         }
                     }
                 }
-                if nothing_to_narrow {
+                if nothing_to_narrow && self.deferred_rows_needed.is_empty() {
                     // Nothing to narrow: the question is the exact one.
                     decided = Some(self.exact_rule_check(&goal));
                 }
@@ -2396,7 +2484,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             CheckMode::Exact => Some(self.exact_rule_check(&goal)),
         };
-        let Some((goals, result, rules_cut)) = decided else {
+        let abandoned = !self.deferred_rows_needed.is_empty();
+        let Some((goals, result, rules_cut)) = decided.filter(|_| !abandoned) else {
             self.rollback(mark);
             self.pending.changed_without_step.truncate(unstepped_before);
             return None;
@@ -2417,6 +2506,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             other => (other, rules_cut),
         };
+        if !self.deferred_rows_needed.is_empty() {
+            self.rollback(mark);
+            self.pending.changed_without_step.truncate(unstepped_before);
+            return None;
+        }
         let loc = self.blamed_location(rule_idx, slot, checkpoint, loc);
         let s = &self.slots[checked];
         let violation = matches!(result, SatResult::Sat(_)).then_some((rule_idx, loc));
@@ -2505,10 +2599,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.reference_handles.truncate(mark.reference_handles);
         self.slot_views.retain(|&s, &mut h| s < mark.slots && h < mark.handles);
         // Their rules were assumed by formulas the store just dropped.
-        for slot in self.confirmed_rows.drain(mark.confirmed_rows..) {
+        for (slot, skipped) in self.confirmed_rows.drain(mark.confirmed_rows..) {
             if let Some(s) = self.slots.get_mut(slot) {
                 s.pre_fully_assumed = false;
-                s.rules_cut = true;
+                s.skipped_rules = Some(skipped);
             }
         }
         // Values defined after the mark lost their definitions with the store rollback, even on
@@ -2820,6 +2914,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
             BinaryOp::Implies => Val::Bool(BoolExpr::implies(l.into_bool(), r.into_bool())),
         }
     }
+}
+
+/// Why a row's reference-following rules were not assumed (see `RowSlot::skipped_rules`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SkippedRules {
+    /// The run's cap on deep rows (`MAX_DEEP_ASSUMED_ROWS`) was reached.
+    Cut,
+    /// A rebase put them off: the row was only bound by a rule assumption (`rebase`).
+    Deferred,
 }
 
 /// How `check_rule_on` asks its question.

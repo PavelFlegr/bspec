@@ -92,6 +92,9 @@ pub(in crate::verify) struct ConstraintStore {
     items: Vec<Item>,
     /// Constraints added to a query only when its model needs them (see the module doc).
     links: Vec<Link>,
+    /// Per `Var::index`, the links mentioning it, in increasing order: a query only visits
+    /// the links touching its variables, not all of them (quadratic in the reference rows).
+    links_of_var: Vec<Vec<usize>>,
     /// Indices of the links some query needed (a model broke them), stated up front by later
     /// queries. Any link is a valid constraint, so an entry left over from rolled-back links
     /// costs at most time.
@@ -164,8 +167,16 @@ impl ConstraintStore {
         // A link relates its variables like any constraint: a query about one of the values
         // keeps the constraints on the other (which may pin it), so a model can only break
         // the link where the link's pair really may differ (see the module doc).
-        let all_vars: Vec<usize> = id_vars.iter().chain(&value_vars).copied().collect();
+        let mut all_vars: Vec<usize> = id_vars.iter().chain(&value_vars).copied().collect();
         self.components.connect(&all_vars);
+        all_vars.sort_unstable();
+        all_vars.dedup();
+        for &v in &all_vars {
+            if self.links_of_var.len() <= v {
+                self.links_of_var.resize(v + 1, Vec::new());
+            }
+            self.links_of_var[v].push(self.links.len());
+        }
         self.links.push(Link { ids: ids.clone(), same_id, formula, id_vars, value_vars });
     }
 
@@ -285,25 +296,46 @@ impl ConstraintStore {
     }
 
 
-    /// The components (of variables the stored formulas and links connect) that `formulas`
-    /// and `vals` mention, for `touches_components`.
-    pub fn components_of(&self, formulas: &[&BoolExpr], vals: &[&Val]) -> Vec<usize> {
-        let mut vars = Vec::new();
-        formulas.iter().for_each(|f| bool_vars(f, &mut vars));
-        vals.iter().for_each(|v| val_vars(v, &mut vars));
-        let mut roots: Vec<usize> = vars.into_iter().map(|v| self.components.root(v.index())).collect();
-        roots.sort_unstable();
-        roots.dedup();
-        roots
+    /// The variables a question over `formulas` and `vals` depends on through the stored
+    /// formulas, links left out: every constraint sharing a variable with it and the definition
+    /// of every variable it uses, transitively (`relevant_items`, without the shortcut of
+    /// components, which links join). A row none of whose values is among them meets the
+    /// question at most through links, as a possible copy of a row it does reach.
+    pub fn reached_without_links(&self, formulas: &[&BoolExpr], vals: &[&Val]) -> HashSet<usize> {
+        let mut seeds = Vec::new();
+        formulas.iter().for_each(|f| bool_vars(f, &mut seeds));
+        vals.iter().for_each(|v| val_vars(v, &mut seeds));
+        let var_count = 2 * (self.bools + self.ints) + 2;
+        let mut constraints_of: Vec<Vec<usize>> = vec![Vec::new(); var_count];
+        for (idx, item) in self.items.iter().enumerate().filter(|(_, item)| item.defines.is_empty()) {
+            for &v in &item.vars {
+                constraints_of[v].push(idx);
+            }
+        }
+        let mut reached: HashSet<usize> = HashSet::default();
+        let mut item_taken = vec![false; self.items.len()];
+        let mut todo: Vec<usize> = seeds.into_iter().map(Var::index).collect();
+        while let Some(v) = todo.pop() {
+            if !reached.insert(v) {
+                continue;
+            }
+            let defining = self.definition_of.get(v).copied().filter(|&item| item < self.items.len());
+            for item in defining.into_iter().chain(constraints_of[v].iter().copied()) {
+                if !std::mem::replace(&mut item_taken[item], true) {
+                    todo.extend(self.items[item].vars.iter().copied());
+                }
+            }
+        }
+        reached
     }
 
-    /// Does some variable of `vals` lie in one of `roots` (from `components_of`)? A question
-    /// keeps no formula outside its components, so values that do not are irrelevant to it.
-    pub fn touches_components(&self, roots: &[usize], vals: &[&Val]) -> bool {
+    /// Does `reached` (from `reached_without_links`) contain a variable of `vals`?
+    pub fn mentions_any(reached: &HashSet<usize>, vals: &[&Val]) -> bool {
         let mut vars = Vec::new();
         vals.iter().for_each(|v| val_vars(v, &mut vars));
-        vars.into_iter().any(|v| roots.binary_search(&self.components.root(v.index())).is_ok())
+        vars.into_iter().any(|v| reached.contains(&v.index()))
     }
+
     pub fn mark(&self) -> StoreMark {
         StoreMark { items: self.items.len(), unions: self.components.undo_log.len(), links: self.links.len() }
     }
@@ -312,7 +344,25 @@ impl ConstraintStore {
     pub fn rollback(&mut self, mark: StoreMark) {
         self.items.truncate(mark.items);
         self.components.undo(mark.unions);
-        self.links.truncate(mark.links);
+        for link in self.links.drain(mark.links..) {
+            for v in link.id_vars.iter().chain(&link.value_vars) {
+                if let Some(of_var) = self.links_of_var.get_mut(*v) {
+                    // Links were added in order: the dropped ones are at the end.
+                    while of_var.last().is_some_and(|&idx| idx >= mark.links) {
+                        of_var.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The indices of the links mentioning some variable of `vars`, each once, in order.
+    fn links_touching(&self, vars: &HashSet<usize>) -> Vec<usize> {
+        let mut touching: Vec<usize> =
+            vars.iter().filter_map(|&v| self.links_of_var.get(v)).flatten().copied().collect();
+        touching.sort_unstable();
+        touching.dedup();
+        touching
     }
 
     /// Is `assumptions && goals` satisfiable together with the relevant stored formulas?
@@ -372,9 +422,9 @@ impl ConstraintStore {
         // Links over kept variables only (see `relevant_items_with_links`), added as models
         // break them.
         let open_links: Vec<(usize, &Link)> = self
-            .links
-            .iter()
-            .enumerate()
+            .links_touching(&kept_vars)
+            .into_iter()
+            .map(|idx| (idx, &self.links[idx]))
             .filter(|(_, link)| link.id_vars.iter().chain(&link.value_vars).all(|v| kept_vars.contains(v)))
             .collect();
         // Links an earlier query needed are likely needed again (the same rows can be the
@@ -444,12 +494,11 @@ impl ConstraintStore {
             }
             let before = seeds.len();
             let mut reaches_kept = HashMap::default();
-            for link in &self.links {
-                let vars = || link.id_vars.iter().chain(&link.value_vars).copied();
-                if vars().any(|v| kept_vars.contains(&v)) {
-                    let bound = vars().filter(|&v| !kept_vars.contains(&v) && self.defined_by_kept(v, &kept_vars, &mut reaches_kept));
-                    seeds.extend(bound.map(Var::from_index).collect::<Vec<_>>());
-                }
+            for idx in self.links_touching(&kept_vars) {
+                let link = &self.links[idx];
+                let vars = link.id_vars.iter().chain(&link.value_vars).copied();
+                let bound = vars.filter(|&v| !kept_vars.contains(&v) && self.defined_by_kept(v, &kept_vars, &mut reaches_kept));
+                seeds.extend(bound.map(Var::from_index).collect::<Vec<_>>());
             }
             if seeds.len() == before {
                 return (keep, kept_vars);
@@ -545,12 +594,12 @@ impl ConstraintStore {
 /// solving. Most questions have a model where those rows are distinct, so the query is first
 /// asked with the free ids of its links pinned to distinct constants (`id_pins`), which the
 /// solver substitutes (a small problem). Where the question needs some rows to be one row, the
-/// pins contradict it: then the question is asked without pins, the search trying the pinned
-/// values first (`Solver::prefer_value`). That answer is exact, and its model shows which pins
-/// the question allows: the others are dropped (for the later queries of the flow too, see
-/// `ConstraintStore::unpinned_ids`) and the next round substitutes the rest again. Any model is
-/// only returned once every open link holds in it, and an UNSAT answer is only taken without
-/// pins: pins only narrow the question.
+/// pins contradict it: then the question is asked without pins (`ask_exactly`: unguided first,
+/// then trying the pinned values first, `Solver::prefer_value`). That answer is exact, and its
+/// model shows which pins the question allows: the others are dropped (for the later queries
+/// of the flow too, see `ConstraintStore::unpinned_ids`) and the next round substitutes the
+/// rest again. Any model is only returned once every open link holds in it, and an UNSAT
+/// answer is only taken without pins: pins only narrow the question.
 struct LinkedQuery<'s> {
     store: &'s ConstraintStore,
     formulas: Vec<&'s BoolExpr>,
@@ -578,7 +627,10 @@ impl LinkedQuery<'_> {
                     continue;
                 }
             }
-            let answer = solving::solve_preferring(self.formulas.clone(), self.store.bools, self.store.ints, &self.id_pins);
+            let answer = match self.ask_exactly() {
+                ExactAnswer::Final(answer) => return answer,
+                ExactAnswer::Preferring(answer) => answer,
+            };
             let SatResult::Sat(model) = answer else { return answer };
             let mut unpinned = self.store.unpinned_ids.borrow_mut();
             self.id_pins.retain(|&(v, value)| {
@@ -593,6 +645,30 @@ impl LinkedQuery<'_> {
                 return SatResult::Sat(model);
             }
         }
+    }
+
+    /// The question without pins substituted. First an unguided search: it refutes most
+    /// questions the pins contradicted quickly, where a search trying the pinned values first
+    /// took far longer (minutes over a flow whose unguided searches took seconds). A model it
+    /// finds is the answer if it keeps every open link. Otherwise (it makes rows one row, or
+    /// the search gave up) the search tries the pinned values first (see
+    /// `Solver::prefer_value`), for a model where most rows stay distinct; if that gives up,
+    /// the unguided model is taken.
+    fn ask_exactly(&self) -> ExactAnswer {
+        let unguided_model = match solving::solve(self.formulas.clone(), self.store.bools, self.store.ints) {
+            SatResult::Unsat => return ExactAnswer::Final(SatResult::Unsat),
+            SatResult::Sat(model) if self.links_hold(&model) => return ExactAnswer::Final(SatResult::Sat(model)),
+            SatResult::Sat(model) => Some(model),
+            SatResult::Unknown => None,
+        };
+        match solving::solve_preferring(self.formulas.clone(), self.store.bools, self.store.ints, &self.id_pins) {
+            SatResult::Unknown => ExactAnswer::Preferring(unguided_model.map_or(SatResult::Unknown, SatResult::Sat)),
+            decided => ExactAnswer::Preferring(decided),
+        }
+    }
+
+    fn links_hold(&self, model: &Model) -> bool {
+        self.open_links.iter().all(|(_, link)| Verifier::eval_model_bool(model, &link.formula))
     }
 
     /// States the links `model` breaks; false if it breaks none. A broken link's pair of rows
@@ -634,6 +710,14 @@ impl LinkedQuery<'_> {
         self.open_links = holding;
         true
     }
+}
+
+/// See `LinkedQuery::ask_exactly`.
+enum ExactAnswer {
+    /// The query's answer: UNSAT, or a model keeping every open link.
+    Final(SatResult),
+    /// An answer whose model shows which pins the question allows, and may break links.
+    Preferring(SatResult),
 }
 
 /// Which stored formulas a query keeps.

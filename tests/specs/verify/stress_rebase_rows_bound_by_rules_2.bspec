@@ -1,0 +1,53 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: no-finding INCONCLUSIVE
+// Reduced from a review fuzz spec that took over 100 s: must stay fast.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+    main : ref Account
+}
+resource Account {
+    balance : int
+    note : int
+    owner : ref Owner
+}
+resource Card {
+    cap : int
+}
+rule MainBal { forall o: Owner => o.main.balance >= o.limit }
+rule Round { forall a: Account => a.owner.main.balance >= a.note }
+action Dec(d: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+        }
+    }
+}
+action SetLim(p: Owner, v: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "B" locks(p) {
+        }
+    }
+}
+action W(o: Owner, a: Account, b: Account, c: Card, k: int) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T0" locks(Account, Owner, Card) {
+            b.balance = b.balance - 3
+        }
+        tx "T1" locks(Account, Owner, Card) {
+            a.note = c.cap
+        }
+    }
+}
