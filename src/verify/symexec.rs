@@ -745,7 +745,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// binds stays SAT (the checks err towards reachable).
     pub fn query(&mut self, assumptions_len: usize, goals: &[BoolExpr]) -> SatResult {
         let answer = self.store.query(&self.assumptions[..assumptions_len], goals);
-        match self.confirm_finding(assumptions_len, goals, &[], answer.clone()) {
+        // Cut rows are left out: a run with cut rows says its dead branch and liveness results
+        // are incomplete anyway, and confirming every reachable arm under them would bind up
+        // to `MAX_CONFIRMATION_ROWS` rows per arm.
+        match self.confirm_answer(assumptions_len, goals, &[], answer.clone(), false) {
             (SatResult::Unknown, true) => answer,
             (confirmed, _) => confirmed,
         }
@@ -2167,11 +2170,24 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// rule check, deferred rows the check did not bind are only listed (see
     /// `slots_before_check`): the answer is then `Unknown`, to be asked again.
     fn confirm_finding(&mut self, assumptions_len: usize, goals: &[BoolExpr], shown: &[&Val], first: SatResult) -> (SatResult, bool) {
+        self.confirm_answer(assumptions_len, goals, shown, first, true)
+    }
+
+    /// `confirm_finding`, also under the rules of cut rows only if `cut_rows_too`.
+    fn confirm_answer(
+        &mut self,
+        assumptions_len: usize,
+        goals: &[BoolExpr],
+        shown: &[&Val],
+        first: SatResult,
+        cut_rows_too: bool,
+    ) -> (SatResult, bool) {
         let mut answer = first;
         self.confirmation_rows_left = MAX_CONFIRMATION_ROWS;
         let mut gave_up = false;
         while matches!(answer, SatResult::Sat(_)) {
-            let involved = self.rows_with_skipped_rules_involved(assumptions_len, goals, shown);
+            let mut involved = self.rows_with_skipped_rules_involved(assumptions_len, goals, shown);
+            involved.retain(|&slot| cut_rows_too || self.slots[slot].skipped_rules != Some(SkippedRules::Cut));
             if involved.is_empty() {
                 break;
             }
