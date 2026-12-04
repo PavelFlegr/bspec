@@ -1,0 +1,6 @@
+// A child layer can attach or override an `http` binding via `refine action`.
+// expect: ok
+layer product
+action RemoveOrder(id: key) { on ResourceUnavailable on Timeout on Ok }
+layer api refines product
+refine action RemoveOrder http delete "/v1/orders/{id}" { }

@@ -468,6 +468,45 @@ impl<'a, 's> Parser<'a, 's> {
         Ok(out)
     }
 
+    fn parse_http_clause(
+        &mut self,
+        http_method: &mut Option<String>,
+        http_path: &mut Option<String>,
+    ) -> Result<(), String> {
+        let hloc = self.cur.loc;
+        self.advance(); // consume `http`
+        if http_method.is_some() {
+            return Err(self.err(hloc, "duplicate 'http' clause"));
+        }
+        let mloc = self.cur.loc;
+        let method = match self.cur.kind.clone() {
+            TokenKind::Delete => {
+                self.advance();
+                "DELETE".to_string()
+            }
+            TokenKind::Ident(s) => {
+                self.advance();
+                s.to_ascii_uppercase()
+            }
+            other => {
+                return Err(self.err(mloc, format!("expected HTTP method, got {:?}", other)));
+            }
+        };
+        let ploc = self.cur.loc;
+        let path = match self.cur.kind.clone() {
+            TokenKind::Str(v) => {
+                self.advance();
+                v
+            }
+            other => {
+                return Err(self.err(ploc, format!("expected string HTTP path, got {:?}", other)));
+            }
+        };
+        *http_method = Some(method);
+        *http_path = Some(path);
+        Ok(())
+    }
+
     /// `subsystem X`, and the `layer` line right after it, if any: the layer it names the
     /// subsystem of. Recorded here because only the token order says which layer that is.
     fn parse_subsystem(&mut self) -> Result<(), String> {
@@ -602,6 +641,8 @@ impl<'a, 's> Parser<'a, 's> {
             let mut distributed_lock = None;
             let mut best_effort = false;
             let mut timeout_ms = None;
+            let mut http_method = None;
+            let mut http_path = None;
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
             loop {
@@ -616,6 +657,8 @@ impl<'a, 's> Parser<'a, 's> {
                     best_effort = true;
                 } else if self.cur.kind == TokenKind::TimeoutKw {
                     timeout_ms = self.parse_optional_timeout_ms()?;
+                } else if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "http") {
+                    self.parse_http_clause(&mut http_method, &mut http_path)?;
                 } else if self.cur.kind == TokenKind::Faults {
                     declared_faults.extend(self.parse_optional_faults()?);
                 } else if self.cur.kind == TokenKind::Calls {
@@ -635,6 +678,8 @@ impl<'a, 's> Parser<'a, 's> {
                 distributed_lock,
                 best_effort,
                 timeout_ms,
+                http_method,
+                http_path,
                 declared_faults,
                 calls,
                 branches,
@@ -1322,20 +1367,7 @@ impl<'a, 's> Parser<'a, 's> {
             } else if self.cur.kind == TokenKind::TimeoutKw {
                 timeout_ms = self.parse_optional_timeout_ms()?;
             } else if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "http") {
-                self.advance();
-                let method = self.expect_ident()?.to_ascii_uppercase();
-                let ploc = self.cur.loc;
-                let path = match self.cur.kind.clone() {
-                    TokenKind::Str(v) => {
-                        self.advance();
-                        v
-                    }
-                    other => {
-                        return Err(self.err(ploc, format!("expected string HTTP path, got {:?}", other)));
-                    }
-                };
-                http_method = Some(method);
-                http_path = Some(path);
+                self.parse_http_clause(&mut http_method, &mut http_path)?;
             } else if self.cur.kind == TokenKind::Faults {
                 declared_faults.extend(self.parse_optional_faults()?);
             } else if self.cur.kind == TokenKind::Calls {

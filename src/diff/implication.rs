@@ -28,8 +28,12 @@ pub enum Implication {
 pub fn rules_imply(old: &Spec, new: &Spec, goal: &Expr) -> Implication {
     let mut world = RowWorld::new(old, new);
     // Old rules are hypotheses: dropping one the encoding cannot express only weakens them.
-    let hypotheses: Vec<BoolExpr> = old.rules.iter().filter_map(|r| world.encode_rule(old, &r.body).ok()).collect();
-    let Ok(goal) = world.encode_rule(new, goal) else {
+    let hypotheses: Vec<BoolExpr> = old
+        .rules
+        .iter()
+        .filter_map(|r| world.encode_rule(old, &r.body, true).ok())
+        .collect();
+    let Ok(goal) = world.encode_rule(new, goal, false) else {
         return Implication::Unproven;
     };
     world.check_violation(BoolExpr::and(hypotheses), goal)
@@ -106,14 +110,27 @@ impl<'old> RowWorld<'old> {
                 system_names.push(system.name.clone());
             }
         }
-        Self {
+        let mut world = Self {
             system_names,
             old,
             solver: Solver::new(),
             int_vars: HashMap::new(),
             bool_vars: HashMap::new(),
             constants: HashMap::new(),
+        };
+        // If an old resource `A` had a `ref B` field, any existing `A` row references an
+        // existing `B` row, so `nonempty:A -> nonempty:B`.
+        for or in &old.resources {
+            for f in &or.fields {
+                if let ValueType::Resource { name: target_res, .. } = &f.ty {
+                    if target_res != &or.name && old.resources.iter().any(|r| &r.name == target_res) {
+                        let imp = BoolExpr::implies(world.nonempty(&or.name), world.nonempty(target_res));
+                        world.solver.assert(imp);
+                    }
+                }
+            }
         }
+        world
     }
 
     /// Is `hypothesis && !goal` unsatisfiable?
@@ -146,20 +163,57 @@ impl<'old> RowWorld<'old> {
         self.constant(format!("state:{res_name}:{state}"))
     }
 
+    fn nonempty(&mut self, res_name: &str) -> BoolExpr {
+        self.bool_var(format!("nonempty:{res_name}"))
+    }
+
     /// Encodes a rule: top-level conjunctions of quantifier-free formulas and `forall` over one
-    /// arbitrary row. Proving the per-row formula for an arbitrary row proves it for all rows.
-    fn encode_rule(&mut self, spec: &Spec, body: &Expr) -> Result<BoolExpr, Unsupported> {
+    /// arbitrary row. Guarding each universal quantification over `R` by `nonempty:R` ensures
+    /// contradictory or vacuous universal rules on an uninhabited resource `Card` (`forall c:
+    /// Card => false`) only force `nonempty:Card = false` instead of making all hypotheses
+    /// globally UNSAT and vacuously proving breaking rules on unrelated resources.
+    fn encode_rule(&mut self, spec: &Spec, body: &Expr, is_hypothesis: bool) -> Result<BoolExpr, Unsupported> {
         match &body.kind {
-            ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => {
-                Ok(BoolExpr::and(vec![self.encode_rule(spec, lhs)?, self.encode_rule(spec, rhs)?]))
-            }
+            ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => Ok(BoolExpr::and(vec![
+                self.encode_rule(spec, lhs, is_hypothesis)?,
+                self.encode_rule(spec, rhs, is_hypothesis)?,
+            ])),
             ExprKind::Quant { is_forall: true, var_name, res_name, body, .. } => {
                 // A resource that did not exist before has no rows that a new rule could reject.
                 if !self.old.resources.iter().any(|r| &r.name == res_name) {
                     return Ok(BoolExpr::True);
                 }
+                let mut clauses = Vec::new();
                 let mut env = vec![(var_name.clone(), Sym::Row(format!("row:{res_name}")))];
-                self.encode_bool(spec, &mut env, body)
+                let primary = self.encode_bool(spec, &mut env, body)?;
+                let nonempty_res = self.nonempty(res_name);
+                clauses.push(BoolExpr::implies(nonempty_res, primary));
+
+                // In hypotheses, also instantiate on direct `ref` targets of old resources so
+                // `forall c: Card => c.n >= 0` implies `forall a: Account => a.card.n >= 0`.
+                if is_hypothesis {
+                    let old_refs: Vec<(String, String)> = self
+                        .old
+                        .resources
+                        .iter()
+                        .flat_map(|or| {
+                            or.fields.iter().filter_map(move |f| match &f.ty {
+                                ValueType::Resource { name: t, .. } if t == res_name => {
+                                    Some((or.name.clone(), f.name.clone()))
+                                }
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    for (owner_res, field_name) in old_refs {
+                        let mut ref_env = vec![(var_name.clone(), Sym::Row(format!("row:{owner_res}.{field_name}")))];
+                        if let Ok(inst) = self.encode_bool(spec, &mut ref_env, body) {
+                            let nonempty_owner = self.nonempty(&owner_res);
+                            clauses.push(BoolExpr::implies(nonempty_owner, inst));
+                        }
+                    }
+                }
+                Ok(BoolExpr::and(clauses))
             }
             _ => self.encode_bool(spec, &mut Vec::new(), body),
         }

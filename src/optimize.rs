@@ -6,7 +6,7 @@ use crate::verify::VerifyFinding;
 mod call_effects;
 mod effect_trace;
 
-use call_effects::{CallAccess, CallSummaries, DELETED};
+use call_effects::{ActionResolver, CallAccess, CallSummary, DELETED};
 
 #[derive(Debug, Clone)]
 pub struct OptChange {
@@ -15,7 +15,17 @@ pub struct OptChange {
     pub description: String,
 }
 
+pub(super) fn branch_label(br: &Branch) -> String {
+    match &br.subcode {
+        Some(sub) => format!("on {}(\"{}\")", br.category.as_str(), sub),
+        None => format!("on {}", br.category.as_str()),
+    }
+}
+
 /// Runs the flow & schema rewrites on a `Spec`. Returns the ordered list of transformations applied.
+///
+/// Works on both resolved single-view specs (`bspec-rs optimize`) and unresolved multi-layer
+/// specs (`web/optimization.rs`).
 ///
 /// The rewrites are heuristics: callers must re-run resolve + sema + verify on the result and
 /// reject it when `findings_introduced` reports anything (see `main.rs` and `web.rs`).
@@ -25,50 +35,135 @@ pub fn optimize_spec(spec: &mut Spec) -> Vec<OptChange> {
     let spec_names = SpecNames::of(spec);
 
     // 1. Optimize every action branch flow
-    for act in &mut spec.actions {
-        let owner_sys = act.system_idx;
+    for (aidx, act) in spec.actions.iter_mut().enumerate() {
+        let owner_sys = spec_names.resolver.action_owners[aidx].as_deref();
         let act_name = act.name.clone();
+        let param_types = resource_typed_params(&act.params);
         for br in &mut act.branches {
             if br.body.is_empty() {
                 continue;
             }
-            let target = format!("{} :: on {}", act_name, br.category.as_str());
-            let param_types = resource_typed_params(&act.params);
-            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &[], &mut br.body, &mut changes);
-            canonicalize_lock_order(&target, &spec_names, &mut br.body, &mut param_types.clone(), &mut changes);
+            let target = format!("{} :: {}", act_name, branch_label(br));
+            optimize_stmt_block(
+                &target,
+                br.layer_idx,
+                owner_sys,
+                &spec_names,
+                &param_types,
+                &[],
+                &mut br.body,
+                &mut changes,
+            );
+            canonicalize_lock_order(
+                &target,
+                br.layer_idx,
+                owner_sys,
+                &spec_names,
+                &mut br.body,
+                &mut param_types.clone(),
+                &mut changes,
+            );
+        }
+    }
+
+    // 1b. Optimize every `refine action` branch flow (present in unresolved multi-layer specs)
+    let action_params: Vec<RowTypes> = spec.actions.iter().map(|a| resource_typed_params(&a.params)).collect();
+    for ra in &mut spec.refine_actions {
+        let target_idx = spec_names.resolver.resolve_action(ra.layer_idx, None, &ra.name);
+        let owner_sys_owned = target_idx
+            .and_then(|i| spec_names.resolver.action_owners[i].clone())
+            .or_else(|| ra.name.split_once('.').map(|(s, _)| s.to_string()));
+        let owner_sys = owner_sys_owned.as_deref();
+        let empty_params = RowTypes::new();
+        let param_types = target_idx.map_or(&empty_params, |i| &action_params[i]);
+        let ra_name = ra.name.clone();
+        for br in &mut ra.branches {
+            if br.body.is_empty() {
+                continue;
+            }
+            let target = format!("{} :: {}", ra_name, branch_label(br));
+            optimize_stmt_block(
+                &target,
+                br.layer_idx,
+                owner_sys,
+                &spec_names,
+                param_types,
+                &[],
+                &mut br.body,
+                &mut changes,
+            );
+            canonicalize_lock_order(
+                &target,
+                br.layer_idx,
+                owner_sys,
+                &spec_names,
+                &mut br.body,
+                &mut param_types.clone(),
+                &mut changes,
+            );
         }
     }
 
     // 2. Optimize every event handler flow
     let resources = spec.resources.clone();
+    let refine_resources = spec.refine_resources.clone();
     for ev in &mut spec.events {
-        let owner_sys = ev.system_idx;
+        let owner_sys_owned = call_effects::owner_system_name(&ev.name, ev.system_idx, &spec.systems);
+        let owner_sys = owner_sys_owned.as_deref();
         let ev_name = ev.name.clone();
+        let param_types = resource_typed_params(&ev.params);
         for hidx in 0..ev.handlers.len() {
             if ev.handlers[hidx].body.is_empty() {
                 continue;
             }
-            let dispatch: Vec<Stmt> = dispatch_check(&resources, ev, &ev.handlers[hidx]).into_iter().collect();
+            let dispatch: Vec<Stmt> = dispatch_check_parts(&resources, &refine_resources, ev, &ev.handlers[hidx])
+                .into_iter()
+                .collect();
             let h = &mut ev.handlers[hidx];
             let target = format!("{} :: on {}", ev_name, h.state_name);
-            let param_types = resource_typed_params(&ev.params);
-            optimize_stmt_block(&target, owner_sys, &spec_names, &param_types, &dispatch, &mut h.body, &mut changes);
-            canonicalize_lock_order(&target, &spec_names, &mut h.body, &mut param_types.clone(), &mut changes);
+            optimize_stmt_block(
+                &target,
+                ev.layer_idx,
+                owner_sys,
+                &spec_names,
+                &param_types,
+                &dispatch,
+                &mut h.body,
+                &mut changes,
+            );
+            canonicalize_lock_order(
+                &target,
+                ev.layer_idx,
+                owner_sys,
+                &spec_names,
+                &mut h.body,
+                &mut param_types.clone(),
+                &mut changes,
+            );
         }
     }
 
     // 3. Optimize indexes: synthesize missing B-tree indexes for unindexed/partial queries
     //    and prune strictly redundant non-unique prefix indexes.
-    optimize_indexes(spec, &mut changes);
+    optimize_indexes(spec, &spec_names.resolver, &mut changes);
 
     changes
+}
+
+pub(super) fn dispatch_check(spec: &Spec, ev: &EventDecl, handler: &EventHandler) -> Option<Stmt> {
+    dispatch_check_parts(&spec.resources, &spec.refine_resources, ev, handler)
 }
 
 /// The condition event dispatch establishes before a handler runs: `assume <primary
 /// row>.state == <handled state>`, located at the handler. `None` when the handler also
 /// receives child states a refinement maps to its state (the condition would be too strong)
 /// or the event has no row parameter.
-fn dispatch_check(resources: &[ResourceDecl], ev: &EventDecl, handler: &EventHandler) -> Option<Stmt> {
+fn dispatch_check_parts(
+    resources: &[ResourceDecl],
+    refine_resources: &[RefineResourceDecl],
+    ev: &EventDecl,
+    handler: &EventHandler,
+) -> Option<Stmt> {
     let (row, res_name) = ev.params.iter().find_map(|p| Some((&p._name, call_effects::row_type_of(&p.ty)?)))?;
     let ridx = resources.iter().position(|r| r.name == res_name)?;
     let res = &resources[ridx];
@@ -86,6 +181,27 @@ fn dispatch_check(resources: &[ResourceDecl], ev: &EventDecl, handler: &EventHan
     };
     if (0..res.states.len()).any(|st| st != sidx && maps_to_handled(st)) {
         return None;
+    }
+    // In an unresolved multi-layer spec, check `refine_resources` for child states mapped
+    // (directly or transitively) to `handler.state_name`.
+    if !refine_resources.is_empty() {
+        let mut mapped_targets: HashSet<&str> = HashSet::from([handler.state_name.as_str()]);
+        loop {
+            let before_len = mapped_targets.len();
+            for rr in refine_resources.iter().filter(|rr| rr.name == res_name) {
+                for m in &rr.state_maps {
+                    if mapped_targets.contains(m.parent_state.as_str()) {
+                        mapped_targets.insert(m.child_state.as_str());
+                    }
+                }
+            }
+            if mapped_targets.len() == before_len {
+                break;
+            }
+        }
+        if mapped_targets.len() > 1 {
+            return None;
+        }
     }
     let expr = |kind: ExprKind, ty: ValueType| Expr { loc: handler.loc, kind, ty, origin_layer: ev.layer_idx };
     let ident = |name: &str, state: Option<usize>| ExprKind::Ident {
@@ -167,37 +283,40 @@ pub fn rewrite_problems(original: &Spec, optimized: &Spec) -> Vec<String> {
 }
 
 /// Spec-level lookups the flow rewrites need.
-struct SpecNames {
-    /// Action name -> owning system index.
-    action_sys: HashMap<String, Option<usize>>,
-    /// Declared resource names (a `tx locks(Account)` entry may name a whole table).
-    resources: HashSet<String>,
-    /// Action name -> resource type it returns (types `let x = call ...` bindings).
-    returned_resource: HashMap<String, String>,
-    /// Action name -> the cells a call to it may read and write (transitively).
-    calls: CallSummaries,
-    /// Action name -> row type of each parameter.
-    param_types: HashMap<String, Vec<Option<String>>>,
+pub(super) struct SpecNames {
+    pub(super) resolver: ActionResolver,
+    /// Declared resource names and the layers they are declared in (`tx locks(Account)`).
+    resources_by_name: HashMap<String, Vec<usize>>,
+    /// Per `spec.actions` index: the cells a call to it may read and write (transitively).
+    calls: Vec<CallSummary>,
 }
 
 impl SpecNames {
-    fn of(spec: &Spec) -> Self {
-        SpecNames {
-            action_sys: spec.actions.iter().map(|a| (a.name.clone(), a.system_idx)).collect(),
-            resources: spec.resources.iter().map(|r| r.name.clone()).collect(),
-            returned_resource: spec
-                .actions
-                .iter()
-                .filter_map(|a| Some((a.name.clone(), call_effects::row_type_of(a.return_type.as_ref()?)?)))
-                .collect(),
-            calls: call_effects::call_summaries(spec),
-            param_types: call_effects::action_param_types(spec),
+    pub(super) fn of(spec: &Spec) -> Self {
+        let resolver = ActionResolver::of(spec);
+        let calls = call_effects::call_summaries(spec, &resolver);
+        let mut resources_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for r in &spec.resources {
+            resources_by_name.entry(r.name.clone()).or_default().push(r.layer_idx);
         }
+        SpecNames { resolver, resources_by_name, calls }
     }
 
-    /// What a call to `callee` may read and write, in terms of row types.
-    fn call_access(&self, callee: &str) -> CallAccess {
-        CallAccess::of(&self.calls, &self.param_types, callee)
+    /// What a call to `callee` in `(layer_idx, owner_sys)` may read and write, in terms of row types.
+    pub(super) fn call_access(&self, layer_idx: usize, owner_sys: Option<&str>, callee: &str) -> CallAccess {
+        let callee_idx = self.resolver.resolve_action(layer_idx, owner_sys, callee);
+        CallAccess::of(&self.calls, &self.resolver, callee_idx)
+    }
+
+    pub(super) fn returned_resource_of(&self, layer_idx: usize, owner_sys: Option<&str>, callee: &str) -> Option<String> {
+        let callee_idx = self.resolver.resolve_action(layer_idx, owner_sys, callee)?;
+        self.resolver.returned_resource[callee_idx].clone()
+    }
+
+    pub(super) fn resource_visible(&self, layer_idx: usize, name: &str) -> bool {
+        self.resources_by_name
+            .get(name)
+            .is_some_and(|layers| layers.iter().any(|&decl_layer| self.resolver.sees(layer_idx, decl_layer)))
     }
 }
 
@@ -215,21 +334,22 @@ type RowTypes = HashMap<String, String>;
 ///
 /// `entry_checks` are `assume`s that hold when the block starts without being part of it (event
 /// dispatch on the handler's state): they are re-checked under later locks like the block's own.
+#[allow(clippy::too_many_arguments)]
 fn optimize_stmt_block(
     target: &str,
-    owner_sys: Option<usize>,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
     names: &SpecNames,
     entry_types: &RowTypes,
     entry_checks: &[Stmt],
     stmts: &mut Vec<Stmt>,
     changes: &mut Vec<OptChange>,
 ) {
-    fold_constant_ifs(target, owner_sys, names, entry_types, stmts, changes);
-    hoist_cross_system_calls(target, owner_sys, names, entry_types, stmts, changes);
+    fold_constant_ifs(target, flow_layer, owner_sys, names, entry_types, stmts, changes);
+    hoist_cross_system_calls(target, flow_layer, owner_sys, names, entry_types, stmts, changes);
     absorb_spawns_into_tx(target, stmts, changes);
     coalesce_adjacent_txs(target, stmts, changes);
-    recheck_assumes_under_lock(target, names, entry_types, entry_checks, stmts, changes);
-    remove_unused_queries(target, stmts, changes);
+    recheck_assumes_under_lock(target, flow_layer, owner_sys, names, entry_types, entry_checks, stmts, changes);
 }
 
 fn change(pass: &str, target: &str, description: String) -> OptChange {
@@ -243,7 +363,8 @@ fn change(pass: &str, target: &str, description: String) -> OptChange {
 /// clash with a later binding of the same name), so such an `if` is kept as is.
 fn fold_constant_ifs(
     target: &str,
-    owner_sys: Option<usize>,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
     names: &SpecNames,
     entry_types: &RowTypes,
     stmts: &mut Vec<Stmt>,
@@ -266,12 +387,12 @@ fn fold_constant_ifs(
                             format!("Folded constant `if {}` branch", b),
                         ));
                         let mut chosen = if b { then_body } else { else_body };
-                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut chosen, changes);
+                        optimize_stmt_block(target, flow_layer, owner_sys, names, &types, &[], &mut chosen, changes);
                         chosen
                     }
                     _ => {
-                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut then_body, changes);
-                        optimize_stmt_block(target, owner_sys, names, &types, &[], &mut else_body, changes);
+                        optimize_stmt_block(target, flow_layer, owner_sys, names, &types, &[], &mut then_body, changes);
+                        optimize_stmt_block(target, flow_layer, owner_sys, names, &types, &[], &mut else_body, changes);
                         vec![Stmt { loc: st.loc, kind: StmtKind::If { cond, then_body, else_body } }]
                     }
                 }
@@ -279,16 +400,84 @@ fn fold_constant_ifs(
             StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, mut body } => {
                 let mut body_types = types.clone();
                 body_types.insert(var_name.clone(), res_name.clone());
-                optimize_stmt_block(target, owner_sys, names, &body_types, &[], &mut body, changes);
+                optimize_stmt_block(target, flow_layer, owner_sys, names, &body_types, &[], &mut body, changes);
                 vec![Stmt {
                     loc: st.loc,
                     kind: StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body },
                 }]
             }
+            StmtKind::Tx { label, locks, mut body } => {
+                // Inside a `tx`, fold constant `if`s (and recurse into nested blocks inside the `tx`)
+                // without applying top-level transaction-boundary rewrites.
+                fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &types, &mut body, changes);
+                vec![Stmt { loc: st.loc, kind: StmtKind::Tx { label, locks, body } }]
+            }
             other => vec![Stmt { loc: st.loc, kind: other }],
         };
         for st in &produced {
-            bind_row_types(st, names, &mut types);
+            bind_row_types(st, flow_layer, owner_sys, names, &mut types);
+        }
+        folded.append(&mut produced);
+    }
+    *stmts = folded;
+}
+
+/// Folds constant `if`s inside a `tx` body without running top-level out-of-tx passes
+/// (`hoist_cross_system_calls`, `absorb_spawns_into_tx`, `recheck_assumes_under_lock`) that
+/// assume statements sit outside any enclosing transaction.
+fn fold_tx_body_constant_ifs(
+    target: &str,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
+    names: &SpecNames,
+    entry_types: &RowTypes,
+    stmts: &mut Vec<Stmt>,
+    changes: &mut Vec<OptChange>,
+) {
+    let mut types = entry_types.clone();
+    let mut folded = Vec::with_capacity(stmts.len());
+    for st in stmts.drain(..) {
+        let mut produced = match st.kind {
+            StmtKind::If { cond, mut then_body, mut else_body } => {
+                let constant = match cond.kind {
+                    ExprKind::BoolLit(b) => Some(b),
+                    _ => None,
+                };
+                match constant {
+                    Some(b) if block_bindings(if b { &then_body } else { &else_body }).is_empty() => {
+                        changes.push(change(
+                            "DEAD_CODE_ELIMINATION",
+                            target,
+                            format!("Folded constant `if {}` branch", b),
+                        ));
+                        let mut chosen = if b { then_body } else { else_body };
+                        fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &types, &mut chosen, changes);
+                        chosen
+                    }
+                    _ => {
+                        fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &types, &mut then_body, changes);
+                        fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &types, &mut else_body, changes);
+                        vec![Stmt { loc: st.loc, kind: StmtKind::If { cond, then_body, else_body } }]
+                    }
+                }
+            }
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, mut body } => {
+                let mut body_types = types.clone();
+                body_types.insert(var_name.clone(), res_name.clone());
+                fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &body_types, &mut body, changes);
+                vec![Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body },
+                }]
+            }
+            StmtKind::Tx { label, locks, mut body } => {
+                fold_tx_body_constant_ifs(target, flow_layer, owner_sys, names, &types, &mut body, changes);
+                vec![Stmt { loc: st.loc, kind: StmtKind::Tx { label, locks, body } }]
+            }
+            other => vec![Stmt { loc: st.loc, kind: other }],
+        };
+        for st in &produced {
+            bind_row_types(st, flow_layer, owner_sys, names, &mut types);
         }
         folded.append(&mut produced);
     }
@@ -311,7 +500,8 @@ fn fold_constant_ifs(
 ///   would be a lost update.
 fn hoist_cross_system_calls(
     target: &str,
-    owner_sys: Option<usize>,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
     names: &SpecNames,
     entry_types: &RowTypes,
     stmts: &mut Vec<Stmt>,
@@ -321,20 +511,22 @@ fn hoist_cross_system_calls(
     let mut hoisted = Vec::with_capacity(stmts.len());
     for st in stmts.drain(..) {
         let StmtKind::Tx { label, locks, mut body } = st.kind else {
-            bind_row_types(&st, names, &mut types);
+            bind_row_types(&st, flow_layer, owner_sys, names, &mut types);
             hoisted.push(st);
             continue;
         };
-        let locked = LockedTypes::of(&locks, &types, &names.resources);
+        let locked = LockedTypes::of(&locks, &types, flow_layer, names);
         let mut types_in_body = types.clone();
         let movable: Vec<bool> = body
             .iter()
             .map(|s| {
-                let ok = is_cross_system_call(s, owner_sys, &names.action_sys)
+                let ok = is_cross_system_call(s, flow_layer, owner_sys, names)
                     && !binds_lock_variable(s, &locks)
                     && !call_reads_possibly_locked_fields(s, &locked, &types_in_body)
-                    && !names.call_access(callee_of(s)).touches_any_of(&|ty| locked.may_cover(ty));
-                bind_row_types(s, names, &mut types_in_body);
+                    && !names
+                        .call_access(flow_layer, owner_sys, callee_of(s))
+                        .touches_any_of(&|ty| locked.may_cover(ty));
+                bind_row_types(s, flow_layer, owner_sys, names, &mut types_in_body);
                 ok
             })
             .collect();
@@ -434,25 +626,6 @@ fn coalesce_adjacent_txs(target: &str, stmts: &mut Vec<Stmt>, changes: &mut Vec<
     *stmts = coalesced;
 }
 
-/// Pass 6: removes `let x = query ...` when `x` is never read.
-fn remove_unused_queries(target: &str, stmts: &mut Vec<Stmt>, changes: &mut Vec<OptChange>) {
-    let mut used_vars: HashSet<String> = HashSet::new();
-    for st in stmts.iter() {
-        collect_used_vars(st, &mut used_vars);
-    }
-    stmts.retain(|st| match &st.kind {
-        StmtKind::Query { var_name: Some(v), res_name, .. } if !used_vars.contains(v) => {
-            changes.push(change(
-                "DEAD_CODE_ELIMINATION",
-                target,
-                format!("Removed unused read `let {} = query {}`", v, res_name),
-            ));
-            false
-        }
-        _ => true,
-    });
-}
-
 /// Names a statement binds in the enclosing scope: its own `let`, plus those of a `tx` body
 /// (a `tx` is not a lexical scope; `if` and `for` bodies are).
 fn stmt_bindings(st: &Stmt, out: &mut Vec<String>) {
@@ -474,23 +647,23 @@ fn block_bindings(stmts: &[Stmt]) -> Vec<String> {
 }
 
 /// Updates `types` with the row bindings `st` makes visible after it.
-fn bind_row_types(st: &Stmt, names: &SpecNames, types: &mut RowTypes) {
+fn bind_row_types(st: &Stmt, flow_layer: usize, owner_sys: Option<&str>, names: &SpecNames, types: &mut RowTypes) {
     match &st.kind {
         StmtKind::Create { var_name: Some(v), res_name, .. }
         | StmtKind::Upsert { var_name: Some(v), res_name, .. }
         | StmtKind::Query { var_name: Some(v), res_name, .. } => {
             types.insert(v.clone(), res_name.clone());
         }
-        StmtKind::LetCall { var_name, callee, .. } => match names.returned_resource.get(callee) {
+        StmtKind::LetCall { var_name, callee, .. } => match names.returned_resource_of(flow_layer, owner_sys, callee) {
             Some(res_name) => {
-                types.insert(var_name.clone(), res_name.clone());
+                types.insert(var_name.clone(), res_name);
             }
             // Rebinding to a non-resource value shadows any earlier row variable.
             None => {
                 types.remove(var_name);
             }
         },
-        StmtKind::Tx { body, .. } => body.iter().for_each(|s| bind_row_types(s, names, types)),
+        StmtKind::Tx { body, .. } => body.iter().for_each(|s| bind_row_types(s, flow_layer, owner_sys, names, types)),
         _ => {}
     }
 }
@@ -504,12 +677,12 @@ enum LockedTypes {
 
 impl LockedTypes {
     /// A lock is a row variable (its type) or a resource name (the whole table).
-    fn of(locks: &[String], types: &RowTypes, resource_names: &HashSet<String>) -> Self {
+    fn of(locks: &[String], types: &RowTypes, flow_layer: usize, names: &SpecNames) -> Self {
         let mut known = HashSet::new();
         for lock in locks {
             match types.get(lock) {
                 Some(ty) => known.insert(ty.clone()),
-                None if resource_names.contains(lock) => known.insert(lock.clone()),
+                None if names.resource_visible(flow_layer, lock) => known.insert(lock.clone()),
                 None => return LockedTypes::Unknown,
             };
         }
@@ -529,12 +702,15 @@ fn binds_lock_variable(st: &Stmt, locks: &[String]) -> bool {
     matches!(&st.kind, StmtKind::LetCall { var_name, .. } if locks.contains(var_name))
 }
 
-fn is_cross_system_call(st: &Stmt, owner_sys: Option<usize>, action_sys: &HashMap<String, Option<usize>>) -> bool {
+fn is_cross_system_call(st: &Stmt, flow_layer: usize, owner_sys: Option<&str>, names: &SpecNames) -> bool {
     let callee = match &st.kind {
         StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => callee,
         _ => return false,
     };
-    let callee_sys = action_sys.get(callee).copied().flatten();
+    let Some(callee_idx) = names.resolver.resolve_action(flow_layer, owner_sys, callee) else {
+        return false;
+    };
+    let callee_sys = names.resolver.action_owners[callee_idx].as_deref();
     owner_sys.is_some() && callee_sys.is_some() && owner_sys != callee_sys
 }
 
@@ -605,6 +781,8 @@ fn resource_typed_params(params: &[ParamDecl]) -> HashMap<String, String> {
 /// sibling blocks), while `tx` bodies share it (`tx` is not a lexical scope).
 fn canonicalize_lock_order(
     target: &str,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
     names: &SpecNames,
     stmts: &mut [Stmt],
     local_types: &mut HashMap<String, String>,
@@ -617,23 +795,25 @@ fn canonicalize_lock_order(
             | StmtKind::Query { var_name: Some(v), res_name, .. } => {
                 local_types.insert(v.clone(), res_name.clone());
             }
-            StmtKind::LetCall { var_name, callee, .. } => match names.returned_resource.get(callee) {
-                Some(res_name) => {
-                    local_types.insert(var_name.clone(), res_name.clone());
+            StmtKind::LetCall { var_name, callee, .. } => {
+                match names.returned_resource_of(flow_layer, owner_sys, callee) {
+                    Some(res_name) => {
+                        local_types.insert(var_name.clone(), res_name);
+                    }
+                    // Rebinding to a non-resource value shadows any earlier row variable.
+                    None => {
+                        local_types.remove(var_name);
+                    }
                 }
-                // Rebinding to a non-resource value shadows any earlier row variable.
-                None => {
-                    local_types.remove(var_name);
-                }
-            },
+            }
             StmtKind::ForQuery { var_name, res_name, body, .. } => {
                 let mut body_types = local_types.clone();
                 body_types.insert(var_name.clone(), res_name.clone());
-                canonicalize_lock_order(target, names, body, &mut body_types, changes);
+                canonicalize_lock_order(target, flow_layer, owner_sys, names, body, &mut body_types, changes);
             }
             StmtKind::If { then_body, else_body, .. } => {
-                canonicalize_lock_order(target, names, then_body, &mut local_types.clone(), changes);
-                canonicalize_lock_order(target, names, else_body, &mut local_types.clone(), changes);
+                canonicalize_lock_order(target, flow_layer, owner_sys, names, then_body, &mut local_types.clone(), changes);
+                canonicalize_lock_order(target, flow_layer, owner_sys, names, else_body, &mut local_types.clone(), changes);
             }
             StmtKind::Tx { locks, label, body } => {
                 if locks.len() > 1 {
@@ -655,7 +835,7 @@ fn canonicalize_lock_order(
                         });
                     }
                 }
-                canonicalize_lock_order(target, names, body, local_types, changes);
+                canonicalize_lock_order(target, flow_layer, owner_sys, names, body, local_types, changes);
             }
             _ => {}
         }
@@ -713,8 +893,11 @@ impl PendingRecheck {
 /// - no statement since the assume rebound a name it uses or may have written a field it
 ///   reads (e.g. an earlier `tx` that set `t.state = Done`). Otherwise the copy re-checks a
 ///   condition this flow itself made false, and the tx could never succeed.
+#[allow(clippy::too_many_arguments)]
 fn recheck_assumes_under_lock(
     target: &str,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
     names: &SpecNames,
     entry_types: &RowTypes,
     entry_checks: &[Stmt],
@@ -776,9 +959,9 @@ fn recheck_assumes_under_lock(
             _ => {}
         }
         let mut effects = StmtEffects::default();
-        collect_effects(st, names, &mut types.clone(), &mut effects);
+        collect_effects(st, flow_layer, owner_sys, names, &mut types.clone(), &mut effects);
         pending.retain(|check| check.survives(&effects));
-        bind_row_types(st, names, &mut types);
+        bind_row_types(st, flow_layer, owner_sys, names, &mut types);
         if stmt_contains_call(st) {
             seen_yield = true;
         }
@@ -840,11 +1023,18 @@ struct StmtEffects {
 
 /// `types` are the row types in scope before `st`; nested bindings are tracked so writes
 /// through them get their type.
-fn collect_effects(st: &Stmt, names: &SpecNames, types: &mut RowTypes, out: &mut StmtEffects) {
+fn collect_effects(
+    st: &Stmt,
+    flow_layer: usize,
+    owner_sys: Option<&str>,
+    names: &SpecNames,
+    types: &mut RowTypes,
+    out: &mut StmtEffects,
+) {
     let block = |body: &[Stmt], types: &mut RowTypes, out: &mut StmtEffects| {
         for s in body {
-            collect_effects(s, names, types, out);
-            bind_row_types(s, names, types);
+            collect_effects(s, flow_layer, owner_sys, names, types, out);
+            bind_row_types(s, flow_layer, owner_sys, names, types);
         }
     };
     match &st.kind {
@@ -853,9 +1043,9 @@ fn collect_effects(st: &Stmt, names: &SpecNames, types: &mut RowTypes, out: &mut
         }
         StmtKind::Delete { .. } => out.deletes = true,
         // The callee may write cells of the rows passed to it and of rows it finds itself.
-        StmtKind::Call { callee, .. } => out.add_call_writes(&names.call_access(callee)),
+        StmtKind::Call { callee, .. } => out.add_call_writes(&names.call_access(flow_layer, owner_sys, callee)),
         StmtKind::LetCall { var_name, callee, .. } => {
-            out.add_call_writes(&names.call_access(callee));
+            out.add_call_writes(&names.call_access(flow_layer, owner_sys, callee));
             out.bound.insert(var_name.clone());
         }
         StmtKind::Create { var_name, .. } | StmtKind::Query { var_name, .. } => {
@@ -944,25 +1134,46 @@ fn stmt_contains_call(st: &Stmt) -> bool {
     }
 }
 
-fn optimize_indexes(spec: &mut Spec, changes: &mut Vec<OptChange>) {
-    // Collect all queried column sets per resource
-    let mut needed: Vec<(String, Vec<String>, SrcLoc)> = Vec::new();
+fn index_covers_cols(ix: &IndexDecl, uniq_cols: &[String]) -> bool {
+    let mut matched = 0usize;
+    for c in &ix.columns {
+        if uniq_cols.contains(c) {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched == uniq_cols.len()
+}
+
+fn optimize_indexes(spec: &mut Spec, resolver: &ActionResolver, changes: &mut Vec<OptChange>) {
+    // Collect all queried column sets per resource along with the layer that wrote the query.
+    let mut needed: Vec<(String, Vec<String>, SrcLoc, usize)> = Vec::new();
     for act in &spec.actions {
         for br in &act.branches {
-            collect_needed_indexes(&br.body, &mut needed);
+            collect_needed_indexes(&br.body, br.layer_idx, &mut needed);
+        }
+    }
+    for ra in &spec.refine_actions {
+        for br in &ra.branches {
+            collect_needed_indexes(&br.body, br.layer_idx, &mut needed);
         }
     }
     for ev in &spec.events {
         for h in &ev.handlers {
-            collect_needed_indexes(&h.body, &mut needed);
+            collect_needed_indexes(&h.body, ev.layer_idx, &mut needed);
         }
     }
 
-    for (res_name, cols, loc) in needed {
+    for (res_name, cols, loc, query_layer) in needed {
         if cols.is_empty() {
             continue;
         }
-        let Some(res) = spec.resources.iter_mut().find(|r| r.name == res_name) else {
+        let Some(ridx) = spec
+            .resources
+            .iter()
+            .position(|r| r.name == res_name && resolver.sees(query_layer, r.layer_idx))
+        else {
             continue;
         };
         let mut uniq_cols = Vec::new();
@@ -971,28 +1182,70 @@ fn optimize_indexes(spec: &mut Spec, changes: &mut Vec<OptChange>) {
                 uniq_cols.push(c);
             }
         }
-        let covered = res.indexes.iter().any(|ix| {
-            let mut matched = 0usize;
-            for c in &ix.columns {
-                if uniq_cols.contains(c) {
-                    matched += 1;
-                } else {
-                    break;
-                }
-            }
-            matched == uniq_cols.len()
+
+        // Verify every column exists on the resource or on a `refine resource` visible in `query_layer`.
+        let col_visible = |col: &str| -> bool {
+            col == "state"
+                || spec.resources[ridx].fields.iter().any(|f| f.name == col)
+                || spec.refine_resources.iter().any(|rr| {
+                    rr.name == res_name
+                        && resolver.sees(query_layer, rr.layer_idx)
+                        && rr.added_fields.iter().any(|f| f.name == col)
+                })
+        };
+        if !uniq_cols.iter().all(|c| col_visible(c)) {
+            continue;
+        }
+
+        // Check coverage across both the base resource and any `refine resource` in `query_layer` or its ancestors.
+        let covered_on_base = spec.resources[ridx].indexes.iter().any(|ix| index_covers_cols(ix, &uniq_cols));
+        let covered_on_refinement = spec.refine_resources.iter().any(|rr| {
+            rr.name == res_name
+                && resolver.sees(query_layer, rr.layer_idx)
+                && rr.added_indexes.iter().any(|ix| index_covers_cols(ix, &uniq_cols))
         });
-        if !covered {
-            changes.push(OptChange {
-                pass: "AUTO_ADD_INDEX".to_string(),
-                target: format!("resource {}", res.name),
-                description: format!("Added `index ({})` to cover slow read", uniq_cols.join(", ")),
-            });
-            res.indexes.push(IndexDecl {
-                is_unique: false,
-                columns: uniq_cols,
-                loc,
-            });
+        if covered_on_base || covered_on_refinement {
+            continue;
+        }
+
+        let all_cols_on_base = uniq_cols
+            .iter()
+            .all(|c| c == "state" || spec.resources[ridx].fields.iter().any(|f| &f.name == c));
+
+        changes.push(OptChange {
+            pass: "AUTO_ADD_INDEX".to_string(),
+            target: format!("resource {}", res_name),
+            description: format!("Added `index ({})` to cover slow read", uniq_cols.join(", ")),
+        });
+        let new_ix = IndexDecl {
+            is_unique: false,
+            columns: uniq_cols,
+            loc,
+        };
+        if all_cols_on_base {
+            spec.resources[ridx].indexes.push(new_ix);
+        } else {
+            // At least one column was added by `refine resource` below the base resource's layer:
+            // attach the index to `refine resource` in `query_layer` so ancestor views never
+            // reference lower-layer fields.
+            let ql = resolver.clamp_layer(query_layer);
+            if let Some(rr) = spec
+                .refine_resources
+                .iter_mut()
+                .find(|rr| rr.name == res_name && rr.layer_idx == ql)
+            {
+                rr.added_indexes.push(new_ix);
+            } else {
+                spec.refine_resources.push(RefineResourceDecl {
+                    name: res_name,
+                    loc,
+                    added_states: Vec::new(),
+                    state_maps: Vec::new(),
+                    added_fields: Vec::new(),
+                    added_indexes: vec![new_ix],
+                    layer_idx: ql,
+                });
+            }
         }
     }
 
@@ -1023,33 +1276,84 @@ fn optimize_indexes(spec: &mut Spec, changes: &mut Vec<OptChange>) {
         }
         res.indexes = keep;
     }
+
+    // Also prune strictly redundant non-unique prefix indexes inside `refine resource` blocks.
+    let rr_snapshot = spec.refine_resources.clone();
+    for (rr_idx, rr) in spec.refine_resources.iter_mut().enumerate() {
+        let ancestor_indexes: Vec<&IndexDecl> = spec
+            .resources
+            .iter()
+            .filter(|r| r.name == rr.name && resolver.sees(rr.layer_idx, r.layer_idx))
+            .flat_map(|r| r.indexes.iter())
+            .chain(
+                rr_snapshot
+                    .iter()
+                    .enumerate()
+                    .filter(|(other_rr_idx, other_rr)| {
+                        *other_rr_idx != rr_idx
+                            && other_rr.name == rr.name
+                            && (other_rr.layer_idx != rr.layer_idx || *other_rr_idx < rr_idx)
+                            && resolver.sees(rr.layer_idx, other_rr.layer_idx)
+                    })
+                    .flat_map(|(_, other_rr)| other_rr.added_indexes.iter()),
+            )
+            .collect();
+        let local_snapshot = rr.added_indexes.clone();
+        let mut keep = Vec::new();
+        for (i, ix) in local_snapshot.iter().enumerate() {
+            let covered_by_ancestor = !ix.is_unique
+                && ancestor_indexes
+                    .iter()
+                    .any(|other| other.columns.len() >= ix.columns.len() && other.columns.starts_with(&ix.columns));
+            let covered_locally = !ix.is_unique
+                && local_snapshot.iter().enumerate().any(|(j, other)| {
+                    i != j
+                        && other.columns.len() >= ix.columns.len()
+                        && (other.columns.len() > ix.columns.len() || j < i || other.is_unique)
+                        && other.columns.starts_with(&ix.columns)
+                });
+            if covered_by_ancestor || covered_locally {
+                changes.push(OptChange {
+                    pass: "PRUNE_REDUNDANT_INDEX".to_string(),
+                    target: format!("resource {}", rr.name),
+                    description: format!(
+                        "Removed redundant `index ({})` (already covered by a wider index)",
+                        ix.columns.join(", ")
+                    ),
+                });
+            } else {
+                keep.push(ix.clone());
+            }
+        }
+        rr.added_indexes = keep;
+    }
 }
 
-fn collect_needed_indexes(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>, SrcLoc)>) {
+fn collect_needed_indexes(stmts: &[Stmt], query_layer: usize, out: &mut Vec<(String, Vec<String>, SrcLoc, usize)>) {
     for st in stmts {
         match &st.kind {
             StmtKind::Query {
                 res_name,
                 filter_cols,
                 ..
-            } => out.push((res_name.clone(), filter_cols.clone(), st.loc)),
+            } => out.push((res_name.clone(), filter_cols.clone(), st.loc, query_layer)),
             StmtKind::ForQuery {
                 res_name,
                 filter_cols,
                 body,
                 ..
             } => {
-                out.push((res_name.clone(), filter_cols.clone(), st.loc));
-                collect_needed_indexes(body, out);
+                out.push((res_name.clone(), filter_cols.clone(), st.loc, query_layer));
+                collect_needed_indexes(body, query_layer, out);
             }
-            StmtKind::Tx { body, .. } => collect_needed_indexes(body, out),
+            StmtKind::Tx { body, .. } => collect_needed_indexes(body, query_layer, out),
             StmtKind::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_needed_indexes(then_body, out);
-                collect_needed_indexes(else_body, out);
+                collect_needed_indexes(then_body, query_layer, out);
+                collect_needed_indexes(else_body, query_layer, out);
             }
             _ => {}
         }
@@ -1066,73 +1370,6 @@ fn block_has_mutation(stmts: &[Stmt]) -> bool {
                 | StmtKind::Delete { .. }
         )
     })
-}
-
-fn collect_used_vars(st: &Stmt, out: &mut HashSet<String>) {
-    match &st.kind {
-        StmtKind::LetCall { args, .. }
-        | StmtKind::Call { args, .. }
-        | StmtKind::Spawn { args, .. } => {
-            for a in args {
-                collect_expr_vars(a, out);
-            }
-        }
-        StmtKind::Assign {
-            target_name, value, ..
-        } => {
-            out.insert(target_name.clone());
-            collect_expr_vars(value, out);
-        }
-        StmtKind::Create { fields, .. } | StmtKind::Upsert { fields, .. } => {
-            for (_, v) in fields {
-                collect_expr_vars(v, out);
-            }
-        }
-        StmtKind::Delete { target_name, by_key } => {
-            if let Some(k) = by_key {
-                collect_expr_vars(k, out);
-            } else {
-                out.insert(target_name.clone());
-            }
-        }
-        StmtKind::Return { value } => collect_expr_vars(value, out),
-        StmtKind::Assume { cond } => collect_expr_vars(cond, out),
-        StmtKind::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            collect_expr_vars(cond, out);
-            for s in then_body {
-                collect_used_vars(s, out);
-            }
-            for s in else_body {
-                collect_used_vars(s, out);
-            }
-        }
-        StmtKind::Tx { locks, body, .. } => {
-            for l in locks {
-                out.insert(l.clone());
-            }
-            for s in body {
-                collect_used_vars(s, out);
-            }
-        }
-        StmtKind::ForQuery { filter_values, body, .. } => {
-            collect_filter_vars(filter_values, out);
-            for s in body {
-                collect_used_vars(s, out);
-            }
-        }
-        // A query's filter values can read earlier bindings (`by(src == a.k)`).
-        StmtKind::Query { filter_values, .. } => collect_filter_vars(filter_values, out),
-    }
-}
-
-fn collect_filter_vars(filter_values: &[Option<Expr>], out: &mut HashSet<String>) {
-    for value in filter_values.iter().flatten() {
-        collect_expr_vars(value, out);
-    }
 }
 
 fn collect_expr_vars(e: &Expr, out: &mut HashSet<String>) {
@@ -1290,17 +1527,12 @@ system Payments
     }
 
     #[test]
-    fn dead_query_elimination_counts_uses_in_query_filters() {
+    fn unused_queries_are_preserved_because_they_guard_not_found() {
         let (body, changes) = optimize_flow(
-            "let a = query Account by(balance == amount)\n let b = query Account by(balance == a.balance)\n tx locks(b) {\n b.balance = 1\n }",
+            "let a = query Account by(balance == amount)\n tx locks(acc) {\n acc.balance = 1\n }",
         );
         assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
         assert!(matches!(&body[0].kind, StmtKind::Query { var_name: Some(v), .. } if v == "a"));
-        // Uses in a `for` filter and in a nested block count too.
-        let (_, changes) = optimize_flow(
-            "let a = query Account by(balance == amount)\n if amount > 0 {\n for t2 in query Transfer by(state == a.balance) {\n }\n }",
-        );
-        assert_eq!(count_pass(&changes, "DEAD_CODE_ELIMINATION"), 0, "{changes:?}");
     }
 
     #[test]
@@ -1707,15 +1939,110 @@ system Core
     }
 
     #[test]
-    fn effect_trace_rejects_a_changed_query_filter() {
+    fn effect_trace_rejects_a_changed_or_dropped_query() {
         let pay = |key: &str, extra: &str| {
             format!(
                 "action Pay(x: int, y: int) {{\n    on Ok {{\n        let a = query Account by(k == {key})\n{extra}\n        tx \"T\" locks(a) {{\n            a.balance = 0\n        }}\n    }}\n}}\n"
             )
         };
         assert_eq!(hand_rewrite_problems(&pay("x", ""), &pay("y", "")).len(), 1);
-        // Removing a query nothing uses is still fine.
-        assert!(hand_rewrite_problems(&pay("x", "        let b = query Account by(k == y)"), &pay("x", "")).is_empty());
+        // Dropping an unused query is also rejected because `query` terminates with `NotFound` when no row matches.
+        assert_eq!(hand_rewrite_problems(&pay("x", "        let b = query Account by(k == y)"), &pay("x", "")).len(), 1);
+    }
+
+    #[test]
+    fn header_calls_are_tracked_for_hoisting_recheck_and_effect_trace() {
+        // `Ledger.ViaHeader` calls `Ledger.Freeze` only via its action header `calls` list.
+        // Calling `Ledger.ViaHeader(acc)` therefore touches & mutates `Account.state`, so it must
+        // neither be hoisted out of `tx locks(acc)` nor have `assume acc.state == Active` copied past it.
+        let src = format!(
+            "{PRELUDE}\n\
+             action Ledger.ViaHeader() calls Ledger.Freeze {{\n    on Ok\n}}\n\
+             action Payments.TryHoist(acc: Account) {{\n    on Ok {{\n        tx \"T\" locks(acc) {{\n            call Ledger.ViaHeader()\n            acc.balance = 1\n        }}\n    }}\n}}\n\
+             action Payments.TryRecheck(acc: Account) {{\n    on Ok {{\n        assume acc.state == Active\n        call Ledger.ViaHeader()\n        tx \"W\" locks(acc) {{\n            acc.balance = 2\n        }}\n    }}\n}}\n"
+        );
+        let mut spec = resolved_spec("hdr.bspec", &src).expect("valid spec");
+        let original = spec.clone();
+        let changes = optimize_spec(&mut spec);
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 0, "{changes:?}");
+        assert_eq!(count_pass(&changes, "RECHECK_UNDER_LOCK"), 0, "{changes:?}");
+        assert!(rewrite_problems(&original, &spec).is_empty());
+
+        // Dropping an action-level or event-level header `calls` is caught by `effect_trace`.
+        let with_hdr = format!(
+            "{REWRITE_CASE_PRELUDE}\n\
+             action Helper(a: Account) {{ on Ok }}\n\
+             action Main(a: Account) calls Helper {{ on Ok }}\n\
+             event Ev(a: Account) calls Helper {{ on Active on Frozen }}\n"
+        );
+        let dropped_act_hdr = with_hdr.replace("action Main(a: Account) calls Helper", "action Main(a: Account)");
+        let dropped_ev_hdr = with_hdr.replace("event Ev(a: Account) calls Helper", "event Ev(a: Account)");
+        let orig = resolved_spec("h1.bspec", &with_hdr).unwrap();
+        assert_eq!(rewrite_problems(&orig, &resolved_spec("h2.bspec", &dropped_act_hdr).unwrap()).len(), 1);
+        assert_eq!(rewrite_problems(&orig, &resolved_spec("h3.bspec", &dropped_ev_hdr).unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn unresolved_multilayer_spec_optimizes_refinements_and_attaches_indexes_to_right_layer() {
+        let src = r#"
+layer base
+system Core
+system Ops
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Ops.Ping(n: int) { on ResourceUnavailable on Timeout on Ok }
+system Core
+action Run(a: Account) {
+    on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
+    on RuleViolation("E1") {
+        tx "t1" locks(a) { if true { a.balance = 1 } }
+    }
+    on RuleViolation("E2") {
+        tx "t2" locks(a) { a.balance = 2 }
+    }
+    on Ok
+}
+
+layer leaf refines base
+refine resource Account {
+    tier : int
+}
+refine action Run {
+    on Ok {
+        let q = query Account by(tier == 1)
+        tx "w" locks(a) {
+            call Ops.Ping(1)
+            a.balance = 0
+        }
+    }
+}
+"#;
+        let mut spec = Spec::default();
+        parser::parse_into_spec("ml.bspec", src, &mut spec).expect("parses");
+        let original = spec.clone();
+        let changes = optimize_spec(&mut spec);
+
+        // 1. Constant `if true` inside `tx` in `on RuleViolation("E1")` was folded, with subcode in target.
+        assert!(
+            changes.iter().any(|c| c.pass == "DEAD_CODE_ELIMINATION" && c.target.contains("on RuleViolation(\"E1\")")),
+            "{changes:?}"
+        );
+        // 2. Cross-system call inside `refine action Run` was hoisted.
+        assert_eq!(count_pass(&changes, "HOIST_CROSS_SYSTEM_CALL"), 1, "{changes:?}");
+        // 3. Index on lower-layer field `tier` was attached to `refine resource Account` in `leaf`, NOT base `resource Account`.
+        assert!(spec.resources[0].indexes.is_empty(), "base resource must not get lower-layer index: {:?}", spec.resources[0].indexes);
+        assert_eq!(spec.refine_resources[0].added_indexes.len(), 1);
+        assert_eq!(spec.refine_resources[0].added_indexes[0].columns, vec!["tier".to_string()]);
+        // 4. Effect trace over unresolved spec accepts the rewrite, and BOTH base and leaf views resolve & pass sema!
+        assert!(rewrite_problems(&original, &spec).is_empty(), "{:?}", rewrite_problems(&original, &spec));
+        for view in ["base", "leaf"] {
+            let mut v = spec.clone();
+            crate::layers::resolve_layers("ml.bspec", &mut v, Some(view)).expect("resolves");
+            crate::sema::sema_check("ml.bspec", &mut v).expect("passes sema");
+        }
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             }
         }
     }
+    check_http_routes(names, spec, &mut errors);
     for ev in &mut spec.events {
         for p in &mut ev.params {
             resolve_type(names, p.loc, &mut p.ty, &res_names, &mut errors);
@@ -598,6 +599,155 @@ fn check_parameter_names(names: &SourceNames, ctx: &LookupCtx, spec: &Spec, erro
     }
 }
 
+/// Validates action `http <METHOD> "<path>"` bindings: allowed method, path syntax,
+/// `{param}` bindings and types, and duplicate routes within the same system.
+fn check_http_routes(names: &SourceNames, spec: &Spec, errors: &mut Vec<String>) {
+    let mut seen_routes: Vec<(Option<usize>, String, String, String, SrcLoc)> = Vec::new();
+    for act in &spec.actions {
+        let (Some(method), Some(path)) = (&act.http_method, &act.http_path) else {
+            continue;
+        };
+        let method_ok = matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE");
+        if !method_ok {
+            errors.push(fmt_err(
+                names,
+                act.loc,
+                format!(
+                    "action '{}' has unsupported HTTP method '{}' (expected GET, POST, PUT, PATCH, or DELETE)",
+                    act.name, method
+                ),
+            ));
+        }
+        if !path.starts_with('/') {
+            errors.push(fmt_err(
+                names,
+                act.loc,
+                format!("HTTP path '{}' on action '{}' must start with '/'", path, act.name),
+            ));
+            continue;
+        }
+        if path.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '"') {
+            errors.push(fmt_err(
+                names,
+                act.loc,
+                format!(
+                    "HTTP path '{}' on action '{}' must not contain whitespace, quotes, backslashes, or control characters",
+                    path, act.name
+                ),
+            ));
+            continue;
+        }
+
+        let mut norm_path = String::new();
+        let mut seen_placeholders: Vec<String> = Vec::new();
+        let mut braces_ok = true;
+        let mut chars = path.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '}' {
+                braces_ok = false;
+                break;
+            }
+            if ch != '{' {
+                norm_path.push(ch);
+                continue;
+            }
+            let mut pname = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == '{' {
+                    braces_ok = false;
+                    break;
+                }
+                if inner == '}' {
+                    closed = true;
+                    break;
+                }
+                pname.push(inner);
+            }
+            if !braces_ok || !closed {
+                braces_ok = false;
+                break;
+            }
+            norm_path.push_str("{}");
+            if pname.is_empty() {
+                errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!("HTTP path '{}' on action '{}' has an empty '{{}}' parameter placeholder", path, act.name),
+                ));
+                continue;
+            }
+            if crate::validate::identifier("HTTP path parameter", &pname).is_err() {
+                errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!("HTTP path parameter '{{{}}}' on action '{}' is not a valid identifier", pname, act.name),
+                ));
+                continue;
+            }
+            if seen_placeholders.contains(&pname) {
+                errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!("duplicate HTTP path parameter '{{{}}}' on action '{}'", pname, act.name),
+                ));
+            } else {
+                seen_placeholders.push(pname.clone());
+            }
+            match act.params.iter().find(|p| p._name == pname) {
+                None => errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!(
+                        "HTTP path parameter '{{{}}}' on action '{}' is not a declared parameter",
+                        pname, act.name
+                    ),
+                )),
+                Some(p) if p.ty == ValueType::Bool => errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!(
+                        "HTTP path parameter '{{{}}}' on action '{}' cannot have type 'bool' (expected int, key, Actor, or a resource type)",
+                        pname, act.name
+                    ),
+                )),
+                Some(_) => {}
+            }
+        }
+
+        if !braces_ok {
+            errors.push(fmt_err(
+                names,
+                act.loc,
+                format!("HTTP path '{}' on action '{}' has unbalanced '{{...}}' braces", path, act.name),
+            ));
+            continue;
+        }
+
+        if method_ok {
+            if let Some((_, _, _, prev_act, prev_loc)) = seen_routes
+                .iter()
+                .find(|(sys, m, np, _, _)| *sys == act.system_idx && m == method && np == &norm_path)
+            {
+                errors.push(fmt_err(
+                    names,
+                    act.loc,
+                    format!(
+                        "duplicate HTTP route `{} \"{}\"` on action '{}' (conflicts with action '{}' at {})",
+                        method,
+                        path,
+                        act.name,
+                        prev_act,
+                        names.at(*prev_loc)
+                    ),
+                ));
+            } else {
+                seen_routes.push((act.system_idx, method.clone(), norm_path, act.name.clone(), act.loc));
+            }
+        }
+    }
+}
+
 fn resolve_type(
     names: &SourceNames,
     loc: SrcLoc,
@@ -919,8 +1069,9 @@ fn check_expr(
             *state_res_idx = None;
             *state_val_idx = None;
             *system_idx = None;
-            // A state only a lower layer adds to the resource is no state in the writer's view.
+            // A state or system only a lower layer declares is no state/system in the writer's view.
             let state_below = |ridx: usize| ctx.members.state_only_below(&ctx.resources[ridx].name, name, writer);
+            let sys_below = ctx.members.system_only_below(name, writer);
             if let Some(t) = sc.lookup(name) {
                 t.clone()
             } else if expected_state_res.is_some_and(state_below) {
@@ -930,11 +1081,15 @@ fn check_expr(
                 *state_res_idx = Some(ridx);
                 *state_val_idx = Some(sidx);
                 ValueType::State { res_idx: ridx }
-            } else if let Some(sidx) = ctx.systems.iter().position(|s| s == name) {
-                *system_idx = Some(sidx);
+            } else if !sys_below && ctx.systems.iter().any(|s| s == name) {
+                *system_idx = ctx.systems.iter().position(|s| s == name);
                 ValueType::Actor
             } else if expected_state_res.is_some() {
-                errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
+                if sys_below {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("system", name)));
+                } else {
+                    errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));
+                }
                 ValueType::Unknown
             } else {
                 let mut found = Vec::new();
@@ -955,6 +1110,9 @@ fn check_expr(
                     ValueType::State { res_idx: ridx }
                 } else if found.len() > 1 {
                     errors.push(fmt_err(names, loc, format!("ambiguous state literal '{}'", name)));
+                    ValueType::Unknown
+                } else if sys_below {
+                    errors.push(fmt_err(names, loc, lower_layer_member_error("system", name)));
                     ValueType::Unknown
                 } else {
                     errors.push(fmt_err(names, loc, format!("undefined identifier '{}'", name)));

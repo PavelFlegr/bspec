@@ -15,7 +15,7 @@ mod validate;
 mod verify;
 mod web;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -37,9 +37,9 @@ fn print_usage() {
     eprintln_lossy!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
     eprintln_lossy!("  bspec-rs compile  [--target zig] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] [--solver builtin|z3] <file1.bspec> [...]");
     eprintln_lossy!("  bspec-rs import-openapi <spec.json|spec.yaml> --system <Name> [--out <file.bspec>]");
-    eprintln_lossy!("  bspec-rs optimize [--layer <name>] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
+    eprintln_lossy!("  bspec-rs optimize [--layer <name>] [--out <file> | --in-place] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
     eprintln_lossy!("  bspec-rs diff     [--layer <name>] [--solver builtin|z3] <old.bspec> <new.bspec>");
-    eprintln_lossy!("  bspec-rs migrate  <old.bspec> <new.bspec> [--out <dir>]");
+    eprintln_lossy!("  bspec-rs migrate  [--layer <name>] <old.bspec> <new.bspec> [--out <dir>]");
     eprintln_lossy!("  bspec-rs load     [--db bspec.db] <file1.bspec> [file2.bspec ...]");
     eprintln_lossy!("  bspec-rs serve    [--port 8080] [--db bspec.db]");
 }
@@ -147,9 +147,9 @@ fn load_or_exit(path: &str) -> ast::Spec {
     spec
 }
 
-/// Parses `path` and resolves it to the view of `layer` (deepest leaf if `None`).
-fn load_resolved_or_exit(path: &str, layer: Option<&str>) -> ast::Spec {
-    let mut spec = load_or_exit(path);
+/// Resolves an already-parsed `Spec` to the view of `layer` (only leaf if `None`); exits on error.
+fn resolve_loaded_or_exit(path: &str, parsed: &ast::Spec, layer: Option<&str>) -> ast::Spec {
+    let mut spec = parsed.clone();
     let mut errors = layers::resolve_layers(path, &mut spec, layer).err().unwrap_or_default();
     if errors.is_empty() {
         errors = sema::sema_check(path, &mut spec).err().unwrap_or_default();
@@ -161,6 +161,41 @@ fn load_resolved_or_exit(path: &str, layer: Option<&str>) -> ast::Spec {
         process::exit(EXIT_ERROR);
     }
     spec
+}
+
+/// Resolves a single target view (`target_layer` or the sole leaf view) and, when
+/// `target_layer` is `None`, also sema-checks every inner layer view so broken ancestor
+/// layers are caught consistently across `check`, `compile`, and `optimize`.
+fn resolve_single_view_or_exit(path: &str, parsed: &ast::Spec, target_layer: Option<&str>) -> ast::Spec {
+    let mut view_spec = parsed.clone();
+    if let Err(errs) = layers::resolve_layers(path, &mut view_spec, target_layer) {
+        for e in errs {
+            eprintln_lossy!("{}", e);
+        }
+        process::exit(EXIT_ERROR);
+    }
+    let mut view_errors = ViewErrors::default();
+    let mut view_idx = 0usize;
+    if target_layer.is_none() {
+        for inner in inner_layer_names(parsed) {
+            let display_name = format!("{} [layer={}]", path, inner);
+            if let Err(errs) = resolve_and_check_view(&display_name, parsed, Some(&inner)) {
+                view_errors.add_view(view_idx, errs);
+                view_idx += 1;
+            }
+        }
+    }
+    if let Err(errs) = sema::sema_check(path, &mut view_spec) {
+        view_errors.add_view(view_idx, errs);
+    }
+    let messages = view_errors.into_messages();
+    if !messages.is_empty() {
+        for e in messages {
+            eprintln_lossy!("{}", e);
+        }
+        process::exit(EXIT_ERROR);
+    }
+    view_spec
 }
 
 /// Names of the layers a spec declares (none for an unlayered spec).
@@ -394,7 +429,9 @@ fn change_origin(spec: &ast::Spec, change: &diff::BreakingChange) -> Vec<ast::Sr
 /// reported once; changes with the same text about different declarations (each leaf removing
 /// its own `T`) are reported separately.
 fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewChange> {
-    let (pairs, removed_layers) = match diff_view_pairs(&load_or_exit(old_path), &load_or_exit(new_path), layer) {
+    let old_parsed = load_or_exit(old_path);
+    let new_parsed = load_or_exit(new_path);
+    let (pairs, removed_layers) = match diff_view_pairs(&old_parsed, &new_parsed, layer) {
         Ok(found) => found,
         Err(e) => {
             eprintln_lossy!("{}: {}", new_path, e);
@@ -415,11 +452,17 @@ fn diff_views(old_path: &str, new_path: &str, layer: Option<&str>) -> Vec<ViewCh
     type Origin = (Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>);
     let mut seen: Vec<(diff::BreakingChange, Origin)> = Vec::new();
     let loc_key = |locs: Vec<ast::SrcLoc>| locs.into_iter().map(|l| (l.file, l.line, l.col)).collect::<Vec<_>>();
+    let mut old_cache: HashMap<Option<String>, ast::Spec> = HashMap::new();
+    let mut new_cache: HashMap<Option<String>, ast::Spec> = HashMap::new();
     for pair in pairs {
-        let old_spec = load_resolved_or_exit(old_path, pair.old.as_deref());
-        let new_spec = load_resolved_or_exit(new_path, pair.new.as_deref());
-        for c in diff::diff_specs(&old_spec, &new_spec) {
-            let origin = (loc_key(change_origin(&old_spec, &c)), loc_key(change_origin(&new_spec, &c)));
+        let old_spec = old_cache
+            .entry(pair.old.clone())
+            .or_insert_with(|| resolve_loaded_or_exit(old_path, &old_parsed, pair.old.as_deref()));
+        let new_spec = new_cache
+            .entry(pair.new.clone())
+            .or_insert_with(|| resolve_loaded_or_exit(new_path, &new_parsed, pair.new.as_deref()));
+        for c in diff::diff_specs(old_spec, new_spec) {
+            let origin = (loc_key(change_origin(old_spec, &c)), loc_key(change_origin(new_spec, &c)));
             if !seen.iter().any(|(seen_change, seen_origin)| seen_change == &c && seen_origin == &origin) {
                 changes.push(ViewChange { change: c.clone(), view: pair.label() });
                 seen.push((c, origin));
@@ -503,9 +546,9 @@ fn run_command() {
                         eprintln_lossy!("error: failed to write '{}': {}", op, e);
                         process::exit(EXIT_ERROR);
                     }
-                    report::write_stdout_or_exit(&format!("Imported {} -> {} (system={})\n", sp, op, sys), EXIT_ERROR);
+                    report::write_stdout_or_exit(&format!("Imported {} -> {} (system={})\n", sp, op, sys), 0);
                 } else {
-                    report::write_stdout_or_exit(&bspec_src, EXIT_ERROR);
+                    report::write_stdout_or_exit(&bspec_src, 0);
                 }
             }
             Err(e) => {
@@ -552,27 +595,16 @@ fn run_command() {
         if target != "zig" {
             usage_error(&format!("unsupported target '{}' (supported: zig)", target));
         }
-        let mut spec = ast::Spec::default();
+        let mut raw_spec = ast::Spec::default();
         let mut visited = HashSet::new();
         for p in &paths {
-            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut raw_spec) {
                 eprintln_lossy!("{}", e);
                 process::exit(EXIT_ERROR);
             }
         }
         let label = paths[0].clone();
-        if let Err(errs) = layers::resolve_layers(&label, &mut spec, target_layer.as_deref()) {
-            for e in errs {
-                eprintln_lossy!("{}", e);
-            }
-            process::exit(EXIT_ERROR);
-        }
-        if let Err(errs) = sema::sema_check(&label, &mut spec) {
-            for e in errs {
-                eprintln_lossy!("{}", e);
-            }
-            process::exit(EXIT_ERROR);
-        }
+        let spec = resolve_single_view_or_exit(&label, &raw_spec, target_layer.as_deref());
         let findings = verify::verify_spec_collect(
             &label,
             &spec,
@@ -618,11 +650,13 @@ fn run_command() {
     }
 
     if args[1] == "migrate" {
+        let mut target_layer: Option<String> = None;
         let mut out_file: Option<String> = None;
         let mut positional: Vec<String> = Vec::new();
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
+                "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
                 "--out" => out_file = Some(flag_value(&args, &mut i).to_string()),
                 END_OF_OPTIONS => {
                     positional.extend(args[i + 1..].iter().cloned());
@@ -636,8 +670,24 @@ fn run_command() {
         let [old_path, new_path] = positional.as_slice() else {
             usage_error("migrate takes exactly two files: <old.bspec> <new.bspec>");
         };
-        let old_spec = load_resolved_or_exit(old_path, None);
-        let new_spec = load_resolved_or_exit(new_path, None);
+        let old_parsed = load_or_exit(old_path);
+        let new_parsed = load_or_exit(new_path);
+        let (old_view, new_view) = match target_layer.as_deref() {
+            None => (None, None),
+            Some(layer) => {
+                let in_old = layers_present(&old_parsed).iter().any(|l| l == layer);
+                let in_new = layers_present(&new_parsed).iter().any(|l| l == layer);
+                if !in_old && !in_new {
+                    eprintln_lossy!("{}: layer error: unknown layer '{}'", new_path, layer);
+                    process::exit(EXIT_ERROR);
+                }
+                let ov = if is_unlayered(&old_parsed) && !in_old { None } else { Some(layer) };
+                let nv = if is_unlayered(&new_parsed) && !in_new { None } else { Some(layer) };
+                (ov, nv)
+            }
+        };
+        let old_spec = resolve_single_view_or_exit(old_path, &old_parsed, old_view);
+        let new_spec = resolve_single_view_or_exit(new_path, &new_parsed, new_view);
         let mig = diff::generate_migration_sql(&old_spec, &new_spec);
         if let Some(ref dir) = out_file {
             let out_path = Path::new(dir);
@@ -724,6 +774,8 @@ fn run_command() {
 
     if args[1] == "optimize" {
         let mut target_layer: Option<String> = None;
+        let mut out_file: Option<String> = None;
+        let mut in_place = false;
         // Last `--solver` wins, like every other flag; applied once after parsing.
         let mut solver: Option<String> = None;
         let mut paths: Vec<String> = Vec::new();
@@ -731,6 +783,8 @@ fn run_command() {
         while i < args.len() {
             match args[i].as_str() {
                 "--layer" => target_layer = Some(flag_value(&args, &mut i).to_string()),
+                "--out" => out_file = Some(flag_value(&args, &mut i).to_string()),
+                "--in-place" => in_place = true,
                 "--solver" => solver = Some(flag_value(&args, &mut i).to_string()),
                 END_OF_OPTIONS => {
                     paths.extend(args[i + 1..].iter().cloned());
@@ -741,34 +795,31 @@ fn run_command() {
             }
             i += 1;
         }
+        if out_file.is_some() && in_place {
+            usage_error("cannot combine --out and --in-place");
+        }
         if let Some(name) = &solver {
             select_solver_or_exit(name);
         }
         if paths.is_empty() {
-            print_usage();
-            process::exit(2);
+            usage_error("no .bspec files given");
         }
-        let mut spec = ast::Spec::default();
+        if in_place && paths.len() > 1 {
+            usage_error("--in-place requires a single .bspec file (use --out <file> for multi-file specs)");
+        }
+        let mut raw_spec = ast::Spec::default();
         let mut visited = HashSet::new();
         for p in &paths {
-            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut spec) {
+            if let Err(e) = load_file_recursive(Path::new(p), &mut visited, &mut raw_spec) {
                 eprintln_lossy!("{}", e);
                 process::exit(EXIT_ERROR);
             }
         }
+        if in_place && !raw_spec.imports.is_empty() {
+            usage_error("--in-place cannot be used on a spec with `import` statements (use --out <file>)");
+        }
         let label = paths[0].clone();
-        if let Err(errs) = layers::resolve_layers(&label, &mut spec, target_layer.as_deref()) {
-            for e in errs {
-                eprintln_lossy!("{}", e);
-            }
-            process::exit(EXIT_ERROR);
-        }
-        if let Err(errs) = sema::sema_check(&label, &mut spec) {
-            for e in errs {
-                eprintln_lossy!("{}", e);
-            }
-            process::exit(EXIT_ERROR);
-        }
+        let mut spec = resolve_single_view_or_exit(&label, &raw_spec, target_layer.as_deref());
         let original = spec.clone();
         // Verifying the original does not depend on the rewrite: it runs on its own thread
         // while the rewrite is made, checked and verified, so `optimize` takes about as long
@@ -782,7 +833,7 @@ fn run_command() {
             let changes = optimize::optimize_spec(&mut spec);
             // An unchanged spec has the original's findings (compared by value, not by
             // `changes`, in case a pass rewrites something without listing it).
-            let unchanged = changes.is_empty() && format!("{:?}", spec) == format!("{:?}", original);
+            let unchanged = changes.is_empty() && spec == original;
             let after = if unchanged { None } else { Some(check_rewritten_spec(&label, &original, &mut spec)) };
             let before = original_findings.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             let after = after.unwrap_or_else(|| before.clone());
@@ -796,6 +847,24 @@ fn run_command() {
             }
             process::exit(1);
         }
+
+        if let Some(dest) = out_file.as_deref().or_else(|| in_place.then_some(label.as_str())) {
+            let skip_in_place_write = in_place && changes.is_empty() && target_layer.is_none();
+            if !skip_in_place_write {
+                let rendered = render_optimized_spec_or_exit(
+                    &label,
+                    &raw_spec,
+                    &spec,
+                    target_layer.as_deref(),
+                    &before,
+                );
+                if let Err(e) = fs::write(dest, &rendered) {
+                    eprintln_lossy!("error: failed to write '{}': {}", dest, e);
+                    process::exit(EXIT_ERROR);
+                }
+            }
+        }
+
         let status = if after.is_empty() { 0 } else { 1 };
         let mut out = format!(
             "Optimized {}: {} change(s), findings {} -> {}\n",
@@ -834,8 +903,7 @@ fn run_command() {
             i += 1;
         }
         if paths.is_empty() {
-            print_usage();
-            process::exit(2);
+            usage_error("no .bspec files given");
         }
         let mut spec = ast::Spec::default();
         let mut visited = HashSet::new();
@@ -852,15 +920,7 @@ fn run_command() {
                 process::exit(EXIT_ERROR);
             }
         };
-        // Re-reads the files for each layer view the import check resolves.
-        let parse_fresh = || {
-            let mut fresh = ast::Spec::default();
-            let mut fresh_visited = HashSet::new();
-            for p in &paths {
-                load_file_recursive(Path::new(p), &mut fresh_visited, &mut fresh)?;
-            }
-            Ok(fresh)
-        };
+        let parse_fresh = || Ok(spec.clone());
         if let Err(e) = database.import_checked(&paths[0], &spec, parse_fresh) {
             eprintln_lossy!("error: failed to load spec into '{}': {}", db_path, e);
             process::exit(EXIT_ERROR);
@@ -980,6 +1040,126 @@ fn run_command() {
         .collect();
     let status = report::print_check_results(&paths[0], &results, opts.scope.clamp(2, 8), opts.json_mode);
     process::exit(status);
+}
+
+/// Renders an optimized `.bspec` file (preserving multi-layer structure when `target_layer` is
+/// `None` and no imports were flattened, or flattening the chosen `--layer` view otherwise),
+/// and verifies that the rendered text parses, resolves, passes sema, and introduces no findings.
+fn render_optimized_spec_or_exit(
+    label: &str,
+    raw_spec: &ast::Spec,
+    resolved_optimized: &ast::Spec,
+    target_layer: Option<&str>,
+    before_findings: &[verify::VerifyFinding],
+) -> String {
+    let rendered = if target_layer.is_none() && raw_spec.imports.is_empty() {
+        let mut raw_opt = raw_spec.clone();
+        optimize::optimize_spec(&mut raw_opt);
+        let problems = optimize::rewrite_problems(raw_spec, &raw_opt);
+        if !problems.is_empty() {
+            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
+            for p in problems {
+                eprintln_lossy!("  {}", p);
+            }
+            process::exit(1);
+        }
+        report::render_bspec(&raw_opt)
+    } else {
+        let mut flattened = resolved_optimized.clone();
+        flatten_spec_to_single_layer(&mut flattened, target_layer);
+        report::render_bspec(&flattened)
+    };
+
+    let mut reparsed = ast::Spec::default();
+    if let Err(e) = parser::parse_into_spec(label, &rendered, &mut reparsed) {
+        eprintln_lossy!("error: optimization rejected: rendered spec fails to parse: {}", e);
+        process::exit(1);
+    }
+    for inner in inner_layer_names(&reparsed) {
+        if let Err(errs) = resolve_and_check_view(label, &reparsed, Some(&inner)) {
+            eprintln_lossy!("error: optimization rejected: rendered inner layer '{}' fails semantic checks:", inner);
+            for e in errs {
+                eprintln_lossy!("  {}", e);
+            }
+            process::exit(1);
+        }
+    }
+    let verified_view = match resolve_and_check_view(label, &reparsed, None) {
+        Ok(v) => v,
+        Err(errs) => {
+            eprintln_lossy!("error: optimization rejected: rendered spec fails semantic checks:");
+            for e in errs {
+                eprintln_lossy!("  {}", e);
+            }
+            process::exit(1);
+        }
+    };
+    let after_findings = verify_for_optimize(label, &verified_view);
+    let introduced = optimize::findings_introduced(before_findings, &after_findings);
+    if !introduced.is_empty() {
+        eprintln_lossy!("error: optimization rejected: rendered spec introduces {} new finding(s):", introduced.len());
+        for f in introduced {
+            eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
+        }
+        process::exit(1);
+    }
+    rendered
+}
+
+fn flatten_spec_to_single_layer(spec: &mut ast::Spec, layer_name: Option<&str>) {
+    let loc = ast::SrcLoc { line: 1, col: 1, file: 0 };
+    spec.layers = match layer_name {
+        Some(name) => vec![ast::LayerDecl {
+            name: name.to_string(),
+            parent_name: None,
+            parent_idx: None,
+            loc,
+            is_implicit: false,
+        }],
+        None => vec![ast::LayerDecl {
+            name: "default".to_string(),
+            parent_name: None,
+            parent_idx: None,
+            loc,
+            is_implicit: true,
+        }],
+    };
+    for sub in &mut spec.subsystems {
+        sub.layer_idx = Some(0);
+    }
+    spec.delegates.clear();
+    spec.refine_resources.clear();
+    spec.refine_actions.clear();
+    for g in &mut spec.groups {
+        g.layer_idx = 0;
+    }
+    for s in &mut spec.systems {
+        s.layer_idx = 0;
+    }
+    for r in &mut spec.resources {
+        r.layer_idx = 0;
+    }
+    for rel in &mut spec.relations {
+        rel.layer_idx = 0;
+    }
+    for rule in &mut spec.rules {
+        rule.layer_idx = 0;
+    }
+    for lv in &mut spec.liveness {
+        lv.layer_idx = 0;
+    }
+    for p in &mut spec.permissions {
+        p.layer_idx = 0;
+    }
+    for a in &mut spec.actions {
+        a.layer_idx = 0;
+        for b in &mut a.branches {
+            b.layer_idx = 0;
+        }
+    }
+    for e in &mut spec.events {
+        e.layer_idx = 0;
+    }
 }
 
 /// The layer views `check` verifies: the requested layer, or else every leaf layer, since

@@ -1,0 +1,12 @@
+// Sema validates HTTP method, leading '/', bool path params, undeclared params, and duplicate route shapes.
+// expect: error unsupported HTTP method 'TRACE'
+// expect: error must start with '/'
+// expect: error cannot have type 'bool'
+// expect: error is not a declared parameter
+// expect: error duplicate HTTP route
+action BadMethod(id: key) http TRACE "/v1/{id}" { on Ok }
+action NoSlash(id: key) http GET "v1/{id}" { on Ok }
+action BoolParam(flag: bool) http GET "/v1/flags/{flag}" { on Ok }
+action MissingParam(id: key) http GET "/v1/missing/{other}" { on Ok }
+action FirstGet(a: key) http GET "/v1/things/{a}" { on Ok }
+action SecondGet(b: key) http GET "/v1/things/{b}" { on Ok }

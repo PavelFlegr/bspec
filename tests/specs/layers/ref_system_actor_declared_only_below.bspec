@@ -1,0 +1,8 @@
+// Referencing a `system` actor declared only in a lower layer reports a writer-layer error
+// in full `check` (and `--layer leaf`), rather than a generic undefined identifier or silent pass.
+// expect: error unknown system 'Pay': only a lower layer declares it
+layer base
+action Run() { on Unauthorized on Ok }
+permission OnlyPay on Run(actor) { actor == Pay }
+layer leaf refines base
+system Pay

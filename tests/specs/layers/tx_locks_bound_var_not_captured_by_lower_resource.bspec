@@ -1,0 +1,26 @@
+// `tx locks(item)` where `item` is a bound parameter of type `Account` in `base` must not be
+// misclassified by `layers` as referencing `leaf`'s `resource item`: `--layer base` verifies cleanly.
+// args: --layer base
+// expect: ok
+layer base
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+action Touch(item: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "t" locks(item) {
+            item.balance = item.balance + 1
+        }
+    }
+}
+layer leaf refines base
+resource item {
+    states { Open }
+    initial Open
+}

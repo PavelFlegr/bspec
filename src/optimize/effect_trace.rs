@@ -11,8 +11,9 @@
 //! allowed to make:
 //!
 //! - constant `if`s are evaluated (folding them changes nothing);
-//! - unused queries produce no effect (removing them changes nothing); a used query is traced
-//!   with its filter, so a rewrite cannot change which rows it selects;
+//! - every `query` is traced with its filter (even when its binding is unused, since a query
+//!   terminates with `NotFound` when no row matches), so a rewrite cannot drop a query or
+//!   change which rows it selects;
 //! - writes, spawns, assumes and queries may run under *more* locks (coalescing, outbox
 //!   absorption);
 //! - commit units may merge (coalescing adjacent `tx`s), and a spawn outside any `tx` may join
@@ -30,8 +31,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::call_effects::{TypedCell, DELETED};
-use super::{dispatch_check, render_expr, SpecNames};
+use super::call_effects::{ActionResolver, TypedCell, DELETED};
+use super::{branch_label, dispatch_check, render_expr, SpecNames};
 use crate::ast::*;
 
 /// A lock held while an effect runs: the locked binding's id and its row type (the resource
@@ -47,8 +48,9 @@ pub enum Effect {
     /// A call, with the locks held while it runs and the cells the callee may write and touch
     /// (read or write), transitively.
     Call { text: String, locks: Vec<HeldLock>, writes: Vec<TypedCell>, touches: Vec<TypedCell> },
-    /// A `let x = query ...` whose binding some later effect uses: which rows it selects.
-    Query { binding: String, text: String, locks: Vec<HeldLock> },
+    /// A `query ...` statement (whether bound via `let` or bare): terminates with `NotFound`
+    /// if no row matches, so neither its presence nor its filter may change.
+    Query { text: String, locks: Vec<HeldLock> },
     /// An assignment, create, upsert or delete, with the cells it may write.
     Write { text: String, writes: Vec<TypedCell>, locks: Vec<HeldLock>, commit: CommitUnit },
     Spawn { text: String, locks: Vec<HeldLock>, commit: CommitUnit },
@@ -125,9 +127,11 @@ impl Scope {
     }
 }
 
-/// One flow (an action branch or an event handler) as the trace sees it.
+/// One flow (an action branch, a `refine action` branch, or an event handler) as the trace sees it.
 struct Flow<'s> {
     name: String,
+    layer_idx: usize,
+    owner_sys: Option<String>,
     params: &'s [ParamDecl],
     /// Conditions that hold before the body runs (an event handler's dispatch condition).
     entry_checks: Vec<Stmt>,
@@ -140,11 +144,32 @@ struct Flow<'s> {
 /// `calls X spawns Y` run when the body completes. (Sema adds the body's own calls and spawns
 /// to the header lists; those are traced where the body makes them, as the verifier reads it.)
 /// `None` if there are none.
-fn header_only_effects(body: &[Stmt], header_calls: &[String], header_spawns: &[String]) -> Option<String> {
+fn header_only_effects(
+    body: &[Stmt],
+    layer_idx: usize,
+    owner_sys: Option<&str>,
+    resolver: &ActionResolver,
+    header_calls: &[String],
+    header_spawns: &[String],
+) -> Option<String> {
     let (mut body_calls, mut body_spawns) = (Vec::new(), Vec::new());
-    collect_call_and_spawn_names(body, &mut body_calls, &mut body_spawns);
-    let calls: Vec<&str> = header_calls.iter().map(String::as_str).filter(|c| !body_calls.contains(c)).collect();
-    let spawns: Vec<&str> = header_spawns.iter().map(String::as_str).filter(|e| !body_spawns.contains(e)).collect();
+    collect_call_and_spawn_names(body, layer_idx, owner_sys, resolver, &mut body_calls, &mut body_spawns);
+
+    let mut calls: Vec<String> = Vec::new();
+    for c in header_calls {
+        let canon = resolver.resolve_action_canon(layer_idx, owner_sys, c);
+        if !body_calls.contains(&canon) && !calls.contains(&canon) {
+            calls.push(canon);
+        }
+    }
+    let mut spawns: Vec<String> = Vec::new();
+    for s in header_spawns {
+        let canon = resolver.resolve_event_canon(layer_idx, owner_sys, s);
+        if !body_spawns.contains(&canon) && !spawns.contains(&canon) {
+            spawns.push(canon);
+        }
+    }
+
     let mut parts = Vec::new();
     if !calls.is_empty() {
         parts.push(format!("calls {}", calls.join(", ")));
@@ -155,43 +180,172 @@ fn header_only_effects(body: &[Stmt], header_calls: &[String], header_spawns: &[
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Callees and spawned events of a block, at any depth.
-fn collect_call_and_spawn_names<'s>(stmts: &'s [Stmt], calls: &mut Vec<&'s str>, spawns: &mut Vec<&'s str>) {
+/// Canonicalized callees and spawned events of a block, at any depth.
+fn collect_call_and_spawn_names(
+    stmts: &[Stmt],
+    layer_idx: usize,
+    owner_sys: Option<&str>,
+    resolver: &ActionResolver,
+    calls: &mut Vec<String>,
+    spawns: &mut Vec<String>,
+) {
     for st in stmts {
         match &st.kind {
-            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => calls.push(callee),
-            StmtKind::Spawn { event_name, .. } => spawns.push(event_name),
-            StmtKind::If { then_body, else_body, .. } => {
-                collect_call_and_spawn_names(then_body, calls, spawns);
-                collect_call_and_spawn_names(else_body, calls, spawns);
+            StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
+                calls.push(resolver.resolve_action_canon(layer_idx, owner_sys, callee));
             }
-            StmtKind::ForQuery { body, .. } | StmtKind::Tx { body, .. } => collect_call_and_spawn_names(body, calls, spawns),
+            StmtKind::Spawn { event_name, .. } => {
+                spawns.push(resolver.resolve_event_canon(layer_idx, owner_sys, event_name));
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_call_and_spawn_names(then_body, layer_idx, owner_sys, resolver, calls, spawns);
+                collect_call_and_spawn_names(else_body, layer_idx, owner_sys, resolver, calls, spawns);
+            }
+            StmtKind::ForQuery { body, .. } | StmtKind::Tx { body, .. } => {
+                collect_call_and_spawn_names(body, layer_idx, owner_sys, resolver, calls, spawns);
+            }
             _ => {}
         }
     }
 }
 
-/// Every flow of `spec`.
-fn flows(spec: &Spec) -> Vec<Flow<'_>> {
-    let actions = spec.actions.iter().flat_map(|a| {
-        a.branches.iter().map(move |b| Flow {
-            name: format!("{} :: on {}", a.name, b.category.as_str()),
-            params: &a.params,
-            entry_checks: Vec::new(),
-            body: &b.body,
-            header: header_only_effects(&b.body, &[], &b.spawns),
-        })
-    });
-    let events = spec.events.iter().flat_map(|e| {
-        e.handlers.iter().map(move |h| Flow {
-            name: format!("{} :: on {}", e.name, h.state_name),
-            params: &e.params,
-            entry_checks: dispatch_check(&spec.resources, e, h).into_iter().collect(),
-            body: &h.body,
-            header: header_only_effects(&h.body, &h.calls, &h.spawns),
-        })
-    });
-    actions.chain(events).collect()
+/// Action-level (or `refine action`-level) header calls that NO branch body in `branches` makes.
+fn action_header_only_calls(
+    branches: &[Branch],
+    decl_layer: usize,
+    owner_sys: Option<&str>,
+    header_calls: &[String],
+    resolver: &ActionResolver,
+) -> Vec<String> {
+    let mut made_by_some_body = Vec::new();
+    let mut unused_spawns = Vec::new();
+    for b in branches {
+        collect_call_and_spawn_names(
+            &b.body,
+            b.layer_idx,
+            owner_sys,
+            resolver,
+            &mut made_by_some_body,
+            &mut unused_spawns,
+        );
+    }
+    let mut only = Vec::new();
+    for c in header_calls {
+        let canon = resolver.resolve_action_canon(decl_layer, owner_sys, c);
+        if !made_by_some_body.contains(&canon) && !only.contains(&canon) {
+            only.push(canon);
+        }
+    }
+    only
+}
+
+/// Every flow of `spec` (actions, `refine action`s in unresolved multi-layer specs, and events).
+fn flows<'s>(spec: &'s Spec, names: &SpecNames) -> Vec<Flow<'s>> {
+    let mut out = Vec::new();
+
+    for (aidx, a) in spec.actions.iter().enumerate() {
+        let owner_sys = names.resolver.action_owners[aidx].clone();
+        let act_canon = &names.resolver.action_canon_names[aidx];
+        let header_only_calls = action_header_only_calls(
+            &a.branches,
+            a.layer_idx,
+            owner_sys.as_deref(),
+            &a.calls,
+            &names.resolver,
+        );
+        let has_ok = a.branches.iter().any(|b| b.category == ErrorCategory::Ok);
+        for b in &a.branches {
+            let branch_calls: &[String] = if !has_ok || b.category == ErrorCategory::Ok {
+                &header_only_calls
+            } else {
+                &[]
+            };
+            out.push(Flow {
+                name: format!("{} :: {}", act_canon, branch_label(b)),
+                layer_idx: b.layer_idx,
+                owner_sys: owner_sys.clone(),
+                params: &a.params,
+                entry_checks: Vec::new(),
+                body: &b.body,
+                header: header_only_effects(
+                    &b.body,
+                    b.layer_idx,
+                    owner_sys.as_deref(),
+                    &names.resolver,
+                    branch_calls,
+                    &b.spawns,
+                ),
+            });
+        }
+    }
+
+    for (ra_idx, ra) in spec.refine_actions.iter().enumerate() {
+        let target_idx = names.resolver.resolve_action(ra.layer_idx, None, &ra.name);
+        let owner_sys = target_idx
+            .and_then(|i| names.resolver.action_owners[i].clone())
+            .or_else(|| ra.name.split_once('.').map(|(s, _)| s.to_string()));
+        let params: &[ParamDecl] = target_idx.map_or(&[], |i| spec.actions[i].params.as_slice());
+        let canon = target_idx
+            .map(|i| names.resolver.action_canon_names[i].clone())
+            .unwrap_or_else(|| ra.name.clone());
+        let header_only_calls = action_header_only_calls(
+            &ra.branches,
+            ra.layer_idx,
+            owner_sys.as_deref(),
+            &ra.calls,
+            &names.resolver,
+        );
+        let has_ok = ra.branches.iter().any(|b| b.category == ErrorCategory::Ok);
+        for b in &ra.branches {
+            let branch_calls: &[String] = if !has_ok || b.category == ErrorCategory::Ok {
+                &header_only_calls
+            } else {
+                &[]
+            };
+            out.push(Flow {
+                name: format!("refine {}#{} :: {}", canon, ra_idx, branch_label(b)),
+                layer_idx: b.layer_idx,
+                owner_sys: owner_sys.clone(),
+                params,
+                entry_checks: Vec::new(),
+                body: &b.body,
+                header: header_only_effects(
+                    &b.body,
+                    b.layer_idx,
+                    owner_sys.as_deref(),
+                    &names.resolver,
+                    branch_calls,
+                    &b.spawns,
+                ),
+            });
+        }
+    }
+
+    for e in &spec.events {
+        let ev_canon = super::call_effects::canonical_member_name(&e.name, e.system_idx, &spec.systems);
+        let owner_sys = super::call_effects::owner_system_name(&e.name, e.system_idx, &spec.systems);
+        for h in &e.handlers {
+            let combined_calls: Vec<String> = e.calls.iter().chain(&h.calls).cloned().collect();
+            out.push(Flow {
+                name: format!("{} :: on {}", ev_canon, h.state_name),
+                layer_idx: e.layer_idx,
+                owner_sys: owner_sys.clone(),
+                params: &e.params,
+                entry_checks: dispatch_check(spec, e, h).into_iter().collect(),
+                body: &h.body,
+                header: header_only_effects(
+                    &h.body,
+                    e.layer_idx,
+                    owner_sys.as_deref(),
+                    &names.resolver,
+                    &combined_calls,
+                    &h.spawns,
+                ),
+            });
+        }
+    }
+
+    out
 }
 
 /// Compares every flow of `original` with its counterpart in `optimized` (the result of
@@ -199,7 +353,7 @@ fn flows(spec: &Spec) -> Vec<Flow<'_>> {
 /// Linear in the size of the flows, so cheap enough to run after every optimization.
 pub fn rewrite_problems(original: &Spec, optimized: &Spec) -> Vec<String> {
     let (names_before, names_after) = (SpecNames::of(original), SpecNames::of(optimized));
-    let (before, after) = (flows(original), flows(optimized));
+    let (before, after) = (flows(original, &names_before), flows(optimized, &names_after));
     if before.len() != after.len() {
         return vec![format!("the rewrite changed the number of flows from {} to {}", before.len(), after.len())];
     }
@@ -230,13 +384,17 @@ fn flow_trace(names: &SpecNames, flow: &Flow) -> Vec<Effect> {
         };
         scope.bind(&p._name, p.loc, row_type);
     }
-    let mut tracer = Tracer { names, next_commit_unit: 0 };
+    let mut tracer = Tracer {
+        names,
+        layer_idx: flow.layer_idx,
+        owner_sys: flow.owner_sys.as_deref(),
+        next_commit_unit: 0,
+    };
     let outside_tx = TxContext::default();
     let mut out = Vec::new();
     tracer.block(&flow.entry_checks, &mut scope, &outside_tx, &mut out);
     tracer.block(flow.body, &mut scope, &outside_tx, &mut out);
     out.extend(flow.header.clone().map(|text| Effect::Header { text }));
-    drop_unused_queries(&mut out);
     out
 }
 
@@ -257,6 +415,8 @@ impl TxContext {
 
 struct Tracer<'n> {
     names: &'n SpecNames,
+    layer_idx: usize,
+    owner_sys: Option<&'n str>,
     next_commit_unit: usize,
 }
 
@@ -273,9 +433,10 @@ impl Tracer<'_> {
         match &st.kind {
             StmtKind::LetCall { var_name, callee, args, retries, best_effort, .. } => {
                 // Arguments are evaluated before the result is bound.
-                let call = format!("call {}({}) retries {} best_effort {}", callee, scope.render_all(args), retries, best_effort);
-                scope.bind(var_name, st.loc, names.returned_resource.get(callee).cloned());
-                let access = names.call_access(callee);
+                let canon_callee = names.resolver.resolve_action_canon(self.layer_idx, self.owner_sys, callee);
+                let call = format!("call {}({}) retries {} best_effort {}", canon_callee, scope.render_all(args), retries, best_effort);
+                scope.bind(var_name, st.loc, names.returned_resource_of(self.layer_idx, self.owner_sys, callee));
+                let access = names.call_access(self.layer_idx, self.owner_sys, callee);
                 out.push(Effect::Call {
                     text: format!("{} = {}", scope.id(var_name), call),
                     locks,
@@ -284,19 +445,23 @@ impl Tracer<'_> {
                 });
             }
             StmtKind::Call { callee, args, retries, best_effort, .. } => {
-                let access = names.call_access(callee);
+                let canon_callee = names.resolver.resolve_action_canon(self.layer_idx, self.owner_sys, callee);
+                let access = names.call_access(self.layer_idx, self.owner_sys, callee);
                 out.push(Effect::Call {
-                    text: format!("call {}({}) retries {} best_effort {}", callee, scope.render_all(args), retries, best_effort),
+                    text: format!("call {}({}) retries {} best_effort {}", canon_callee, scope.render_all(args), retries, best_effort),
                     locks,
                     writes: access.writes,
                     touches: access.touches,
                 })
             }
-            StmtKind::Spawn { event_name, args, .. } => out.push(Effect::Spawn {
-                text: format!("spawn {}({})", event_name, scope.render_all(args)),
-                locks,
-                commit: tx.commit,
-            }),
+            StmtKind::Spawn { event_name, args, .. } => {
+                let canon_event = names.resolver.resolve_event_canon(self.layer_idx, self.owner_sys, event_name);
+                out.push(Effect::Spawn {
+                    text: format!("spawn {}({})", canon_event, scope.render_all(args)),
+                    locks,
+                    commit: tx.commit,
+                });
+            }
             StmtKind::Assign { target_name, field_name, value } => out.push(Effect::Write {
                 text: format!("{}.{} = {}", scope.id(target_name), field_name, scope.render(value)),
                 writes: vec![(scope.row_type(target_name), field_name.clone())],
@@ -334,13 +499,16 @@ impl Tracer<'_> {
                 locks,
                 commit: tx.commit,
             }),
-            // Traced with its filter; `drop_unused_queries` removes it again if nothing uses
-            // the binding.
             StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
-                let text = format!("query {} {}", res_name, scope.render_filters(filter_cols, filter_values));
-                let Some(v) = var_name else { return };
-                scope.bind(v, st.loc, Some(res_name.clone()));
-                out.push(Effect::Query { binding: scope.id(v), text, locks });
+                let filter_text = scope.render_filters(filter_cols, filter_values);
+                if let Some(v) = var_name {
+                    scope.bind(v, st.loc, Some(res_name.clone()));
+                }
+                let text = match var_name {
+                    Some(v) => format!("{} = query {} {}", scope.id(v), res_name, filter_text),
+                    None => format!("query {} {}", res_name, filter_text),
+                };
+                out.push(Effect::Query { text, locks });
             }
             StmtKind::Return { value } => out.push(Effect::Return { text: scope.render(value) }),
             StmtKind::Assume { cond } => {
@@ -368,9 +536,10 @@ impl Tracer<'_> {
             }
             StmtKind::Tx { locks: tx_locks, body, .. } => {
                 let mut inner = tx.clone();
+                let layer_idx = self.layer_idx;
                 inner.locks.extend(tx_locks.iter().map(|l| {
                     // A lock that is not a row variable names a whole table.
-                    let row_type = scope.row_type(l).or_else(|| names.resources.contains(l).then(|| l.clone()));
+                    let row_type = scope.row_type(l).or_else(|| names.resource_visible(layer_idx, l).then(|| l.clone()));
                     (scope.id(l), row_type)
                 }));
                 if inner.commit.is_none() {
@@ -379,68 +548,6 @@ impl Tracer<'_> {
                 }
                 self.block(body, scope, &inner, out);
             }
-        }
-    }
-}
-
-/// Removes the queries whose binding no other effect uses (repeatedly: a query used only by
-/// an unused query is unused too), so removing an unused query does not change the trace.
-fn drop_unused_queries(trace: &mut Vec<Effect>) {
-    loop {
-        let mut used = HashSet::new();
-        for effect in trace.iter() {
-            collect_used_bindings(effect, &mut used);
-        }
-        if !retain_used_queries(trace, &used) {
-            return;
-        }
-    }
-}
-
-/// Removes the unused queries; true if any was removed.
-fn retain_used_queries(trace: &mut Vec<Effect>, used: &HashSet<String>) -> bool {
-    let before = trace.len();
-    trace.retain(|e| !matches!(e, Effect::Query { binding, .. } if !used.contains(binding)));
-    let mut removed = trace.len() != before;
-    for effect in trace.iter_mut() {
-        match effect {
-            Effect::If { then_trace, else_trace, .. } => {
-                removed |= retain_used_queries(then_trace, used);
-                removed |= retain_used_queries(else_trace, used);
-            }
-            Effect::For { body, .. } => removed |= retain_used_queries(body, used),
-            _ => {}
-        }
-    }
-    removed
-}
-
-/// Binding ids (`name@line:col`) an effect refers to (a query's own binding excluded).
-fn collect_used_bindings(effect: &Effect, used: &mut HashSet<String>) {
-    let mut add_from = |text: &str| {
-        let is_id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | ':');
-        for token in text.split(|c: char| !is_id_char(c)) {
-            if let Some((name, at)) = token.split_once('@') {
-                if !name.is_empty() && at.split_once(':').is_some_and(|(l, c)| l.parse::<u32>().is_ok() && c.parse::<u32>().is_ok()) {
-                    used.insert(token.to_string());
-                }
-            }
-        }
-    };
-    let lock_ids = |locks: &[HeldLock]| locks.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>().join(" ");
-    match effect {
-        Effect::Call { text, locks, .. } | Effect::Query { text, locks, .. } | Effect::Write { text, locks, .. } | Effect::Spawn { text, locks, .. } | Effect::Assume { text, locks, .. } => {
-            add_from(text);
-            add_from(&lock_ids(locks));
-        }
-        Effect::Return { text } | Effect::Header { text } => add_from(text),
-        Effect::If { cond, then_trace, else_trace } => {
-            add_from(cond);
-            then_trace.iter().chain(else_trace).for_each(|e| collect_used_bindings(e, used));
-        }
-        Effect::For { header, body } => {
-            add_from(header);
-            body.iter().for_each(|e| collect_used_bindings(e, used));
         }
     }
 }
@@ -552,7 +659,7 @@ fn compare_effect(orig: &Effect, opt: &Effect, history: &[Effect], units: &mut C
         // A check or a read that ran under a lock must keep it: without it the condition or the
         // selected rows can change before the writes that rely on them.
         (Effect::Assume { text: a, locks: la, .. }, Effect::Assume { text: b, locks: lb, .. })
-        | (Effect::Query { text: a, locks: la, .. }, Effect::Query { text: b, locks: lb, .. }) => a == b && subset(la, lb),
+        | (Effect::Query { text: a, locks: la }, Effect::Query { text: b, locks: lb }) => a == b && subset(la, lb),
         (Effect::Return { text: a }, Effect::Return { text: b }) | (Effect::Header { text: a }, Effect::Header { text: b }) => a == b,
         (Effect::If { cond: a, then_trace: at, else_trace: ae }, Effect::If { cond: b, then_trace: bt, else_trace: be }) => {
             if a != b {
