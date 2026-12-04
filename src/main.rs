@@ -1,5 +1,5 @@
 mod ast;
-mod codegen_rust;
+mod codegen_zig;
 mod db;
 mod deep_stack;
 mod diff;
@@ -35,7 +35,7 @@ macro_rules! eprintln_lossy {
 fn print_usage() {
     eprintln_lossy!("Usage:");
     eprintln_lossy!("  bspec-rs check    [--layer <name>] [--json] [--scope 2-8] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
-    eprintln_lossy!("  bspec-rs compile  [--target rust] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] [--solver builtin|z3] <file1.bspec> [...]");
+    eprintln_lossy!("  bspec-rs compile  [--target zig] [--layer <name>] [--out <dir>] [--pkg <name>] [--force] [--solver builtin|z3] <file1.bspec> [...]");
     eprintln_lossy!("  bspec-rs import-openapi <spec.json|spec.yaml> --system <Name> [--out <file.bspec>]");
     eprintln_lossy!("  bspec-rs optimize [--layer <name>] [--solver builtin|z3] <file1.bspec> [file2.bspec ...]");
     eprintln_lossy!("  bspec-rs diff     [--layer <name>] [--solver builtin|z3] <old.bspec> <new.bspec>");
@@ -517,7 +517,7 @@ fn run_command() {
     }
 
     if args[1] == "compile" {
-        let mut target = "rust".to_string();
+        let mut target = "zig".to_string();
         let mut target_layer: Option<String> = None;
         let mut out_dir = "generated".to_string();
         let mut pkg_name: Option<String> = None;
@@ -549,8 +549,8 @@ fn run_command() {
         if paths.is_empty() {
             usage_error("no .bspec files given");
         }
-        if target != "rust" {
-            usage_error(&format!("unsupported target '{}' (supported: rust)", target));
+        if target != "zig" {
+            usage_error(&format!("unsupported target '{}' (supported: zig)", target));
         }
         let mut spec = ast::Spec::default();
         let mut visited = HashSet::new();
@@ -593,7 +593,7 @@ fn run_command() {
             .or_else(|| spec.subsystems.first().map(|s| s.name.clone()))
             .unwrap_or_else(|| "bspecgen".to_string());
         let compiled_files =
-            codegen_rust::compile_to_rust(&spec, Path::new(&out_dir), &pkg).map(|r| r.files);
+            codegen_zig::compile_to_zig(&spec, Path::new(&out_dir), &pkg).map(|r| r.files);
         match compiled_files {
             Ok(files) => {
                 let mut out = format!(
