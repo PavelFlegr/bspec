@@ -7,12 +7,24 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub const JwtAlg = enum {
+    RS256,
+    RS384,
+    RS512,
+    PS256,
+    PS384,
+    PS512,
     EdDSA,
     ES256,
     ES384,
     HS256,
 
     pub fn parse(s: []const u8) ?JwtAlg {
+        if (std.mem.eql(u8, s, "RS256")) return .RS256;
+        if (std.mem.eql(u8, s, "RS384")) return .RS384;
+        if (std.mem.eql(u8, s, "RS512")) return .RS512;
+        if (std.mem.eql(u8, s, "PS256")) return .PS256;
+        if (std.mem.eql(u8, s, "PS384")) return .PS384;
+        if (std.mem.eql(u8, s, "PS512")) return .PS512;
         if (std.mem.eql(u8, s, "EdDSA")) return .EdDSA;
         if (std.mem.eql(u8, s, "ES256")) return .ES256;
         if (std.mem.eql(u8, s, "ES384")) return .ES384;
@@ -22,6 +34,7 @@ pub const JwtAlg = enum {
 };
 
 pub const JwkKey = union(enum) {
+    rsa: struct { n: []const u8, e: []const u8 },
     ed25519: [32]u8,
     ec_p256: [65]u8, // uncompressed SEC1: 0x04 || x(32) || y(32)
     ec_p384: [97]u8, // uncompressed SEC1: 0x04 || x(48) || y(48)
@@ -29,7 +42,11 @@ pub const JwkKey = union(enum) {
 
     pub fn fromJson(gpa: Allocator, obj: std.json.ObjectMap) ?JwkKey {
         const kty = getStr(obj, "kty") orelse return null;
-        if (std.mem.eql(u8, kty, "OKP")) {
+        if (std.mem.eql(u8, kty, "RSA")) {
+            const n = decodeB64UrlAlloc(gpa, getStr(obj, "n") orelse return null) catch return null;
+            const e = decodeB64UrlAlloc(gpa, getStr(obj, "e") orelse return null) catch return null;
+            return .{ .rsa = .{ .n = n, .e = e } };
+        } else if (std.mem.eql(u8, kty, "OKP")) {
             const crv = getStr(obj, "crv") orelse return null;
             if (!std.mem.eql(u8, crv, "Ed25519")) return null;
             const xb = decodeB64UrlStack(32, getStr(obj, "x") orelse return null) orelse return null;
@@ -63,6 +80,19 @@ pub const JwkKey = union(enum) {
 
     pub fn verify(self: JwkKey, alg: JwtAlg, msg: []const u8, sig: []const u8) bool {
         switch (alg) {
+            .RS256, .RS384, .RS512, .PS256, .PS384, .PS512 => switch (self) {
+                .rsa => |r| {
+                    const rsa = std.crypto.Certificate.rsa;
+                    const pk = rsa.PublicKey.fromBytes(r.e, r.n) catch return false;
+                    return switch (sig.len) {
+                        256 => verifyRsaSized(256, alg, sig[0..256], msg, pk),
+                        384 => verifyRsaSized(384, alg, sig[0..384], msg, pk),
+                        512 => verifyRsaSized(512, alg, sig[0..512], msg, pk),
+                        else => false,
+                    };
+                },
+                else => return false,
+            },
             .EdDSA => switch (self) {
                 .ed25519 => |pk_bytes| {
                     if (sig.len != 64) return false;
@@ -108,12 +138,27 @@ pub const JwkKey = union(enum) {
     }
 };
 
+fn verifyRsaSized(comptime N: usize, alg: JwtAlg, sig: *const [N]u8, msg: []const u8, pk: std.crypto.Certificate.rsa.PublicKey) bool {
+    const rsa = std.crypto.Certificate.rsa;
+    const sha2 = std.crypto.hash.sha2;
+    const res = switch (alg) {
+        .RS256 => rsa.PKCS1v1_5Signature.verify(N, sig, msg, pk, sha2.Sha256),
+        .RS384 => rsa.PKCS1v1_5Signature.verify(N, sig, msg, pk, sha2.Sha384),
+        .RS512 => rsa.PKCS1v1_5Signature.verify(N, sig, msg, pk, sha2.Sha512),
+        .PS256 => rsa.PSSSignature.verify(N, sig, msg, pk, sha2.Sha256),
+        .PS384 => rsa.PSSSignature.verify(N, sig, msg, pk, sha2.Sha384),
+        .PS512 => rsa.PSSSignature.verify(N, sig, msg, pk, sha2.Sha512),
+        else => return false,
+    };
+    return if (res) |_| true else |_| false;
+}
+
 pub const OidcConfig = struct {
     enabled: bool = false,
     issuer: ?[]const u8 = null,
     jwks_uri: ?[]const u8 = null,
     audience: ?[]const u8 = null,
-    algorithms: []const JwtAlg = &.{ .EdDSA, .ES256, .ES384 },
+    algorithms: []const JwtAlg = &.{ .RS256, .ES256, .EdDSA },
     actor_claim: []const u8 = "sub",
     groups_claim: []const u8 = "groups",
     leeway_secs: i64 = 30,

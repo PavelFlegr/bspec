@@ -874,6 +874,30 @@ fn gen_app_zig(spec: &Spec, pkg: &str) -> String {
          \x20   pub fn setupAmqp(self: *Runtime) !void {\n\
          \x20       try self.amqp_client.connectAndSetup(SPEC_EVENT_QUEUES);\n\
          \x20   }\n\n\
+         \x20   /// Non-blocking OTLP HTTP/JSON span export (no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset).\n\
+         \x20   pub fn emitOtelSpan(self: *Runtime, tc: TraceCtx, name: []const u8, start_ns: u64, end_ns: u64, status_code: u16) void {\n\
+         \x20       const ep = self.otlp_endpoint orelse return;\n\
+         \x20       var f = self.io.concurrent(struct {\n\
+         \x20           fn send(rt: *Runtime, endpoint: []const u8, t: TraceCtx, span_name: []const u8, s_ns: u64, e_ns: u64, code: u16) void {\n\
+         \x20               var ar = std.heap.ArenaAllocator.init(rt.gpa);\n\
+         \x20               defer ar.deinit();\n\
+         \x20               const a = ar.allocator();\n\
+         \x20               const url = std.fmt.allocPrint(a, \"{s}/v1/traces\", .{std.mem.trimEnd(u8, endpoint, \"/\")}) catch return;\n\
+         \x20               const body = std.fmt.allocPrint(\n\
+         \x20                   a,\n\
+         \x20                   \"{{\\\"resourceSpans\\\":[{{\\\"resource\\\":{{\\\"attributes\\\":[{{\\\"key\\\":\\\"service.name\\\",\\\"value\\\":{{\\\"stringValue\\\":\\\"{s}\\\"}}}}]}},\\\"scopeSpans\\\":[{{\\\"spans\\\":[{{\\\"traceId\\\":\\\"{s}\\\",\\\"spanId\\\":\\\"{s}\\\",\\\"name\\\":\\\"{s}\\\",\\\"kind\\\":2,\\\"startTimeUnixNano\\\":\\\"{d}\\\",\\\"endTimeUnixNano\\\":\\\"{d}\\\",\\\"attributes\\\":[{{\\\"key\\\":\\\"http.status_code\\\",\\\"value\\\":{{\\\"intValue\\\":\\\"{d}\\\"}}}}]}}]}}]}}]}}\",\n\
+         \x20                   .{ SERVICE_NAME, &t.trace_id, &t.span_id, span_name, s_ns, e_ns, code },\n\
+         \x20               ) catch return;\n\
+         \x20               _ = rt.http_client.fetch(.{\n\
+         \x20                   .location = .{ .url = url },\n\
+         \x20                   .method = .POST,\n\
+         \x20                   .payload = body,\n\
+         \x20                   .headers = .{ .content_type = .{ .override = \"application/json\" } },\n\
+         \x20               }) catch {};\n\
+         \x20           }\n\
+         \x20       }.send, .{ self, ep, tc, name, start_ns, end_ns, status_code }) catch return;\n\
+         \x20       _ = &f;\n\
+         \x20   }\n\n\
          \x20   pub fn checkGroup(_: *Runtime, actor: []const u8, want: Group, jwt_groups: []const Group) bool {\n\
          \x20       for (jwt_groups) |g| {\n\
          \x20           if (g.implies(want)) return true;\n\
@@ -2306,26 +2330,45 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
     for act in &spec.actions {
         let asn = to_snake(&act.name);
         let asql = to_sql_ident(&act.name);
-        let route_cond = if let Some(ref hp) = act.http_path {
+        let (route_cond, tmpl_opt) = if let Some(ref hp) = act.http_path {
             if !hp.contains('{') {
-                format!(
-                    "std.mem.eql(u8, path, \"/actions/{}\") or std.mem.eql(u8, path, \"{}\")",
-                    act.name, hp
+                (
+                    format!(
+                        "std.mem.eql(u8, path, \"/actions/{}\") or std.mem.eql(u8, path, \"{}\")",
+                        act.name, hp
+                    ),
+                    None,
                 )
             } else {
-                format!("std.mem.eql(u8, path, \"/actions/{}\")", act.name)
+                (
+                    format!(
+                        "std.mem.eql(u8, path, \"/actions/{}\") or matchPathTemplate(path, \"{}\")",
+                        act.name, hp
+                    ),
+                    Some(hp.as_str()),
+                )
             }
         } else {
-            format!("std.mem.eql(u8, path, \"/actions/{}\")", act.name)
+            (format!("std.mem.eql(u8, path, \"/actions/{}\")", act.name), None)
         };
         out.push_str(&format!(
             "        if ({}) {{\n\
-             \x20           const t0 = Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;\n",
+             \x20           const t0 = Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;\n\
+             \x20           const wall_t0: u64 = @truncate(@as(u96, @bitCast(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds)));\n",
             route_cond
         ));
         let mut call_args = Vec::new();
         for p in &act.params {
             let pn = to_snake(&p._name);
+            let path_fallback = if let Some(tmpl) = tmpl_opt {
+                if tmpl.contains(&format!("{{{}}}", p._name)) {
+                    Some(format!("extractPathParam(path, \"{}\", \"{}\")", tmpl, p._name))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             match &p.ty {
                 ValueType::Int => {
                     out.push_str(&format!(
@@ -2351,8 +2394,13 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                 ValueType::Resource { name: rname, .. } => {
                     let rp = to_pascal(rname);
                     let tbl = to_sql_quoted(rname);
+                    let id_expr = if let Some(ref pf) = path_fallback {
+                        format!("{} orelse getParamStr(json_obj, query, \"{}\")", pf, p._name)
+                    } else {
+                        format!("getParamStr(json_obj, query, \"{}\")", p._name)
+                    };
                     out.push_str(&format!(
-                        "            const p_{}_id = getParamStr(json_obj, query, \"{}\");\n\
+                        "            const p_{}_id = {};\n\
                          \x20           var p_{}: {} = blk_{}: {{\n\
                          \x20               const lc = self.pg_pool.acquire() catch {{\n\
                          \x20                   req.respond(\"{{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}}\", .{{ .status = .service_unavailable, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
@@ -2369,15 +2417,17 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                          \x20               }}\n\
                          \x20               break :blk_{} {}.fromRow(lq.rows[0]);\n\
                          \x20           }};\n",
-                        pn, p._name, pn, rp, pn, tbl, pn, pn, rp
+                        pn, id_expr, pn, rp, pn, tbl, pn, pn, rp
                     ));
                     call_args.push(format!("&p_{}", pn));
                 }
                 _ => {
-                    out.push_str(&format!(
-                        "            const p_{}: []const u8 = getParamStr(json_obj, query, \"{}\");\n",
-                        pn, p._name
-                    ));
+                    let s_expr = if let Some(ref pf) = path_fallback {
+                        format!("{} orelse getParamStr(json_obj, query, \"{}\")", pf, p._name)
+                    } else {
+                        format!("getParamStr(json_obj, query, \"{}\")", p._name)
+                    };
+                    out.push_str(&format!("            const p_{}: []const u8 = {};\n", pn, s_expr));
                     call_args.push(format!("p_{}", pn));
                 }
             }
@@ -2399,18 +2449,48 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
         out.push_str(&format!(
             "            const r = self.action_{}(arena, &tc, verified_actor orelse \"\", jwt_groups, {}{});\n\
              \x20           const dt_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds - t0, 1000)));\n\
+             \x20           const wall_t1: u64 = @truncate(@as(u96, @bitCast(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds)));\n\
              \x20           _ = self.metrics.act_{}_us_sum.fetchAdd(dt_us, .monotonic);\n\
              \x20           if (r.outcome == .Ok) _ = self.metrics.act_{}_ok.fetchAdd(1, .monotonic) else _ = self.metrics.act_{}_err.fetchAdd(1, .monotonic);\n\
+             \x20           const st = r.outcome.httpStatus();\n\
+             \x20           self.emitOtelSpan(tc, \"{}\", wall_t0, wall_t1, @intFromEnum(st));\n\
              \x20           const resp_body = std.fmt.allocPrint(arena, \"{{{{\\\"outcome\\\":\\\"{{s}}\\\"}}}}\", .{{@tagName(r.outcome)}}) catch \"{{}}\";\n\
-             \x20           req.respond(resp_body, .{{ .status = r.outcome.httpStatus(), .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
+             \x20           req.respond(resp_body, .{{ .status = st, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
              \x20           return;\n\
              \x20       }}\n",
-            asn, ik_expr, extra, asql, asql, asql
+            asn, ik_expr, extra, asql, asql, asql, act.name
         ));
     }
 
     out.push_str(
         "        req.respond(\"{\\\"error\\\":\\\"not_found\\\"}\", .{ .status = .not_found, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch {};\n\
+         \x20   }\n\n\
+         \x20   fn matchPathTemplate(path: []const u8, tmpl: []const u8) bool {\n\
+         \x20       var pi = std.mem.splitScalar(u8, std.mem.trim(u8, path, \"/\"), '/');\n\
+         \x20       var ti = std.mem.splitScalar(u8, std.mem.trim(u8, tmpl, \"/\"), '/');\n\
+         \x20       while (true) {\n\
+         \x20           const ps = pi.next();\n\
+         \x20           const ts = ti.next();\n\
+         \x20           if (ps == null and ts == null) return true;\n\
+         \x20           if (ps == null or ts == null) return false;\n\
+         \x20           const t = ts.?;\n\
+         \x20           if (t.len >= 2 and t[0] == '{' and t[t.len - 1] == '}') {\n\
+         \x20               if (ps.?.len == 0) return false;\n\
+         \x20           } else if (!std.mem.eql(u8, ps.?, t)) {\n\
+         \x20               return false;\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   }\n\n\
+         \x20   fn extractPathParam(path: []const u8, tmpl: []const u8, name: []const u8) ?[]const u8 {\n\
+         \x20       var pi = std.mem.splitScalar(u8, std.mem.trim(u8, path, \"/\"), '/');\n\
+         \x20       var ti = std.mem.splitScalar(u8, std.mem.trim(u8, tmpl, \"/\"), '/');\n\
+         \x20       while (ti.next()) |t| {\n\
+         \x20           const p = pi.next() orelse return null;\n\
+         \x20           if (t.len >= 2 and t[0] == '{' and t[t.len - 1] == '}') {\n\
+         \x20               if (std.mem.eql(u8, t[1 .. t.len - 1], name)) return p;\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       return null;\n\
          \x20   }\n\n\
          \x20   fn getParamStr(json_obj: ?std.json.ObjectMap, query: []const u8, name: []const u8) []const u8 {\n\
          \x20       if (json_obj) |obj| {\n\
@@ -2675,7 +2755,31 @@ fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
          const Io = std.Io;\n\
          const net = std.Io.net;\n\
          const app = @import(\"app.zig\");\n\n\
+         var g_shutdown: std.atomic.Value(bool) = .init(false);\n\n\
+         fn onSignal(_: std.posix.SIG) callconv(.c) void {{\n\
+         \x20   g_shutdown.store(true, .monotonic);\n\
+         }}\n\n\
+         fn watchShutdown(rt: *app.Runtime) void {{\n\
+         \x20   while (!g_shutdown.load(.monotonic)) {{\n\
+         \x20       rt.io.sleep(Io.Duration.fromMilliseconds(100), .awake) catch break;\n\
+         \x20   }}\n\
+         \x20   std.log.info(\"SIGTERM/SIGINT received, draining in-flight requests...\", .{{}});\n\
+         \x20   rt.draining.store(true, .monotonic);\n\
+         \x20   var waited_ms: usize = 0;\n\
+         \x20   while (rt.metrics.http_inflight.load(.monotonic) > 0 and waited_ms < 10_000) {{\n\
+         \x20       rt.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch break;\n\
+         \x20       waited_ms += 50;\n\
+         \x20   }}\n\
+         \x20   std.process.exit(0);\n\
+         }}\n\n\
          pub fn main(init: std.process.Init) !void {{\n\
+         \x20   const sa = std.posix.Sigaction{{\n\
+         \x20       .handler = .{{ .handler = onSignal }},\n\
+         \x20       .mask = std.posix.sigemptyset(),\n\
+         \x20       .flags = 0,\n\
+         \x20   }};\n\
+         \x20   std.posix.sigaction(std.posix.SIG.TERM, &sa, null);\n\
+         \x20   std.posix.sigaction(std.posix.SIG.INT, &sa, null);\n\n\
          \x20   const gpa = init.gpa;\n\
          \x20   const io = init.io;\n\
          \x20   const env = init.environ_map;\n\n\
@@ -2696,7 +2800,8 @@ fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
          \x20   rt.setupAmqp() catch |err| {{\n\
          \x20       std.log.warn(\"AMQP setup failed (will retry): {{}}\", .{{err}});\n\
          \x20   }};\n\n\
-         \x20   var bg_group: Io.Group = .init;\n",
+         \x20   var bg_group: Io.Group = .init;\n\
+         \x20   try bg_group.concurrent(io, watchShutdown, .{{&rt}});\n",
         pkg = pkg
     ));
     if has_events {
