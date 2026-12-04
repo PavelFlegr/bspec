@@ -1360,8 +1360,6 @@ pub(super) fn emit_zig_failure_dispatch(
             let mut cv = var_types.to_vec();
             let body_stmts: &[Stmt] = if let Some(ch) = call_h {
                 &ch.body
-            } else if let Some(br) = caller_br {
-                &br.body
             } else {
                 &[]
             };

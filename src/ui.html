@@ -1925,6 +1925,8 @@ function parseFlowStmts(src) {
             out.push({ kind: 'return', expr: m[1].trim() });
           } else if ((m = line.match(/^([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*=\s*(.+)$/s))) {
             out.push({ kind: 'assign', lhs: m[1], rhs: m[2].trim() });
+          } else if ((m = line.match(/^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\s*\((.*)\)$/s))) {
+            out.push({ kind: 'fn_call', name: m[1], args: (m[2] || '').trim() });
           } else {
             out.push({ kind: 'stmt', text: line });
           }
@@ -1988,6 +1990,7 @@ function measureFlowStmt(st) {
   else if (st.kind === 'query') textLen = st.res.length + (st.cols ? st.cols.length + 10 : 6);
   else if (st.kind === 'delete') textLen = st.target.length + (st.byKey ? st.byKey.length + 14 : 10);
   else if (st.kind === 'assign') textLen = st.lhs.length + st.rhs.length + 3;
+  else if (st.kind === 'fn_call') textLen = st.name.length + (st.args ? st.args.length + 2 : 2);
   else if (st.kind === 'assume') textLen = Math.min(st.expr.length, 38) + 8;
   else if (st.kind === 'return') textLen = st.expr.length + 7;
   else textLen = (st.text || '').length;
@@ -2143,6 +2146,9 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
   } else if (st.kind === 'assign') {
     fill = '#0e2416'; stroke = '#3fb950'; tag = 'STATE / FIELD'; tagColor = '#56d364';
     mainTxt = `${st.lhs} = ${st.rhs}`;
+  } else if (st.kind === 'fn_call') {
+    fill = '#13222b'; stroke = '#39d3c3'; tag = 'HELPER FN'; tagColor = '#56e5d5';
+    mainTxt = `${st.name}(${st.args || ''})`;
   } else if (st.kind === 'assume') {
     fill = '#181d26'; stroke = '#79c0ff'; tag = 'ASSUME / GUARD'; tagColor = '#79c0ff';
     mainTxt = st.expr;
@@ -2353,6 +2359,13 @@ function toBusinessSteps(stmts) {
           category: 'rule',
           badge: 'Result',
           title: `Return ${humanizeExpr(st.expr)}`,
+        });
+      } else if (st.kind === 'fn_call') {
+        out.push({
+          kind: 'biz_step',
+          category: 'state',
+          badge: 'Helper',
+          title: humanizeQualified(st.name),
         });
       }
     }

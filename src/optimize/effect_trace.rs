@@ -548,6 +548,14 @@ impl Tracer<'_> {
                 }
                 self.block(body, scope, &inner, out);
             }
+            StmtKind::FnCall { name, args } => {
+                out.push(Effect::Call {
+                    text: format!("{}({})", name, scope.render_all(args)),
+                    locks,
+                    writes: Vec::new(),
+                    touches: Vec::new(),
+                });
+            }
         }
     }
 }

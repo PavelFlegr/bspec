@@ -13,7 +13,5 @@ action F(n: int) {
         }
         for v in query A by(k == 3) { }
     }
-    on ConcurrencyConflict {
-        let t = query A by(k == 4)
-    }
+    on ConcurrencyConflict
 }

@@ -11,7 +11,7 @@ resource Account {
 action Pay(a: Account) { on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout on Ok }
 layer mid refines base
 refine action Pay {
-    on Timeout {
+    on Ok {
         tx "t" locks(a) { a.tier = 0 }
     }
 }

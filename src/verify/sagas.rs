@@ -42,6 +42,7 @@ impl<'a> Verifier<'a> {
                 let written = self.success_path_writes(&act.params, ok_stmts);
                 let mut has_compensation = act.branches.iter().zip(&branch_stmts).any(|(b, stmts)| {
                     matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
+                        && !b.spawns.is_empty()
                         && self.compensates(&act.params, stmts, &written)
                 });
                 if !has_compensation {
@@ -259,6 +260,23 @@ impl<'a> Verifier<'a> {
         found
     }
 
+    /// Walks statements along the success path without descending into per-call failure handlers.
+    fn walk_success_stmts<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt)) {
+        for st in stmts {
+            visit(st);
+            match &st.kind {
+                StmtKind::If { then_body, else_body, .. } => {
+                    Self::walk_success_stmts(then_body, visit);
+                    Self::walk_success_stmts(else_body, visit);
+                }
+                StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => {
+                    Self::walk_success_stmts(body, visit);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Resource targets `(res_idx, Option<param_idx>)` written, created, upserted, or deleted
     /// (directly or via `callee` summaries) along the success path.
     fn success_path_writes(&self, params: &[ParamDecl], stmts: &[Stmt]) -> SuccessWrites {
@@ -270,7 +288,7 @@ impl<'a> Verifier<'a> {
             let param_idx = params.iter().position(|p| p.name == name);
             Some((ridx, param_idx))
         };
-        walk_stmts(stmts, &mut |st| match &st.kind {
+        Self::walk_success_stmts(stmts, &mut |st| match &st.kind {
             StmtKind::Assign { target_name, .. } | StmtKind::Delete { target_name, by_key: None } => {
                 if let Some(target) = target_of_var(target_name) {
                     push_unique(&mut written.targets, target);

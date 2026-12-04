@@ -275,6 +275,7 @@ pub fn resolve_layers(
     spec.permissions.retain(|p| in_chain(p.layer_idx));
     spec.actions.retain(|a| in_chain(a.layer_idx));
     spec.events.retain(|e| in_chain(e.layer_idx));
+    spec.functions.retain(|f| in_chain(f.layer_idx));
     spec.relations.retain(|r| in_chain(r.layer_idx));
     spec.groups.retain(|g| in_chain(g.layer_idx));
     assign_qualified_owners(&names, spec, &chain, &mut errors);
@@ -1183,6 +1184,9 @@ fn retain_visible_systems(spec: &mut Spec, chain: &[usize]) {
     for e in &mut spec.events {
         e.system_idx = e.system_idx.and_then(|s| new_index[s]);
     }
+    for f in &mut spec.functions {
+        f.system_idx = f.system_idx.and_then(|s| new_index[s]);
+    }
 }
 
 /// Layers that no other layer refines, in declaration order.
@@ -1598,6 +1602,7 @@ impl<'s> ReferenceCollector<'s, '_> {
                     self.bound_vars.truncate(saved);
                 }
                 StmtKind::Assume { cond } => self.expr(cond),
+                StmtKind::FnCall { args, .. } => args.iter().for_each(|a| self.expr(a)),
                 StmtKind::If { cond, then_body, else_body } => {
                     self.expr(cond);
                     let saved = self.bound_vars.len();
@@ -1800,4 +1805,383 @@ fn check_references_visible_to_writer(names: &SourceNames, spec: &Spec, tree: &L
             }
         }
     }
+}
+
+/// Hygienically expands all `StmtKind::FnCall` statements across actions and events into their
+/// target `FnDecl` bodies, substituting parameters and alpha-renaming local bindings.
+pub fn expand_fn_calls(spec: &mut Spec) {
+    if spec.functions.is_empty() {
+        return;
+    }
+    let fns = spec.functions.clone();
+    let mut counter: usize = 0;
+    for act in &mut spec.actions {
+        for br in &mut act.branches {
+            br.body = expand_stmt_list(&br.body, &fns, &mut counter, 0);
+        }
+    }
+    for ev in &mut spec.events {
+        for h in &mut ev.handlers {
+            h.body = expand_stmt_list(&h.body, &fns, &mut counter, 0);
+        }
+    }
+}
+
+fn find_fn<'a>(fns: &'a [FnDecl], name: &str) -> Option<&'a FnDecl> {
+    fns.iter().find(|f| f.name == name)
+}
+
+fn expand_stmt_list(stmts: &[Stmt], fns: &[FnDecl], counter: &mut usize, depth: usize) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        match &st.kind {
+            StmtKind::FnCall { name, args } if depth < 32 => {
+                if let Some(f) = find_fn(fns, name) {
+                    *counter += 1;
+                    let cid = *counter;
+                    let mut expr_map: HashMap<String, Expr> = HashMap::new();
+                    let mut ident_map: HashMap<String, String> = HashMap::new();
+                    for (p, arg) in f.params.iter().zip(args.iter()) {
+                        expr_map.insert(p.name.clone(), arg.clone());
+                        if let ExprKind::Ident { name: an, state_res_idx: None, system_idx: None, .. } = &arg.kind {
+                            ident_map.insert(p.name.clone(), an.clone());
+                        }
+                    }
+                    let mut local_map: HashMap<String, String> = HashMap::new();
+                    let subst = subst_stmts(&f.body, &expr_map, &ident_map, &mut local_map, cid);
+                    out.extend(expand_stmt_list(&subst, fns, counter, depth + 1));
+                    continue;
+                }
+                out.push(st.clone());
+            }
+            StmtKind::Tx { label, locks, body } => {
+                out.push(Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::Tx {
+                        label: label.clone(),
+                        locks: locks.clone(),
+                        body: expand_stmt_list(body, fns, counter, depth),
+                    },
+                });
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                out.push(Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::If {
+                        cond: cond.clone(),
+                        then_body: expand_stmt_list(then_body, fns, counter, depth),
+                        else_body: expand_stmt_list(else_body, fns, counter, depth),
+                    },
+                });
+            }
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => {
+                out.push(Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::ForQuery {
+                        var_name: var_name.clone(),
+                        res_name: res_name.clone(),
+                        filter_cols: filter_cols.clone(),
+                        filter_values: filter_values.clone(),
+                        body: expand_stmt_list(body, fns, counter, depth),
+                    },
+                });
+            }
+            StmtKind::Call { callee, args, retries, best_effort, has_arg_list, handlers } => {
+                let new_handlers = handlers
+                    .iter()
+                    .map(|h| CallHandler {
+                        loc: h.loc,
+                        category: h.category.clone(),
+                        body: expand_stmt_list(&h.body, fns, counter, depth),
+                    })
+                    .collect();
+                out.push(Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::Call {
+                        callee: callee.clone(),
+                        args: args.clone(),
+                        retries: *retries,
+                        best_effort: *best_effort,
+                        has_arg_list: *has_arg_list,
+                        handlers: new_handlers,
+                    },
+                });
+            }
+            StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list, handlers } => {
+                let new_handlers = handlers
+                    .iter()
+                    .map(|h| CallHandler {
+                        loc: h.loc,
+                        category: h.category.clone(),
+                        body: expand_stmt_list(&h.body, fns, counter, depth),
+                    })
+                    .collect();
+                out.push(Stmt {
+                    loc: st.loc,
+                    kind: StmtKind::LetCall {
+                        var_name: var_name.clone(),
+                        callee: callee.clone(),
+                        args: args.clone(),
+                        retries: *retries,
+                        best_effort: *best_effort,
+                        has_arg_list: *has_arg_list,
+                        handlers: new_handlers,
+                    },
+                });
+            }
+            _ => out.push(st.clone()),
+        }
+    }
+    out
+}
+
+fn subst_ident(name: &str, ident_map: &HashMap<String, String>, local_map: &HashMap<String, String>) -> String {
+    if let Some(n) = local_map.get(name) {
+        n.clone()
+    } else if let Some(n) = ident_map.get(name) {
+        n.clone()
+    } else {
+        name.to_string()
+    }
+}
+
+fn subst_expr(
+    e: &Expr,
+    expr_map: &HashMap<String, Expr>,
+    local_map: &HashMap<String, String>,
+) -> Expr {
+    let kind = match &e.kind {
+        ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+        ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
+        ExprKind::Ident { name, state_res_idx, state_val_idx: _, system_idx } => {
+            if state_res_idx.is_none() && system_idx.is_none() {
+                if let Some(local) = local_map.get(name) {
+                    ExprKind::Ident {
+                        name: local.clone(),
+                        state_res_idx: None,
+                        state_val_idx: None,
+                        system_idx: None,
+                    }
+                } else if let Some(rep) = expr_map.get(name) {
+                    return rep.clone();
+                } else {
+                    e.kind.clone()
+                }
+            } else {
+                e.kind.clone()
+            }
+        }
+        ExprKind::Field { target, field, res_idx, field_idx } => ExprKind::Field {
+            target: Box::new(subst_expr(target, expr_map, local_map)),
+            field: field.clone(),
+            res_idx: *res_idx,
+            field_idx: *field_idx,
+        },
+        ExprKind::RelCall { name, arg0, arg1, rel_idx } => ExprKind::RelCall {
+            name: name.clone(),
+            arg0: Box::new(subst_expr(arg0, expr_map, local_map)),
+            arg1: Box::new(subst_expr(arg1, expr_map, local_map)),
+            rel_idx: *rel_idx,
+        },
+        ExprKind::InGroup { actor, group_name, group_idx } => ExprKind::InGroup {
+            actor: Box::new(subst_expr(actor, expr_map, local_map)),
+            group_name: group_name.clone(),
+            group_idx: *group_idx,
+        },
+        ExprKind::Unary { op, operand } => ExprKind::Unary {
+            op: *op,
+            operand: Box::new(subst_expr(operand, expr_map, local_map)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr(lhs, expr_map, local_map)),
+            rhs: Box::new(subst_expr(rhs, expr_map, local_map)),
+        },
+        ExprKind::Quant { is_forall, var_name, res_name, res_idx, body } => {
+            let mut inner_local = local_map.clone();
+            inner_local.remove(var_name);
+            let mut inner_expr = expr_map.clone();
+            inner_expr.remove(var_name);
+            ExprKind::Quant {
+                is_forall: *is_forall,
+                var_name: var_name.clone(),
+                res_name: res_name.clone(),
+                res_idx: *res_idx,
+                body: Box::new(subst_expr(body, &inner_expr, &inner_local)),
+            }
+        }
+    };
+    Expr {
+        loc: e.loc,
+        kind,
+        ty: e.ty.clone(),
+        origin_layer: e.origin_layer,
+    }
+}
+
+fn subst_stmts(
+    stmts: &[Stmt],
+    expr_map: &HashMap<String, Expr>,
+    ident_map: &HashMap<String, String>,
+    local_map: &mut HashMap<String, String>,
+    cid: usize,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        let kind = match &st.kind {
+            StmtKind::FnCall { name, args } => StmtKind::FnCall {
+                name: name.clone(),
+                args: args.iter().map(|a| subst_expr(a, expr_map, local_map)).collect(),
+            },
+            StmtKind::Call { callee, args, retries, best_effort, has_arg_list, handlers } => StmtKind::Call {
+                callee: callee.clone(),
+                args: args.iter().map(|a| subst_expr(a, expr_map, local_map)).collect(),
+                retries: *retries,
+                best_effort: *best_effort,
+                has_arg_list: *has_arg_list,
+                handlers: handlers
+                    .iter()
+                    .map(|h| {
+                        let mut hl = local_map.clone();
+                        CallHandler {
+                            loc: h.loc,
+                            category: h.category.clone(),
+                            body: subst_stmts(&h.body, expr_map, ident_map, &mut hl, cid),
+                        }
+                    })
+                    .collect(),
+            },
+            StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list, handlers } => {
+                let sargs = args.iter().map(|a| subst_expr(a, expr_map, local_map)).collect();
+                let shandlers = handlers
+                    .iter()
+                    .map(|h| {
+                        let mut hl = local_map.clone();
+                        CallHandler {
+                            loc: h.loc,
+                            category: h.category.clone(),
+                            body: subst_stmts(&h.body, expr_map, ident_map, &mut hl, cid),
+                        }
+                    })
+                    .collect();
+                let fresh = format!("{}__fn{}", var_name, cid);
+                local_map.insert(var_name.clone(), fresh.clone());
+                StmtKind::LetCall {
+                    var_name: fresh,
+                    callee: callee.clone(),
+                    args: sargs,
+                    retries: *retries,
+                    best_effort: *best_effort,
+                    has_arg_list: *has_arg_list,
+                    handlers: shandlers,
+                }
+            }
+            StmtKind::Spawn { event_name, args, has_arg_list } => StmtKind::Spawn {
+                event_name: event_name.clone(),
+                args: args.iter().map(|a| subst_expr(a, expr_map, local_map)).collect(),
+                has_arg_list: *has_arg_list,
+            },
+            StmtKind::Assign { target_name, field_name, value } => StmtKind::Assign {
+                target_name: subst_ident(target_name, ident_map, local_map),
+                field_name: field_name.clone(),
+                value: subst_expr(value, expr_map, local_map),
+            },
+            StmtKind::Create { var_name, res_name, fields } => {
+                let sfields = fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), subst_expr(v, expr_map, local_map)))
+                    .collect();
+                let fresh = var_name.as_ref().map(|vn| {
+                    let f = format!("{}__fn{}", vn, cid);
+                    local_map.insert(vn.clone(), f.clone());
+                    f
+                });
+                StmtKind::Create {
+                    var_name: fresh,
+                    res_name: res_name.clone(),
+                    fields: sfields,
+                }
+            }
+            StmtKind::Upsert { var_name, res_name, fields } => {
+                let sfields = fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), subst_expr(v, expr_map, local_map)))
+                    .collect();
+                let fresh = var_name.as_ref().map(|vn| {
+                    let f = format!("{}__fn{}", vn, cid);
+                    local_map.insert(vn.clone(), f.clone());
+                    f
+                });
+                StmtKind::Upsert {
+                    var_name: fresh,
+                    res_name: res_name.clone(),
+                    fields: sfields,
+                }
+            }
+            StmtKind::Delete { target_name, by_key } => StmtKind::Delete {
+                target_name: if by_key.is_some() {
+                    target_name.clone()
+                } else {
+                    subst_ident(target_name, ident_map, local_map)
+                },
+                by_key: by_key.as_ref().map(|e| subst_expr(e, expr_map, local_map)),
+            },
+            StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
+                let sfv = filter_values
+                    .iter()
+                    .map(|o| o.as_ref().map(|e| subst_expr(e, expr_map, local_map)))
+                    .collect();
+                let fresh = var_name.as_ref().map(|vn| {
+                    let f = format!("{}__fn{}", vn, cid);
+                    local_map.insert(vn.clone(), f.clone());
+                    f
+                });
+                StmtKind::Query {
+                    var_name: fresh,
+                    res_name: res_name.clone(),
+                    filter_cols: filter_cols.clone(),
+                    filter_values: sfv,
+                }
+            }
+            StmtKind::Return { value } => StmtKind::Return {
+                value: subst_expr(value, expr_map, local_map),
+            },
+            StmtKind::Assume { cond } => StmtKind::Assume {
+                cond: subst_expr(cond, expr_map, local_map),
+            },
+            StmtKind::If { cond, then_body, else_body } => {
+                let sc = subst_expr(cond, expr_map, local_map);
+                let mut tl = local_map.clone();
+                let mut el = local_map.clone();
+                StmtKind::If {
+                    cond: sc,
+                    then_body: subst_stmts(then_body, expr_map, ident_map, &mut tl, cid),
+                    else_body: subst_stmts(else_body, expr_map, ident_map, &mut el, cid),
+                }
+            }
+            StmtKind::Tx { label, locks, body } => StmtKind::Tx {
+                label: label.clone(),
+                locks: locks.iter().map(|l| subst_ident(l, ident_map, local_map)).collect(),
+                body: subst_stmts(body, expr_map, ident_map, local_map, cid),
+            },
+            StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } => {
+                let sfv = filter_values
+                    .iter()
+                    .map(|o| o.as_ref().map(|e| subst_expr(e, expr_map, local_map)))
+                    .collect();
+                let mut fl = local_map.clone();
+                let fresh = format!("{}__fn{}", var_name, cid);
+                fl.insert(var_name.clone(), fresh.clone());
+                StmtKind::ForQuery {
+                    var_name: fresh,
+                    res_name: res_name.clone(),
+                    filter_cols: filter_cols.clone(),
+                    filter_values: sfv,
+                    body: subst_stmts(body, expr_map, ident_map, &mut fl, cid),
+                }
+            }
+        };
+        out.push(Stmt { loc: st.loc, kind });
+    }
+    out
 }

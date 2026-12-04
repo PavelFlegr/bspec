@@ -390,6 +390,11 @@ pub enum StmtKind {
         /// Per-call failure/compensation handlers (`call Foo(...) { on Timeout { ... } }`).
         handlers: Vec<CallHandler>,
     },
+    /// Reusable local helper function invocation (`ReleaseReserve(src, amount_cents)`).
+    FnCall {
+        name: String,
+        args: Vec<Expr>,
+    },
     Spawn {
         event_name: String,
         args: Vec<Expr>,
@@ -452,6 +457,16 @@ pub enum StmtKind {
 pub struct Stmt {
     pub loc: SrcLoc,
     pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDecl {
+    pub name: String,
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub system_idx: Option<usize>,
+    pub params: Vec<ParamDecl>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,6 +556,7 @@ pub struct Spec {
     pub permissions: Vec<PermissionDecl>,
     pub actions: Vec<ActionDecl>,
     pub events: Vec<EventDecl>,
+    pub functions: Vec<FnDecl>,
     /// Filled by layer resolution, from every layer of the spec (also those outside the
     /// resolved view): the layers that declare each field and state of each resource name.
     pub member_layers: MemberLayers,

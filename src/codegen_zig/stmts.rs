@@ -218,7 +218,7 @@ fn scan_stmt_effects(
             StmtKind::Spawn { .. } => {
                 eff.writes.insert("__outbox__".to_string());
             }
-            StmtKind::Assume { .. } | StmtKind::Return { .. } => {}
+            StmtKind::Assume { .. } | StmtKind::Return { .. } | StmtKind::FnCall { .. } => {}
         }
     }
 }
@@ -2843,6 +2843,7 @@ pub fn emit_zig_stmts(
                     out.push_str(&format!("{}break :__body_blk true;\n", ind));
                 }
             },
+            StmtKind::FnCall { .. } => {}
         }
 
         if terminates_here {

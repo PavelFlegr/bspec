@@ -116,8 +116,7 @@ impl Db {
             "INSERT INTO actions (layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv) VALUES (?, 'Payments', 'InitiateTransfer', 0, 1, 'req_id', 'src: Account, dst: Account, amount: int, req_id: key', '', '', '')",
             &[BindVal::Int(prod)],
         )?;
-        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    assume src.state == Active and amount > 0 and src.balance >= amount\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id)";
-        let prod_timeout_flow = "tx \"RefundOnTimeout\" locks(src) {\n    assume src.state == Active and amount >= 0\n    src.balance = src.balance + amount\n}";
+        let prod_ok_flow = "tx \"DebitAccount\" locks(src) {\n    assume src.state == Active and amount > 0 and src.balance >= amount\n    src.balance = src.balance - amount\n}\ncall Ledger.PostTransfer(src, dst, amount, req_id) {\n    on Timeout {\n        tx \"RefundOnTimeout\" locks(src) {\n            assume src.state == Active and amount >= 0\n            src.balance = src.balance + amount\n        }\n    }\n}";
         for (ord, cat, sub, body) in [
             (0, "Unauthorized", None, ""),
             (1, "NotFound", None, ""),
@@ -127,7 +126,7 @@ impl Db {
             (5, "ConcurrencyConflict", None, ""),
             (6, "DuplicateRequest", None, ""),
             (7, "ResourceUnavailable", None, ""),
-            (8, "Timeout", None, prod_timeout_flow),
+            (8, "Timeout", None, ""),
             (9, "Ok", None, prod_ok_flow),
         ] {
             self.execute(
@@ -200,12 +199,11 @@ impl Db {
             "INSERT INTO actions (layer_id, name, is_refinement, params_decl, faults_csv) VALUES (?, 'InitiateTransfer', 1, '', '')",
             &[BindVal::Int(anal)],
         )?;
-        let timeout_flow = "tx \"ScheduleReconciliation\" {\n    assume amount > 0 and src != dst\n    let t = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }\n    spawn ReconciliationRequired(t)\n}";
         self.execute(
-            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', NULL, '', ?)",
-            &[BindVal::Int(act_a), BindVal::Text(timeout_flow)],
+            "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 0, 'PaymentRailTimeout', NULL, '', '')",
+            &[BindVal::Int(act_a)],
         )?;
-        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance and src != dst\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id)\n}";
+        let ok_flow = "let risk = call FraudEngine.CheckRisk(src, amount)\nif risk > 80 {\n    tx \"FlagHighRisk\" locks(src) {\n        src.state = Frozen\n        spawn CollectionsAlert(src)\n    }\n} else {\n    tx \"ReserveFunds\" locks(src) {\n        assume src.state == Active and amount > 0 and src.reserved + amount <= src.balance and src != dst\n        src.reserved = src.reserved + amount\n        let t = create Transfer { src: src, dst: dst, amount: amount }\n    }\n    call Ledger.PostTransfer(src, dst, amount, req_id) {\n        on PaymentRailTimeout {\n            tx \"ScheduleReconciliation\" {\n                assume amount > 0 and src != dst\n                let rec = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }\n                spawn ReconciliationRequired(rec)\n            }\n        }\n    }\n}";
         self.execute(
             "INSERT INTO action_branches (action_id, sort_order, category, subcode, spawns_csv, body_txt) VALUES (?, 1, 'Ok', NULL, '', ?)",
             &[BindVal::Int(act_a), BindVal::Text(ok_flow)],

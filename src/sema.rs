@@ -124,6 +124,11 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             }
         }
     }
+    for f in &mut spec.functions {
+        for p in &mut f.params {
+            resolve_type(names, p.loc, &mut p.ty, &res_names, &mut errors);
+        }
+    }
 
     /* Build read-only lookup table for expression checking */
     let ctx = LookupCtx::from_spec(spec);
@@ -330,6 +335,30 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
             }
         }
     }
+
+    /* Check helper functions: typecheck bodies and reject recursive call cycles */
+    report_duplicates(names, "fn", spec.functions.iter().map(|f| (f.name.as_str(), f.loc)), &mut errors);
+    for f in &mut spec.functions {
+        let mut sc = Scope::new();
+        for p in &f.params {
+            sc.push(&p.name, p.ty.clone(), p.loc);
+        }
+        let mut fn_calls = Vec::new();
+        let mut fn_spawns = Vec::new();
+        check_stmt_list(
+            names,
+            &ctx,
+            &action_full_sigs,
+            &event_sigs,
+            None,
+            &mut sc,
+            &mut f.body,
+            &mut fn_calls,
+            &mut fn_spawns,
+            &mut errors,
+        );
+    }
+    check_fn_cycles(names, &spec.functions, &mut errors);
 
     /* Check events: resolve each `on <State>`, called actions, spawned events, and flow bodies */
     for ev in &mut spec.events {
@@ -881,6 +910,7 @@ struct LookupCtx {
     systems: Vec<String>,
     resources: Vec<LookupRes>,
     relations: Vec<LookupRel>,
+    functions: Vec<(String, Vec<ValueType>)>,
     /// Which layers declare each field and state (writer-layer rule, see `MemberLayers`).
     members: MemberLayers,
 }
@@ -911,6 +941,11 @@ impl LookupCtx {
                     left: r.left_type.clone(),
                     right: r.right_type.clone(),
                 })
+                .collect(),
+            functions: spec
+                .functions
+                .iter()
+                .map(|f| (f.name.clone(), f.params.iter().map(|p| p.ty.clone()).collect()))
                 .collect(),
             members: spec.member_layers.clone(),
         }
@@ -1581,6 +1616,17 @@ fn check_stmt_list(
                     sc.truncate(saved);
                 }
             }
+            StmtKind::FnCall { name, args } => {
+                if let Some((_, param_tys)) = ctx.functions.iter().find(|(n, _)| n == name) {
+                    check_call_args(names, ctx, sc, "fn", name, loc, param_tys, args, true, errors);
+                } else {
+                    errors.push(fmt_err(
+                        names,
+                        loc,
+                        format!("unknown function '{}' in call", name),
+                    ));
+                }
+            }
             StmtKind::Spawn { event_name, args, has_arg_list } => {
                 out_spawns.push(event_name.clone());
                 if let Some((_, param_tys)) = events.iter().find(|(n, _)| n == event_name) {
@@ -1876,6 +1922,74 @@ fn check_stmt_list(
                     ));
                 }
             }
+        }
+    }
+}
+
+fn collect_fn_callees(stmts: &[Stmt], out: &mut Vec<String>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::FnCall { name, .. } => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => collect_fn_callees(body, out),
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_fn_callees(then_body, out);
+                collect_fn_callees(else_body, out);
+            }
+            StmtKind::Call { handlers, .. } | StmtKind::LetCall { handlers, .. } => {
+                for h in handlers {
+                    collect_fn_callees(&h.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_fn_cycles(names: &SourceNames, functions: &[FnDecl], errors: &mut Vec<String>) {
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(functions.len());
+    for f in functions {
+        let mut callees = Vec::new();
+        collect_fn_callees(&f.body, &mut callees);
+        let edges = callees
+            .iter()
+            .filter_map(|c| functions.iter().position(|g| g.name == *c))
+            .collect();
+        adj.push(edges);
+    }
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let mut state = vec![0u8; functions.len()];
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        state: &mut [u8],
+        functions: &[FnDecl],
+        names: &SourceNames,
+        errors: &mut Vec<String>,
+    ) {
+        state[u] = 1;
+        for &v in &adj[u] {
+            if state[v] == 1 {
+                errors.push(fmt_err(
+                    names,
+                    functions[u].loc,
+                    format!(
+                        "recursive helper function cycle involving '{}' and '{}'",
+                        functions[u].name, functions[v].name
+                    ),
+                ));
+            } else if state[v] == 0 {
+                dfs(v, adj, state, functions, names, errors);
+            }
+        }
+        state[u] = 2;
+    }
+    for i in 0..functions.len() {
+        if state[i] == 0 {
+            dfs(i, &adj, &mut state, functions, names, errors);
         }
     }
 }

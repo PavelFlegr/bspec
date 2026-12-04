@@ -78,7 +78,18 @@ struct Verifier<'a> {
 /// Verifies a resolved, sema-checked spec and returns its findings.
 pub fn verify_spec_collect(_filename: &str, spec: &Spec, mut opts: VerifyOptions) -> Vec<VerifyFinding> {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts, None);
+    let expanded;
+    let effective = if spec.functions.is_empty() {
+        spec
+    } else {
+        expanded = {
+            let mut s = spec.clone();
+            crate::layers::expand_fn_calls(&mut s);
+            s
+        };
+        &expanded
+    };
+    let mut v = Verifier::new(effective, opts, None);
     v.run();
     v.collected
 }
@@ -91,7 +102,18 @@ pub fn verify_spec_collect_until(
     deadline: std::time::Instant,
 ) -> (Vec<VerifyFinding>, bool) {
     opts.scope = opts.scope.clamp(2, 8);
-    let mut v = Verifier::new(spec, opts, Some(deadline));
+    let expanded;
+    let effective = if spec.functions.is_empty() {
+        spec
+    } else {
+        expanded = {
+            let mut s = spec.clone();
+            crate::layers::expand_fn_calls(&mut s);
+            s
+        };
+        &expanded
+    };
+    let mut v = Verifier::new(effective, opts, Some(deadline));
     v.run();
     (v.collected, !v.stopped_at_deadline)
 }

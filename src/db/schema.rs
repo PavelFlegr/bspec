@@ -92,6 +92,15 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
          body        TEXT NOT NULL",
     ),
     (
+        "functions",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         system_name TEXT NOT NULL DEFAULT '', \
+         name        TEXT NOT NULL, \
+         params_decl TEXT NOT NULL DEFAULT '', \
+         body_txt    TEXT NOT NULL DEFAULT ''",
+    ),
+    (
         "actions",
         "id               INTEGER PRIMARY KEY AUTOINCREMENT, \
          layer_id         INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
@@ -172,6 +181,7 @@ const INDEXES: &[(&str, &str, &str)] = &[
     ("rules_by_layer", "rules", "layer_id"),
     ("liveness_rules_by_layer", "liveness_rules", "layer_id"),
     ("permissions_by_layer", "permissions", "layer_id"),
+    ("functions_by_layer", "functions", "layer_id"),
     ("actions_by_layer", "actions", "layer_id"),
     ("action_branches_by_action", "action_branches", "action_id"),
     ("events_by_layer", "events", "layer_id"),

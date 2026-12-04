@@ -282,6 +282,11 @@ impl<'a, 's> Parser<'a, 's> {
                     let e = self.parse_event()?;
                     self.spec.events.push(e);
                 }
+                TokenKind::Fn => {
+                    self.ensure_default_layer();
+                    let f = self.parse_fn()?;
+                    self.spec.functions.push(f);
+                }
                 _ => {
                     return Err(self.err(
                         self.cur.loc,
@@ -1299,19 +1304,38 @@ impl<'a, 's> Parser<'a, 's> {
             } else if self.cur.kind == TokenKind::If {
                 stmts.push(self.parse_if()?);
             } else {
-                let target_name = self.expect_ident()?;
-                self.expect(&TokenKind::Dot)?;
-                let field_name = self.expect_field_name()?;
-                self.expect(&TokenKind::Assign)?;
-                let value = self.parse_expr()?;
-                stmts.push(Stmt {
-                    loc,
-                    kind: StmtKind::Assign {
-                        target_name,
-                        field_name,
-                        value,
-                    },
-                });
+                let first = self.expect_ident()?;
+                if self.cur.kind == TokenKind::LParen {
+                    let (args, _) = self.parse_call_args()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::FnCall { name: first, args },
+                    });
+                } else {
+                    self.expect(&TokenKind::Dot)?;
+                    let second = self.expect_field_name()?;
+                    if self.cur.kind == TokenKind::LParen {
+                        let (args, _) = self.parse_call_args()?;
+                        stmts.push(Stmt {
+                            loc,
+                            kind: StmtKind::FnCall {
+                                name: format!("{}.{}", first, second),
+                                args,
+                            },
+                        });
+                    } else {
+                        self.expect(&TokenKind::Assign)?;
+                        let value = self.parse_expr()?;
+                        stmts.push(Stmt {
+                            loc,
+                            kind: StmtKind::Assign {
+                                target_name: first,
+                                field_name: second,
+                                value,
+                            },
+                        });
+                    }
+                }
             }
         }
         self.expect(&TokenKind::RBrace)?;
@@ -1342,6 +1366,22 @@ impl<'a, 's> Parser<'a, 's> {
         })
     }
 
+    fn parse_fn(&mut self) -> Result<FnDecl, String> {
+        let loc = self.cur.loc;
+        self.expect(&TokenKind::Fn)?;
+        let name = self.parse_qualified_name()?;
+        let params = self.parse_params()?;
+        let body = self.parse_stmt_block()?;
+        Ok(FnDecl {
+            name,
+            loc,
+            layer_idx: self.current_layer,
+            system_idx: self.current_system,
+            params,
+            body,
+        })
+    }
+
     fn parse_action_branches(&mut self) -> Result<Vec<Branch>, String> {
         let mut branches = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
@@ -1367,6 +1407,15 @@ impl<'a, 's> Parser<'a, 's> {
             };
             let spawns = self.parse_optional_spawns()?;
             let body = if self.cur.kind == TokenKind::LBrace {
+                if category != ErrorCategory::Ok {
+                    return Err(self.err(
+                        bloc,
+                        format!(
+                            "top-level 'on {}' is a contract declaration only and cannot have a body; handle failures explicitly on each 'call ... {{ on {} {{ ... }} }}' instead",
+                            cat_name, cat_name
+                        ),
+                    ));
+                }
                 self.parse_stmt_block()?
             } else {
                 Vec::new()

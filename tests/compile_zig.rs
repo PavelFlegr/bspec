@@ -525,16 +525,18 @@ action CallerSys.InspectChain(h: Holder) -> Vault faults { AuditDown } {
     on NotFound
     on InvalidState
     on RuleViolation
-    on AuditDown {
-        if h.version {
-            return h.b
-        }
-    }
+    on AuditDown
     on ResourceUnavailable
     on Timeout
     on Ok {
         assume h.b.val >= 0 and h.mid.vault.val >= 0
-        let echoed = try call AuditSys.AcceptVault(h.b)
+        let echoed = try call AuditSys.AcceptVault(h.b) {
+            on AuditDown {
+                if h.version {
+                    return h.b
+                }
+            }
+        }
         assume (h.id + h.fooBar + h.foo_bar + echoed) >= -1000000
         return h.b
     }

@@ -19,16 +19,25 @@ resource Log {
     bonus : int
 }
 relation owner(Actor, Account)
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
 action Other(l: Log) {
     on NotFound
     on ConcurrencyConflict
     on ResourceUnavailable
-    on Timeout {
-        tx "O" locks(l) {
-            l.n = 1
+    on Timeout
+    on Ok {
+        call Ping() {
+            on Timeout {
+                tx "O" locks(l) {
+                    l.n = 1
+                }
+            }
         }
     }
-    on Ok
 }
 permission P on Move(actor, a, b, l, n) { actor in Customer and owner(actor, a) }
 action Move(a: Account, b: Account, l: Log, n: int) -> int {

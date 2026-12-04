@@ -28,19 +28,21 @@ action Store.Checkout(k: key, sku_id: int, amount: int) {
     on NotFound
     on ConcurrencyConflict
     on ResourceUnavailable
-    on Timeout {
-        tx "Compensate" locks(Inventory, Reservation) {
-            let inv = query Inventory by(sku == sku_id)
-            inv.qty = inv.qty + 1
-            let r = upsert Reservation { sku: sku_id }
-        }
-    }
+    on Timeout
     on Ok {
         tx "CommitLocal" locks(Inventory, Reservation) {
             let item = query Inventory by(sku == sku_id)
             item.qty = item.qty - 1
             delete Reservation by(k)
         }
-        call Gateway.Charge(amount)
+        call Gateway.Charge(amount) {
+            on Timeout {
+                tx "Compensate" locks(Inventory, Reservation) {
+                    let inv = query Inventory by(sku == sku_id)
+                    inv.qty = inv.qty + 1
+                    let r = upsert Reservation { sku: sku_id }
+                }
+            }
+        }
     }
 }

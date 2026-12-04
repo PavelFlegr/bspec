@@ -29,17 +29,19 @@ action Store.Checkout(k: int, amount: int) {
     on NotFound
     on ConcurrencyConflict
     on ResourceUnavailable
-    on Timeout {
-        tx "RecordMetric" locks(FailureMetric) {
-            let row = query FailureMetric by(sku == k)
-            row.count = row.count + 1
-        }
-    }
+    on Timeout
     on Ok {
         tx "ReserveStock" locks(Inventory) {
             let row = query Inventory by(sku == k)
             row.qty = row.qty - 1
         }
-        call Gateway.Charge(amount)
+        call Gateway.Charge(amount) {
+            on Timeout {
+                tx "RecordMetric" locks(FailureMetric) {
+                    let metric_row = query FailureMetric by(sku == k)
+                    metric_row.count = metric_row.count + 1
+                }
+            }
+        }
     }
 }

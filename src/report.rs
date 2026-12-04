@@ -1558,6 +1558,10 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     lines.push(format!("{}}}", pad));
                 }
             }
+            StmtKind::FnCall { name, args } => {
+                let a: Vec<String> = args.iter().map(format_expr).collect();
+                lines.push(format!("{}{}({})", pad, name, a.join(", ")));
+            }
             StmtKind::Spawn { event_name, args, has_arg_list } => {
                 if !has_arg_list {
                     lines.push(format!("{}spawn {}", pad, event_name));

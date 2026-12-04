@@ -60,16 +60,7 @@ action FraudEngine.CheckRisk(src: Account, amount: int) -> int idempotent {
 // Analysis owns the recovery for rail timeouts, so it declares the fault itself;
 // this keeps the file checkable on its own (Engineering delegates the same fault here).
 refine action InitiateTransfer faults { PaymentRailTimeout } {
-    on PaymentRailTimeout {
-        // Record the transfer whose outcome is unknown and hand that row to the reconciler
-        // (in the same tx: transactional outbox). A bare `spawn ReconciliationRequired` would
-        // let a customer's timeout settle any transfer (CONFUSED_DEPUTY).
-        tx "ScheduleReconciliation" {
-            assume amount > 0 and src != dst
-            let t = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }
-            spawn ReconciliationRequired(t)
-        }
-    }
+    on PaymentRailTimeout
     on Ok {
         let risk = call FraudEngine.CheckRisk(src, amount)
         if risk > 80 {
@@ -83,7 +74,18 @@ refine action InitiateTransfer faults { PaymentRailTimeout } {
                 src.reserved = src.reserved + amount
                 let t = create Transfer { src: src, dst: dst, amount: amount }
             }
-            call Ledger.PostTransfer(src, dst, amount, req_id)
+            call Ledger.PostTransfer(src, dst, amount, req_id) {
+                on PaymentRailTimeout {
+                    // Record the transfer whose outcome is unknown and hand that row to the reconciler
+                    // (in the same tx: transactional outbox). A bare `spawn ReconciliationRequired` would
+                    // let a customer's timeout settle any transfer (CONFUSED_DEPUTY).
+                    tx "ScheduleReconciliation" {
+                        assume amount > 0 and src != dst
+                        let rec = create Transfer { src: src, dst: dst, amount: amount, state: Reconciling }
+                        spawn ReconciliationRequired(rec)
+                    }
+                }
+            }
         }
     }
 }

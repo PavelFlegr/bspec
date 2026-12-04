@@ -25,15 +25,17 @@ action Core.Pay(a: Account, other: Account, n: int) {
     on NotFound
     on ConcurrencyConflict
     on ResourceUnavailable
-    on Timeout {
-        tx "Unrelated" locks(other) {
-            other.balance = other.balance + 0
-        }
-    }
+    on Timeout
     on Ok {
         tx "D" locks(a) {
             a.balance = a.balance - n
         }
-        call Rail.Send(n)
+        call Rail.Send(n) {
+            on Timeout {
+                tx "Unrelated" locks(other) {
+                    other.balance = other.balance + 0
+                }
+            }
+        }
     }
 }

@@ -255,6 +255,22 @@ impl Db {
             )?;
         }
 
+        for f in &spec.functions {
+            let sys_name = stored_owner(spec, &f.name, f.system_idx);
+            let params = format_params(&f.params);
+            let body = format_stmts(&f.body, 0);
+            self.execute(
+                "INSERT INTO functions (layer_id, system_name, name, params_decl, body_txt) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(f.layer_idx)),
+                    BindVal::Text(sys_name),
+                    BindVal::Text(&f.name),
+                    BindVal::Text(&params),
+                    BindVal::Text(&body),
+                ],
+            )?;
+        }
+
         for act in &spec.actions {
             let sys_name = stored_owner(spec, &act.name, act.system_idx);
             let params = format_params(&act.params);

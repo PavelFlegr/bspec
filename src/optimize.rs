@@ -1098,7 +1098,7 @@ fn collect_effects(
             block(body, &mut body_types, out);
         }
         StmtKind::Tx { body, .. } => block(body, &mut types.clone(), out),
-        StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } => {}
+        StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } | StmtKind::FnCall { .. } => {}
     }
 }
 
@@ -2099,13 +2099,11 @@ action Ops.Ping(n: int) { on ResourceUnavailable on Timeout on Ok }
 system Core
 action Run(a: Account) {
     on NotFound on ConcurrencyConflict on ResourceUnavailable on Timeout
-    on RuleViolation("E1") {
+    on RuleViolation("E1")
+    on RuleViolation("E2")
+    on Ok {
         tx "t1" locks(a) { if true { a.balance = 1 } }
     }
-    on RuleViolation("E2") {
-        tx "t2" locks(a) { a.balance = 2 }
-    }
-    on Ok
 }
 
 layer leaf refines base
@@ -2127,9 +2125,9 @@ refine action Run {
         let original = spec.clone();
         let changes = optimize_spec(&mut spec);
 
-        // 1. Constant `if true` inside `tx` in `on RuleViolation("E1")` was folded, with subcode in target.
+        // 1. Constant `if true` inside `tx` in `on Ok` was folded.
         assert!(
-            changes.iter().any(|c| c.pass == "DEAD_CODE_ELIMINATION" && c.target.contains("on RuleViolation(\"E1\")")),
+            changes.iter().any(|c| c.pass == "DEAD_CODE_ELIMINATION" && c.target.contains("on Ok")),
             "{changes:?}"
         );
         // 2. Cross-system call inside `refine action Run` was hoisted.

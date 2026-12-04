@@ -227,6 +227,28 @@ impl Db {
             ));
         }
 
+        // Helper functions
+        let fns = self.query(
+            "SELECT name, params_decl, body_txt FROM functions WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2)),
+        )?;
+        for (name, params, body_txt) in fns {
+            if body_txt.trim().is_empty() {
+                out.push_str(&format!("fn {}({}) {{}}\n\n", name, params));
+            } else {
+                out.push_str(&format!("fn {}({}) {{\n", name, params));
+                for line in body_txt.lines() {
+                    if line.trim().is_empty() {
+                        out.push('\n');
+                    } else {
+                        out.push_str(&format!("    {}\n", line));
+                    }
+                }
+                out.push_str("}\n\n");
+            }
+        }
+
         // A `system X` line makes X `Parser::current_system` for every unqualified action and
         // event after it up to the next `layer` line. Therefore:
         // - any unowned unqualified declaration (and any qualified/refinement declaration
@@ -721,6 +743,10 @@ pub(super) fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
                     }
                     lines.push(format!("{}}}", pad));
                 }
+            }
+            StmtKind::FnCall { name, args } => {
+                let a: Vec<String> = args.iter().map(format_expr).collect();
+                lines.push(format!("{}{}({})", pad, name, a.join(", ")));
             }
             StmtKind::Spawn { event_name, args, has_arg_list } => {
                 if !has_arg_list {

@@ -33,14 +33,16 @@ action Core.CreateHold(amt: int) {
 
 action Core.PayWithHold(amt: int, k: key) {
     on ResourceUnavailable
-    on Timeout {
-        tx "ReleaseHold" {
-            delete Hold by(k)
-        }
-    }
+    on Timeout
     on Ok {
         call Core.CreateHold(amt)
-        call Rail.Charge()
+        call Rail.Charge() {
+            on Timeout {
+                tx "ReleaseHold" {
+                    delete Hold by(k)
+                }
+            }
+        }
     }
 }
 

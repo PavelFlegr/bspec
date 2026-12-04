@@ -454,6 +454,7 @@ impl Scanner<'_> {
                 self.scan_scoped(else_body);
             }
             StmtKind::Tx { body, .. } => self.scan_block(body),
+            StmtKind::FnCall { args, .. } => args.iter().for_each(|a| self.scan_expr(a)),
         }
     }
 

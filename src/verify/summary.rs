@@ -900,7 +900,7 @@ impl<'s> BodyScanner<'s> {
                     };
                     self.scan(body, inner);
                 }
-                StmtKind::Query { var_name: None, .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } => {}
+                StmtKind::Query { var_name: None, .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } | StmtKind::FnCall { .. } => {}
             }
         }
     }

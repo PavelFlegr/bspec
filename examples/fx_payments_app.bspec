@@ -171,19 +171,9 @@ action CreateConversion(acc: Account, amount: int, req_id: key) idempotent by(re
     on RuleViolation("insufficient_funds")
     on ConcurrencyConflict
     on DuplicateRequest
-    on BrokerRejected {
-        tx "RefundOnReject" locks(acc) {
-            assume acc.state == Active and amount >= 0
-            acc.balance = acc.balance + amount
-        }
-    }
+    on BrokerRejected
     on ResourceUnavailable
-    on Timeout {
-        tx "RefundOnTimeout" locks(acc) {
-            assume acc.state == Active and amount >= 0
-            acc.balance = acc.balance + amount
-        }
-    }
+    on Timeout
     on Ok {
         // Fail-open fraud check (latency still counts toward 15s timeout budget!)
         let risk = try call FraudService.SignPayment(acc, amount)
@@ -202,7 +192,20 @@ action CreateConversion(acc: Account, amount: int, req_id: key) idempotent by(re
                 let conv = create Conversion { account: acc, amount: amount, req_id: req_id }
                 spawn ConversionSettled(conv)
             }
-            call Broker.ExecuteFX(acc, amount, req_id) retries 1
+            call Broker.ExecuteFX(acc, amount, req_id) retries 1 {
+                on BrokerRejected {
+                    tx "RefundOnReject" locks(acc) {
+                        assume acc.state == Active and amount >= 0
+                        acc.balance = acc.balance + amount
+                    }
+                }
+                on Timeout {
+                    tx "RefundOnTimeout" locks(acc) {
+                        assume acc.state == Active and amount >= 0
+                        acc.balance = acc.balance + amount
+                    }
+                }
+            }
             try call NotificationService.Push(req_id)
         }
     }
@@ -217,16 +220,18 @@ action CancelConversion(conv: Conversion, conv_id: key) timeout 10s {
     on NotFound
     on ConcurrencyConflict
     on ResourceUnavailable
-    on Timeout {
-        tx "QueueCancelRetry" locks(ConversionCancellation) {
-            spawn CancelRequested(conv)
-        }
-    }
+    on Timeout
     on Ok {
         tx "InsertCancelRow" locks(ConversionCancellation) {
             let row = upsert ConversionCancellation { conv_id: conv_id, retryCount: 0 }
         }
-        call Broker.CancelFX(conv_id)
+        call Broker.CancelFX(conv_id) {
+            on Timeout {
+                tx "QueueCancelRetry" locks(ConversionCancellation) {
+                    spawn CancelRequested(conv)
+                }
+            }
+        }
         tx "CleanupCancel" locks(ConversionCancellation, conv) {
             conv.state = Cancelled
             delete ConversionCancellation by(conv_id)

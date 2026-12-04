@@ -26,6 +26,17 @@ pub fn compile_to_zig(
     out_dir: &Path,
     pkg_name: &str,
 ) -> Result<ZigCodegenResult, String> {
+    let expanded;
+    let spec = if spec.functions.is_empty() {
+        spec
+    } else {
+        expanded = {
+            let mut s = spec.clone();
+            crate::layers::expand_fn_calls(&mut s);
+            s
+        };
+        &expanded
+    };
     let src_dir = out_dir.join("src");
     fs::create_dir_all(&src_dir)
         .map_err(|e| format!("failed to create output dir '{}': {}", src_dir.display(), e))?;
