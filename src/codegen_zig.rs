@@ -2246,7 +2246,9 @@ fn emit_zig_event_stmts(
 fn emit_zig_http_router(spec: &Spec, out: &mut String) {
     out.push_str(
         "    pub fn handleHttp(self: *Runtime, req: *std.http.Server.Request) void {\n\
-         \x20       var arena_impl = std.heap.ArenaAllocator.init(self.gpa);\n\
+         \x20       var stack_buf: [16 * 1024]u8 = undefined;\n\
+         \x20       var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, self.gpa);\n\
+         \x20       var arena_impl = std.heap.ArenaAllocator.init(bfa.allocator());\n\
          \x20       defer arena_impl.deinit();\n\
          \x20       const arena = arena_impl.allocator();\n\n\
          \x20       const full_target = req.head.target;\n\
@@ -2362,6 +2364,15 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
              \x20           const wall_t0: u64 = @truncate(@as(u96, @bitCast(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds)));\n",
             route_cond
         ));
+        let has_res_params = act.params.iter().any(|p| matches!(p.ty, ValueType::Resource { .. }));
+        if has_res_params {
+            out.push_str(
+                "            const __load_conn = self.pg_pool.acquire() catch {\n\
+                 \x20               req.respond(\"{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}\", .{ .status = .service_unavailable, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch {};\n\
+                 \x20               return;\n\
+                 \x20           };\n",
+            );
+        }
         let mut call_args = Vec::new();
         for p in &act.params {
             let pn = to_snake(&p._name);
@@ -2407,16 +2418,13 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                     out.push_str(&format!(
                         "            const p_{}_id = {};\n\
                          \x20           var p_{}: {} = blk_{}: {{\n\
-                         \x20               const lc = self.pg_pool.acquire() catch {{\n\
-                         \x20                   req.respond(\"{{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}}\", .{{ .status = .service_unavailable, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
-                         \x20                   return;\n\
-                         \x20               }};\n\
-                         \x20               defer self.pg_pool.release(lc);\n\
-                         \x20               const lq = lc.query(arena, \"SELECT * FROM {} WHERE id = $1\", &.{{ p_{}_id }}) catch {{\n\
+                         \x20               const lq = __load_conn.query(arena, \"SELECT * FROM {} WHERE id = $1\", &.{{ p_{}_id }}) catch {{\n\
+                         \x20                   self.pg_pool.release(__load_conn);\n\
                          \x20                   req.respond(\"{{\\\"outcome\\\":\\\"ResourceUnavailable\\\"}}\", .{{ .status = .service_unavailable, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
                          \x20                   return;\n\
                          \x20               }};\n\
                          \x20               if (lq.rows.len == 0) {{\n\
+                         \x20                   self.pg_pool.release(__load_conn);\n\
                          \x20                   req.respond(\"{{\\\"outcome\\\":\\\"NotFound\\\"}}\", .{{ .status = .not_found, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch {{}};\n\
                          \x20                   return;\n\
                          \x20               }}\n\
@@ -2436,6 +2444,9 @@ fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                     call_args.push(format!("p_{}", pn));
                 }
             }
+        }
+        if has_res_params {
+            out.push_str("            self.pg_pool.release(__load_conn);\n");
         }
         let extra = if call_args.is_empty() {
             String::new()

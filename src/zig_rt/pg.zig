@@ -1,6 +1,5 @@
-//! Official PostgreSQL `libpq` bindings + thread-safe connection pool for Zig.
-//! Uses `libpq`'s stable C ABI (opaque PGconn/PGresult pointers) — full TLS, SCRAM-SHA-256,
-//! parameterized queries ($1..$N), and connection pooling with zero header/distro pain.
+//! Official PostgreSQL `libpq` bindings + per-connection prepared statement cache + thread-safe PgPool.
+//! Uses `PQprepare` + `PQexecPrepared` (zero SQL re-parsing on Postgres) and null-terminated SQL literals.
 
 const std = @import("std");
 const Io = std.Io;
@@ -17,11 +16,17 @@ extern "c" fn PQconnectdb(conninfo: [*:0]const u8) ?*PGconn;
 extern "c" fn PQstatus(conn: *const PGconn) c_int;
 extern "c" fn PQfinish(conn: *PGconn) void;
 extern "c" fn PQexec(conn: *PGconn, command: [*:0]const u8) ?*PGresult;
-extern "c" fn PQexecParams(
+extern "c" fn PQprepare(
     conn: *PGconn,
-    command: [*:0]const u8,
+    stmtName: [*:0]const u8,
+    query: [*:0]const u8,
     nParams: c_int,
     paramTypes: ?[*]const u32,
+) ?*PGresult;
+extern "c" fn PQexecPrepared(
+    conn: *PGconn,
+    stmtName: [*:0]const u8,
+    nParams: c_int,
     paramValues: ?[*]const ?[*:0]const u8,
     paramLengths: ?[*]const c_int,
     paramFormats: ?[*]const c_int,
@@ -33,6 +38,7 @@ extern "c" fn PQnfields(res: *const PGresult) c_int;
 extern "c" fn PQfname(res: *const PGresult, column_number: c_int) ?[*:0]const u8;
 extern "c" fn PQgetisnull(res: *const PGresult, row_number: c_int, column_number: c_int) c_int;
 extern "c" fn PQgetvalue(res: *const PGresult, row_number: c_int, column_number: c_int) ?[*:0]const u8;
+extern "c" fn PQgetlength(res: *const PGresult, row_number: c_int, column_number: c_int) c_int;
 extern "c" fn PQcmdTuples(res: *PGresult) ?[*:0]const u8;
 extern "c" fn PQclear(res: *PGresult) void;
 
@@ -52,7 +58,7 @@ pub const Row = struct {
     cols: []const []const u8,
     vals: []const ?[]const u8,
 
-    pub fn getStr(self: Row, name: []const u8) []const u8 {
+    pub inline fn getStr(self: Row, name: []const u8) []const u8 {
         for (self.cols, 0..) |c, i| {
             if (std.mem.eql(u8, c, name)) {
                 return self.vals[i] orelse "";
@@ -61,26 +67,31 @@ pub const Row = struct {
         return "";
     }
 
-    pub fn getInt(self: Row, name: []const u8) i64 {
+    pub inline fn getInt(self: Row, name: []const u8) i64 {
         const s = self.getStr(name);
         if (s.len == 0) return 0;
         return std.fmt.parseInt(i64, s, 10) catch 0;
     }
 
-    pub fn getBool(self: Row, name: []const u8) bool {
+    pub inline fn getBool(self: Row, name: []const u8) bool {
         const s = self.getStr(name);
         return s.len > 0 and (s[0] == 't' or s[0] == 'T' or s[0] == '1');
     }
 
-    pub fn getIdxStr(self: Row, idx: usize) []const u8 {
+    pub inline fn getIdxStr(self: Row, idx: usize) []const u8 {
         if (idx >= self.vals.len) return "";
         return self.vals[idx] orelse "";
     }
 
-    pub fn getIdxInt(self: Row, idx: usize) i64 {
+    pub inline fn getIdxInt(self: Row, idx: usize) i64 {
         const s = self.getIdxStr(idx);
         if (s.len == 0) return 0;
         return std.fmt.parseInt(i64, s, 10) catch 0;
+    }
+
+    pub inline fn getIdxBool(self: Row, idx: usize) bool {
+        const s = self.getIdxStr(idx);
+        return s.len > 0 and (s[0] == 't' or s[0] == 'T' or s[0] == '1');
     }
 };
 
@@ -94,6 +105,9 @@ pub const PgConn = struct {
     raw: *PGconn,
     gpa: Allocator,
     broken: bool = false,
+    /// Per-connection prepared statement cache: SQL hash -> prepared name ("s0", "s1", ...).
+    prepared: std.AutoHashMapUnmanaged(u64, [:0]u8) = .empty,
+    next_stmt_id: u32 = 0,
 
     pub fn connect(gpa: Allocator, conninfo_z: [*:0]const u8) PgError!*PgConn {
         const raw = PQconnectdb(conninfo_z) orelse return PgError.ConnectionFailed;
@@ -110,14 +124,15 @@ pub const PgConn = struct {
     }
 
     pub fn close(self: *PgConn) void {
+        var it = self.prepared.valueIterator();
+        while (it.next()) |v| self.gpa.free(v.*);
+        self.prepared.deinit(self.gpa);
         PQfinish(self.raw);
         self.gpa.destroy(self);
     }
 
-    pub fn simpleQuery(self: *PgConn, sql: []const u8) PgError!void {
-        const sql_z = dupeZ(self.gpa, sql) catch return PgError.OutOfMemory;
-        defer self.gpa.free(sql_z);
-        const res = PQexec(self.raw, sql_z) orelse {
+    pub fn simpleQuery(self: *PgConn, sql: [:0]const u8) PgError!void {
+        const res = PQexec(self.raw, sql.ptr) orelse {
             self.broken = true;
             return PgError.ConnectionFailed;
         };
@@ -129,9 +144,39 @@ pub const PgConn = struct {
         }
     }
 
-    pub fn query(self: *PgConn, arena: Allocator, sql: []const u8, params: []const ?[]const u8) PgError!QueryResult {
-        const sql_z = dupeZ(arena, sql) catch return PgError.OutOfMemory;
-        var param_ptrs = arena.alloc(?[*:0]const u8, params.len) catch return PgError.OutOfMemory;
+    fn getOrPrepare(self: *PgConn, sql: [:0]const u8, n_params: c_int) PgError![:0]const u8 {
+        const h = std.hash.Wyhash.hash(0, sql);
+        if (self.prepared.get(h)) |name| return name;
+
+        var name_buf: [16]u8 = undefined;
+        const name_slice = std.fmt.bufPrint(&name_buf, "s{d}", .{self.next_stmt_id}) catch return PgError.OutOfMemory;
+        self.next_stmt_id += 1;
+        const name_z = dupeZ(self.gpa, name_slice) catch return PgError.OutOfMemory;
+        errdefer self.gpa.free(name_z);
+
+        const pres = PQprepare(self.raw, name_z.ptr, sql.ptr, n_params, null) orelse {
+            self.broken = true;
+            return PgError.ConnectionFailed;
+        };
+        defer PQclear(pres);
+        if (PQresultStatus(pres) != PGRES_COMMAND_OK) {
+            if (PQstatus(self.raw) != CONNECTION_OK) self.broken = true;
+            return PgError.QueryError;
+        }
+        self.prepared.put(self.gpa, h, name_z) catch return PgError.OutOfMemory;
+        return name_z;
+    }
+
+    pub fn query(self: *PgConn, arena: Allocator, sql: [:0]const u8, params: []const ?[]const u8) PgError!QueryResult {
+        const stmt_name = try self.getOrPrepare(sql, @intCast(params.len));
+
+        // Stack-allocated param pointer array for <= 16 params (zero heap alloc!)
+        var stack_ptrs: [16]?[*:0]const u8 = undefined;
+        const param_ptrs: []?[*:0]const u8 = if (params.len <= 16)
+            stack_ptrs[0..params.len]
+        else
+            arena.alloc(?[*:0]const u8, params.len) catch return PgError.OutOfMemory;
+
         for (params, 0..) |mp, i| {
             if (mp) |p| {
                 param_ptrs[i] = dupeZ(arena, p) catch return PgError.OutOfMemory;
@@ -139,11 +184,11 @@ pub const PgConn = struct {
                 param_ptrs[i] = null;
             }
         }
-        const res = PQexecParams(
+
+        const res = PQexecPrepared(
             self.raw,
-            sql_z,
+            stmt_name.ptr,
             @intCast(params.len),
-            null,
             if (params.len > 0) param_ptrs.ptr else null,
             null,
             null,
@@ -187,7 +232,8 @@ pub const PgConn = struct {
                 if (PQgetisnull(res, @intCast(ri), @intCast(ci)) != 0) {
                     vals[ci] = null;
                 } else if (PQgetvalue(res, @intCast(ri), @intCast(ci))) |vp| {
-                    vals[ci] = arena.dupe(u8, std.mem.span(vp)) catch return PgError.OutOfMemory;
+                    const vlen: usize = @intCast(PQgetlength(res, @intCast(ri), @intCast(ci)));
+                    vals[ci] = arena.dupe(u8, vp[0..vlen]) catch return PgError.OutOfMemory;
                 } else {
                     vals[ci] = "";
                 }
@@ -213,7 +259,7 @@ pub const PgPool = struct {
             .gpa = gpa,
             .io = io,
             .url_z = dupeZ(gpa, url) catch @panic("OOM"),
-            .max_conns = if (max_conns == 0) 32 else max_conns,
+            .max_conns = if (max_conns == 0) 64 else max_conns,
         };
     }
 
