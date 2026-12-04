@@ -1,0 +1,29 @@
+// expect: ok
+// A no-op write of a ref field in a loop havocs Card.holder; rows that satisfied CardLim
+// (through that reference) before the loop still do after it.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Account {
+    note : int
+    index (note)
+}
+resource Card {
+    holder : ref Owner
+}
+rule CardLim { forall c: Card => c.holder.limit >= 5 }
+action W(c: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(Account, Owner, Card) {
+            for x in query Account by(note == 1) {
+                c.holder = c.holder
+            }
+        }
+    }
+}

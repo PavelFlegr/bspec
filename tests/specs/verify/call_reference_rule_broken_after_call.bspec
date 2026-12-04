@@ -1,0 +1,40 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output (W)
+// Valid after the call, then the caller lowers the holder's limit: still reported.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+    note : int
+    index (cap)
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+
+action Dec(d: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+            d.cap = d.cap - 1
+        }
+    }
+}
+action W(c: Card, o: Owner) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Dec(c)
+        tx "T" locks(Owner, Card) {
+            assume c.holder == o
+            o.limit = o.limit - 3
+        }
+    }
+}

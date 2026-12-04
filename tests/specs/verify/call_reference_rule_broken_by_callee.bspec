@@ -1,0 +1,38 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output (Inc)
+// expect: output rule 'CapR'
+// A callee that breaks a reference-following rule is reported itself (the caller assumes
+// callees preserve the rules: they are checked on their own).
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+    note : int
+    index (cap)
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+
+action Inc(d: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "D" locks(d) {
+            d.cap = d.cap + 1
+        }
+    }
+}
+action W(c: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call Inc(c)
+    }
+}
