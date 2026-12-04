@@ -1,0 +1,27 @@
+// expect: ok
+// One iteration starts from a state satisfying every rule, also CapR on the iteration's
+// row x (which reads x.holder.limit): lowering x.cap preserves it.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+    index (cap)
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+action W(k: int) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(Owner, Card) {
+            for x in query Card by(cap == k) {
+                x.cap = x.cap - 1
+            }
+        }
+    }
+}

@@ -115,6 +115,18 @@ impl InvariantRule {
     }
 }
 
+/// What the invariant check may assume across a `call` or a loop (see `begin_havoc`): a
+/// callee or loop body keeps a rule only once checked to preserve it on its own.
+#[derive(Clone, Default)]
+pub(super) struct Hypotheses {
+    /// Per action: for each rule, whether every flow of the action was proven to preserve it.
+    /// An action missing here (not checked yet, a call cycle) keeps only the row-local rules.
+    pub preserved_by_action: HashMap<String, Vec<bool>>,
+    /// `(loop, rule)`: one iteration of the loop at that location was not proven to preserve
+    /// the rule (the flow is run again without assuming it there).
+    pub loop_breaks: Vec<(SrcLoc, usize)>,
+}
+
 /// One executable body: an action branch or an event handler.
 pub(super) struct Flow {
     pub subject: String,
@@ -197,6 +209,9 @@ struct RowSlot {
     /// Cells a write through a handle changed since the window start (see
     /// `match_earlier_copies_now`).
     handle_written: Vec<Cell>,
+    /// Cells a statement of the flow itself (not a havoc) wrote since the window start, on
+    /// this row or where a handle written may be this row (see `untouched_by_flow`).
+    flow_written: Vec<Cell>,
     /// A checkpoint since the window start did not prove the row valid (see
     /// `note_may_break_rules`).
     may_break_rules: bool,
@@ -473,6 +488,26 @@ pub(super) struct SymExec<'v, 'a> {
     slots_before_check: Option<usize>,
     deferred_rows_needed: Vec<usize>,
     type_wide_changes: Vec<TypeWideChange>,
+    /// `(type, cell)` the flow's own statements (assignments, creates, deletes) changed on
+    /// some row since the last rebase, and the ones only havocs (callees, earlier loop
+    /// iterations) changed: a row no flow statement could have broken since the window start
+    /// satisfied the rules before every havoc, so it still does (`untouched_by_flow`,
+    /// `apply_type_wide_changes`).
+    window_writes: Vec<(usize, Cell)>,
+    window_havocs: Vec<(usize, Cell)>,
+    /// Set while a callee's or loop's effect is applied (`begin_havoc` .. `end_havoc`).
+    havocking: bool,
+    /// Rules a havoc since the window start was not trusted to keep (`Hypotheses`): rows of
+    /// their types may break them now, so no rule of those types is assumed across later
+    /// havocs (`untouched_by_flow`).
+    window_distrusted: Vec<usize>,
+    /// The invariant check's hypotheses; `None` elsewhere (a havoc keeps the row-local rules
+    /// of a row that satisfied them, nothing more).
+    pub hypotheses: Option<Rc<Hypotheses>>,
+    /// `(loop, rule)`: the loop was trusted to keep the rule but its iteration check did not
+    /// prove it. The run's other checks are skipped from then on (they assumed the rule
+    /// across the loop): the flow is run again without that hypothesis.
+    pub loop_breaks_found: Vec<(SrcLoc, usize)>,
     live: BoolExpr,
     pending: PendingChecks,
     /// The flow read or wrote rows since the last rebase (else a rebase changes nothing).
@@ -562,6 +597,12 @@ impl<'v, 'a> SymExec<'v, 'a> {
             slots_before_check: None,
             deferred_rows_needed: Vec::new(),
             type_wide_changes: Vec::new(),
+            window_writes: Vec::new(),
+            window_havocs: Vec::new(),
+            havocking: false,
+            window_distrusted: Vec::new(),
+            hypotheses: None,
+            loop_breaks_found: Vec::new(),
             live: BoolExpr::True,
             pending: PendingChecks::default(),
             observed_since_rebase: false,
@@ -1159,6 +1200,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             slot.cur = slot.pre.clone();
             slot.stamp = stamp;
             slot.handle_written.clear();
+            slot.flow_written.clear();
             slot.may_break_rules = false;
         }
         // Copies of one row got the same new values.
@@ -1184,6 +1226,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         // Rows not bound yet are arbitrary valid rows again.
         self.type_wide_changes.clear();
+        self.window_writes.clear();
+        self.window_havocs.clear();
+        self.window_distrusted.clear();
         self.generation += 1;
         self.observed_since_rebase = false;
     }
@@ -1210,10 +1255,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
         };
         let effects = self.loop_effects(var_name, ridx, body);
         self.exec_arms(guard, vec![loop_runs], false, &mut |ex, _, body_guard| {
+            let mut changed = effects.type_cells.clone();
+            changed.extend(effects.created_types.iter().map(|&t| (t, Cell::Alive)));
+            let trust = ex.havoc_trust(None, Some(loc));
+            let held = ex.begin_havoc(changed, trust.clone());
             ex.havoc_type_cells(&effects.type_cells, body_guard, None);
             for &t in &effects.created_types {
                 ex.note_type_changed(t, Cell::Alive);
             }
+            ex.end_havoc(held);
             let outer_pending = std::mem::take(&mut ex.pending);
             let filters = ex.query_filters(ridx, filter_cols, filter_values);
             let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.select_row(ridx, var_name, true, &filters, body_guard)));
@@ -1222,7 +1272,17 @@ impl<'v, 'a> SymExec<'v, 'a> {
             if ex.check_rules {
                 // Checked now, with the assumptions so far: a later `assume` cannot undo an
                 // iteration that already left a row invalid for the next one.
+                let checks_before = ex.rule_checks.len();
                 ex.check_pending_rules(Checkpoint::LoopIteration, body_guard, loc);
+                if let Some(trust) = &trust {
+                    for check in &ex.rule_checks[checks_before..] {
+                        let key = (loc, check.rule);
+                        let proven = matches!(check.result, SatResult::Unsat);
+                        if !proven && trust[check.rule] && !ex.rules[check.rule].row_local && !ex.loop_breaks_found.contains(&key) {
+                            ex.loop_breaks_found.push(key);
+                        }
+                    }
+                }
             }
             ex.pending.union(&outer_pending);
         });
@@ -1252,13 +1312,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// A `call`: the callee is verified on its own (it preserves the rules from any valid
     /// state), so here only its effect matters: the cells it may write become unknown, on the
     /// argument rows for cells written through its parameters and on every row of a type for
-    /// rows it finds itself. A row valid before the call stays valid (row-local rules).
+    /// rows it finds itself. A row satisfying every rule before the call still does after it
+    /// (`begin_havoc`).
     fn apply_call_effects(&mut self, callee: &str, args: &[Expr], guard: &BoolExpr, loc: SrcLoc) {
         let spec = self.verifier.spec;
         let Some(cidx) = spec.actions.iter().position(|a| a.name == callee) else { return };
         let summary = self.summaries()[cidx].clone();
         let params = &spec.actions[cidx].params;
         let mut type_cells = summary.type_cells.clone();
+        let mut handle_cells = Vec::new();
         for p in dedup(summary.param_cells.iter().map(|(p, _)| *p)) {
             let cells: Vec<Cell> = summary.param_cells.iter().filter(|(q, _)| *q == p).map(|(_, c)| *c).collect();
             let Some(ptype) = resource_type(&params[p].ty) else { continue };
@@ -1273,14 +1335,130 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 None => None,
             };
             match handle {
-                Some(h) => self.havoc_handle_cells(h, &cells, guard, loc),
+                Some(h) => handle_cells.push((h, cells)),
                 None => type_cells.extend(cells.into_iter().map(|c| (ptype, c))),
             }
         }
+        let mut changed = type_cells.clone();
+        for (h, cells) in &handle_cells {
+            let ridx = self.handles[*h].ridx;
+            changed.extend(cells.iter().map(|&c| (ridx, c)));
+        }
+        changed.extend(summary.created_types.iter().map(|&t| (t, Cell::Alive)));
+        let trust = self.havoc_trust(Some(callee), None);
+        let held = self.begin_havoc(changed, trust);
+        for (h, cells) in handle_cells {
+            self.havoc_handle_cells(h, &cells, guard, loc);
+        }
         self.havoc_type_cells(&type_cells, guard, Some(loc));
+        self.end_havoc(held);
+        self.havocking = true;
         for &t in &summary.created_types {
             self.bind_call_created_row(t, callee, loc);
         }
+        self.havocking = false;
+    }
+
+    /// Per rule: may a callee's (or a loop's earlier iterations') changes be assumed to keep
+    /// it on a row that satisfied every rule before? Only in the invariant check
+    /// (`hypotheses`), and only for a callee proven to preserve it (`preserved_by_action`) or
+    /// a loop whose iteration check did not find it broken (that check is the inductive step,
+    /// so within its own flow the loop is trusted until it fails). `None`: only the row-local
+    /// rules, of a row that satisfied them before.
+    fn havoc_trust(&self, callee: Option<&str>, loop_loc: Option<SrcLoc>) -> Option<Vec<bool>> {
+        let hypotheses = self.hypotheses.as_ref()?;
+        let rules = self.rules.len();
+        Some(match (callee, loop_loc) {
+            (Some(name), _) => hypotheses.preserved_by_action.get(name).cloned().unwrap_or_else(|| vec![false; rules]),
+            (None, Some(loc)) => (0..rules).map(|r| !hypotheses.loop_breaks.contains(&(loc, r))).collect(),
+            (None, None) => vec![false; rules],
+        })
+    }
+
+    /// Before a callee's or earlier loop iterations' writes to `cells` (`(type, cell)`), for
+    /// each bound row whose rules read one of them. The callee (or loop body) is checked on its
+    /// own to preserve the rules from any valid state, so a row satisfying every rule before
+    /// still satisfies the ones it is trusted to keep (`havoc_trust`) afterwards; a row the
+    /// flow already broke a rule on may come back breaking any of them. A row no statement of
+    /// the flow could have broken since the window start (`untouched_by_flow`) is valid now,
+    /// so `end_havoc` just assumes those rules afterwards. For the others it assumes the
+    /// row-local rules where they held before, as for rows whose reference-following rules
+    /// were not assumed on their pre-state (bound only by rule assumptions, deferred or cut)
+    /// and rows the flow created. All of one callee's changes are applied in between: a row
+    /// is only assumed valid in states that exist.
+    fn begin_havoc(&mut self, cells: Vec<(usize, Cell)>, trust: Option<Vec<bool>>) -> HavocStart {
+        self.havocking = true;
+        let rules = self.rules;
+        let mut held = Vec::new();
+        for slot in 0..self.slots.len() {
+            let s = &self.slots[slot];
+            let ridx = s.ridx;
+            let full = trust.is_some() && s.pre_fully_assumed && !s.created && !s.bound_by_rules && self.untouched_by_flow(slot);
+            let affected = rules
+                .iter()
+                .any(|r| r.ridx == ridx && (r.row_local || full) && cells.iter().any(|&(t, c)| r.reads(t, c)));
+            if !affected {
+                continue;
+            }
+            if full {
+                held.push((slot, None));
+            } else {
+                let holds = self.row_local_rules_hold(slot);
+                held.push((slot, Some(holds)));
+            }
+        }
+        HavocStart { cells, trust, held }
+    }
+
+    /// See `begin_havoc`.
+    fn end_havoc(&mut self, start: HavocStart) {
+        let live = self.live.clone();
+        let rules = self.rules;
+        let trusted = |r: usize| rules[r].row_local || start.trust.as_ref().is_some_and(|t| t[r]);
+        for (slot, before) in start.held {
+            let after = match before {
+                Some(before) => {
+                    let after = self.row_local_rules_hold(slot);
+                    BoolExpr::implies(BoolExpr::and(vec![live.clone(), before]), after)
+                }
+                None => {
+                    let ridx = self.slots[slot].ridx;
+                    let kept: Vec<usize> = (0..rules.len()).filter(|&r| rules[r].ridx == ridx && trusted(r)).collect();
+                    let holds = self.rules_hold_now(slot, &kept);
+                    BoolExpr::implies(live.clone(), holds)
+                }
+            };
+            self.store.constrain(after);
+        }
+        for (r, rule) in rules.iter().enumerate() {
+            if !trusted(r) && start.cells.iter().any(|&(t, c)| rule.reads(t, c)) && !self.window_distrusted.contains(&r) {
+                self.window_distrusted.push(r);
+            }
+        }
+        self.havocking = false;
+    }
+
+    /// Can no statement of the flow have broken a rule on the row since the window start
+    /// (where it satisfied them)? Only havocs trusted to keep its rules changed what they
+    /// read: no flow statement wrote a cell of the row a rule reads, nor a cell of another row
+    /// a rule may read through a reference. (Deleting the row itself breaks no rule.)
+    fn untouched_by_flow(&self, slot: usize) -> bool {
+        let s = &self.slots[slot];
+        !s.may_break_rules
+            && !self.flow_may_have_broken(s.ridx)
+            && !self.window_distrusted.iter().any(|&r| self.rules[r].ridx == s.ridx)
+            && !self
+                .rules
+                .iter()
+                .any(|r| r.ridx == s.ridx && s.flow_written.iter().any(|&c| c != Cell::Alive && r.reads(s.ridx, c)))
+    }
+
+    /// Did a statement of the flow change, since the window start, a cell some rule of type
+    /// `ridx` may read on a row other than the one it is about (through a reference)?
+    fn flow_may_have_broken(&self, ridx: usize) -> bool {
+        self.rules.iter().filter(|r| r.ridx == ridx).any(|r| {
+            self.window_writes.iter().any(|&(t, c)| r.reads(t, c) && (t != ridx || r.foreign_types.contains(&ridx)))
+        })
     }
 
     /// A row the callee may have created. The callee is checked on its own, so the row
@@ -1305,7 +1483,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
     }
 
-    /// The handle's row gets unknown values in `cells`, staying valid if it was.
+    /// The handle's row gets unknown values in `cells` (staying valid if it was: see
+    /// `begin_havoc`).
     fn havoc_handle_cells(&mut self, handle: usize, cells: &[Cell], guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
         // The havoc keeps the row-local rules together (constrained below) unless it may
@@ -1319,7 +1498,6 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let slot = target.slot;
             self.pending.note_change_without_step(slot, keeps_row_local);
             let when = BoolExpr::and(vec![target.chosen.clone(), self.live.clone()]);
-            let valid_before = self.row_local_rules_hold(slot);
             for (i, &cell) in cells.iter().enumerate() {
                 let Some(old) = self.slots[slot].cur.get(cell) else { continue };
                 let unknown = match &unknowns[target.option][i] {
@@ -1332,8 +1510,6 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.slots[slot].note_write(cell, loc);
                 self.slots[slot].note_handle_write(cell);
             }
-            let valid_after = self.row_local_rules_hold(slot);
-            self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![when, valid_before]), valid_after));
         }
         self.finish_step(step, guard, None);
         for &cell in cells {
@@ -1342,12 +1518,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
     }
 
     /// Every row of each listed type gets unknown values in the listed cells (rows valid before
-    /// stay valid), including rows bound later (`TypeWideChange`).
+    /// stay valid: see `begin_havoc`), including rows bound later (`TypeWideChange`).
     fn havoc_type_cells(&mut self, type_cells: &[(usize, Cell)], guard: &BoolExpr, loc: Option<SrcLoc>) {
         for ridx in dedup(type_cells.iter().map(|(t, _)| *t)) {
             let cells: Vec<Cell> = type_cells.iter().filter(|(t, _)| *t == ridx).map(|(_, c)| *c).collect();
             for slot in self.slots_of_type(ridx) {
-                let valid_before = self.row_local_rules_hold(slot);
                 let live = self.live.clone();
                 for &cell in &cells {
                     let Some(old) = self.slots[slot].cur.get(cell) else { continue };
@@ -1358,8 +1533,6 @@ impl<'v, 'a> SymExec<'v, 'a> {
                         self.slots[slot].note_write(cell, loc);
                     }
                 }
-                let valid_after = self.row_local_rules_hold(slot);
-                self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![live, valid_before]), valid_after));
                 // A havocked existence could revive a deleted (invalid) row.
                 self.pending.note_change_without_step(slot, !cells.contains(&Cell::Alive));
             }
@@ -1480,6 +1653,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             self.set_cell(slot, cell, merged, true);
             self.slots[slot].note_write(cell, loc);
             self.slots[slot].note_handle_write(cell);
+            if !self.slots[slot].flow_written.contains(&cell) {
+                self.slots[slot].flow_written.push(cell);
+            }
             self.cell_writes.push(CellWrite { slot, cell, loc });
         }
         self.finish_step(step, guard, Some((cell, &values)));
@@ -1679,6 +1855,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
 
     fn note_type_changed(&mut self, ridx: usize, cell: Cell) {
         push_unique(&mut self.mutated_types, ridx);
+        if self.havocking {
+            push_unique_pair(&mut self.window_havocs, (ridx, cell));
+        } else {
+            push_unique_pair(&mut self.window_writes, (ridx, cell));
+        }
         self.pending.mark(None, ridx, cell);
         self.change_counter += 1;
         self.cell_epochs.insert((ridx, cell), self.change_counter);
@@ -2017,6 +2198,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             initial: (pre, stamp),
             last_writes: Vec::new(),
             handle_written: Vec::new(),
+            flow_written: Vec::new(),
             may_break_rules: false,
             facts: Vec::new(),
             known_constants: Vec::new(),
@@ -2059,6 +2241,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn apply_type_wide_changes(&mut self, slot: usize) {
         let ridx = self.slots[slot].ridx;
         let mut havocked = false;
+        let mut own_cells = Vec::new();
         for change_idx in 0..self.type_wide_changes.len() {
             match &self.type_wide_changes[change_idx] {
                 TypeWideChange::Havoc { ridx: t, cells, guard } if *t == ridx => {
@@ -2069,6 +2252,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                         let unknown = self.unknown_value(ridx, cell, &old);
                         let merged = self.store.ite(&guard, unknown, old);
                         self.slots[slot].cur.set(cell, merged);
+                        own_cells.push(cell);
                     }
                     havocked = true;
                 }
@@ -2084,6 +2268,36 @@ impl<'v, 'a> SymExec<'v, 'a> {
             // Valid before (pre-state) and every change preserves the row-local rules.
             self.assume_row_local_rules(slot, &BoolExpr::True);
         }
+        // Valid at the window start, and if no statement of the flow changed what its rules
+        // read since, only havocs trusted to keep them did: valid before each of them, so
+        // valid after (see `begin_havoc`). The reference-following rules a havoc may have changed are assumed
+        // again (the row-local ones just were, and the others still hold on the pre-state).
+        let s = &self.slots[slot];
+        if self.hypotheses.is_none()
+            || !s.pre_fully_assumed
+            || s.created
+            || s.bound_by_rules
+            || self.flow_may_have_broken(ridx)
+            || self.window_distrusted.iter().any(|&r| self.rules[r].ridx == ridx)
+        {
+            return;
+        }
+        let rules = self.rules;
+        let changed: Vec<usize> = (0..rules.len())
+            .filter(|&r| rules[r].ridx == ridx && !rules[r].row_local)
+            .filter(|&r| {
+                let rule = &rules[r];
+                self.window_havocs.iter().any(|&(t, c)| {
+                    rule.reads(t, c) && (t != ridx || rule.foreign_types.contains(&ridx) || own_cells.contains(&c))
+                })
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let holds = self.rules_hold_now(slot, &changed);
+        let alive = self.slots[slot].cur.alive.clone();
+        self.store.constrain(BoolExpr::implies(alive, holds));
     }
 
     /// An unknown value for a cell (a state stays one of the type's states).
@@ -2299,6 +2513,16 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.store.constrain(BoolExpr::implies(BoolExpr::and(vec![when.clone(), alive]), holds));
     }
 
+    /// The listed rules (of the slot's type) on its current values. Rows they bind are bound
+    /// by rule assumptions.
+    fn rules_hold_now(&mut self, slot: usize, which: &[usize]) -> BoolExpr {
+        let rules = self.rules;
+        self.assumption_chain.push(self.slots[slot].ridx);
+        let holds = which.iter().map(|&r| self.rule_holds_on(&rules[r], slot, false)).collect();
+        self.assumption_chain.pop();
+        BoolExpr::and(holds)
+    }
+
     fn row_local_rules_hold(&mut self, slot: usize) -> BoolExpr {
         let rules = self.rules;
         let ridx = self.slots[slot].ridx;
@@ -2327,6 +2551,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// rows through references are checked on every row of their type and on one row no
     /// handle denotes, when a type they read changed.
     fn check_pending_rules(&mut self, checkpoint: Checkpoint, guard: &BoolExpr, loc: SrcLoc) {
+        if !self.loop_breaks_found.is_empty() {
+            return;
+        }
         let pending = self.pending.clone();
         let rules = self.rules;
         let mut step_proofs = HashMap::new();
@@ -2933,6 +3160,15 @@ impl<'v, 'a> SymExec<'v, 'a> {
 }
 
 /// Why a row's reference-following rules were not assumed (see `RowSlot::skipped_rules`).
+/// What `begin_havoc` saw before a callee's or loop's changes, for `end_havoc`.
+struct HavocStart {
+    cells: Vec<(usize, Cell)>,
+    trust: Option<Vec<bool>>,
+    /// Per affected row: `None` if every rule held (`untouched_by_flow`), else whether its
+    /// row-local rules held.
+    held: Vec<(usize, Option<BoolExpr>)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SkippedRules {
     /// The run's cap on deep rows (`MAX_DEEP_ASSUMED_ROWS`) was reached.

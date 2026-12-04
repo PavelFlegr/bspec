@@ -65,6 +65,31 @@ fn z3_finds_what_the_builtin_solver_finds() {
     }
 }
 
+/// The last `--solver` wins, like every other flag: `--solver z3 --solver builtin` must run the
+/// built-in solver. This spec is INCONCLUSIVE (exit 1) under the built-in solver only.
+#[test]
+fn last_solver_flag_wins() {
+    if !z3_available() {
+        return;
+    }
+    let spec = "tests/specs/smt/rat_overflow_no_false_contradiction.bspec";
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("check")
+            .args(flags)
+            .arg(spec)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(run(&["--solver", "builtin"]), Some(1));
+    assert_eq!(run(&["--solver", "z3"]), Some(0));
+    assert_eq!(run(&["--solver", "z3", "--solver", "builtin"]), Some(1));
+    assert_eq!(run(&["--solver", "builtin", "--solver", "z3"]), Some(0));
+}
+
 #[test]
 fn unknown_solver_or_missing_z3_is_an_error() {
     let unknown = check("cvc5", SPECS[0]);

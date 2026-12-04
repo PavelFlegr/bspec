@@ -1,0 +1,42 @@
+// expect: finding INVARIANT_VIOLATION
+// expect: output (W)
+// The caller lowers o.limit before a callee that havocs Card.cap on every row: unbound
+// cards held by o may already break CapR, so they are not assumed valid after the call.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+    note : int
+    index (cap)
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+
+action Same() {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "S" locks(Card) {
+            for x in query Card by(cap == 3) {
+                x.cap = x.cap
+            }
+        }
+    }
+}
+action W(o: Owner) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T" locks(Owner, Card) {
+            o.limit = o.limit - 1
+            call Same()
+        }
+    }
+}

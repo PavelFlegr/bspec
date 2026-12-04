@@ -1,0 +1,30 @@
+// expect: ok
+// The loop body only lowers c.cap, preserving CapR. Rows the flow never bound (the loop
+// havocs Card.cap on every row) satisfied CapR before the loop and still do after it.
+subsystem S
+layer test
+resource Owner {
+    limit : int
+}
+resource Account {
+    note : int
+    index (note)
+}
+resource Card {
+    holder : ref Owner
+    cap : int
+}
+rule CapR { forall c: Card => c.holder.limit >= c.cap }
+action W(c: Card, o: Owner) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "T1" locks(Account, Owner, Card) {
+            for x in query Account by(note == 1) {
+                c.cap = c.cap - 1
+            }
+        }
+    }
+}
