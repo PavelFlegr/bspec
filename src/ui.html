@@ -2018,6 +2018,22 @@ function drawBizSeq(seq, cx, topY, svgParts) {
   return { bottomY: y - seq.gapY };
 }
 
+function humanizeOutcome(b) {
+  if (b.subcode) return humanizeId(b.subcode);
+  const map = {
+    Ok: 'Success',
+    Unauthorized: 'Not Permitted',
+    NotFound: 'Not Found',
+    InvalidState: 'Invalid Status',
+    RuleViolation: 'Rule Violation',
+    ConcurrencyConflict: 'Concurrent Update',
+    DuplicateRequest: 'Already Processed',
+    ResourceUnavailable: 'Service Unavailable',
+    Timeout: 'Timed Out',
+  };
+  return map[b.category] || humanizeId(b.category);
+}
+
 function renderFlowDiagram(cur, container) {
   // Build effective actions & events along root -> cur chain (so refinements replace parent branches cleanly)
   const chainIds = getChainIds(cur.name).slice().reverse();
@@ -2103,10 +2119,11 @@ function renderFlowDiagram(cur, container) {
       if (bizSteps.length) {
         const bizLabel = b.category === 'Ok'
           ? 'Success Path'
-          : `When ${humanizeId(b.category)}`;
+          : `When ${humanizeOutcome(b)}`;
         richBranches.push({ ...b, bizLabel, bizSteps, seq: measureBizSeq(bizSteps) });
+      } else {
+        compactBranches.push({ ...b, bizLabel: humanizeOutcome(b) });
       }
-      // In Business view, skip empty technical outcomes (ConcurrencyConflict, DuplicateRequest, etc.)
     } else {
       if (stmts.length) richBranches.push({ ...b, stmts, seq: measureFlowSeq(stmts) });
       else compactBranches.push(b);
@@ -2116,9 +2133,9 @@ function renderFlowDiagram(cur, container) {
   const svgParts = [];
   const colGap = 44;
   const cols = [];
-  if (!isBiz && compactBranches.length) {
-    const maxLbl = Math.max(...compactBranches.map(b => b.label.length), 14);
-    const w = Math.max(168, Math.min(250, maxLbl * 7.2 + 28));
+  if (compactBranches.length) {
+    const maxLbl = Math.max(...compactBranches.map(b => (isBiz ? b.bizLabel : b.label).length), 14);
+    const w = Math.max(176, Math.min(260, maxLbl * 7.6 + 34));
     const h = 34 + compactBranches.length * 32 + 12;
     cols.push({ kind: 'compact', w, h, branches: compactBranches });
   }
@@ -2179,11 +2196,12 @@ function renderFlowDiagram(cur, container) {
         c.branches.forEach((b, bi) => {
           const by = colsTopY + 32 + bi * 32;
           const isOk = b.category === 'Ok';
+          const lbl = isBiz ? b.bizLabel : b.label;
           svgParts.push(`<g style="cursor:pointer" data-click="flow-modal" data-kind="${selected.kind === 'action' ? 'branch' : 'handler'}" data-id="${b.id}" data-title="${esc(selected.name)} :: ${esc(b.label)}">
             <rect x="${bx + 10}" y="${by}" width="${c.w - 20}" height="24" rx="6"
                   fill="${isOk ? 'rgba(63,185,80,0.12)' : 'rgba(210,153,34,0.12)'}"
                   stroke="${isOk ? '#3fb950' : '#d29922'}" stroke-width="1"/>
-            <text x="${cx}" y="${by + 16}" text-anchor="middle" fill="${isOk ? '#56d364' : '#e3b341'}" font-size="11" font-family="ui-monospace, monospace">${esc(b.label)}</text>
+            <text x="${cx}" y="${by + 16}" text-anchor="middle" fill="${isOk ? '#56d364' : '#e3b341'}" font-size="${isBiz ? '11.5' : '11'}" font-family="${isBiz ? '-apple-system, BlinkMacSystemFont, sans-serif' : 'ui-monospace, monospace'}">${esc(lbl)}</text>
           </g>`);
         });
       } else {
