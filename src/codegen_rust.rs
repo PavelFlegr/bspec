@@ -544,6 +544,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         "// Compiled by bspec-rs (fused native Tokio + hyper + tokio-postgres + lapin + OTel/Prometheus).\n\
          // Machine-generated IR — zero trait indirection, zero vtables, prepared SQL, keep-alive HTTP.\n\
          #![allow(unused_variables, unused_mut, unused_assignments, dead_code, unused_parens, unused_imports, clippy::all)]\n\n\
+         use std::borrow::Cow;\n\
          use std::collections::HashMap;\n\
          use std::convert::Infallible;\n\
          use std::fmt;\n\
@@ -851,7 +852,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
     // Fast lock-free W3C Trace ID / Span ID generator + task-local traceparent & verified JWT groups
     out.push_str(&format!(
         "tokio::task_local! {{\n\
-         \x20   pub static TRACEPARENT: String;\n\
+         \x20   pub static TRACEPARENT: TraceCtx;\n\
          \x20   pub static JWT_GROUPS: Vec<Group>;\n\
          }}\n\n\
          /// Flexible OIDC / JWT + JWKS configuration loaded from environment variables.\n\
@@ -998,25 +999,54 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   Some(cur)\n\
          }}\n\n\
          static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);\n\n\
+         const HEX: &[u8; 16] = b\"0123456789abcdef\";\n\n\
+         #[inline(always)]\n\
+         fn write_hex64(mut v: u64, dst: &mut [u8]) {{\n\
+         \x20   for i in (0..16).rev() {{\n\
+         \x20       dst[i] = HEX[(v & 0xf) as usize];\n\
+         \x20       v >>= 4;\n\
+         \x20   }}\n\
+         }}\n\n\
+         /// Fixed-size stack W3C trace context (zero heap allocations per request).\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct TraceCtx {{\n\
+         \x20   pub trace_id: [u8; 32],\n\
+         \x20   pub span_id: [u8; 16],\n\
+         \x20   pub header: [u8; 55],\n\
+         }}\n\n\
+         impl TraceCtx {{\n\
+         \x20   #[inline(always)] pub fn trace_id_str(&self) -> &str {{ std::str::from_utf8(&self.trace_id).unwrap_or(\"\") }}\n\
+         \x20   #[inline(always)] pub fn span_id_str(&self) -> &str {{ std::str::from_utf8(&self.span_id).unwrap_or(\"\") }}\n\
+         \x20   #[inline(always)] pub fn header_str(&self) -> &str {{ std::str::from_utf8(&self.header).unwrap_or(\"\") }}\n\
+         }}\n\n\
          #[inline]\n\
-         fn next_trace_and_span(incoming_tp: Option<&str>) -> (String, String, String) {{\n\
+         fn next_trace_and_span(incoming_tp: Option<&str>) -> TraceCtx {{\n\
          \x20   let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
          \x20   let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);\n\
-         \x20   let span_id = format!(\"{{:016x}}\", nanos ^ seq.wrapping_mul(0x9e3779b97f4a7c15));\n\
+         \x20   let mut span_id = [0u8; 16];\n\
+         \x20   write_hex64(nanos ^ seq.wrapping_mul(0x9e3779b97f4a7c15), &mut span_id);\n\
+         \x20   let mut trace_id = [0u8; 32];\n\
+         \x20   let mut parsed = false;\n\
          \x20   if let Some(tp) = incoming_tp {{\n\
-         \x20       let mut parts = tp.split('-');\n\
-         \x20       if let (Some(\"00\"), Some(tid), Some(_pid)) = (parts.next(), parts.next(), parts.next()) {{\n\
-         \x20           if tid.len() == 32 {{\n\
-         \x20               let out_tp = format!(\"00-{{}}-{{}}-01\", tid, span_id);\n\
-         \x20               return (tid.to_string(), span_id, out_tp);\n\
-         \x20           }}\n\
+         \x20       let b = tp.as_bytes();\n\
+         \x20       if b.len() >= 55 && &b[0..3] == b\"00-\" && b[35] == b'-' && b[3..35].iter().all(|c| c.is_ascii_hexdigit()) {{\n\
+         \x20           trace_id.copy_from_slice(&b[3..35]);\n\
+         \x20           parsed = true;\n\
          \x20       }}\n\
          \x20   }}\n\
-         \x20   let hi = nanos.wrapping_mul(0x517cc1b727220a95) ^ seq;\n\
-         \x20   let lo = seq.wrapping_mul(0x9e3779b97f4a7c15) ^ nanos.rotate_left(17);\n\
-         \x20   let tid = format!(\"{{:016x}}{{:016x}}\", hi, lo);\n\
-         \x20   let out_tp = format!(\"00-{{}}-{{}}-01\", tid, span_id);\n\
-         \x20   (tid, span_id, out_tp)\n\
+         \x20   if !parsed {{\n\
+         \x20       let hi = nanos.wrapping_mul(0x517cc1b727220a95) ^ seq;\n\
+         \x20       let lo = seq.wrapping_mul(0x9e3779b97f4a7c15) ^ nanos.rotate_left(17);\n\
+         \x20       write_hex64(hi, &mut trace_id[0..16]);\n\
+         \x20       write_hex64(lo, &mut trace_id[16..32]);\n\
+         \x20   }}\n\
+         \x20   let mut header = [0u8; 55];\n\
+         \x20   header[0..3].copy_from_slice(b\"00-\");\n\
+         \x20   header[3..35].copy_from_slice(&trace_id);\n\
+         \x20   header[35] = b'-';\n\
+         \x20   header[36..52].copy_from_slice(&span_id);\n\
+         \x20   header[52..55].copy_from_slice(b\"-01\");\n\
+         \x20   TraceCtx {{ trace_id, span_id, header }}\n\
          }}\n\n\
          pub const SERVICE_NAME: &str = \"{}\";\n\n",
         crate_name
@@ -1056,12 +1086,12 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   }\n\n\
          \x20   /// Non-blocking OTLP HTTP/JSON span export (no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset).\n\
          \x20   #[inline]\n\
-         \x20   pub fn emit_otel_span(self: &Arc<Self>, trace_id: String, span_id: String, name: &'static str, start_ns: u64, end_ns: u64, status_code: u16) {\n\
+         \x20   pub fn emit_otel_span(self: &Arc<Self>, tc: TraceCtx, name: &'static str, start_ns: u64, end_ns: u64, status_code: u16) {\n\
          \x20       let Some(ref ep) = self.otlp_endpoint else { return };\n\
          \x20       let url = format!(\"{}/v1/traces\", ep.trim_end_matches('/'));\n\
          \x20       let body = format!(\n\
          \x20           r#\"{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"{}\"}}}}]}},\"scopeSpans\":[{{\"spans\":[{{\"traceId\":\"{}\",\"spanId\":\"{}\",\"name\":\"{}\",\"kind\":2,\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"attributes\":[{{\"key\":\"http.status_code\",\"value\":{{\"intValue\":\"{}\"}}}}]}}]}}]}}]}}\"#,\n\
-         \x20           SERVICE_NAME, trace_id, span_id, name, start_ns, end_ns, status_code\n\
+         \x20           SERVICE_NAME, tc.trace_id_str(), tc.span_id_str(), name, start_ns, end_ns, status_code\n\
          \x20       );\n\
          \x20       let http = self.http.clone();\n\
          \x20       tokio::spawn(async move {\n\
@@ -1290,7 +1320,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         out.push_str(&format!(
             "        let uri = {};\n\
              \x20       let mut __rb = Request::builder().method(\"{}\").uri(uri).header(\"content-type\", \"{}\");\n\
-             \x20       if let Ok(__tp) = TRACEPARENT.try_with(|s| s.clone()) {{ __rb = __rb.header(\"traceparent\", __tp); }}\n\
+             \x20       if let Ok(__tp) = TRACEPARENT.try_with(|t| *t) {{ __rb = __rb.header(\"traceparent\", __tp.header_str()); }}\n\
              \x20       let Ok(req) = __rb.body(Full::new({})) else {{\n\
              \x20           return {}Result {{ outcome: {}Outcome::ResourceUnavailable{} }};\n\
              \x20       }};\n",
@@ -1740,8 +1770,7 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   impl<'a> Drop for InflightGuard<'a> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }\n\
          \x20   rt.metrics.http_inflight.fetch_add(1, Ordering::Relaxed);\n\
          \x20   let _inflight = InflightGuard(&rt.metrics.http_inflight);\n\
-         \x20   let incoming_tp = req.headers().get(\"traceparent\").and_then(|v| v.to_str().ok()).map(|s| s.to_string());\n\
-         \x20   let (trace_id, span_id, out_tp) = next_trace_and_span(incoming_tp.as_deref());\n\
+         \x20   let trace_ctx = next_trace_and_span(req.headers().get(\"traceparent\").and_then(|v| v.to_str().ok()));\n\
          \x20   let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);\n\
          \x20   let t0 = Instant::now();\n\
          \x20   // OIDC Bearer JWT verification (with optional x-actor fallback when OIDC_DEV_ALLOW_X_ACTOR=true)\n\
@@ -1764,16 +1793,16 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
          \x20   let json_body: Option<serde_json::Value> = if body_bytes.first() == Some(&b'{') { serde_json::from_slice(&body_bytes).ok() } else { None };\n\
          \x20   let form = std::str::from_utf8(&body_bytes).unwrap_or(\"\");\n\
          \x20   let params = if json_body.is_none() && !form.is_empty() { form } else { query.as_str() };\n\
-         \x20   let get_param = |k: &str| -> String {\n\
+         \x20   let get_param = |k: &str| -> Cow<'_, str> {\n\
          \x20       if let Some(ref jb) = json_body {\n\
          \x20           if let Some(v) = jb.get(k) {\n\
          \x20               return match v {\n\
-         \x20                   serde_json::Value::String(s) => s.clone(),\n\
-         \x20                   other => other.to_string(),\n\
+         \x20                   serde_json::Value::String(s) => Cow::Borrowed(s.as_str()),\n\
+         \x20                   other => Cow::Owned(other.to_string()),\n\
          \x20               };\n\
          \x20           }\n\
          \x20       }\n\
-         \x20       query_param(params, k).to_string()\n\
+         \x20       Cow::Borrowed(query_param(params, k))\n\
          \x20   };\n\
          \x20   match path.as_str() {\n",
     );
@@ -1813,9 +1842,10 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                     let tbl = to_sql_quoted(rname);
                     out.push_str(&format!(
                         "            let __id_{} = get_param(\"{}\");\n\
+                         \x20           let __id_{}_s = __id_{}.as_ref();\n\
                          \x20           let mut {} = match rt.pg.get().await {{\n\
                          \x20               Ok(c) => match c.prepare_cached(\"SELECT * FROM {} WHERE id = $1\").await {{\n\
-                         \x20                   Ok(s) => match c.query_opt(&s, &[&__id_{}]).await {{\n\
+                         \x20                   Ok(s) => match c.query_opt(&s, &[&__id_{}_s]).await {{\n\
                          \x20                       Ok(Some(row)) => {}::from_row(&row),\n\
                          \x20                       _ => return Ok(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap()),\n\
                          \x20                   }},\n\
@@ -1823,13 +1853,13 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
                          \x20               }},\n\
                          \x20               Err(_) => return Ok(Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Full::new(Bytes::new())).unwrap()),\n\
                          \x20           }};\n",
-                        pn, p._name, pn, tbl, pn, rp
+                        pn, p._name, pn, pn, pn, tbl, pn, rp
                     ));
                     call_args.push(format!("&mut {}", pn));
                 }
                 _ => {
                     out.push_str(&format!(
-                        "            let __s_{} = get_param(\"{}\");\n            let {} = __s_{}.as_str();\n",
+                        "            let __s_{} = get_param(\"{}\");\n            let {} = __s_{}.as_ref();\n",
                         pn, p._name, pn, pn
                     ));
                     call_args.push(pn);
@@ -1838,16 +1868,16 @@ fn gen_fused_lib_rs(spec: &Spec, crate_name: &str) -> String {
         }
         let asn_sql = to_sql_ident(&act.name);
         out.push_str(&format!(
-            "            let res = TRACEPARENT.scope(out_tp.clone(), JWT_GROUPS.scope(jwt_groups, rt.act_{}({}))).await;\n\
+            "            let res = TRACEPARENT.scope(trace_ctx, JWT_GROUPS.scope(jwt_groups, rt.act_{}({}))).await;\n\
              \x20           let us = t0.elapsed().as_micros() as u64;\n\
              \x20           let st = res.outcome.http_status();\n\
              \x20           rt.metrics.act_{}_us_sum.fetch_add(us, Ordering::Relaxed);\n\
              \x20           if st == StatusCode::OK {{ rt.metrics.act_{}_ok.fetch_add(1, Ordering::Relaxed); }} else {{ rt.metrics.act_{}_err.fetch_add(1, Ordering::Relaxed); }}\n\
-             \x20           tracing::info!(trace_id = %trace_id, action = \"{}\", outcome = ?res.outcome, status = st.as_u16(), latency_us = us, \"action_completed\");\n\
+             \x20           tracing::info!(trace_id = trace_ctx.trace_id_str(), action = \"{}\", outcome = ?res.outcome, status = st.as_u16(), latency_us = us, \"action_completed\");\n\
              \x20           let end_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(start_ns);\n\
-             \x20           rt.emit_otel_span(trace_id, span_id, \"{}\", start_ns, end_ns, st.as_u16());\n\
+             \x20           rt.emit_otel_span(trace_ctx, \"{}\", start_ns, end_ns, st.as_u16());\n\
              \x20           let (ct, resp_body) = if wants_json {{ (\"application/json\", format!(\"{{{{\\\"outcome\\\":\\\"{{:?}}\\\"}}}}\", res.outcome)) }} else {{ (\"text/plain\", format!(\"{{:?}}\", res.outcome)) }};\n\
-             \x20           Ok(Response::builder().status(st).header(\"content-type\", ct).header(\"traceparent\", out_tp).body(Full::new(Bytes::from(resp_body))).unwrap())\n\
+             \x20           Ok(Response::builder().status(st).header(\"content-type\", ct).header(\"traceparent\", trace_ctx.header_str()).body(Full::new(Bytes::from(resp_body))).unwrap())\n\
              \x20       }}\n",
             asn,
             call_args.join(", "),
