@@ -1,0 +1,28 @@
+// F-11: Strict inequality `<` at i64::MIN and `!=` at i64::MAX do not overflow LinExpr.
+// expect: finding DEAD_BRANCH
+// expect: no-finding INCONCLUSIVE
+subsystem S
+layer test
+
+resource R {
+    n : int
+}
+
+rule R_I64_LOWER {
+    forall r: R => r.n >= -9223372036854775808
+}
+
+action CheckExtremes(r: R) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume r.n != 9223372036854775807
+        if r.n < -9223372036854775808 {
+            tx "Never" locks(r) {
+                r.n = 0
+            }
+        }
+    }
+}

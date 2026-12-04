@@ -1,0 +1,34 @@
+// F-05: Undecided write-classification query (due to integer overflow) in CONFUSED_DEPUTY
+// reports INCONCLUSIVE rather than a fabricated CONFUSED_DEPUTY finding.
+// expect: finding INCONCLUSIVE
+// expect: no-finding CONFUSED_DEPUTY
+subsystem S
+layer test
+
+group Customer
+group Staff
+
+resource Account {
+    balance : int
+}
+
+relation owner(Actor, Account)
+
+permission P_TRANSFER on Transfer(actor, src, dst, k) {
+    actor in Customer and owner(actor, src)
+}
+
+action Transfer(src: Account, dst: Account, k: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Move" locks(src, dst) {
+            assume k >= 0
+            src.balance = src.balance - 1
+            dst.balance = dst.balance + k * 4000000000000000000 + k * 4000000000000000000 + k * 4000000000000000000
+        }
+    }
+}

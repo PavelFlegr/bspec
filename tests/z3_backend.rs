@@ -16,6 +16,10 @@ const SPECS: &[&str] = &[
     "tests/specs/verify/idempotency_cross_field.bspec",
     "tests/specs/smt/int_min_bound_sat.bspec",
     "tests/specs/frontend/int_literal_min.bspec",
+    "tests/specs/verify/ref_rule_contradiction.bspec",
+    "tests/specs/verify/extreme_int_comparisons_ok.bspec",
+    "tests/specs/verify/create_omitted_field_breaks_rule.bspec",
+    "tests/specs/verify/idempotency_conditional_call_second_run.bspec",
 ];
 
 fn check(solver: &str, spec: &str) -> Output {

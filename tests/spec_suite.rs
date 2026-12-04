@@ -140,7 +140,8 @@ fn spec_regressions() {
 /// The shipped examples must keep producing exactly the findings their header comments promise.
 #[test]
 fn shipped_examples() {
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/layered");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let examples = root.join("layered");
     let cases: &[(&str, &[&str])] = &[
         ("product.bspec", &[]),
         ("engineering.bspec", &[]),
@@ -170,5 +171,29 @@ fn shipped_examples() {
             }
         }
     }
+
+    // Standalone end-to-end FX payments app must verify cleanly.
+    match run_check(&[], &root.join("fx_payments_app.bspec")) {
+        Ok(run) if run.exit_code == Some(0) && run.stdout.contains("verified cleanly") => {}
+        Ok(run) => failures.push(format!("fx_payments_app.bspec: expected clean\n{}{}", run.stdout, run.stderr)),
+        Err(e) => failures.push(format!("fx_payments_app.bspec: {e}")),
+    }
+
+    // Broken delegation example must fail layer resolution (exit 2) with both refinement errors.
+    match run_check(&[], &examples.join("broken_delegation.bspec")) {
+        Ok(run) => {
+            if run.exit_code != Some(2)
+                || !run.stderr.contains("UNHANDLED_DELEGATION")
+                || !run.stderr.contains("UNMAPPED_REFINEMENT_STATE")
+            {
+                failures.push(format!(
+                    "broken_delegation.bspec: expected exit 2 with UNHANDLED_DELEGATION and UNMAPPED_REFINEMENT_STATE\nexit={:?}\n{}{}",
+                    run.exit_code, run.stdout, run.stderr
+                ));
+            }
+        }
+        Err(e) => failures.push(format!("broken_delegation.bspec: {e}")),
+    }
+
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

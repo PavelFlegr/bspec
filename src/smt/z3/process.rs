@@ -48,6 +48,9 @@ const CANCEL_POLL: Duration = Duration::from_millis(5);
 /// timeout only now and then, e.g. not inside some preprocessing steps).
 const OVERRUN_GRACE: Duration = Duration::from_secs(2);
 
+/// Largest reply `read_reply` will buffer before killing a runaway z3 session.
+const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
+
 thread_local! {
     static SESSION: RefCell<Option<Z3Process>> = const { RefCell::new(None) };
 }
@@ -86,7 +89,7 @@ impl Z3Process {
             .stderr(Stdio::null())
             .spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
-        let (sender, lines) = mpsc::channel();
+        let (sender, lines) = mpsc::sync_channel(256);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -167,29 +170,39 @@ impl Z3Process {
     /// Reads one complete reply (an atom, or lines until the parentheses balance), which z3
     /// should give within `timeout_ms`.
     pub fn read_reply(&mut self, timeout_ms: u64) -> Result<String, Failure> {
-        let give_up_at = Instant::now() + Duration::from_millis(timeout_ms) + OVERRUN_GRACE;
+        let wait = Duration::from_millis(timeout_ms).saturating_add(OVERRUN_GRACE);
+        let give_up_at = Instant::now().checked_add(wait);
         let mut reply = String::new();
         let mut depth = 0i64;
+        let mut lex = LexState::Normal;
         loop {
+            if cancellation::should_stop() {
+                return Err(Failure::Cancelled);
+            }
+            if give_up_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Failure::Overran);
+            }
             let line = match self.lines.recv_timeout(CANCEL_POLL) {
                 Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => {
-                    if cancellation::should_stop() {
-                        return Err(Failure::Cancelled);
-                    }
-                    if Instant::now() >= give_up_at {
-                        return Err(Failure::Overran);
-                    }
-                    continue;
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err(Failure::Broken("z3 exited".to_string())),
             };
-            depth += paren_balance(&line);
+            if cancellation::should_stop() {
+                return Err(Failure::Cancelled);
+            }
+            if give_up_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Failure::Overran);
+            }
+            depth += paren_balance_with_state(&line, &mut lex);
+            let trimmed = line.trim();
+            if reply.len().saturating_add(trimmed.len()).saturating_add(1) > MAX_REPLY_BYTES {
+                return Err(Failure::Broken("z3 reply exceeded maximum size".to_string()));
+            }
             if !reply.is_empty() {
                 reply.push('\n');
             }
-            reply.push_str(line.trim());
-            if depth <= 0 && !reply.is_empty() {
+            reply.push_str(trimmed);
+            if lex == LexState::Normal && depth <= 0 && !reply.is_empty() {
                 return Ok(reply);
             }
         }
@@ -203,16 +216,35 @@ impl Drop for Z3Process {
     }
 }
 
-/// Opening minus closing parentheses outside string literals.
-fn paren_balance(line: &str) -> i64 {
-    let mut in_string = false;
-    let mut balance = 0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    Normal,
+    InString,
+    InQuotedSymbol,
+}
+
+/// Opening minus closing parentheses outside SMT-LIB string literals (`"..."`), quoted symbols
+/// (`|...|`), and `;` line comments.
+#[cfg(test)]
+pub(super) fn paren_balance(line: &str) -> i64 {
+    let mut state = LexState::Normal;
+    paren_balance_with_state(line, &mut state)
+}
+
+fn paren_balance_with_state(line: &str, state: &mut LexState) -> i64 {
+    let mut balance = 0i64;
     for c in line.chars() {
-        match c {
-            '"' => in_string = !in_string,
-            '(' if !in_string => balance += 1,
-            ')' if !in_string => balance -= 1,
-            _ => {}
+        match (*state, c) {
+            (LexState::InString, '"') => *state = LexState::Normal,
+            (LexState::InString, _) => {}
+            (LexState::InQuotedSymbol, '|') => *state = LexState::Normal,
+            (LexState::InQuotedSymbol, _) => {}
+            (LexState::Normal, '"') => *state = LexState::InString,
+            (LexState::Normal, '|') => *state = LexState::InQuotedSymbol,
+            (LexState::Normal, ';') => break,
+            (LexState::Normal, '(') => balance += 1,
+            (LexState::Normal, ')') => balance -= 1,
+            (LexState::Normal, _) => {}
         }
     }
     balance

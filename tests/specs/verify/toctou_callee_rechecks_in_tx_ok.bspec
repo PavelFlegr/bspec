@@ -1,0 +1,54 @@
+// F-19: Calling an action whose every write to the passed parameter is dominated by an in-`tx`
+// state check does NOT trigger a false-positive TOCTOU_INTERLEAVING_BUG.
+// expect: ok
+subsystem S
+layer test
+
+resource Account {
+    states { Active, Frozen }
+    initial Active
+    balance : int
+}
+
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Freeze(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Freeze" locks(a) {
+            a.state = Frozen
+        }
+    }
+}
+
+action SafeZero(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Zero" locks(a) {
+            assume a.state == Active
+            a.balance = 0
+        }
+    }
+}
+
+action Sweep(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume a.state == Active
+        call Ping()
+        call SafeZero(a)
+    }
+}

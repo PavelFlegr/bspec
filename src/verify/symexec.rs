@@ -372,8 +372,8 @@ struct BranchState {
 enum TypeWideChange {
     /// The cells became unknown values; rows valid before stay valid (row-local rules).
     Havoc { ridx: usize, cells: Vec<Cell>, guard: BoolExpr },
-    /// Some rows were deleted.
-    Kill { ridx: usize, guard: BoolExpr },
+    /// Rows matching `key` were deleted (`delete R by(key)`).
+    Kill { ridx: usize, key: LinExpr, guard: BoolExpr },
 }
 
 /// An event a run spawned: its arguments as bound when spawned, and where it was spawned.
@@ -432,13 +432,42 @@ pub(super) struct WriteTarget {
     pub option: usize,
 }
 
-/// Relations and group membership never change during a flow: they are functions of their
-/// arguments, so equal arguments must give equal results (Ackermann encoding).
+/// Static predicates over integer/id arguments whose truth value never changes during a flow,
+/// so equal arguments must give equal results (Ackermann encoding).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticFn {
+    Relation(usize),
+    Group(usize),
+    /// Whether row `id` of resource `ridx` matches primary-key value `key` (`delete R by(key)`).
+    KeyDelete(usize),
+}
+
 struct StaticApplication {
-    /// `(is_group, relation or group index)`.
-    function: (bool, usize),
+    function: StaticFn,
     args: Vec<LinExpr>,
     holds: BoolExpr,
+}
+
+/// First-run snapshot of a `call` to an `idempotent` action, so a duplicate run with identical
+/// inputs and unchanged relevant rows preserves the first run's post-call values instead of
+/// inventing fresh havoc values.
+#[derive(Clone)]
+struct CallReplay {
+    ran: BoolExpr,
+    args: Vec<Val>,
+    relevant_types: Vec<usize>,
+    slots_after: Vec<(usize, RowValues)>,
+}
+
+/// First-run snapshot of a `for` loop, so a duplicate run whose loop inputs and relevant rows
+/// have not changed since the first run ended preserves the earlier-iterations havoc before
+/// re-running the loop body.
+#[derive(Clone)]
+struct LoopReplay {
+    ran: BoolExpr,
+    filters: Vec<Val>,
+    relevant_types: Vec<usize>,
+    slots_after: Vec<(usize, RowValues)>,
 }
 
 pub(super) struct SymExec<'v, 'a> {
@@ -517,6 +546,8 @@ pub(super) struct SymExec<'v, 'a> {
     /// duplicate run at the same statements.
     environment: HashMap<EnvKey, Binding>,
     environment_occurrences: HashMap<(usize, usize, usize, &'static str), usize>,
+    call_replays: HashMap<EnvKey, CallReplay>,
+    loop_replays: HashMap<EnvKey, LoopReplay>,
     replaying: bool,
     /// Set while evaluating flow statements (not rule assumptions or checks).
     tracking_reads: bool,
@@ -609,6 +640,8 @@ impl<'v, 'a> SymExec<'v, 'a> {
             tx_depth: 0,
             environment: HashMap::new(),
             environment_occurrences: HashMap::new(),
+            call_replays: HashMap::new(),
+            loop_replays: HashMap::new(),
             replaying: false,
             tracking_reads: false,
             reading_pre_state: false,
@@ -910,9 +943,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::False), guard, st.loc);
                 }
             }
-            StmtKind::Delete { target_name, by_key: Some(_) } => {
+            StmtKind::Delete { target_name, by_key: Some(key_expr) } => {
                 if let Some(ridx) = self.resource_idx(target_name) {
-                    self.delete_some_rows(ridx, guard);
+                    self.delete_some_rows(ridx, key_expr, guard, st.loc);
                 }
             }
             StmtKind::Query { var_name, res_name, filter_cols, filter_values } => {
@@ -1254,21 +1287,67 @@ impl<'v, 'a> SymExec<'v, 'a> {
             return;
         };
         let effects = self.loop_effects(var_name, ridx, body);
+        let relevant_types = if !self.model_concurrency {
+            self.loop_relevant_types(ridx, filter_values, body, &effects)
+        } else {
+            Vec::new()
+        };
         self.exec_arms(guard, vec![loop_runs], false, &mut |ex, _, body_guard| {
+            let loop_key = (!ex.model_concurrency).then(|| ex.next_env_key(loc, "loop_replay"));
+            let filter_vals: Vec<Val> = if loop_key.is_some() {
+                filter_values.iter().flatten().map(|e| ex.eval(e)).collect()
+            } else {
+                Vec::new()
+            };
+            let replay_unchanged = if ex.replaying {
+                loop_key.and_then(|k| ex.loop_replays.get(&k).cloned()).map(|replay| {
+                    let mut conds = vec![replay.ran];
+                    conds.extend(replay.filters.iter().zip(&filter_vals).map(|(a, b)| val_equal(a, b)));
+                    conds.push(ex.slots_unchanged_since(&replay.relevant_types, &replay.slots_after));
+                    ex.store.named(BoolExpr::and(conds))
+                })
+            } else {
+                None
+            };
+            let before_havoc: Vec<RowValues> = if replay_unchanged.is_some() {
+                ex.slots.iter().map(|s| s.cur.clone()).collect()
+            } else {
+                Vec::new()
+            };
             let mut changed = effects.type_cells.clone();
             changed.extend(effects.created_types.iter().map(|&t| (t, Cell::Alive)));
             let trust = ex.havoc_trust(None, Some(loc));
             let held = ex.begin_havoc(changed, trust.clone());
-            ex.havoc_type_cells(&effects.type_cells, body_guard, None);
+            ex.havoc_type_cells(&effects.type_cells, body_guard, Some(loc));
             for &t in &effects.created_types {
                 ex.note_type_changed(t, Cell::Alive);
             }
             ex.end_havoc(held);
+            if let Some(unchanged) = &replay_unchanged {
+                for (slot, before_row) in before_havoc.iter().enumerate() {
+                    let same = row_values_equal(&ex.slots[slot].cur, before_row);
+                    ex.store.constrain(BoolExpr::implies(unchanged.clone(), same));
+                }
+            }
             let outer_pending = std::mem::take(&mut ex.pending);
             let filters = ex.query_filters(ridx, filter_cols, filter_values);
             let row = ex.environment(loc, "loop row", |ex| Binding::Row(ex.select_row(ridx, var_name, true, &filters, body_guard)));
             ex.bindings.push((var_name.to_string(), row));
             ex.exec_block(body, body_guard);
+            if !ex.replaying && ex.duplicate_run.is_none() {
+                if let Some(key) = loop_key {
+                    let slots_after = ex.snapshot_relevant_slots(&relevant_types);
+                    ex.loop_replays.insert(
+                        key,
+                        LoopReplay {
+                            ran: body_guard.clone(),
+                            filters: filter_vals,
+                            relevant_types: relevant_types.clone(),
+                            slots_after,
+                        },
+                    );
+                }
+            }
             if ex.check_rules {
                 // Checked now, with the assumptions so far: a later `assume` cannot undo an
                 // iteration that already left a row invalid for the next one.
@@ -1319,6 +1398,36 @@ impl<'v, 'a> SymExec<'v, 'a> {
         let Some(cidx) = spec.actions.iter().position(|a| a.name == callee) else { return };
         let summary = self.summaries()[cidx].clone();
         let params = &spec.actions[cidx].params;
+        let track_idempotent_call = !self.model_concurrency && spec.actions[cidx].idempotent;
+        let call_key = track_idempotent_call.then(|| self.next_env_key(loc, "call_replay"));
+        let arg_vals: Vec<Val> = if track_idempotent_call {
+            args.iter().map(|a| self.eval(a)).collect()
+        } else {
+            Vec::new()
+        };
+        let relevant_types = if track_idempotent_call && !self.replaying && self.duplicate_run.is_none() {
+            self.callee_relevant_types(cidx, &summary)
+        } else {
+            Vec::new()
+        };
+        let replay_no_op = if self.replaying {
+            call_key.and_then(|k| self.call_replays.get(&k).cloned()).and_then(|replay| {
+                if let Some(key_name) = &spec.actions[cidx].idempotency_key {
+                    let key_idx = params.iter().position(|p| p._name == *key_name)?;
+                    let (v1, v2) = (replay.args.get(key_idx)?, arg_vals.get(key_idx)?);
+                    Some(self.store.named(BoolExpr::and(vec![replay.ran, val_equal(v1, v2)])))
+                } else if arg_vals.len() == params.len() && replay.args.len() == arg_vals.len() {
+                    let mut conds = vec![replay.ran];
+                    conds.extend(replay.args.iter().zip(&arg_vals).map(|(a, b)| val_equal(a, b)));
+                    conds.push(self.slots_unchanged_since(&replay.relevant_types, &replay.slots_after));
+                    Some(self.store.named(BoolExpr::and(conds)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut type_cells = summary.type_cells.clone();
         let mut handle_cells = Vec::new();
         for p in dedup(summary.param_cells.iter().map(|(p, _)| *p)) {
@@ -1339,6 +1448,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 None => type_cells.extend(cells.into_iter().map(|c| (ptype, c))),
             }
         }
+        let before_havoc: Vec<RowValues> = if replay_no_op.is_some() {
+            self.slots.iter().map(|s| s.cur.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let mut changed = type_cells.clone();
         for (h, cells) in &handle_cells {
             let ridx = self.handles[*h].ridx;
@@ -1352,11 +1466,30 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
         self.havoc_type_cells(&type_cells, guard, Some(loc));
         self.end_havoc(held);
+        if let Some(no_op) = &replay_no_op {
+            for (slot, before_row) in before_havoc.iter().enumerate() {
+                let same = row_values_equal(&self.slots[slot].cur, before_row);
+                self.store.constrain(BoolExpr::implies(no_op.clone(), same));
+            }
+        }
         self.havocking = true;
         for &t in &summary.created_types {
-            self.bind_call_created_row(t, callee, loc);
+            let created_slot = self.bind_call_created_row(t, callee, loc);
+            if let Some(no_op) = &replay_no_op {
+                let not_created = BoolExpr::not(self.slots[created_slot].cur.alive.clone());
+                self.store.constrain(BoolExpr::implies(no_op.clone(), not_created));
+            }
         }
         self.havocking = false;
+        if !self.replaying && self.duplicate_run.is_none() {
+            if let Some(key) = call_key {
+                let slots_after = self.snapshot_relevant_slots(&relevant_types);
+                self.call_replays.insert(
+                    key,
+                    CallReplay { ran: guard.clone(), args: arg_vals, relevant_types, slots_after },
+                );
+            }
+        }
     }
 
     /// Per rule: may a callee's (or a loop's earlier iterations') changes be assumed to keep
@@ -1468,7 +1601,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     /// that satisfy the rules now, checked like a created row at the next commit point. It
     /// stands for every row the callee creates of the type (each one is arbitrary alike),
     /// and `let r = call X()` may return it.
-    fn bind_call_created_row(&mut self, ridx: usize, callee: &str, loc: SrcLoc) {
+    fn bind_call_created_row(&mut self, ridx: usize, callee: &str, loc: SrcLoc) -> usize {
         let name = format!("{} created by {}", self.verifier.spec.resources[ridx].name, callee);
         let slot = self.new_slot(ridx, &name, SlotKind::CreatedByCall);
         let created = BoolExpr::and(vec![self.live.clone(), self.store.fresh_bool()]);
@@ -1481,6 +1614,108 @@ impl<'v, 'a> SymExec<'v, 'a> {
             let holds = self.rule_holds_on(rule, slot, false);
             self.store.constrain(BoolExpr::implies(created.clone(), holds));
         }
+        slot
+    }
+
+    /// Ensures duplicate-run checks have at least one existing witness row for `ridx` when a
+    /// type-wide mutation (`call`, `for` loop, or `delete R by(key)`) touches `ridx` without any
+    /// bound handle of that type.
+    fn ensure_type_witness_slot(&mut self, ridx: usize) {
+        if !self.model_concurrency && self.slots_of_type(ridx).is_empty() {
+            let name = format!("some {}", self.verifier.spec.resources[ridx].name);
+            self.new_slot(ridx, &name, SlotKind::Existing);
+        }
+    }
+
+    fn record_cell_write(&mut self, slot: usize, cell: Cell, loc: SrcLoc) {
+        self.cell_writes.push(CellWrite { slot, cell, loc });
+    }
+
+    fn snapshot_relevant_slots(&self, relevant_types: &[usize]) -> Vec<(usize, RowValues)> {
+        (0..self.slots.len())
+            .filter(|&s| relevant_types.contains(&self.slots[s].ridx))
+            .map(|s| (s, self.slots[s].cur.clone()))
+            .collect()
+    }
+
+    fn slots_unchanged_since(&self, relevant_types: &[usize], slots_after: &[(usize, RowValues)]) -> BoolExpr {
+        let mut conds = Vec::new();
+        for (slot, after_1) in slots_after {
+            conds.push(row_values_equal(&self.slots[*slot].cur, after_1));
+        }
+        for slot in 0..self.slots.len() {
+            if !relevant_types.contains(&self.slots[slot].ridx) || slots_after.iter().any(|(s, _)| *s == slot) {
+                continue;
+            }
+            let s = &self.slots[slot];
+            if s.created {
+                conds.push(BoolExpr::not(s.cur.alive.clone()));
+            } else {
+                conds.push(row_values_equal(&s.cur, &s.initial.0));
+            }
+        }
+        BoolExpr::and(conds)
+    }
+
+    fn callee_relevant_types(&self, root_cidx: usize, summary: &BodyEffects) -> Vec<usize> {
+        let spec = self.verifier.spec;
+        let flows = &self.verifier.summary;
+        let mut types = Vec::new();
+        for (t, _) in &summary.type_cells {
+            push_unique(&mut types, *t);
+        }
+        for &t in &summary.created_types {
+            push_unique(&mut types, t);
+        }
+        let mut stack = vec![root_cidx];
+        let mut visited = vec![false; spec.actions.len()];
+        visited[root_cidx] = true;
+        while let Some(aidx) = stack.pop() {
+            for p in &spec.actions[aidx].params {
+                if let Some(t) = resource_type(&p.ty) {
+                    push_unique(&mut types, t);
+                }
+            }
+            for stmts in flows.branch_stmts(aidx) {
+                collect_stmt_types(spec, stmts, &mut types, &mut stack, &mut visited);
+            }
+        }
+        types
+    }
+
+    fn loop_relevant_types(
+        &self,
+        ridx: usize,
+        filter_values: &[Option<Expr>],
+        body: &[Stmt],
+        effects: &BodyEffects,
+    ) -> Vec<usize> {
+        let spec = self.verifier.spec;
+        let flows = &self.verifier.summary;
+        let mut types = vec![ridx];
+        for (t, _) in &effects.type_cells {
+            push_unique(&mut types, *t);
+        }
+        for &t in &effects.created_types {
+            push_unique(&mut types, t);
+        }
+        for expr in filter_values.iter().flatten() {
+            collect_read_types(expr, &mut types);
+        }
+        let mut stack = Vec::new();
+        let mut visited = vec![false; spec.actions.len()];
+        collect_stmt_types(spec, body, &mut types, &mut stack, &mut visited);
+        while let Some(aidx) = stack.pop() {
+            for p in &spec.actions[aidx].params {
+                if let Some(t) = resource_type(&p.ty) {
+                    push_unique(&mut types, t);
+                }
+            }
+            for stmts in flows.branch_stmts(aidx) {
+                collect_stmt_types(spec, stmts, &mut types, &mut stack, &mut visited);
+            }
+        }
+        types
     }
 
     /// The handle's row gets unknown values in `cells` (staying valid if it was: see
@@ -1509,6 +1744,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 self.set_cell(slot, cell, merged, true);
                 self.slots[slot].note_write(cell, loc);
                 self.slots[slot].note_handle_write(cell);
+                self.record_cell_write(slot, cell, loc);
             }
         }
         self.finish_step(step, guard, None);
@@ -1522,6 +1758,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
     fn havoc_type_cells(&mut self, type_cells: &[(usize, Cell)], guard: &BoolExpr, loc: Option<SrcLoc>) {
         for ridx in dedup(type_cells.iter().map(|(t, _)| *t)) {
             let cells: Vec<Cell> = type_cells.iter().filter(|(t, _)| *t == ridx).map(|(_, c)| *c).collect();
+            self.ensure_type_witness_slot(ridx);
             for slot in self.slots_of_type(ridx) {
                 let live = self.live.clone();
                 for &cell in &cells {
@@ -1531,6 +1768,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     self.set_cell(slot, cell, merged, true);
                     if let Some(loc) = loc {
                         self.slots[slot].note_write(cell, loc);
+                        self.record_cell_write(slot, cell, loc);
                     }
                 }
                 // A havocked existence could revive a deleted (invalid) row.
@@ -1548,36 +1786,58 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
     }
 
-    /// `delete R by(key)`: any rows of R may be gone afterwards, bound or not.
-    fn delete_some_rows(&mut self, ridx: usize, guard: &BoolExpr) {
+    /// `delete R by(key)`: rows of R matching `key` are deleted afterwards, bound or not.
+    fn delete_some_rows(&mut self, ridx: usize, key_expr: &Expr, guard: &BoolExpr, loc: SrcLoc) {
+        let key = self.eval(key_expr).into_int();
+        self.ensure_type_witness_slot(ridx);
         for slot in self.slots_of_type(ridx) {
-            let deleted = BoolExpr::and(vec![self.live.clone(), self.store.fresh_bool()]);
+            let matches_key = self.static_application(StaticFn::KeyDelete(ridx), vec![self.slots[slot].id.clone(), key.clone()]);
+            let deleted = BoolExpr::and(vec![self.live.clone(), matches_key]);
             let alive = BoolExpr::and(vec![self.slots[slot].cur.alive.clone(), BoolExpr::not(deleted)]);
             let alive = self.store.named(alive);
             self.set_cell(slot, Cell::Alive, Val::Bool(alive), false);
+            self.slots[slot].note_write(Cell::Alive, loc);
+            self.record_cell_write(slot, Cell::Alive, loc);
         }
         // Copies of one row are deleted together.
         for slot in self.slots_of_type(ridx) {
             self.link_to_earlier_copies(slot, &[Cell::Alive], false);
         }
         self.note_type_changed(ridx, Cell::Alive);
-        self.type_wide_changes.push(TypeWideChange::Kill { ridx, guard: guard.clone() });
+        self.type_wide_changes.push(TypeWideChange::Kill { ridx, key, guard: guard.clone() });
     }
 
     /// `upsert R {...}`: an existing row is updated, or (if none matches, or the matching row
-    /// was deleted) a new row starts in the initial state. A duplicate run finds the row.
+    /// was deleted) a new row starts in the initial state. A duplicate run finds the row that
+    /// the first run inserted or updated, unless the first run deleted it (in which case
+    /// `!cur.alive` resets `.state` to `initial`) or never executed this `upsert` at all.
     fn upsert(&mut self, handle: usize, fields: &[(String, Expr)], guard: &BoolExpr, loc: SrcLoc) {
         let ridx = self.handles[handle].ridx;
-        if let (false, Some(initial)) = (self.replaying, self.verifier.spec.resources[ridx].initial_state_idx) {
-            let no_match = self.store.fresh_bool();
+        if let Some(initial) = self.verifier.spec.resources[ridx].initial_state_idx {
+            let first_ran = match self.environment(loc, "upsert_ran", |_| Binding::Scalar(Val::Bool(guard.clone()))) {
+                Binding::Scalar(Val::Bool(b)) => b,
+                _ => BoolExpr::False,
+            };
+            let base_no_match = match self.environment(loc, "upsert_no_match", |ex| Binding::Scalar(Val::Bool(ex.store.fresh_bool()))) {
+                Binding::Scalar(Val::Bool(b)) => b,
+                _ => BoolExpr::False,
+            };
+            // On replay after the first run executed this upsert (`first_ran` holds), the row
+            // slot was already chosen (`no_match` is false); if the first run never reached this
+            // upsert (`!first_ran`), `base_no_match` still applies.
+            let no_match = if self.replaying {
+                BoolExpr::and(vec![BoolExpr::not(first_ran), base_no_match])
+            } else {
+                base_no_match
+            };
             self.write_each(
                 handle,
                 Cell::State,
                 |ex, slot| {
                     let cur = ex.slots[slot].cur.clone();
-                    let is_new = BoolExpr::or(vec![no_match.clone(), BoolExpr::not(cur.alive.clone())]);
+                    let inserted = BoolExpr::or(vec![no_match.clone(), BoolExpr::not(cur.alive.clone())]);
                     let old_state = cur.state.clone().map_or(Val::Int(LinExpr::constant(0)), Val::Int);
-                    ex.store.ite(&is_new, Val::Int(LinExpr::constant(initial as i64)), old_state)
+                    ex.store.ite(&inserted, Val::Int(LinExpr::constant(initial as i64)), old_state)
                 },
                 guard,
                 loc,
@@ -1870,13 +2130,18 @@ impl<'v, 'a> SymExec<'v, 'a> {
         self.next_stamp
     }
 
-    /// Allocates an environment value on the first run and returns the same one when a
-    /// duplicate run reaches the same statement again.
-    fn environment(&mut self, loc: SrcLoc, kind: &'static str, alloc: impl FnOnce(&mut Self) -> Binding) -> Binding {
+    fn next_env_key(&mut self, loc: SrcLoc, kind: &'static str) -> EnvKey {
         let site = (loc.file, loc.line, loc.col, kind);
         let occurrence = self.environment_occurrences.entry(site).or_insert(0);
         let key = (site.0, site.1, site.2, site.3, *occurrence);
         *occurrence += 1;
+        key
+    }
+
+    /// Allocates an environment value on the first run and returns the same one when a
+    /// duplicate run reaches the same statement again.
+    fn environment(&mut self, loc: SrcLoc, kind: &'static str, alloc: impl FnOnce(&mut Self) -> Binding) -> Binding {
+        let key = self.next_env_key(loc, kind);
         if self.replaying {
             if let Some(binding) = self.environment.get(&key) {
                 return binding.clone();
@@ -2206,8 +2471,9 @@ impl<'v, 'a> SymExec<'v, 'a> {
             introduced_by: None,
         });
         match kind {
+            // Created rows do not exist before the `create` runs: omitted fields are unconstrained
+            // arbitrary values and must NOT inherit pre-state invariant assumptions (`F-04`).
             SlotKind::Created => {
-                self.assume_rules_on_pre(idx);
                 let initial_state = self.verifier.spec.resources[ridx].initial_state_idx;
                 let slot = &mut self.slots[idx];
                 if let Some(initial) = initial_state {
@@ -2256,8 +2522,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
                     }
                     havocked = true;
                 }
-                TypeWideChange::Kill { ridx: t, guard } if *t == ridx => {
-                    let deleted = BoolExpr::and(vec![guard.clone(), self.store.fresh_bool()]);
+                TypeWideChange::Kill { ridx: t, key, guard } if *t == ridx => {
+                    let (key, guard) = (key.clone(), guard.clone());
+                    let matches_key = self.static_application(StaticFn::KeyDelete(ridx), vec![self.slots[slot].id.clone(), key]);
+                    let deleted = BoolExpr::and(vec![guard, matches_key]);
                     let alive = BoolExpr::and(vec![self.slots[slot].cur.alive.clone(), BoolExpr::not(deleted)]);
                     self.slots[slot].cur.alive = self.store.named(alive);
                 }
@@ -3010,11 +3278,11 @@ impl<'v, 'a> SymExec<'v, 'a> {
             }
             ExprKind::RelCall { arg0, arg1, rel_idx: Some(rel), .. } => {
                 let args = vec![self.eval(arg0).into_int(), self.eval(arg1).into_int()];
-                Val::Bool(self.static_application((false, *rel), args))
+                Val::Bool(self.static_application(StaticFn::Relation(*rel), args))
             }
             ExprKind::InGroup { actor, group_idx: Some(group), .. } => {
                 let args = vec![self.eval(actor).into_int()];
-                Val::Bool(self.static_application((true, *group), args))
+                Val::Bool(self.static_application(StaticFn::Group(*group), args))
             }
             ExprKind::RelCall { .. } | ExprKind::InGroup { .. } => Val::Bool(self.store.fresh_bool()),
             ExprKind::Quant { .. } => Val::Bool(self.quantifier_value(e)),
@@ -3060,13 +3328,13 @@ impl<'v, 'a> SymExec<'v, 'a> {
         Some(self.bind_reference(ridx, id))
     }
 
-    /// A relation or group membership: unknown, but the same for equal arguments.
-    fn static_application(&mut self, function: (bool, usize), args: Vec<LinExpr>) -> BoolExpr {
+    /// A relation, group membership, or primary-key match: unknown, but the same for equal arguments.
+    fn static_application(&mut self, function: StaticFn, args: Vec<LinExpr>) -> BoolExpr {
         if let Some(app) = self.static_applications.iter().find(|a| a.function == function && a.args == args) {
             return app.holds.clone();
         }
         let holds = match (function, args.as_slice()) {
-            ((true, group), [actor]) => self.known_system_membership(group, actor),
+            (StaticFn::Group(group), [actor]) => self.known_system_membership(group, actor),
             _ => None,
         }
         .unwrap_or_else(|| self.store.fresh_bool());
@@ -3323,6 +3591,90 @@ pub(super) fn val_equal(a: &Val, b: &Val) -> BoolExpr {
     match (a, b) {
         (Val::Int(x), Val::Int(y)) => BoolExpr::eq_lin(x, y),
         (x, y) => iff(x.clone().into_bool(), y.clone().into_bool()),
+    }
+}
+
+fn row_values_equal(a: &RowValues, b: &RowValues) -> BoolExpr {
+    let mut eqs = Vec::new();
+    for cell in a.cells() {
+        if let (Some(va), Some(vb)) = (a.get(cell), b.get(cell)) {
+            if !same_val(&va, &vb) {
+                eqs.push(val_equal(&va, &vb));
+            }
+        }
+    }
+    BoolExpr::and(eqs)
+}
+
+fn collect_stmt_types(
+    spec: &Spec,
+    stmts: &[Stmt],
+    types: &mut Vec<usize>,
+    call_stack: &mut Vec<usize>,
+    visited_actions: &mut [bool],
+) {
+    let res_idx = |name: &str| spec.resources.iter().position(|r| r.name == name);
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assume { cond } => collect_read_types(cond, types),
+            StmtKind::Assign { value, .. } => collect_read_types(value, types),
+            StmtKind::Create { res_name, fields, .. } | StmtKind::Upsert { res_name, fields, .. } => {
+                if let Some(t) = res_idx(res_name) {
+                    push_unique(types, t);
+                }
+                for (_, expr) in fields {
+                    collect_read_types(expr, types);
+                }
+            }
+            StmtKind::Delete { target_name, by_key } => {
+                if let Some(key) = by_key {
+                    if let Some(t) = res_idx(target_name) {
+                        push_unique(types, t);
+                    }
+                    collect_read_types(key, types);
+                }
+            }
+            StmtKind::Query { res_name, filter_values, .. } => {
+                if let Some(t) = res_idx(res_name) {
+                    push_unique(types, t);
+                }
+                for expr in filter_values.iter().flatten() {
+                    collect_read_types(expr, types);
+                }
+            }
+            StmtKind::ForQuery { res_name, filter_values, body, .. } => {
+                if let Some(t) = res_idx(res_name) {
+                    push_unique(types, t);
+                }
+                for expr in filter_values.iter().flatten() {
+                    collect_read_types(expr, types);
+                }
+                collect_stmt_types(spec, body, types, call_stack, visited_actions);
+            }
+            StmtKind::Call { callee, args, .. } | StmtKind::LetCall { callee, args, .. } => {
+                for arg in args {
+                    collect_read_types(arg, types);
+                }
+                if let Some(cidx) = spec.actions.iter().position(|a| a.name == *callee) {
+                    if !visited_actions[cidx] {
+                        visited_actions[cidx] = true;
+                        call_stack.push(cidx);
+                    }
+                }
+            }
+            StmtKind::Spawn { args, .. } => {
+                for arg in args {
+                    collect_read_types(arg, types);
+                }
+            }
+            StmtKind::Return { value } => collect_read_types(value, types),
+            StmtKind::If { cond, then_body, else_body } => {
+                collect_read_types(cond, types);
+                collect_stmt_types(spec, then_body, types, call_stack, visited_actions);
+                collect_stmt_types(spec, else_body, types, call_stack, visited_actions);
+            }
+            StmtKind::Tx { body, .. } => collect_stmt_types(spec, body, types, call_stack, visited_actions),
+        }
     }
 }
 

@@ -1,0 +1,21 @@
+// F-01: Referential integrity in bounded Verifier forces a.b to exist when a exists,
+// catching cross-ref rule contradictions.
+// expect: finding RULE_CONTRADICTION
+subsystem S
+layer test
+
+resource B {
+    val : int
+}
+
+resource A {
+    b : ref B
+}
+
+rule R_B_NON_NEG {
+    forall b: B => b.val >= 0
+}
+
+rule R_A_NEG_REF {
+    forall a: A => a.b.val < 0
+}

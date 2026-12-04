@@ -1,0 +1,33 @@
+// F-03: `upsert` on replay after the first run deleted the row resets `.state` to `initial`,
+// catching NON_IDEMPOTENT_MUTATION when the flow branches on the upserted row's state.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+
+resource Session {
+    states { Fresh, Active }
+    initial Fresh
+    tag : int
+}
+
+resource Audit {
+    seen_active : int
+}
+
+action UpsertThenDelete(a: Audit) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Cycle" locks(Session, a) {
+            let s = upsert Session { tag: 1 }
+            if s.state == Active {
+                a.seen_active = 1
+            } else {
+                a.seen_active = 0
+            }
+            delete s
+        }
+    }
+}

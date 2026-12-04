@@ -1,0 +1,24 @@
+// F-04: `create Order {}` omitting a rule-constrained field does NOT assume pre-state rules on
+// the omitted field, properly catching INVARIANT_VIOLATION.
+// expect: finding INVARIANT_VIOLATION
+// expect: output R_MIN_AMOUNT
+subsystem S
+layer test
+
+resource Order {
+    amount : int
+}
+
+rule R_MIN_AMOUNT {
+    forall o: Order => o.amount >= 100
+}
+
+action CreateEmpty() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Create" {
+            let o = create Order {}
+        }
+    }
+}

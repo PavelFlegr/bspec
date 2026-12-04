@@ -1,0 +1,44 @@
+// F-02: Calling an `idempotent` action only on the second execution (`g` flips `Open -> Armed`
+// on run 1, so `CloseAccount(a)` runs only on run 2) is caught as NON_IDEMPOTENT_MUTATION on `a`.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output a.state
+subsystem S
+layer test
+
+resource Gate {
+    states { Open, Armed }
+    initial Open
+}
+
+resource Account {
+    states { Active, Closed }
+    initial Active
+}
+
+action CloseAccount(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Close" locks(a) {
+            a.state = Closed
+        }
+    }
+}
+
+action Step(g: Gate, a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if g.state == Open {
+            tx "Arm" locks(g) {
+                g.state = Armed
+            }
+        } else {
+            call CloseAccount(a)
+        }
+    }
+}

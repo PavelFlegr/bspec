@@ -1,0 +1,30 @@
+// F-07: Detaching referencing rows (`c.acct = backup` under a dominating `a != backup`) in the
+// same `tx` satisfies foreign-key integrity without deleting the referencing rows.
+// expect: ok
+subsystem S
+layer test
+
+resource Account {
+    balance : int
+}
+
+resource Card {
+    acct : ref Account
+    index (acct)
+}
+
+action DetachThenDelete(a: Account, backup: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Detach" locks(Account, Card) {
+            assume a != backup
+            for c in query Card by(acct == a) {
+                c.acct = backup
+            }
+            delete a
+        }
+    }
+}

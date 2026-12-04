@@ -15,13 +15,13 @@ mod process;
 mod smtlib;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use super::{BoolExpr, Model, SatResult, Solver, MAX_SEARCH_WORK};
 use process::{Failure, Reply, Z3Process};
 
-/// The z3 binary all solver queries go to; unset means the built-in solver.
-static Z3_BINARY: OnceLock<PathBuf> = OnceLock::new();
+/// The z3 binary all solver queries go to; `None` means the built-in solver.
+static Z3_BINARY: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Environment variable naming the z3 binary (or `libz3.so`, next to which the binary is
 /// looked up).
@@ -35,16 +35,22 @@ pub const Z3_TIMEOUT_ENV: &str = "BSPEC_Z3_TIMEOUT_MS";
 /// `Unknown` (INCONCLUSIVE) instead of stalling the whole check.
 const DEFAULT_QUERY_TIMEOUT_MS: u64 = 10_000;
 
+/// Upper bound on `BSPEC_Z3_TIMEOUT_MS` (one hour, well within `u32` for z3's `:timeout` and
+/// safe for `Duration` / `Instant` arithmetic).
+const MAX_QUERY_TIMEOUT_MS: u64 = 3_600_000;
+
 /// Selects the solver backend for every later query in this process, by name (`builtin` or
 /// `z3`, as given to `--solver` or `BSPEC_SOLVER`). Selecting z3 locates and probes the
 /// binary first, so a missing z3 is reported here rather than as INCONCLUSIVE findings.
 pub fn select_backend(name: &str) -> Result<(), String> {
     match name {
-        "builtin" => Ok(()),
+        "builtin" => {
+            *Z3_BINARY.write().unwrap_or_else(|e| e.into_inner()) = None;
+            Ok(())
+        }
         "z3" => {
             let binary = locate_z3()?;
-            // A second selection (only possible in-process, e.g. tests) keeps the first.
-            let _ = Z3_BINARY.set(binary);
+            *Z3_BINARY.write().unwrap_or_else(|e| e.into_inner()) = Some(binary);
             Ok(())
         }
         other => Err(format!("unknown solver '{}' (expected 'builtin' or 'z3')", other)),
@@ -53,7 +59,7 @@ pub fn select_backend(name: &str) -> Result<(), String> {
 
 /// Whether queries go to z3.
 pub fn is_selected() -> bool {
-    Z3_BINARY.get().is_some()
+    Z3_BINARY.read().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Finds a working z3 binary: `$BSPEC_Z3` if set (an error if it does not work), else `z3` on
@@ -118,21 +124,31 @@ fn probe(binary: &Path) -> Result<(), String> {
 }
 
 fn query_timeout_ms(work_budget: usize) -> u64 {
-    let full = std::env::var(Z3_TIMEOUT_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_QUERY_TIMEOUT_MS);
+    let full = std::env::var(Z3_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_QUERY_TIMEOUT_MS)
+        .clamp(1, MAX_QUERY_TIMEOUT_MS);
+    let work_budget = work_budget.min(MAX_SEARCH_WORK);
     // A smaller work budget (`check_sat_within`) asks for a proportionally quicker try.
     (full as u128 * work_budget as u128 / MAX_SEARCH_WORK as u128).max(1) as u64
 }
 
 /// `solver.check_sat_within(work_budget)` answered by the selected z3.
 pub(super) fn check_sat(solver: &Solver, work_budget: usize) -> SatResult {
-    let binary = Z3_BINARY.get().expect("z3 backend used without being selected");
-    check_sat_with(binary, solver, work_budget)
+    let binary = Z3_BINARY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .expect("z3 backend used without being selected");
+    check_sat_with(&binary, solver, work_budget)
 }
 
 /// `check_sat` against the z3 at `binary`, whichever backend is selected (for comparing the
 /// backends).
 pub fn check_sat_with(binary: &Path, solver: &Solver, work_budget: usize) -> SatResult {
-    let Some(query) = smtlib::Query::new(solver.num_bool_vars, solver.num_int_vars, &solver.assertions) else {
+    let (num_bool_vars, num_int_vars) = solver.effective_var_counts();
+    let Some(query) = smtlib::Query::new(num_bool_vars, num_int_vars, &solver.assertions) else {
         // An overflowed expression has no value to send; the built-in solver gives up too.
         return SatResult::Unknown;
     };
@@ -158,8 +174,8 @@ pub fn check_sat_with(binary: &Path, solver: &Solver, work_budget: usize) -> Sat
         Ok(Answer::Unsat) => return SatResult::Unsat,
         Ok(Answer::SatOutsideI64 | Answer::Unknown) | Err(_) => return SatResult::Unknown,
     };
-    model.bools.resize(solver.num_bool_vars, false);
-    model.ints.resize(solver.num_int_vars, 0);
+    model.bools.resize(num_bool_vars, false);
+    model.ints.resize(num_int_vars, 0);
     debug_assert!(
         solver.assertions.iter().all(|a| holds(a, &model)),
         "z3 model {model:?} violates the assertions {:?}",

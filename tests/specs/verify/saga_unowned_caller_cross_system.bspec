@@ -1,0 +1,44 @@
+// F-08: An unowned local action (`owner_sys == None`) calling an external `System.Action`
+// triggers CROSS_SYSTEM_TX inside a `tx` and UNCOMPENSATED_PARTIAL_FAILURE after a committed `tx`.
+// expect: finding CROSS_SYSTEM_TX
+// expect: finding UNCOMPENSATED_PARTIAL_FAILURE
+subsystem S
+layer test
+
+resource Account {
+    balance : int
+}
+
+action UnownedInsideTx(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "BadTx" locks(a) {
+            a.balance = 10
+            call Rail.Send()
+        }
+    }
+}
+
+action UnownedSaga(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "CommitFirst" locks(a) {
+            a.balance = 20
+        }
+        call Rail.Send()
+    }
+}
+
+system Rail
+
+action Rail.Send() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}

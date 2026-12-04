@@ -99,11 +99,12 @@ impl<'a> Query<'a> {
             expect(&tokens, &mut pos, "(")?;
             let name = tokens.get(pos)?;
             pos += 1;
-            let (kind, index) = name.split_at(1);
-            let index: usize = index.parse().ok()?;
+            let mut chars = name.chars();
+            let kind = chars.next()?;
+            let index: usize = chars.as_str().parse().ok()?;
             match kind {
-                "b" => *model.bools.get_mut(index)? = parse_bool(&tokens, &mut pos)?,
-                "i" => *model.ints.get_mut(index)? = parse_int(&tokens, &mut pos)?,
+                'b' => *model.bools.get_mut(index)? = parse_bool(&tokens, &mut pos)?,
+                'i' => *model.ints.get_mut(index)? = parse_int(&tokens, &mut pos)?,
                 _ => return None,
             }
             expect(&tokens, &mut pos, ")")?;
@@ -234,17 +235,20 @@ fn parse_bool(tokens: &[&str], pos: &mut usize) -> Option<bool> {
     Some(value)
 }
 
-/// `5` or `(- 5)`; `None` outside i64.
+/// `5`, `-5`, or `(- 5)`; `None` outside i64.
 fn parse_int(tokens: &[&str], pos: &mut usize) -> Option<i64> {
+    i64::try_from(parse_i128(tokens, pos)?).ok()
+}
+
+fn parse_i128(tokens: &[&str], pos: &mut usize) -> Option<i128> {
     if tokens.get(*pos)? == &"(" {
         *pos += 1;
         expect(tokens, pos, "-")?;
-        let magnitude: i128 = tokens.get(*pos)?.parse().ok()?;
-        *pos += 1;
+        let inner = parse_i128(tokens, pos)?;
         expect(tokens, pos, ")")?;
-        return i64::try_from(-magnitude).ok();
+        return inner.checked_neg();
     }
-    let value = tokens.get(*pos)?.parse().ok()?;
+    let value: i128 = tokens.get(*pos)?.parse().ok()?;
     *pos += 1;
     Some(value)
 }

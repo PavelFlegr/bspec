@@ -1,0 +1,55 @@
+// F-02: Unconditional calls to idempotent actions, idempotent loops, and deterministic
+// `delete R by(key)` remain clean under duplicate execution.
+// expect: ok
+subsystem S
+layer test
+
+resource Account {
+    states { Open, Closed }
+    initial Open
+}
+
+resource Gate {
+    states { Ready, Done }
+    initial Ready
+}
+
+resource Card {
+    states { Active, Cancelled }
+    initial Active
+    acct : ref Account
+    index (acct)
+}
+
+resource Token {
+    val : int
+}
+
+action CloseAccount(a: Account) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Close" locks(a) {
+            a.state = Closed
+        }
+    }
+}
+
+action FinalizeCustomer(a: Account, g: Gate, k: key) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call CloseAccount(a)
+        tx "Cleanup" locks(g, Card, Token) {
+            g.state = Done
+            for c in query Card by(acct == a) {
+                c.state = Cancelled
+            }
+            delete Token by(k)
+        }
+    }
+}

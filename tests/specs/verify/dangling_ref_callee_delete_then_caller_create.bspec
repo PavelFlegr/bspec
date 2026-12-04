@@ -1,0 +1,42 @@
+// F-07: A callee that cascades and deletes `a` followed by the caller creating a new `Card`
+// referencing `a` in the same `tx` triggers DANGLING_REFERENCE.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+
+resource Account {
+    balance : int
+}
+
+resource Card {
+    acct : ref Account
+    index (acct)
+}
+
+action CascadeDeleteAccount(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Del" locks(a, Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            delete a
+        }
+    }
+}
+
+action DeleteThenReinsert(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Wrap" locks(a, Card) {
+            call CascadeDeleteAccount(a)
+            let fresh = create Card { acct: a }
+        }
+    }
+}

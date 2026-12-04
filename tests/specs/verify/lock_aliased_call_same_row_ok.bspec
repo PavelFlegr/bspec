@@ -1,0 +1,33 @@
+// F-18: Passing the same locked row `a` for multiple callee parameters `call Sub(a, a)` maps
+// `a` to every matching callee parameter, avoiding a false-positive `SameTypeNested` deadlock.
+// expect: ok
+subsystem S
+layer test
+
+resource Account {
+    balance : int
+}
+
+action Sub(x: Account, y: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Inner" locks(y) {
+            y.balance = x.balance + 1
+        }
+    }
+}
+
+action Caller(a: Account) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Outer" locks(a) {
+            call Sub(a, a)
+        }
+    }
+}

@@ -1,0 +1,62 @@
+// F-01: Confused-deputy write classification asserts pre-state existence on parameter and
+// queried rows, so global `forall b: Bonus => b.amount >= 0` proves `dst` is only credited
+// while `src` (owned by `actor`) is debited.
+// expect: ok
+subsystem S
+layer test
+
+group Customer
+group Staff
+
+resource Account {
+    balance : int
+}
+
+resource Bonus {
+    code : int
+    amount : int
+    index (code)
+}
+
+relation owner(Actor, Account)
+
+rule R_BONUS_NON_NEG {
+    forall b: Bonus => b.amount >= 0
+}
+
+permission P_PARAM on GrantParamBonus(actor, src, dst, b) {
+    actor in Customer and owner(actor, src)
+}
+
+action GrantParamBonus(src: Account, dst: Account, b: Bonus) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "GrantP" locks(Account) {
+            src.balance = src.balance - b.amount
+            dst.balance = dst.balance + b.amount
+        }
+    }
+}
+
+permission P_QUERY on GrantQueriedBonus(actor, src, dst, code) {
+    actor in Customer and owner(actor, src)
+}
+
+action GrantQueriedBonus(src: Account, dst: Account, code: int) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "GrantQ" locks(Account) {
+            let b = query Bonus by(code == code)
+            src.balance = src.balance - b.amount
+            dst.balance = dst.balance + b.amount
+        }
+    }
+}

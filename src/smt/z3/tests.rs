@@ -7,8 +7,8 @@
 //! generator (default 30; the
 //! debug build's built-in solver is slow on the larger ones).
 
-use super::super::{BoolExpr, LinExpr, SatResult, Solver, MAX_SEARCH_WORK};
-use super::{check_sat_with, holds, locate_z3, smtlib};
+use super::super::{BoolExpr, LinExpr, SatResult, Solver, MAX_SEARCH_WORK, BACKEND_TEST_LOCK};
+use super::{check_sat_with, holds, is_selected, locate_z3, process::paren_balance, select_backend, smtlib, Z3_PATH_ENV};
 
 fn int(c: i64) -> LinExpr {
     LinExpr::constant(c)
@@ -406,4 +406,41 @@ fn large_queries_run_isolated_and_the_session_continues() {
     // The next small query gets a model again (the reset session was set up anew).
     let SatResult::Sat(model) = z3_answer(&binary, 0, 1, &[BoolExpr::ge(&xs[0], &int(5))]) else { panic!("expected SAT") };
     assert!(model.ints[0] >= 5);
+}
+
+#[test]
+fn paren_balance_handles_strings_pipes_and_comments() {
+    assert_eq!(paren_balance("((b0 true) ; trailing ) ) comment"), 1);
+    assert_eq!(paren_balance("(a \"has ) and (\" |quoted ) ( ; sym| )"), 0);
+    assert_eq!(paren_balance("(\"escaped \"\" ) quote\")"), 0);
+}
+
+#[test]
+fn smtlib_parses_negative_numerals_and_rejects_utf8_names_cleanly() {
+    let atoms = [BoolExpr::Var(0), BoolExpr::LeZero(lin(&[(0, 1), (1, 1)], 0))];
+    let query = smtlib::Query::new(1, 2, &atoms).unwrap();
+    let model = query.parse_model("((b0 false) (i0 -42) (i1 (- (- 7))))").unwrap();
+    assert_eq!((model.bools, model.ints), (vec![false], vec![-42, 7]));
+    assert!(query.parse_model("((ä0 true))").is_none());
+    assert!(query.parse_model("((i0 (- -170141183460469231731687303715884105728)))").is_none());
+}
+
+#[test]
+fn select_backend_switches_back_to_builtin_and_reresolves_env() {
+    let _guard = BACKEND_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os(Z3_PATH_ENV);
+    if locate_z3().is_ok() {
+        select_backend("z3").expect("select z3");
+        assert!(is_selected());
+        select_backend("builtin").expect("switch back to builtin");
+        assert!(!is_selected());
+    }
+    std::env::set_var(Z3_PATH_ENV, "/nonexistent/bspec-z3-test-binary");
+    assert!(select_backend("z3").is_err());
+    assert!(!is_selected());
+    match prev {
+        Some(val) => std::env::set_var(Z3_PATH_ENV, val),
+        None => std::env::remove_var(Z3_PATH_ENV),
+    }
+    select_backend("builtin").expect("restore builtin");
 }

@@ -744,6 +744,13 @@ impl Search {
 
     fn decay_activities(&mut self) {
         self.activity_increment /= ACTIVITY_DECAY;
+        if self.activity_increment > 1e100 {
+            self.open_slots_stale = true;
+            for a in &mut self.activity {
+                *a *= 1e-100;
+            }
+            self.activity_increment *= 1e-100;
+        }
     }
 
     /* ---- restarts and clause database ---- */
@@ -1159,5 +1166,14 @@ mod tests {
         // then 4 from (3 | 4).
         assert_eq!((s.value(2), s.value(3), s.value(4)), (Some(true), Some(false), Some(true)));
         assert_eq!(s.propagate(), None);
+    }
+
+    #[test]
+    fn decay_activities_rescales_increment_before_float_overflow() {
+        let mut s = search(2, &[&[1, 2]]);
+        for _ in 0..20_000 {
+            s.decay_activities();
+            assert!(s.activity_increment.is_finite() && s.activity_increment <= 1e100);
+        }
     }
 }

@@ -317,7 +317,7 @@ impl BoolExpr {
     }
 
     pub fn lt(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
-        BoolExpr::LeZero(lhs.sub(rhs).add_constant(1))
+        BoolExpr::not(BoolExpr::le(rhs, lhs))
     }
 
     pub fn ge(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
@@ -333,7 +333,7 @@ impl BoolExpr {
     }
 
     pub fn neq_lin(lhs: &LinExpr, rhs: &LinExpr) -> BoolExpr {
-        BoolExpr::or(vec![BoolExpr::lt(lhs, rhs), BoolExpr::lt(rhs, lhs)])
+        BoolExpr::not(BoolExpr::eq_lin(lhs, rhs))
     }
 }
 
@@ -464,20 +464,37 @@ impl Solver {
     }
 
     /// The preferences `check_sat` can state: of existing variables, as atoms `x <= value` and
-    /// `x >= value` that do not overflow.
+    /// `x >= value` that do not overflow (`x <= i64::MIN` is written `!(x >= i64::MIN + 1)` so
+    /// the constant stays inside `i64`).
     fn representable_preferences(&self) -> Vec<[BoolExpr; 2]> {
         let mut atoms = Vec::new();
         for &(var, value) in &self.preferred {
             if var >= self.num_int_vars {
                 continue;
             }
-            let (x, v) = (LinExpr::var(var), LinExpr::constant(value));
-            let pair = [BoolExpr::le(&x, &v), BoolExpr::ge(&x, &v)];
-            if pair.iter().all(|atom| !matches!(atom, BoolExpr::LeZero(l) if l.overflowed)) {
+            let x = LinExpr::var(var);
+            let upper = if value == i64::MIN {
+                BoolExpr::lt(&x, &LinExpr::constant(i64::MIN + 1))
+            } else {
+                BoolExpr::le(&x, &LinExpr::constant(value))
+            };
+            let lower = BoolExpr::ge(&x, &LinExpr::constant(value));
+            let pair = [upper, lower];
+            if pair.iter().all(|atom| !atom_overflowed(atom)) {
                 atoms.push(pair);
             }
         }
         atoms
+    }
+
+    /// Variable counts covering both the live scope and any stale variable indices left in
+    /// assertions after `pop()`, so encoding never panics on out-of-bounds indices.
+    pub(super) fn effective_var_counts(&self) -> (usize, usize) {
+        let (mut bools, mut ints) = (self.num_bool_vars, self.num_int_vars);
+        for a in &self.assertions {
+            bump_var_bounds(a, &mut bools, &mut ints);
+        }
+        (bools, ints)
     }
 
     /// One CDCL(T) search over the assertions, deciding the `preferred` atoms first.
@@ -485,7 +502,8 @@ impl Solver {
         if cancellation::should_stop() {
             return SatResult::Unknown;
         }
-        let mut cnf = CnfBuilder::new(self.num_bool_vars, self.num_int_vars);
+        let (num_bool_vars, num_int_vars) = self.effective_var_counts();
+        let mut cnf = CnfBuilder::new(num_bool_vars, num_int_vars);
         for a in &self.assertions {
             // Encoding a large formula alone can take a while.
             if cancellation::should_stop() {
@@ -501,6 +519,32 @@ impl Solver {
         let mut cnf = cnf.finish();
         cnf.preferred = preferred_literals;
         cdcl::solve(cnf, work_budget)
+    }
+}
+
+fn atom_overflowed(expr: &BoolExpr) -> bool {
+    match expr {
+        BoolExpr::LeZero(l) => l.overflowed,
+        BoolExpr::Not(inner) => atom_overflowed(inner),
+        _ => false,
+    }
+}
+
+fn bump_var_bounds(expr: &BoolExpr, bools: &mut usize, ints: &mut usize) {
+    match expr {
+        BoolExpr::True | BoolExpr::False => {}
+        BoolExpr::Var(b) => *bools = (*bools).max(b.saturating_add(1)),
+        BoolExpr::LeZero(lin) => {
+            for &(v, _) in &lin.terms {
+                *ints = (*ints).max(v.saturating_add(1));
+            }
+        }
+        BoolExpr::Not(inner) => bump_var_bounds(inner, bools, ints),
+        BoolExpr::And(items) | BoolExpr::Or(items) => {
+            for item in items {
+                bump_var_bounds(item, bools, ints);
+            }
+        }
     }
 }
 
@@ -658,8 +702,15 @@ impl CnfBuilder {
 }
 
 #[cfg(test)]
+pub(crate) static BACKEND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lock_builtin() -> std::sync::MutexGuard<'static, ()> {
+        BACKEND_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn int(c: i64) -> LinExpr {
         LinExpr::constant(c)
@@ -726,6 +777,7 @@ mod tests {
 
     #[test]
     fn undecidable_core_is_unknown_to_lia() {
+        let _guard = lock_builtin();
         let mut s = Solver::new();
         let (_, core) = undecidable_core(&mut s);
         s.assert(core);
@@ -734,6 +786,7 @@ mod tests {
 
     #[test]
     fn theory_unknown_is_not_retried_for_every_boolean_assignment() {
+        let _guard = lock_builtin();
         // Twelve unrelated `a | b` clauses: a plain DPLL re-ran the failing integer search for
         // each of their 3^12 satisfying assignments (~4x slower per clause).
         let mut s = Solver::new();
@@ -750,6 +803,7 @@ mod tests {
 
     #[test]
     fn theory_unknown_with_varying_atoms_is_unknown() {
+        let _guard = lock_builtin();
         // Each clause adds a distinct (irrelevant) theory atom, so every boolean assignment yields
         // a new active constraint set. Each gives up; learning from the blocking clauses must
         // still end in Unknown (never Unsat), well within the work budget.
@@ -832,6 +886,7 @@ mod tests {
 
     #[test]
     fn theory_unknown_is_never_reported_unsat() {
+        let _guard = lock_builtin();
         // The only alternative to the undecidable core is infeasible: the search exhausts every
         // branch, yet one branch gave up, so the answer must stay Unknown.
         let mut s = Solver::new();
@@ -846,6 +901,7 @@ mod tests {
 
     #[test]
     fn learned_clauses_never_turn_theory_unknown_into_unsat() {
+        let _guard = lock_builtin();
         // `(flag & core) | (!flag & pigeonhole)`: the pigeonhole side is refuted only through
         // many learned clauses, and after the core's integer check gives up its blocking clause
         // takes part in conflict analysis too. Level-0 conflicts still must not answer Unsat.
@@ -1044,6 +1100,46 @@ mod tests {
         }
         let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
         assert!(formulas.iter().all(|f| holds(f, &m)), "{m:?}");
+    }
+
+    #[test]
+    fn lt_and_neq_lin_handle_i64_extremes_without_overflow() {
+        let mut s = Solver::new();
+        let x = LinExpr::var(s.fresh_int());
+        s.assert(BoolExpr::ge(&x, &int(i64::MIN)));
+        s.assert(BoolExpr::le(&x, &int(i64::MAX)));
+        s.assert(BoolExpr::neq_lin(&x, &int(i64::MAX)));
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT for x != i64::MAX") };
+        assert_ne!(m.ints[0], i64::MAX);
+
+        let mut s = Solver::new();
+        let y = LinExpr::var(s.fresh_int());
+        s.assert(BoolExpr::ge(&y, &int(i64::MIN)));
+        s.assert(BoolExpr::lt(&y, &int(i64::MIN)));
+        assert!(matches!(s.check_sat(), SatResult::Unsat));
+    }
+
+    #[test]
+    fn prefer_value_supports_i64_min_and_pop_guards_stale_vars() {
+        let _guard = lock_builtin();
+        let mut s = Solver::new();
+        let x = s.fresh_int();
+        s.assert(BoolExpr::ge(&LinExpr::var(x), &int(i64::MIN)));
+        s.assert(BoolExpr::le(&LinExpr::var(x), &int(0)));
+        s.prefer_value(x, i64::MIN);
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert_eq!(m.ints[x], i64::MIN);
+
+        let mut s = Solver::new();
+        s.push();
+        let stale_b = s.fresh_bool();
+        let stale_i = s.fresh_int();
+        s.pop();
+        s.assert(BoolExpr::Var(stale_b));
+        s.assert(BoolExpr::eq_lin(&LinExpr::var(stale_i), &int(42)));
+        let SatResult::Sat(m) = s.check_sat() else { panic!("stale vars must not panic") };
+        assert!(m.bools[stale_b]);
+        assert_eq!(m.ints[stale_i], 42);
     }
 }
 

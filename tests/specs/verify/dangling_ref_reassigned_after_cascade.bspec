@@ -1,0 +1,30 @@
+// F-07: Re-assigning a `ref` field (`other_card.acct = a`) after a cascade loop in the same
+// `tx` invalidates the cascade and triggers DANGLING_REFERENCE.
+// expect: finding DANGLING_REFERENCE
+subsystem S
+layer test
+
+resource Account {
+    balance : int
+}
+
+resource Card {
+    acct : ref Account
+    index (acct)
+}
+
+action CloseAndReattach(a: Account, other_card: Card) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Close" locks(a, Card) {
+            for c in query Card by(acct == a) {
+                delete c
+            }
+            other_card.acct = a
+            delete a
+        }
+    }
+}

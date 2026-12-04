@@ -54,6 +54,9 @@ pub(super) struct Cascade {
 pub(super) struct FlowSummary {
     /// Cells the flow writes before it returns: its own writes and those of its callees.
     pub writes: UniqueList<(RowRef, Cell)>,
+    /// Rows the flow deletes before it returns (distinct from `Cell::Alive` in `writes`, which
+    /// `upsert` also sets to `true`).
+    pub deletes: UniqueList<RowRef>,
     /// Cells written later by the events it spawns (and their callees and spawns).
     pub later_writes: UniqueList<(RowRef, Cell)>,
     /// Types the flow creates rows of before it returns.
@@ -86,6 +89,7 @@ impl FlowSummary {
 
     fn absorb(&mut self, other: &FlowSummary) {
         self.writes.extend(&other.writes);
+        self.deletes.extend(&other.deletes);
         self.later_writes.extend(&other.later_writes);
         self.creates.extend(&other.creates);
         self.later_creates.extend(&other.later_creates);
@@ -355,11 +359,12 @@ impl SpecSummary {
     /// Cascades a branch makes on every path that completes it, in terms of the flow's
     /// parameters. Header-only calls have no position in the branch, so they guarantee nothing.
     fn unconditional_cascades(&self, spec: &Spec, params: &[ParamDecl], branch: &BranchEffects) -> Vec<Cascade> {
-        // Header effects run after the body: rows they insert come after every cascade in it.
-        let header_inserts: Vec<usize> = self.insert_sites(spec, branch.header_effects()).into_iter().map(|(t, _)| t).collect();
+        let rows = flow_row_vars(spec, params, branch.effects_last());
+        // Header effects run after the body: rows they insert or re-point come after every cascade in it.
+        let header_reattaches = self.reattach_sites(spec, &rows, branch.header_effects());
         let mut out = Vec::new();
-        for site in self.cascade_sites(spec, branch.body()).into_iter().filter(|c| c.at.always_runs()) {
-            if header_inserts.contains(&site.referencing) {
+        for site in self.cascade_sites(spec, &rows, branch.body()).into_iter().filter(|c| c.at.always_runs() && c.detach.is_none()) {
+            if header_reattaches.iter().any(|r| r.touches(site.referencing, site.field)) {
                 continue;
             }
             let param = match &site.target {
@@ -374,36 +379,60 @@ impl SpecSummary {
         out
     }
 
-    /// Every cascade `stmts` make, with its position: loops that delete each row they visit
-    /// (`loop_cascade`), and calls to actions whose every `on Ok` branch cascades
+    /// Every cascade `stmts` make, with its position: loops that delete or detach each row they
+    /// visit (`loop_cascade`), and calls to actions whose every `on Ok` branch cascades
     /// unconditionally. A `try call` or a call to a `best_effort` action may fail without
     /// failing the caller, so it guarantees nothing; neither does a cascade for a callee
     /// parameter the caller passes something other than a row name for, nor one followed (in
-    /// `stmts`) by a create or upsert of the referencing type, directly or in a callee: the new
-    /// row may point at the deleted one again. Inside a loop, "followed" means anywhere in a
-    /// loop body enclosing both: an insert before the cascade runs again in the next iteration,
-    /// after this iteration's cascade.
-    pub fn cascade_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
-        let inserts = self.insert_sites(spec, stmts);
-        let mut sites = self.cascade_sites_ignoring_inserts(spec, stmts);
+    /// `stmts`) by an insert (`create`/`upsert`/callee `creates`) or `ref`-field write of the
+    /// referencing type/field: the new or updated row may point at the deleted one again. Inside
+    /// a loop, "followed" means anywhere in a loop body enclosing both: a write before the
+    /// cascade runs again in the next iteration, after this iteration's cascade.
+    pub fn cascade_sites(&self, spec: &Spec, rows: &[(String, usize)], stmts: &[Stmt]) -> Vec<CascadeSite> {
+        let reattaches = self.reattach_sites(spec, rows, stmts);
+        let mut sites = self.cascade_sites_ignoring_inserts(spec, rows, stmts);
         sites.retain(|site| {
-            !inserts.iter().any(|(t, at)| *t == site.referencing && (at.comes_after(&site.at) || at.shares_loop_with(&site.at)))
+            !reattaches.iter().any(|r| {
+                r.touches(site.referencing, site.field)
+                    && Some(r.loc) != site.detach_assign_loc
+                    && (r.at.comes_after(&site.at) || r.at.shares_loop_with(&site.at))
+            })
         });
         sites
     }
 
-    /// Where `stmts` may insert rows, by type: `create`, `upsert`, and calls to actions that
-    /// create rows (`FlowSummary::creates`).
-    fn insert_sites(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<(usize, PathPosition)> {
+    /// Where `stmts` may introduce a reference to a row: `create`, `upsert`, assignments to
+    /// `ref` fields, and calls to actions that create rows or write `ref` fields.
+    pub fn reattach_sites(&self, spec: &Spec, rows: &[(String, usize)], stmts: &[Stmt]) -> Vec<ReattachSite> {
         let resource_named = |name: &str| spec.resources.iter().position(|r| r.name == name);
+        let row_res = |name: &str| rows.iter().rev().find(|(n, _)| n == name).map(|(_, r)| *r);
         let mut sites = Vec::new();
         walk_positions(stmts, &mut |st, at| match &st.kind {
             StmtKind::Create { res_name, .. } | StmtKind::Upsert { res_name, .. } => {
-                sites.extend(resource_named(res_name).map(|t| (t, at.clone())));
+                if let Some(referencing) = resource_named(res_name) {
+                    sites.push(ReattachSite { referencing, field: None, loc: st.loc, at: at.clone() });
+                }
+            }
+            StmtKind::Assign { target_name, field_name, .. } => {
+                let Some(referencing) = row_res(target_name) else { return };
+                let Some(fidx) = spec.resources[referencing].fields.iter().position(|f| f.name == *field_name) else { return };
+                if ref_target(spec, referencing, fidx).is_some() {
+                    sites.push(ReattachSite { referencing, field: Some(fidx), loc: st.loc, at: at.clone() });
+                }
             }
             StmtKind::Call { callee, .. } | StmtKind::LetCall { callee, .. } => {
-                if let Some(callee) = self.action_named(spec, callee) {
-                    sites.extend(callee.creates.iter().map(|&t| (t, at.clone())));
+                let Some(cidx) = spec.actions.iter().position(|a| a.name == *callee) else { return };
+                let summary = &self.actions[cidx];
+                let callee_params = &spec.actions[cidx].params;
+                for &referencing in &summary.creates {
+                    sites.push(ReattachSite { referencing, field: None, loc: st.loc, at: at.clone() });
+                }
+                for &(row, cell) in &summary.writes {
+                    let Cell::Field(fidx) = cell else { continue };
+                    let Some(referencing) = row_type(spec, callee_params, row) else { continue };
+                    if ref_target(spec, referencing, fidx).is_some() {
+                        sites.push(ReattachSite { referencing, field: Some(fidx), loc: st.loc, at: at.clone() });
+                    }
                 }
             }
             _ => {}
@@ -411,13 +440,20 @@ impl SpecSummary {
         sites
     }
 
-    fn cascade_sites_ignoring_inserts(&self, spec: &Spec, stmts: &[Stmt]) -> Vec<CascadeSite> {
+    fn cascade_sites_ignoring_inserts(&self, spec: &Spec, rows: &[(String, usize)], stmts: &[Stmt]) -> Vec<CascadeSite> {
         let mut sites = Vec::new();
         walk_positions(stmts, &mut |st, at| match &st.kind {
             StmtKind::ForQuery { .. } => {
-                if let Some(c) = loop_cascade(spec, st) {
+                if let Some(c) = loop_cascade(spec, rows, stmts, st, at) {
                     let target = c.target.map(str::to_string);
-                    sites.push(CascadeSite { target, referencing: c.referencing, field: c.field, at: at.clone() });
+                    sites.push(CascadeSite {
+                        target,
+                        referencing: c.referencing,
+                        field: c.field,
+                        detach: c.detach,
+                        detach_assign_loc: c.detach_assign_loc,
+                        at: at.clone(),
+                    });
                 }
             }
             StmtKind::Call { callee, args, best_effort: false, .. } | StmtKind::LetCall { callee, args, best_effort: false, .. } => {
@@ -433,7 +469,14 @@ impl SpecSummary {
                             _ => continue,
                         },
                     };
-                    sites.push(CascadeSite { target, referencing: c.referencing, field: c.field, at: at.clone() });
+                    sites.push(CascadeSite {
+                        target,
+                        referencing: c.referencing,
+                        field: c.field,
+                        detach: None,
+                        detach_assign_loc: None,
+                        at: at.clone(),
+                    });
                 }
             }
             _ => {}
@@ -442,13 +485,39 @@ impl SpecSummary {
     }
 }
 
-/// A cascade inside a block (see `SpecSummary::cascade_sites`): it deletes the `referencing`
-/// rows whose `ref` field `field` points at row `target` (every `referencing` row when
-/// `target` is `None`).
+/// Where `stmts` may create a row or write a `ref` field (see `SpecSummary::reattach_sites`).
+pub(super) struct ReattachSite {
+    pub referencing: usize,
+    /// `None` when a whole row is created/upserted (any `ref` field may point at the deleted row).
+    pub field: Option<usize>,
+    pub loc: SrcLoc,
+    pub at: PathPosition,
+}
+
+impl ReattachSite {
+    pub fn touches(&self, referencing: usize, field: usize) -> bool {
+        self.referencing == referencing && (self.field.is_none() || self.field == Some(field))
+    }
+}
+
+/// How a detaching loop re-points a `ref` field away from the deleted row.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum DetachTarget {
+    /// Self-reference pointed at the loop row itself (`n.parent = n`).
+    SelfRow,
+    /// Pointed at another row variable proven distinct from the deleted row (`c.acct = backup`).
+    OtherRow(String),
+}
+
+/// A cascade inside a block (see `SpecSummary::cascade_sites`): it deletes or detaches the
+/// `referencing` rows whose `ref` field `field` points at row `target` (every `referencing` row
+/// when `target` is `None`).
 pub(super) struct CascadeSite {
     pub target: Option<String>,
     pub referencing: usize,
     pub field: usize,
+    pub detach: Option<DetachTarget>,
+    pub detach_assign_loc: Option<SrcLoc>,
     pub at: PathPosition,
 }
 
@@ -489,7 +558,7 @@ impl BranchEffects {
     }
 
     /// The header effects alone (the statements `new` appends to the body).
-    fn header_effects(&self) -> &[Stmt] {
+    pub fn header_effects(&self) -> &[Stmt] {
         &self.effects_last[self.body.len()..]
     }
 
@@ -724,11 +793,13 @@ impl<'s> BodyScanner<'s> {
                 StmtKind::Delete { target_name, by_key: None } => {
                     if let Some(&row) = self.scope.get(target_name.as_str()) {
                         self.write(row, Cell::Alive);
+                        self.out.deletes.push(row);
                     }
                 }
                 StmtKind::Delete { target_name, by_key: Some(_) } => {
                     if let Some(t) = self.resource_idx(target_name) {
                         self.write(RowRef::Selected(t), Cell::Alive);
+                        self.out.deletes.push(RowRef::Selected(t));
                     }
                 }
                 StmtKind::Create { var_name, res_name, .. } => {
@@ -806,6 +877,11 @@ impl<'s> BodyScanner<'s> {
         for &(row, cell) in &target.writes {
             if let Some(mapped) = self.map_row(row, target_params, args) {
                 self.write(mapped, cell);
+            }
+        }
+        for &row in &target.deletes {
+            if let Some(mapped) = self.map_row(row, target_params, args) {
+                self.out.deletes.push(mapped);
             }
         }
         for &(row, cell) in &target.later_writes {
@@ -1007,44 +1083,199 @@ impl EgressRoutes {
     }
 }
 
-/// A loop that deletes every row it visits: `for c in query Card by(acct == a) { delete c }`
-/// (the rows referencing `a`) or an unfiltered `for c in query Card { delete c }` (all rows).
-/// The `delete` must run on every iteration (not under an `if`, a nested loop or after a
-/// `return`), and the body must not `return` at all: the loop must visit every row. The loop
-/// itself may run zero times: then no row references the deleted one.
+/// A loop that deletes or detaches every row it visits: `for c in query Card by(acct == a)
+/// { delete c }`, `for c in query Card by(acct == a) { c.acct = backup }` (with `backup != a`),
+/// or an unfiltered `for c in query Card { delete c }` (all rows). The `delete` or detach
+/// assignment must run on every iteration (not under an `if`, a nested loop or after a `return`),
+/// and the body must not `return` at all: the loop must visit every row. The loop itself may run
+/// zero times: then no row references the deleted one.
 pub(super) struct LoopCascade<'s> {
     /// The row name the filter compares the `ref` field with; `None` for an unfiltered loop.
     pub target: Option<&'s str>,
     pub referencing: usize,
     /// The filtered `ref` field (meaningless, and 0, for an unfiltered loop).
     pub field: usize,
+    pub detach: Option<DetachTarget>,
+    pub detach_assign_loc: Option<SrcLoc>,
 }
 
-pub(super) fn loop_cascade<'s>(spec: &Spec, st: &'s Stmt) -> Option<LoopCascade<'s>> {
+pub(super) fn loop_cascade<'s>(
+    spec: &Spec,
+    rows: &[(String, usize)],
+    enclosing_stmts: &[Stmt],
+    st: &'s Stmt,
+    loop_at: &PathPosition,
+) -> Option<LoopCascade<'s>> {
     let StmtKind::ForQuery { var_name, res_name, filter_cols, filter_values, body } = &st.kind else { return None };
     let referencing = spec.resources.iter().position(|r| r.name == *res_name)?;
     let (mut deletes_each_row, mut may_exit_early) = (false, false);
+    let mut unconditional_assigns: Vec<(&str, &Expr, SrcLoc)> = Vec::new();
     walk_positions(body, &mut |inner, at| {
         deletes_each_row |= at.always_runs() && matches!(&inner.kind, StmtKind::Delete { target_name, by_key: None } if target_name == var_name);
-        may_exit_early |= matches!(inner.kind, StmtKind::Return { .. });
-    });
-    // A `return` anywhere in the body (even after the delete) may end the loop after its first
-    // rows, leaving the rest pointing at the deleted row.
-    if !deletes_each_row || may_exit_early {
-        return None;
-    }
-    match (filter_cols.as_slice(), filter_values.as_slice()) {
-        ([], _) => Some(LoopCascade { target: None, referencing, field: 0 }),
-        ([col], [Some(value)]) => {
-            let field = spec.resources[referencing].fields.iter().position(|f| f.name == *col)?;
-            ref_target(spec, referencing, field)?;
-            match &value.kind {
-                ExprKind::Ident { name, .. } => Some(LoopCascade { target: Some(name), referencing, field }),
-                _ => None,
+        if at.always_runs() {
+            if let StmtKind::Assign { target_name, field_name, value } = &inner.kind {
+                if target_name == var_name {
+                    unconditional_assigns.push((field_name.as_str(), value, inner.loc));
+                }
             }
         }
-        _ => None,
+        may_exit_early |= matches!(inner.kind, StmtKind::Return { .. });
+    });
+    // A `return` anywhere in the body (even after the delete/detach) may end the loop after its
+    // first rows, leaving the rest pointing at the deleted row.
+    if may_exit_early {
+        return None;
     }
+    if deletes_each_row {
+        return match (filter_cols.as_slice(), filter_values.as_slice()) {
+            ([], _) => Some(LoopCascade { target: None, referencing, field: 0, detach: None, detach_assign_loc: None }),
+            ([col], [Some(value)]) => {
+                let field = spec.resources[referencing].fields.iter().position(|f| f.name == *col)?;
+                ref_target(spec, referencing, field)?;
+                match &value.kind {
+                    ExprKind::Ident { name, .. } => {
+                        Some(LoopCascade { target: Some(name), referencing, field, detach: None, detach_assign_loc: None })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+    }
+    // Detaching cascade: `for c in query Card by(acct == a) { c.acct = replacement }` where
+    // `replacement` is proven distinct from `a` (or is `c` itself on a self-reference).
+    let ([col], [Some(value)]) = (filter_cols.as_slice(), filter_values.as_slice()) else { return None };
+    let ExprKind::Ident { name: target_row, .. } = &value.kind else { return None };
+    let field = spec.resources[referencing].fields.iter().position(|f| f.name == *col)?;
+    let target_res = ref_target(spec, referencing, field)?;
+    let &(_, replacement, assign_loc) = unconditional_assigns.iter().rev().find(|&&(f, _, _)| f == col)?;
+    let ExprKind::Ident { name: rep_name, state_val_idx: None, system_idx: None, .. } = &replacement.kind else { return None };
+    if rep_name == var_name && referencing == target_res {
+        return Some(LoopCascade {
+            target: Some(target_row),
+            referencing,
+            field,
+            detach: Some(DetachTarget::SelfRow),
+            detach_assign_loc: Some(assign_loc),
+        });
+    }
+    let rep_res = rows.iter().rev().find(|(n, _)| n == rep_name).map(|(_, r)| *r)?;
+    if rep_res != target_res || rep_name == target_row {
+        return None;
+    }
+    if !dominating_row_neq(enclosing_stmts, loop_at, target_row, rep_name) {
+        return None;
+    }
+    Some(LoopCascade {
+        target: Some(target_row),
+        referencing,
+        field,
+        detach: Some(DetachTarget::OtherRow(rep_name.clone())),
+        detach_assign_loc: Some(assign_loc),
+    })
+}
+
+/// Whether `a != b` is guaranteed at `target_at` within `stmts`: via a dominating `assume`, an
+/// enclosing `if` guard, an earlier `if a == b { return ... }`, or a fresh `create` binding one
+/// of the two rows outside any shared loop.
+fn dominating_row_neq(stmts: &[Stmt], target_at: &PathPosition, a: &str, b: &str) -> bool {
+    let mut proven = false;
+    walk_positions(stmts, &mut |st, at| {
+        if proven || at.order >= target_at.order {
+            return;
+        }
+        match &st.kind {
+            StmtKind::Assume { cond } if at.runs_whenever(target_at) => {
+                proven |= expr_implies_neq(cond, a, b);
+            }
+            StmtKind::Create { var_name: Some(v), .. }
+                if at.runs_whenever(target_at) && !at.shares_loop_with(target_at) && (v == a || v == b) =>
+            {
+                proven = true;
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                if target_at.guards.contains(&(st.loc, true)) && expr_implies_neq(cond, a, b) {
+                    proven = true;
+                } else if target_at.guards.contains(&(st.loc, false)) && expr_implies_eq(cond, a, b) {
+                    proven = true;
+                } else if target_at.guards.starts_with(&at.guards) {
+                    if expr_implies_eq(cond, a, b) && block_always_returns(then_body) {
+                        proven = true;
+                    } else if expr_implies_neq(cond, a, b) && block_always_returns(else_body) {
+                        proven = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+    proven
+}
+
+fn expr_implies_neq(e: &Expr, a: &str, b: &str) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op: BinaryOp::And, lhs, rhs } => expr_implies_neq(lhs, a, b) || expr_implies_neq(rhs, a, b),
+        ExprKind::Binary { op: BinaryOp::Neq, lhs, rhs } => pair_matches_idents(lhs, rhs, a, b),
+        ExprKind::Unary { op: UnaryOp::Not, operand } => expr_implies_eq(operand, a, b),
+        _ => false,
+    }
+}
+
+fn expr_implies_eq(e: &Expr, a: &str, b: &str) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op: BinaryOp::Or, lhs, rhs } => expr_implies_eq(lhs, a, b) && expr_implies_eq(rhs, a, b),
+        ExprKind::Binary { op: BinaryOp::Eq, lhs, rhs } => pair_matches_idents(lhs, rhs, a, b),
+        ExprKind::Unary { op: UnaryOp::Not, operand } => expr_implies_neq(operand, a, b),
+        _ => false,
+    }
+}
+
+fn pair_matches_idents(lhs: &Expr, rhs: &Expr, a: &str, b: &str) -> bool {
+    let (ExprKind::Ident { name: l, .. }, ExprKind::Ident { name: r, .. }) = (&lhs.kind, &rhs.kind) else { return false };
+    (l == a && r == b) || (l == b && r == a)
+}
+
+fn block_always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Return { .. } => true,
+        StmtKind::Tx { body, .. } => block_always_returns(body),
+        StmtKind::If { then_body, else_body, .. } => block_always_returns(then_body) && block_always_returns(else_body),
+        _ => false,
+    })
+}
+
+/// Flat `(var_name, res_idx)` map for every resource binding in a flow (sema forbids shadowing
+/// or reusing a binding name within one flow).
+pub(super) fn flow_row_vars(spec: &Spec, params: &[ParamDecl], stmts: &[Stmt]) -> Vec<(String, usize)> {
+    let mut rows = Vec::new();
+    for p in params {
+        if let Some(ridx) = resource_type(&p.ty) {
+            rows.push((p._name.clone(), ridx));
+        }
+    }
+    let res_idx = |name: &str| spec.resources.iter().position(|r| r.name == name);
+    walk(stmts, &mut |st| match &st.kind {
+        StmtKind::Create { var_name: Some(v), res_name, .. }
+        | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+        | StmtKind::Query { var_name: Some(v), res_name, .. } => {
+            if let Some(ridx) = res_idx(res_name) {
+                rows.push((v.clone(), ridx));
+            }
+        }
+        StmtKind::ForQuery { var_name, res_name, .. } => {
+            if let Some(ridx) = res_idx(res_name) {
+                rows.push((var_name.clone(), ridx));
+            }
+        }
+        StmtKind::LetCall { var_name, callee, .. } => {
+            let ret = spec.actions.iter().find(|a| a.name == *callee).and_then(|a| a.return_type.as_ref());
+            if let Some(ridx) = ret.and_then(resource_type) {
+                rows.push((var_name.clone(), ridx));
+            }
+        }
+        _ => {}
+    });
+    rows
 }
 
 /// The longest chain of timeouts an action waits for, with its description.

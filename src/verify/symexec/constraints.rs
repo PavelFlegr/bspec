@@ -552,6 +552,15 @@ impl ConstraintStore {
         // Per variable to visit, how many integer definitions were followed to reach it.
         let mut needed: Vec<(usize, usize)> = seeds.iter().map(|v| (v.index(), 0)).collect();
         let mut keep = vec![false; self.items.len()];
+        // Zero-variable constraints (such as `BoolExpr::False`) share no variable component
+        // with any seed, yet restrict every query. Exclude overflowed `LinExpr`s whose terms
+        // were wiped by `LinExpr::overflow()`: otherwise one unrepresentable rule assumption
+        // poisons unrelated rule checks into `Unknown`.
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.defines.is_empty() && item.vars.is_empty() && !contains_overflow(&item.formula) {
+                keep[idx] = true;
+            }
+        }
         if slice == Slice::Connected {
             let mut query_roots: Vec<usize> = needed.iter().map(|&(v, _)| self.components.root(v)).collect();
             query_roots.sort_unstable();
@@ -638,10 +647,14 @@ impl LinkedQuery<'_> {
                 ExactAnswer::Preferring(answer) => answer,
             };
             let SatResult::Sat(model) = answer else { return answer };
+            let z3_selected = crate::smt::z3::is_selected();
             let mut unpinned = self.store.unpinned_ids.borrow_mut();
             self.id_pins.retain(|&(v, value)| {
                 let kept = model.ints.get(v) == Some(&value);
-                if !kept {
+                // Z3 ignores `Solver::prefer_value`, so its models naturally pick small integers
+                // rather than `DISTINCT_ID_BASE + k`; drop unmatched pins for this query's next
+                // round without poisoning `unpinned_ids` for later queries of the flow.
+                if !kept && !z3_selected {
                     unpinned.insert(v);
                 }
                 kept
@@ -662,6 +675,15 @@ impl LinkedQuery<'_> {
     /// that gives up the unguided model is taken.
     fn ask_exactly(&self) -> ExactAnswer {
         let (bools, ints) = (self.store.bools, self.store.ints);
+        // The Z3 backend does not use `prefer_value`, so `solve_preferring` and `solve` emit
+        // identical SMT-LIB queries; run once instead of repeating the same Z3 call.
+        if crate::smt::z3::is_selected() {
+            return match solving::solve(self.formulas.clone(), bools, ints) {
+                SatResult::Unsat => ExactAnswer::Final(SatResult::Unsat),
+                SatResult::Sat(model) if self.links_hold(&model) => ExactAnswer::Final(SatResult::Sat(model)),
+                other => ExactAnswer::Preferring(other),
+            };
+        }
         let preferring = || solving::solve_preferring(self.formulas.clone(), bools, ints, &self.id_pins, usize::MAX);
         let refuted = &self.store.refuted_preferring;
         if refuted.get() < MAX_REFUTED_PREFERRING {
@@ -813,6 +835,15 @@ fn bool_vars(e: &BoolExpr, out: &mut Vec<Var>) {
     }
 }
 
+fn contains_overflow(e: &BoolExpr) -> bool {
+    match e {
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => false,
+        BoolExpr::LeZero(l) => l.overflowed,
+        BoolExpr::Not(inner) => contains_overflow(inner),
+        BoolExpr::And(items) | BoolExpr::Or(items) => items.iter().any(contains_overflow),
+    }
+}
+
 fn lin_vars(l: &LinExpr, out: &mut Vec<Var>) {
     out.extend(l.terms.iter().map(|&(v, _)| Var::Int(v)));
 }
@@ -847,5 +878,26 @@ pub(in crate::verify) fn same_val(a: &Val, b: &Val) -> bool {
         (Val::Int(x), Val::Int(y)) => x == y,
         (Val::Bool(x), Val::Bool(y)) => same_bool(x, y),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_var_contradiction_makes_unrelated_queries_unsat_until_rolled_back() {
+        let mut store = ConstraintStore::default();
+        let x = store.fresh_int();
+        store.constrain(BoolExpr::ge(&x, &LinExpr::constant(0)));
+        assert!(matches!(store.query(&[], &[BoolExpr::le(&x, &LinExpr::constant(5))]), SatResult::Sat(_)));
+
+        let mark = store.mark();
+        store.constrain(BoolExpr::False);
+        assert!(matches!(store.query(&[], &[BoolExpr::le(&x, &LinExpr::constant(5))]), SatResult::Unsat));
+        assert!(store.refuted_by_conditions(&[], &[BoolExpr::True]));
+
+        store.rollback(mark);
+        assert!(matches!(store.query(&[], &[BoolExpr::le(&x, &LinExpr::constant(5))]), SatResult::Sat(_)));
     }
 }

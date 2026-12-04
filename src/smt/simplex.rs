@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::rat::{Overflow, Rat};
-use super::LinExpr;
 
 /// Linear inequality: `sum(coeff_i * x_i) <= rhs`. The rhs is the negated (or shifted) constant
 /// of an i64 LinExpr, so it needs a little more than i64 range (e.g. `-i64::MIN`).
@@ -513,11 +512,7 @@ fn solve_lia(num_vars: usize, constraints: &[LinConstraint], work: &mut usize) -
         return Ok(None);
     };
 
-    let mut tableau_constraints = Vec::with_capacity(reduced.inequalities.len());
-    for e in &reduced.inequalities {
-        let rhs = -(e.constant as i128);
-        tableau_constraints.push(tighten(&LinConstraint { terms: e.terms.clone(), rhs }));
-    }
+    let tableau_constraints: Vec<LinConstraint> = reduced.inequalities.iter().map(tighten).collect();
     let Built::Tableau(tableau) = Tableau::from_constraints(reduced.num_vars, &tableau_constraints)? else {
         return Ok(None);
     };
@@ -557,14 +552,74 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
     a
 }
 
+/// Linear form `sum(coeff_i * x_i) + constant` with an `i128` constant so bounds near `i64::MIN`
+/// and `i64::MAX` (`rhs` in `i128`) are never narrowed through `i64` during equality elimination.
+#[derive(Clone)]
+struct Affine {
+    terms: Vec<(usize, i64)>,
+    constant: i128,
+}
+
+impl Affine {
+    fn normalize(mut self) -> Result<Self, Overflow> {
+        self.terms.sort_unstable_by_key(|&(v, _)| v);
+        let mut merged: Vec<(usize, i64)> = Vec::with_capacity(self.terms.len());
+        for (v, c) in self.terms {
+            if let Some(last) = merged.last_mut() {
+                if last.0 == v {
+                    last.1 = last.1.checked_add(c).ok_or(Overflow)?;
+                    continue;
+                }
+            }
+            merged.push((v, c));
+        }
+        merged.retain(|&(_, c)| c != 0);
+        if merged.iter().any(|&(_, c)| c == i64::MIN) {
+            return Err(Overflow);
+        }
+        self.terms = merged;
+        if self.constant == i128::MIN {
+            return Err(Overflow);
+        }
+        Ok(self)
+    }
+
+    fn scale(&self, k: i64) -> Result<Self, Overflow> {
+        if k == 0 {
+            return Ok(Self { terms: Vec::new(), constant: 0 });
+        }
+        let terms: Option<Vec<(usize, i64)>> =
+            self.terms.iter().map(|&(v, c)| c.checked_mul(k).map(|ck| (v, ck))).collect();
+        let constant = self.constant.checked_mul(k as i128).ok_or(Overflow)?;
+        Self { terms: terms.ok_or(Overflow)?, constant }.normalize()
+    }
+
+    fn add(&self, other: &Self) -> Result<Self, Overflow> {
+        let constant = self.constant.checked_add(other.constant).ok_or(Overflow)?;
+        let mut terms = self.terms.clone();
+        terms.extend_from_slice(&other.terms);
+        Self { terms, constant }.normalize()
+    }
+
+    fn without_var(&self, var: usize) -> Self {
+        Self {
+            terms: self.terms.iter().copied().filter(|&(v, _)| v != var).collect(),
+            constant: self.constant,
+        }
+    }
+}
+
 /// Splits constraints into equalities `e == 0` (an upper and lower bound on the same linear
-/// form that meet) and remaining inequalities `e <= 0`. `Ok(None)` means two bounds conflict.
-fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<LinExpr>, Vec<LinExpr>)>, Overflow> {
+/// form that meet) and remaining inequalities `terms <= rhs`. `Ok(None)` means two bounds conflict.
+fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<Affine>, Vec<LinConstraint>)>, Overflow> {
     // Bounds per canonical form (first coefficient positive): `lower <= form <= upper`.
     let mut bounds: HashMap<Vec<(usize, i64)>, (Option<i128>, Option<i128>)> = HashMap::new();
     let mut order: Vec<Vec<(usize, i64)>> = Vec::new();
     for c in constraints {
         let c = tighten(c);
+        if c.rhs == i128::MIN {
+            return Err(Overflow);
+        }
         if c.terms.is_empty() {
             if c.rhs < 0 {
                 return Ok(None);
@@ -580,7 +635,7 @@ fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<LinExpr
         });
         if flip {
             // -form <= rhs  <=>  form >= -rhs
-            let lo = -c.rhs;
+            let lo = c.rhs.checked_neg().ok_or(Overflow)?;
             entry.0 = Some(entry.0.map_or(lo, |old| old.max(lo)));
         } else {
             entry.1 = Some(entry.1.map_or(c.rhs, |old| old.min(c.rhs)));
@@ -594,13 +649,17 @@ fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<LinExpr
         let negated_form: Vec<(usize, i64)> = form.iter().map(|&(v, k)| (v, -k)).collect();
         match (lower, upper) {
             (Some(lo), Some(hi)) if lo > hi => return Ok(None),
-            (Some(lo), Some(hi)) if lo == hi => equalities.push(affine(&form, -lo)?),
+            (Some(lo), Some(hi)) if lo == hi => {
+                let neg_lo = lo.checked_neg().ok_or(Overflow)?;
+                equalities.push(Affine { terms: form, constant: neg_lo }.normalize()?);
+            }
             _ => {
                 if let Some(hi) = upper {
-                    inequalities.push(affine(&form, -hi)?); // form - hi <= 0
+                    inequalities.push(LinConstraint { terms: form, rhs: hi }); // form <= hi
                 }
                 if let Some(lo) = lower {
-                    inequalities.push(affine(&negated_form, lo)?); // lo - form <= 0
+                    let neg_lo = lo.checked_neg().ok_or(Overflow)?;
+                    inequalities.push(LinConstraint { terms: negated_form, rhs: neg_lo }); // -form <= -lo
                 }
             }
         }
@@ -608,20 +667,14 @@ fn split_equalities(constraints: &[LinConstraint]) -> Result<Option<(Vec<LinExpr
     Ok(Some((equalities, inequalities)))
 }
 
-/// `terms + constant` as a LinExpr; the constant must fit in i64.
-fn affine(terms: &[(usize, i64)], constant: i128) -> Result<LinExpr, Overflow> {
-    let constant = i64::try_from(constant).map_err(|_| Overflow)?;
-    Ok(LinExpr { terms: terms.to_vec(), constant, overflowed: false })
-}
-
 /// Integer problem after equality elimination.
 struct ReducedProblem {
     /// Original variables plus the fresh ones introduced while eliminating.
     num_vars: usize,
     /// `var := affine form`, in elimination order.
-    definitions: Vec<(usize, LinExpr)>,
-    /// Remaining constraints `e <= 0`.
-    inequalities: Vec<LinExpr>,
+    definitions: Vec<(usize, Affine)>,
+    /// Remaining constraints `terms <= rhs`.
+    inequalities: Vec<LinConstraint>,
 }
 
 /// Removes all equalities by integer substitution, so branch-and-bound never has to hunt
@@ -631,15 +684,12 @@ struct ReducedProblem {
 /// coefficients to remainders mod `a_k` (Euclid's algorithm). `Ok(None)` means infeasible.
 fn eliminate_equalities(
     num_orig_vars: usize,
-    mut equalities: Vec<LinExpr>,
-    mut inequalities: Vec<LinExpr>,
+    mut equalities: Vec<Affine>,
+    mut inequalities: Vec<LinConstraint>,
 ) -> Result<Option<ReducedProblem>, Overflow> {
     let mut num_vars = num_orig_vars;
     let mut definitions = Vec::new();
     while let Some(equality) = equalities.pop() {
-        if equality.overflowed {
-            return Err(Overflow);
-        }
         if equality.terms.is_empty() {
             if equality.constant != 0 {
                 return Ok(None);
@@ -647,19 +697,18 @@ fn eliminate_equalities(
             continue;
         }
         let g = equality.terms.iter().fold(0i128, |g, &(_, k)| gcd(g, k as i128));
-        if (equality.constant as i128) % g != 0 {
+        if equality.constant % g != 0 {
             return Ok(None); // No integer solution: gcd of coefficients does not divide the constant.
         }
-        let equality = LinExpr {
+        let equality = Affine {
             terms: equality.terms.iter().map(|&(v, k)| (v, (k as i128 / g) as i64)).collect(),
-            constant: (equality.constant as i128 / g) as i64,
-            overflowed: false,
+            constant: equality.constant / g,
         };
 
         let &(var, coeff) = equality.terms.iter().min_by_key(|&&(_, k)| k.unsigned_abs()).unwrap();
         let definition = if coeff.unsigned_abs() == 1 {
             // coeff*x + rest == 0  =>  x = -coeff * rest  (coeff is ±1)
-            without_var(&equality, var).scale(-coeff)
+            equality.without_var(var).scale(-coeff)?
         } else {
             // x = t - sum(q_i * x_i) - q_c, with q = floor(a / coeff), leaves remainders < |coeff|.
             let fresh = num_vars;
@@ -667,47 +716,58 @@ fn eliminate_equalities(
             let mut terms = vec![(fresh, 1)];
             for &(v, k) in &equality.terms {
                 if v != var {
-                    terms.push((v, -k.div_euclid(coeff)));
+                    let q = k.checked_div_euclid(coeff).ok_or(Overflow)?.checked_neg().ok_or(Overflow)?;
+                    terms.push((v, q));
                 }
             }
-            let constant = -equality.constant.div_euclid(coeff);
-            let definition = LinExpr { terms, constant, overflowed: false }.normalize();
-            equalities.push(substitute(&equality, var, &definition));
+            let constant = equality
+                .constant
+                .checked_div_euclid(coeff as i128)
+                .ok_or(Overflow)?
+                .checked_neg()
+                .ok_or(Overflow)?;
+            let definition = Affine { terms, constant }.normalize()?;
+            equalities.push(substitute_affine(&equality, var, &definition)?);
             definition
         };
 
-        for e in equalities.iter_mut().chain(inequalities.iter_mut()) {
-            *e = substitute(e, var, &definition);
+        for e in &mut equalities {
+            *e = substitute_affine(e, var, &definition)?;
         }
-        if definition.overflowed {
-            return Err(Overflow);
+        for c in &mut inequalities {
+            *c = substitute_constraint(c, var, &definition)?;
         }
         definitions.push((var, definition));
-    }
-    if inequalities.iter().any(|e| e.overflowed) {
-        return Err(Overflow);
     }
     Ok(Some(ReducedProblem { num_vars, definitions, inequalities }))
 }
 
-fn without_var(e: &LinExpr, var: usize) -> LinExpr {
-    LinExpr {
-        terms: e.terms.iter().copied().filter(|&(v, _)| v != var).collect(),
-        constant: e.constant,
-        overflowed: e.overflowed,
-    }
-}
-
 /// Replaces `var` in `e` by `definition`.
-fn substitute(e: &LinExpr, var: usize, definition: &LinExpr) -> LinExpr {
+fn substitute_affine(e: &Affine, var: usize, definition: &Affine) -> Result<Affine, Overflow> {
     match e.terms.iter().find(|&&(v, _)| v == var) {
-        Some(&(_, coeff)) => without_var(e, var).add(&definition.scale(coeff)),
-        None => e.clone(),
+        Some(&(_, coeff)) => e.without_var(var).add(&definition.scale(coeff)?),
+        None => Ok(e.clone()),
     }
 }
 
-fn eval_affine(e: &LinExpr, values: &[i128]) -> Result<i128, Overflow> {
-    let mut sum = e.constant as i128;
+/// Replaces `var` in `c` (`terms <= rhs`) by `definition` (`sum + constant`).
+fn substitute_constraint(c: &LinConstraint, var: usize, definition: &Affine) -> Result<LinConstraint, Overflow> {
+    let Some(&(_, coeff)) = c.terms.iter().find(|&&(v, _)| v == var) else {
+        return Ok(c.clone());
+    };
+    let scaled = definition.scale(coeff)?;
+    let mut terms: Vec<(usize, i64)> = c.terms.iter().copied().filter(|&(v, _)| v != var).collect();
+    terms.extend_from_slice(&scaled.terms);
+    let normalized = Affine { terms, constant: 0 }.normalize()?;
+    let rhs = c.rhs.checked_sub(scaled.constant).ok_or(Overflow)?;
+    if rhs == i128::MIN {
+        return Err(Overflow);
+    }
+    Ok(LinConstraint { terms: normalized.terms, rhs })
+}
+
+fn eval_affine(e: &Affine, values: &[i128]) -> Result<i128, Overflow> {
+    let mut sum = e.constant;
     for &(v, k) in &e.terms {
         let term = (k as i128).checked_mul(values[v]).ok_or(Overflow)?;
         sum = sum.checked_add(term).ok_or(Overflow)?;
@@ -1161,5 +1221,17 @@ mod tests {
             }
         }
         assert!(infeasible_seen > 100, "too few conflicts: {infeasible_seen}");
+    }
+
+    #[test]
+    fn split_equalities_handles_i128_bounds_outside_i64() {
+        // -x <= 2^63 (x >= i64::MIN) and x <= i64::MIN: equality at i64::MIN, whose negated
+        // constant +2^63 exceeds i64::MAX and used to fail `i64::try_from` in `split_equalities`.
+        let min_abs = 1i128 << 63;
+        let cs = [
+            LinConstraint { terms: vec![(0, -1)], rhs: min_abs },
+            LinConstraint { terms: vec![(0, 1)], rhs: -min_abs },
+        ];
+        assert_eq!(check_lia(1, &cs), LiaResult::Sat(vec![i64::MIN]));
     }
 }

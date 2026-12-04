@@ -1,0 +1,20 @@
+// F-17: Primary-key `delete Res by(param)` does not scan secondary columns even when `param`
+// happens to share its name with an unindexed field on `Res`.
+// expect: ok
+subsystem S
+layer test
+
+resource Session {
+    token : int
+}
+
+action RevokeSession(token: key) {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Revoke" locks(Session) {
+            delete Session by(token)
+        }
+    }
+}

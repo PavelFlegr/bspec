@@ -47,6 +47,13 @@ struct PendingFinding {
     counterexample: String,
 }
 
+pub(super) struct LivenessEdges {
+    /// Transitions proven reachable (`SatResult::Sat`): used for forward reachability from `from`.
+    pub must: Vec<Vec<(usize, usize)>>,
+    /// Transitions not proven unreachable (`Sat` or `Unknown`): used for reverse reachability to `to`.
+    pub may: Vec<Vec<(usize, usize)>>,
+}
+
 impl<'a> Verifier<'a> {
     /// Every `forall v: R => body` conjunct of a rule (`rule X { A and B }` is `A` and `B`)
     /// whose body has no nested quantifier: these are checked on every flow.
@@ -508,12 +515,16 @@ impl<'a> Verifier<'a> {
 
     /* ---- Check 6c: Liveness transition graph ---- */
 
-    /// `edges[ridx]` holds every `(from, to)` state transition some flow can perform, honouring
-    /// `assume`/`if` guards and event handler states (only for resources with liveness rules).
-    /// A transition counts once its transaction commits, under the `assume`s made until then:
-    /// a later `assume` cannot undo a committed state.
-    pub(super) fn liveness_transition_edges(&self) -> Vec<Vec<(usize, usize)>> {
-        let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.spec.resources.len()];
+    /// `must[ridx]` holds every `(from, to)` transition proven feasible (`Sat`), and `may[ridx]`
+    /// additionally holds undecided (`Unknown`) transitions, honouring `assume`/`if` guards and
+    /// event handler states (only for resources with liveness rules). Forward BFS uses `must`
+    /// and reverse BFS uses `may`, so an undecided transition can neither fabricate a reachable
+    /// trap state nor hide a possible exit from one.
+    pub(super) fn liveness_transition_edges(&self) -> LivenessEdges {
+        let mut edges = LivenessEdges {
+            must: vec![Vec::new(); self.spec.resources.len()],
+            may: vec![Vec::new(); self.spec.resources.len()],
+        };
         let watched: Vec<usize> = self.spec.liveness.iter().filter_map(|l| l.res_idx).collect();
         if watched.is_empty() {
             return edges;
@@ -536,7 +547,7 @@ impl<'a> Verifier<'a> {
                 for from in 0..n_states {
                     for to in 0..n_states {
                         let fixed_target = w.after.terms.is_empty() && w.after.constant != to as i64;
-                        if from == to || fixed_target || edges[ridx].contains(&(from, to)) {
+                        if from == to || fixed_target || edges.must[ridx].contains(&(from, to)) {
                             continue;
                         }
                         let goals = [
@@ -546,17 +557,23 @@ impl<'a> Verifier<'a> {
                         ];
                         match ex.query(committed, &goals) {
                             SatResult::Sat(_) => {
-                                edges[ridx].push((from, to));
+                                edges.must[ridx].push((from, to));
+                                if !edges.may[ridx].contains(&(from, to)) {
+                                    edges.may[ridx].push((from, to));
+                                }
                                 // The edge may need a row whose rules the run did not assume.
                                 if ex.assumptions_cut {
                                     self.liveness_undecided.set(true);
                                 }
                             }
                             SatResult::Unsat => {}
-                            // An undecided edge may or may not exist: keep it (no spurious trap)
-                            // and flag the run so liveness results are not reported as proven.
+                            // An undecided edge may or may not exist: include it in `may` only
+                            // (neither assuming it reaches a trap nor ruling out an exit) and
+                            // flag the run so liveness results are not reported as proven.
                             SatResult::Unknown => {
-                                edges[ridx].push((from, to));
+                                if !edges.may[ridx].contains(&(from, to)) {
+                                    edges.may[ridx].push((from, to));
+                                }
                                 self.liveness_undecided.set(true);
                             }
                         }

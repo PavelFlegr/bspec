@@ -1,0 +1,118 @@
+// F-18: Cycle checks report all distinct cycles in ACTION_CALL_CYCLE, EVENT_SPAWN_CYCLE, and
+// LOCK_ORDER_DEADLOCK instead of stopping after the first cycle.
+// expect: finding ACTION_CALL_CYCLE
+// expect: output A1 -> A2 -> A1
+// expect: output B1 -> B2 -> B1
+// expect: finding EVENT_SPAWN_CYCLE
+// expect: output E2 -> E1 -> E2
+// expect: output F2 -> F1 -> F2
+// expect: finding LOCK_ORDER_DEADLOCK
+// expect: output R1 -> R2 -> R1
+// expect: output S1 -> S2 -> S1
+subsystem S
+layer test
+
+resource R1 { states { Ready } initial Ready v: int }
+resource R2 { states { Ready } initial Ready v: int }
+resource S1 { states { Ready } initial Ready v: int }
+resource S2 { states { Ready } initial Ready v: int }
+
+action A1() calls A2 {
+    on ResourceUnavailable
+    on Timeout
+    on Ok { call A2() }
+}
+
+action A2() calls A1 {
+    on ResourceUnavailable
+    on Timeout
+    on Ok { call A1() }
+}
+
+action B1() calls B2 {
+    on ResourceUnavailable
+    on Timeout
+    on Ok { call B2() }
+}
+
+action B2() calls B1 {
+    on ResourceUnavailable
+    on Timeout
+    on Ok { call B1() }
+}
+
+event E1(r: R1) {
+    on Ready {
+        tx "T" locks(r) {
+            r.v = 1
+            spawn E2(r)
+        }
+    }
+}
+
+event E2(r: R1) {
+    on Ready {
+        tx "T" locks(r) {
+            r.v = 1
+            spawn E1(r)
+        }
+    }
+}
+
+event F1(s: S1) {
+    on Ready {
+        tx "T" locks(s) {
+            s.v = 1
+            spawn F2(s)
+        }
+    }
+}
+
+event F2(s: S1) {
+    on Ready {
+        tx "T" locks(s) {
+            s.v = 1
+            spawn F1(s)
+        }
+    }
+}
+
+action LockR12(r1: R1, r2: R2) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "L12" locks(r1, r2) { r1.v = 0 }
+    }
+}
+
+action LockR21(r1: R1, r2: R2) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "L21" locks(r2, r1) { r2.v = 0 }
+    }
+}
+
+action LockS12(s1: S1, s2: S2) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M12" locks(s1, s2) { s1.v = 0 }
+    }
+}
+
+action LockS21(s1: S1, s2: S2) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "M21" locks(s2, s1) { s2.v = 0 }
+    }
+}

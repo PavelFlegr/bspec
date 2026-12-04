@@ -1,0 +1,48 @@
+// F-02: A `for` loop running an `idempotent` callee only on the second execution mutates
+// unbound rows via `havoc_type_cells` and is caught as NON_IDEMPOTENT_MUTATION.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output Card.state
+subsystem S
+layer test
+
+resource Gate {
+    states { Open, Armed }
+    initial Open
+}
+
+resource Card {
+    states { Active, Cancelled }
+    initial Active
+    tag : int
+    index (tag)
+}
+
+action CancelCard(c: Card) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Cancel" locks(c) {
+            c.state = Cancelled
+        }
+    }
+}
+
+action ConditionalLoop(g: Gate) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if g.state == Open {
+            tx "Arm" locks(g) {
+                g.state = Armed
+            }
+        } else {
+            for c in query Card by(tag == 1) {
+                call CancelCard(c)
+            }
+        }
+    }
+}

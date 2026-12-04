@@ -1,0 +1,30 @@
+// F-02: `delete Token by(k)` executed only on the second run mutates `Token.exists` on replay.
+// expect: finding NON_IDEMPOTENT_MUTATION
+// expect: output Token.exists
+subsystem S
+layer test
+
+resource Gate {
+    states { Open, Armed }
+    initial Open
+}
+
+resource Token {
+    val : int
+}
+
+action ConditionalKeyDelete(g: Gate, k: key) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Step" locks(g, Token) {
+            if g.state == Open {
+                g.state = Armed
+            } else {
+                delete Token by(k)
+            }
+        }
+    }
+}

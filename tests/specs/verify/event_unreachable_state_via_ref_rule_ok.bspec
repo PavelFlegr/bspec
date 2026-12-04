@@ -1,0 +1,26 @@
+// F-01: Event state reachability excludes states forbidden via referenced-row rules.
+// expect: ok
+subsystem S
+layer test
+
+resource B {
+    val : int
+}
+
+resource A {
+    states { Active, Impossible }
+    initial Active
+    b : ref B
+}
+
+rule R_B_NON_NEG {
+    forall b: B => b.val >= 0
+}
+
+rule R_IMPOSSIBLE_REF {
+    forall a: A => a.state == Impossible -> a.b.val < 0
+}
+
+event Notify(a: A) {
+    on Active
+}

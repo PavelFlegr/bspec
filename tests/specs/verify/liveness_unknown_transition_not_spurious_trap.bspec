@@ -1,0 +1,43 @@
+// F-06: An undecided (`Unknown`) liveness transition into a dead-end state is kept in `may`
+// only, not `must`, so Forward BFS does not fabricate a spurious LIVENESS_VIOLATION.
+// expect: finding INCONCLUSIVE
+// expect: no-finding LIVENESS_VIOLATION
+subsystem S
+layer test
+
+resource Job {
+    states { Pending, Done, Trap }
+    initial Pending
+    k : int
+}
+
+liveness L_JOB_COMPLETES {
+    Job: Pending ~> Done
+}
+
+action Complete(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Finish" locks(j) {
+            assume j.state == Pending
+            j.state = Done
+        }
+    }
+}
+
+action MaybeTrap(j: Job) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Maybe" locks(j) {
+            assume j.state == Pending
+            assume j.k * 4000000000000000000 + j.k * 4000000000000000000 + j.k * 4000000000000000000 > 0
+            j.state = Trap
+        }
+    }
+}

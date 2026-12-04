@@ -1,0 +1,62 @@
+// F-08: Early `return` in an `if` branch after a `tx` write does not leak `seen_tx_write = true`
+// to statements after the `if`, and `callee.creates` is recognized as compensated by `delete R by(k)`.
+// expect: ok
+subsystem S
+layer test
+
+system Core
+system Rail
+
+resource Account {
+    balance : int
+}
+
+resource Hold {
+    amount : int
+}
+
+action Rail.Charge() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action Core.CreateHold(amt: int) {
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Hold" {
+            let h = create Hold { amount: amt }
+        }
+    }
+}
+
+action Core.PayWithHold(amt: int, k: key) {
+    on ResourceUnavailable
+    on Timeout {
+        tx "ReleaseHold" {
+            delete Hold by(k)
+        }
+    }
+    on Ok {
+        call Core.CreateHold(amt)
+        call Rail.Charge()
+    }
+}
+
+action Core.SkipOrNotify(a: Account, skip: bool) -> int {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        if skip {
+            tx "MarkSkipped" locks(a) {
+                a.balance = 0
+            }
+            return 0
+        }
+        call Rail.Charge()
+        return 1
+    }
+}

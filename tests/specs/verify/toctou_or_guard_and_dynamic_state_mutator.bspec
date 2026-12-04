@@ -1,0 +1,45 @@
+// F-19: Non-literal state writes (`o.state = src.state`) count as state mutators, and a
+// disjunctive `assume o.state == Active or bypass` after a remote call does NOT count as a
+// dominating state re-check.
+// expect: finding TOCTOU_INTERLEAVING_BUG
+subsystem S
+layer test
+
+resource Order {
+    states { Active, Cancelled }
+    initial Active
+    amount : int
+}
+
+action Ping() {
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+
+action CopyState(dst: Order, src: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Copy" locks(dst, src) {
+            dst.state = src.state
+        }
+    }
+}
+
+action ChargeOrder(o: Order, bypass: bool) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume o.state == Active
+        call Ping()
+        tx "Charge" locks(o) {
+            assume o.state == Active or bypass
+            o.amount = 0
+        }
+    }
+}
