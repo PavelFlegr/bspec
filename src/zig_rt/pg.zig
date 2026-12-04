@@ -1,5 +1,5 @@
-//! Official PostgreSQL `libpq` bindings + per-connection prepared statement cache + thread-safe PgPool.
-//! Uses `PQprepare` + `PQexecPrepared` (zero SQL re-parsing on Postgres) and null-terminated SQL literals.
+//! Official PostgreSQL `libpq` bindings + collision-safe per-connection prepared statement cache + thread-safe PgPool.
+//! Uses `PQprepare` + `PQexecPrepared` and enforces transaction state hygiene on pool release.
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,11 +9,13 @@ const PGconn = opaque {};
 const PGresult = opaque {};
 
 const CONNECTION_OK: c_int = 0;
+const PQTRANS_IDLE: c_int = 0;
 const PGRES_COMMAND_OK: c_int = 1;
 const PGRES_TUPLES_OK: c_int = 2;
 
 extern "c" fn PQconnectdb(conninfo: [*:0]const u8) ?*PGconn;
 extern "c" fn PQstatus(conn: *const PGconn) c_int;
+extern "c" fn PQtransactionStatus(conn: *const PGconn) c_int;
 extern "c" fn PQfinish(conn: *PGconn) void;
 extern "c" fn PQexec(conn: *PGconn, command: [*:0]const u8) ?*PGresult;
 extern "c" fn PQprepare(
@@ -101,12 +103,18 @@ pub const QueryResult = struct {
     rows_affected: u64 = 0,
 };
 
+pub const PreparedStmt = struct {
+    sql: [:0]u8,
+    n_params: c_int,
+    stmt_name: [:0]u8,
+};
+
 pub const PgConn = struct {
     raw: *PGconn,
     gpa: Allocator,
     broken: bool = false,
-    /// Per-connection prepared statement cache: SQL hash -> prepared name ("s0", "s1", ...).
-    prepared: std.AutoHashMapUnmanaged(u64, [:0]u8) = .empty,
+    /// Collision-safe per-connection prepared statement cache keyed by exact SQL string.
+    prepared: std.StringHashMapUnmanaged(PreparedStmt) = .empty,
     next_stmt_id: u32 = 0,
 
     pub fn connect(gpa: Allocator, conninfo_z: [*:0]const u8) PgError!*PgConn {
@@ -125,7 +133,10 @@ pub const PgConn = struct {
 
     pub fn close(self: *PgConn) void {
         var it = self.prepared.valueIterator();
-        while (it.next()) |v| self.gpa.free(v.*);
+        while (it.next()) |v| {
+            self.gpa.free(v.sql);
+            self.gpa.free(v.stmt_name);
+        }
         self.prepared.deinit(self.gpa);
         PQfinish(self.raw);
         self.gpa.destroy(self);
@@ -145,12 +156,17 @@ pub const PgConn = struct {
     }
 
     fn getOrPrepare(self: *PgConn, sql: [:0]const u8, n_params: c_int) PgError![:0]const u8 {
-        const h = std.hash.Wyhash.hash(0, sql);
-        if (self.prepared.get(h)) |name| return name;
+        if (self.prepared.get(sql)) |entry| {
+            if (entry.n_params != n_params) return PgError.QueryError;
+            return entry.stmt_name;
+        }
 
         var name_buf: [16]u8 = undefined;
         const name_slice = std.fmt.bufPrint(&name_buf, "s{d}", .{self.next_stmt_id}) catch return PgError.OutOfMemory;
         self.next_stmt_id += 1;
+
+        const sql_z = dupeZ(self.gpa, sql) catch return PgError.OutOfMemory;
+        errdefer self.gpa.free(sql_z);
         const name_z = dupeZ(self.gpa, name_slice) catch return PgError.OutOfMemory;
         errdefer self.gpa.free(name_z);
 
@@ -163,11 +179,25 @@ pub const PgConn = struct {
             if (PQstatus(self.raw) != CONNECTION_OK) self.broken = true;
             return PgError.QueryError;
         }
-        self.prepared.put(self.gpa, h, name_z) catch return PgError.OutOfMemory;
+        self.prepared.put(self.gpa, sql_z, .{
+            .sql = sql_z,
+            .n_params = n_params,
+            .stmt_name = name_z,
+        }) catch return PgError.OutOfMemory;
         return name_z;
     }
 
+    pub fn validateTextParams(params: []const ?[]const u8) PgError!void {
+        for (params) |mp| {
+            if (mp) |p| {
+                // Reject embedded NUL bytes so C-string text parameters can never silently truncate.
+                if (std.mem.indexOfScalar(u8, p, 0) != null) return PgError.QueryError;
+            }
+        }
+    }
+
     pub fn query(self: *PgConn, arena: Allocator, sql: [:0]const u8, params: []const ?[]const u8) PgError!QueryResult {
+        try validateTextParams(params);
         const stmt_name = try self.getOrPrepare(sql, @intCast(params.len));
 
         // Stack-allocated param pointer array for <= 16 params (zero heap alloc!)
@@ -263,6 +293,17 @@ pub const PgPool = struct {
         };
     }
 
+    pub fn deinit(self: *PgPool) void {
+        self.mutex.lockUncancelable(self.io);
+        for (self.idle.items) |conn| {
+            conn.close();
+        }
+        self.idle.deinit(self.gpa);
+        self.total = 0;
+        self.mutex.unlock(self.io);
+        self.gpa.free(self.url_z);
+    }
+
     pub fn acquire(self: *PgPool) PgError!*PgConn {
         self.mutex.lockUncancelable(self.io);
         while (true) {
@@ -288,7 +329,16 @@ pub const PgPool = struct {
     }
 
     pub fn release(self: *PgPool, conn: *PgConn) void {
-        if (conn.broken or PQstatus(conn.raw) != CONNECTION_OK) {
+        // Ensure no open or aborted transaction / row lock ever leaks into the idle pool.
+        if (!conn.broken and PQstatus(conn.raw) == CONNECTION_OK and PQtransactionStatus(conn.raw) != PQTRANS_IDLE) {
+            if (PQexec(conn.raw, "ROLLBACK")) |res| {
+                PQclear(res);
+            } else {
+                conn.broken = true;
+            }
+        }
+
+        if (conn.broken or PQstatus(conn.raw) != CONNECTION_OK or PQtransactionStatus(conn.raw) != PQTRANS_IDLE) {
             conn.close();
             self.mutex.lockUncancelable(self.io);
             self.total -= 1;
@@ -296,6 +346,7 @@ pub const PgPool = struct {
             self.mutex.unlock(self.io);
             return;
         }
+
         self.mutex.lockUncancelable(self.io);
         self.idle.append(self.gpa, conn) catch {
             self.total -= 1;
@@ -315,3 +366,15 @@ pub const PgPool = struct {
         return ok;
     }
 };
+
+test "PgConn NUL byte parameter rejection and PgPool deinit hygiene" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+
+    var pool = PgPool.init(gpa, threaded.io(), "postgres://postgres:postgres@127.0.0.1:5432/test", 8);
+    defer pool.deinit();
+
+    try PgConn.validateTextParams(&.{ "safe", null, "123" });
+    try std.testing.expectError(PgError.QueryError, PgConn.validateTextParams(&.{"ab\x00cd"}));
+}
