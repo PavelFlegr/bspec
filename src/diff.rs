@@ -122,20 +122,18 @@ fn diff_resources(old: &Spec, new: &Spec, out: &mut Vec<BreakingChange>) {
             }
         }
         diff_state_maps(or, nr, out);
-        if let Some(old_initial) = effective_initial_state(or) {
-            let new_initial = effective_initial_state(nr);
-            if new_initial != Some(old_initial) {
-                out.push(change(
-                    "BREAKING_CHANGED_INITIAL_STATE",
-                    &or.name,
-                    format!(
-                        "Resource '{}' initial state changed from '{}' to '{}'.",
-                        or.name,
-                        old_initial,
-                        new_initial.map_or("<none>", |s| s.as_str())
-                    ),
-                ));
-            }
+        let (old_initial, new_initial) = (effective_initial_state(or), effective_initial_state(nr));
+        if old_initial != new_initial {
+            out.push(change(
+                "BREAKING_CHANGED_INITIAL_STATE",
+                &or.name,
+                format!(
+                    "Resource '{}' initial state changed from '{}' to '{}'.",
+                    or.name,
+                    old_initial.map_or("<none>", |s| s.as_str()),
+                    new_initial.map_or("<none>", |s| s.as_str())
+                ),
+            ));
         }
         for of in &or.fields {
             match nr.fields.iter().find(|f| f.name == of.name) {

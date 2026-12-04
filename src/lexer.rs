@@ -287,9 +287,16 @@ impl<'a> Lexer<'a> {
         if c == b'"' {
             self.advance();
             let start = self.pos;
+            let mut bad_ctrl: Option<u8> = None;
             while let Some(ch) = self.peek() {
                 if ch == b'"' || ch == b'\n' {
                     break;
+                }
+                if ch == b'\r' && matches!(self.peek_next(), None | Some(b'\n')) {
+                    break;
+                }
+                if (ch < 0x20 || ch == 0x7F) && bad_ctrl.is_none() {
+                    bad_ctrl = Some(ch);
                 }
                 self.advance();
             }
@@ -298,7 +305,14 @@ impl<'a> Lexer<'a> {
                 .to_string();
             let kind = if self.peek() == Some(b'"') {
                 self.advance();
-                TokenKind::Str(text)
+                if let Some(ctrl) = bad_ctrl {
+                    TokenKind::Error(format!(
+                        "control character U+{:04X} is not allowed in string literal",
+                        ctrl as u32
+                    ))
+                } else {
+                    TokenKind::Str(text)
+                }
             } else {
                 TokenKind::Error("unterminated string literal".to_string())
             };

@@ -12,6 +12,8 @@
 use std::collections::HashMap;
 
 const MAX_PARSE_DEPTH: usize = 128;
+pub const MAX_OPENAPI_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOC_NODES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocValue {
@@ -87,6 +89,23 @@ fn upsert_entry(entries: &mut Vec<(String, DocValue)>, key: String, val: DocValu
     }
 }
 
+/// Total `DocValue` nodes in `root` (iterative so deep trees never blow the call stack).
+/// Charged against `node_budget` whenever an anchor is stored or an `*alias` is cloned so
+/// exponential alias-expansion bombs fail immediately before allocating millions of nodes.
+fn count_doc_nodes(root: &DocValue) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        count += 1;
+        match v {
+            DocValue::Array(items) => stack.extend(items.iter()),
+            DocValue::Object(entries) => stack.extend(entries.iter().map(|(_, ev)| ev)),
+            DocValue::Null | DocValue::Bool(_) | DocValue::Number(_) | DocValue::Str(_) => {}
+        }
+    }
+    count
+}
+
 fn percent_decode(input: &str) -> Option<String> {
     if !input.contains('%') {
         return Some(input.to_string());
@@ -120,6 +139,12 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Parses `raw` as strict RFC 8259 JSON if `force_json` is true (or if it starts with `{`/`[`
 /// and succeeds as JSON), otherwise as YAML 1.2.
 pub fn parse_openapi_doc(raw: &str, force_json: bool) -> Result<DocValue, String> {
+    if raw.len() > MAX_OPENAPI_BYTES {
+        return Err(format!(
+            "OpenAPI input exceeds maximum size of {} bytes",
+            MAX_OPENAPI_BYTES
+        ));
+    }
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     if force_json {
         return parse_json(raw);
@@ -136,7 +161,19 @@ pub fn parse_openapi_doc(raw: &str, force_json: bool) -> Result<DocValue, String
 /* ==================== Strict RFC 8259 JSON Parser ==================== */
 
 pub fn parse_json(src: &str) -> Result<DocValue, String> {
-    let mut p = JsonParser { src, bytes: src.as_bytes(), pos: 0, depth: 0 };
+    if src.len() > MAX_OPENAPI_BYTES {
+        return Err(format!(
+            "JSON input exceeds maximum size of {} bytes",
+            MAX_OPENAPI_BYTES
+        ));
+    }
+    let mut p = JsonParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+        depth: 0,
+        node_budget: MAX_DOC_NODES,
+    };
     p.skip_ws();
     let val = p.parse_value()?;
     p.skip_ws();
@@ -151,6 +188,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    node_budget: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -185,6 +223,10 @@ impl<'a> JsonParser<'a> {
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(self.err("JSON nesting too deep"));
         }
+        self.node_budget = self
+            .node_budget
+            .checked_sub(1)
+            .ok_or_else(|| self.err("JSON document exceeds maximum node limit"))?;
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
@@ -194,7 +236,10 @@ impl<'a> JsonParser<'a> {
             Some(b'f') => self.expect_kw(b"false", DocValue::Bool(false)),
             Some(b'n') => self.expect_kw(b"null", DocValue::Null),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(self.err(&format!("unexpected character '{}'", c as char))),
+            Some(_) => {
+                let ch = self.src[self.pos..].chars().next().unwrap_or('?');
+                Err(self.err(&format!("unexpected character '{}'", ch)))
+            }
             None => Err(self.err("unexpected end of JSON input")),
         }
     }
@@ -384,6 +429,12 @@ impl<'a> JsonParser<'a> {
 /* ==================== OpenAPI YAML 1.2 Parser ==================== */
 
 pub fn parse_yaml(src: &str) -> Result<DocValue, String> {
+    if src.len() > MAX_OPENAPI_BYTES {
+        return Err(format!(
+            "YAML input exceeds maximum size of {} bytes",
+            MAX_OPENAPI_BYTES
+        ));
+    }
     let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let mut p = YamlParser {
         src,
@@ -392,6 +443,7 @@ pub fn parse_yaml(src: &str) -> Result<DocValue, String> {
         line: 1,
         col: 1,
         depth: 0,
+        node_budget: MAX_DOC_NODES,
         anchors: HashMap::new(),
     };
     p.skip_preamble()?;
@@ -416,6 +468,7 @@ struct CursorState {
     pos: usize,
     line: usize,
     col: usize,
+    node_budget: usize,
 }
 
 struct YamlParser<'a> {
@@ -425,18 +478,33 @@ struct YamlParser<'a> {
     line: usize,
     col: usize,
     depth: usize,
+    node_budget: usize,
     anchors: HashMap<String, DocValue>,
 }
 
 impl<'a> YamlParser<'a> {
     fn save(&self) -> CursorState {
-        CursorState { pos: self.pos, line: self.line, col: self.col }
+        CursorState {
+            pos: self.pos,
+            line: self.line,
+            col: self.col,
+            node_budget: self.node_budget,
+        }
     }
 
     fn restore(&mut self, st: CursorState) {
         self.pos = st.pos;
         self.line = st.line;
         self.col = st.col;
+        self.node_budget = st.node_budget;
+    }
+
+    fn take_nodes(&mut self, count: usize) -> Result<(), String> {
+        self.node_budget = self
+            .node_budget
+            .checked_sub(count)
+            .ok_or_else(|| self.err("YAML document exceeds maximum node limit"))?;
+        Ok(())
     }
 
     fn err(&self, msg: &str) -> String {
@@ -502,7 +570,10 @@ impl<'a> YamlParser<'a> {
                 self.advance_char();
                 Ok(())
             }
-            Some(other) => Err(self.err(&format!("unexpected trailing character '{}'", other as char))),
+            Some(other) => {
+                let ch = self.src[self.pos..].chars().next().unwrap_or(other as char);
+                Err(self.err(&format!("unexpected trailing character '{}'", ch)))
+            }
         }
     }
 
@@ -641,16 +712,78 @@ impl<'a> YamlParser<'a> {
         Ok(out)
     }
 
-    fn register_anchor(&mut self, anchor: Option<String>, val: &DocValue) {
+    fn register_anchor(&mut self, anchor: Option<String>, val: &DocValue) -> Result<(), String> {
         if let Some(name) = anchor {
+            self.take_nodes(count_doc_nodes(val))?;
             self.anchors.insert(name, val.clone());
+        }
+        Ok(())
+    }
+
+    fn expand_alias(&mut self, name: &str) -> Result<DocValue, String> {
+        let needed = {
+            let target = self
+                .anchors
+                .get(name)
+                .ok_or_else(|| self.err(&format!("unknown YAML alias '*{}'", name)))?;
+            count_doc_nodes(target)
+        };
+        self.take_nodes(needed)?;
+        Ok(self.anchors.get(name).unwrap().clone())
+    }
+
+    fn collect_merge_value(
+        &self,
+        val: DocValue,
+        merged_entries: &mut Vec<(String, DocValue)>,
+    ) -> Result<(), String> {
+        match val {
+            DocValue::Object(m) => {
+                for (mk, mv) in m {
+                    if !merged_entries.iter().any(|(ek, _)| ek == &mk) {
+                        merged_entries.push((mk, mv));
+                    }
+                }
+                Ok(())
+            }
+            DocValue::Array(arr) => {
+                for item in arr {
+                    match item {
+                        DocValue::Object(m) => {
+                            for (mk, mv) in m {
+                                if !merged_entries.iter().any(|(ek, _)| ek == &mk) {
+                                    merged_entries.push((mk, mv));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(self.err(
+                                "YAML merge key '<<' sequence items must be mappings",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(self.err(
+                "YAML merge key '<<' value must be a mapping or sequence of mappings",
+            )),
         }
     }
 
     /// Parses a block node starting at indentation `expected_indent` (either at column 1 of a
     /// line or inline after `- ` at column `expected_indent + 1`).
     fn parse_block_node(&mut self, expected_indent: usize) -> Result<DocValue, String> {
+        self.parse_block_node_with_min_indent(expected_indent, expected_indent)
+    }
+
+    fn parse_block_node_with_min_indent(
+        &mut self,
+        expected_indent: usize,
+        min_continuation_indent: usize,
+    ) -> Result<DocValue, String> {
         self.deepen(|p| {
+            p.take_nodes(1)?;
             let indent = p.advance_to_line_content()?;
             if p.at_doc_end_or_eof() || indent < expected_indent {
                 return Ok(DocValue::Null);
@@ -662,17 +795,17 @@ impl<'a> YamlParser<'a> {
                 p.skip_blank_and_comments()?;
                 if p.at_doc_end_or_eof() {
                     let v = DocValue::Null;
-                    p.register_anchor(anchor, &v);
+                    p.register_anchor(anchor, &v)?;
                     return Ok(v);
                 }
                 let next_indent = p.current_line_indent()?;
-                if next_indent < indent {
+                if next_indent < min_continuation_indent {
                     let v = DocValue::Null;
-                    p.register_anchor(anchor, &v);
+                    p.register_anchor(anchor, &v)?;
                     return Ok(v);
                 }
                 let val = p.parse_block_node(next_indent)?;
-                p.register_anchor(anchor, &val);
+                p.register_anchor(anchor, &val)?;
                 return Ok(val);
             }
 
@@ -683,7 +816,7 @@ impl<'a> YamlParser<'a> {
             } else {
                 p.parse_inline_value(indent)?
             };
-            p.register_anchor(anchor, &val);
+            p.register_anchor(anchor, &val)?;
             Ok(val)
         })
     }
@@ -703,13 +836,22 @@ impl<'a> YamlParser<'a> {
 
     fn parse_block_seq(&mut self, seq_indent: usize) -> Result<DocValue, String> {
         let mut items = Vec::new();
+        // On entry from `parse_block_node`, the cursor is already positioned at the first `-`,
+        // possibly after a same-line `&anchor` or `!!tag` whose logical indent is `seq_indent`.
+        let mut first_entry = true;
         loop {
             let saved = self.save();
-            let indent = self.advance_to_line_content()?;
+            let indent = if first_entry {
+                first_entry = false;
+                seq_indent
+            } else {
+                self.advance_to_line_content()?
+            };
             if self.at_doc_end_or_eof() || indent != seq_indent || !self.is_seq_dash() {
                 self.restore(saved);
                 break;
             }
+            self.take_nodes(1)?;
             self.advance_char(); // '-'
             self.skip_hspace();
             if matches!(self.peek(), None | Some(b'\r' | b'\n' | b'#')) {
@@ -727,7 +869,7 @@ impl<'a> YamlParser<'a> {
                 }
             } else {
                 let item_indent = self.col - 1;
-                items.push(self.parse_block_node(item_indent)?);
+                items.push(self.parse_block_node_with_min_indent(item_indent, seq_indent + 1)?);
             }
         }
         Ok(DocValue::Array(items))
@@ -736,13 +878,15 @@ impl<'a> YamlParser<'a> {
     fn parse_block_map(&mut self, map_indent: usize) -> Result<DocValue, String> {
         let mut entries: Vec<(String, DocValue)> = Vec::new();
         let mut merged_entries: Vec<(String, DocValue)> = Vec::new();
-        let mut first_inline = self.col - 1 == map_indent && self.col > 1;
+        // On entry from `parse_block_node`, the cursor is already positioned at the first key,
+        // even when a leading `&anchor`, `!tag`, or `- ` shifted `self.col` past `map_indent + 1`.
+        let mut first_entry = true;
 
         loop {
             let saved = self.save();
-            let indent = if first_inline {
-                first_inline = false;
-                self.col - 1
+            let indent = if first_entry {
+                first_entry = false;
+                map_indent
             } else {
                 self.advance_to_line_content()?
             };
@@ -754,6 +898,7 @@ impl<'a> YamlParser<'a> {
                 self.restore(saved);
                 break;
             };
+            self.take_nodes(1)?;
             self.skip_hspace();
             let anchor = self.parse_optional_anchor_and_tag()?;
             self.skip_hspace();
@@ -777,30 +922,10 @@ impl<'a> YamlParser<'a> {
             } else {
                 self.parse_inline_value(map_indent)?
             };
-            self.register_anchor(anchor, &val);
+            self.register_anchor(anchor, &val)?;
 
             if !is_quoted && key == "<<" {
-                match val {
-                    DocValue::Object(m) => {
-                        for (mk, mv) in m {
-                            if !merged_entries.iter().any(|(ek, _)| ek == &mk) {
-                                merged_entries.push((mk, mv));
-                            }
-                        }
-                    }
-                    DocValue::Array(arr) => {
-                        for item in arr {
-                            if let DocValue::Object(m) = item {
-                                for (mk, mv) in m {
-                                    if !merged_entries.iter().any(|(ek, _)| ek == &mk) {
-                                        merged_entries.push((mk, mv));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    other => upsert_entry(&mut entries, key, other),
-                }
+                self.collect_merge_value(val, &mut merged_entries)?;
             } else {
                 upsert_entry(&mut entries, key, val);
             }
@@ -824,16 +949,17 @@ impl<'a> YamlParser<'a> {
         Ok(yes)
     }
 
-    /// Scans a mapping key followed by `:`. Restores cursor and returns `Ok(None)` if no
-    /// mapping `:` follows on this line.
+    /// Scans a single-line implicit mapping key followed by `:`. Restores cursor and returns
+    /// `Ok(None)` if a newline occurs inside a quoted scalar or if no valid mapping `:` follows.
     fn try_scan_map_key(&mut self, in_flow: bool) -> Result<Option<(String, bool)>, String> {
         let saved = self.save();
         match self.peek() {
             Some(b'"') => {
-                // Single-line check so multi-line quoted scalars aren't mistaken unless `:` follows.
-                if let Ok(s) = self.parse_double_quoted() {
+                if let Some(s) = self.try_parse_single_line_double_quoted()? {
                     self.skip_hspace();
-                    if self.peek() == Some(b':') {
+                    if self.peek() == Some(b':')
+                        && (in_flow || matches!(self.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n')))
+                    {
                         self.advance_char();
                         return Ok(Some((s, true)));
                     }
@@ -842,9 +968,11 @@ impl<'a> YamlParser<'a> {
                 Ok(None)
             }
             Some(b'\'') => {
-                if let Ok(s) = self.parse_single_quoted() {
+                if let Some(s) = self.try_parse_single_line_single_quoted() {
                     self.skip_hspace();
-                    if self.peek() == Some(b':') {
+                    if self.peek() == Some(b':')
+                        && (in_flow || matches!(self.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n')))
+                    {
                         self.advance_char();
                         return Ok(Some((s, true)));
                     }
@@ -890,11 +1018,7 @@ impl<'a> YamlParser<'a> {
             Some(b'*') => {
                 self.advance_char();
                 let name = self.read_anchor_name()?;
-                let target = self
-                    .anchors
-                    .get(&name)
-                    .cloned()
-                    .ok_or_else(|| self.err(&format!("unknown YAML alias '*{}'", name)))?;
+                let target = self.expand_alias(&name)?;
                 self.consume_eol_and_comment()?;
                 target
             }
@@ -959,6 +1083,7 @@ impl<'a> YamlParser<'a> {
 
     fn parse_flow_value(&mut self) -> Result<DocValue, String> {
         self.deepen(|p| {
+            p.take_nodes(1)?;
             p.skip_flow_ws();
             let anchor = p.parse_optional_anchor_and_tag()?;
             p.skip_flow_ws();
@@ -966,10 +1091,7 @@ impl<'a> YamlParser<'a> {
                 Some(b'*') => {
                     p.advance_char();
                     let name = p.read_anchor_name()?;
-                    p.anchors
-                        .get(&name)
-                        .cloned()
-                        .ok_or_else(|| p.err(&format!("unknown YAML alias '*{}'", name)))?
+                    p.expand_alias(&name)?
                 }
                 Some(b'{') => p.parse_flow_map()?,
                 Some(b'[') => p.parse_flow_seq()?,
@@ -992,7 +1114,7 @@ impl<'a> YamlParser<'a> {
                 }
                 None => return Err(p.err("unexpected end of input inside flow collection")),
             };
-            p.register_anchor(anchor, &val);
+            p.register_anchor(anchor, &val)?;
             Ok(val)
         })
     }
@@ -1007,9 +1129,16 @@ impl<'a> YamlParser<'a> {
                 return Ok(DocValue::Array(items));
             }
             // Compact single-pair mapping inside flow sequence (`[ a: 1 ]`) or standard flow value.
-            if let Some((key, _)) = self.try_scan_map_key(true)? {
+            if let Some((key, is_quoted)) = self.try_scan_map_key(true)? {
+                self.take_nodes(1)?;
                 let v = self.parse_flow_value()?;
-                items.push(DocValue::Object(vec![(key, v)]));
+                if !is_quoted && key == "<<" {
+                    let mut merged = Vec::new();
+                    self.collect_merge_value(v, &mut merged)?;
+                    items.push(DocValue::Object(merged));
+                } else {
+                    items.push(DocValue::Object(vec![(key, v)]));
+                }
             } else {
                 items.push(self.parse_flow_value()?);
             }
@@ -1030,22 +1159,28 @@ impl<'a> YamlParser<'a> {
     fn parse_flow_map(&mut self) -> Result<DocValue, String> {
         self.advance_char(); // '{'
         let mut entries = Vec::new();
+        let mut merged_entries = Vec::new();
         loop {
             self.skip_flow_ws();
             if self.peek() == Some(b'}') {
                 self.advance_char();
-                return Ok(DocValue::Object(entries));
+                break;
             }
-            let Some((key, _)) = self.try_scan_map_key(true)? else {
+            let Some((key, is_quoted)) = self.try_scan_map_key(true)? else {
                 return Err(self.err("expected 'key: value' in flow mapping"));
             };
+            self.take_nodes(1)?;
             self.skip_flow_ws();
             let val = if matches!(self.peek(), Some(b',' | b'}')) {
                 DocValue::Null
             } else {
                 self.parse_flow_value()?
             };
-            upsert_entry(&mut entries, key, val);
+            if !is_quoted && key == "<<" {
+                self.collect_merge_value(val, &mut merged_entries)?;
+            } else {
+                upsert_entry(&mut entries, key, val);
+            }
             self.skip_flow_ws();
             match self.peek() {
                 Some(b',') => {
@@ -1053,11 +1188,105 @@ impl<'a> YamlParser<'a> {
                 }
                 Some(b'}') => {
                     self.advance_char();
-                    return Ok(DocValue::Object(entries));
+                    break;
                 }
                 _ => return Err(self.err("expected ',' or '}' in flow mapping")),
             }
         }
+        for (mk, mv) in merged_entries {
+            if !entries.iter().any(|(ek, _)| ek == &mk) {
+                entries.push((mk, mv));
+            }
+        }
+        Ok(DocValue::Object(entries))
+    }
+
+    fn try_parse_single_line_single_quoted(&mut self) -> Option<String> {
+        self.advance_char(); // '\''
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if matches!(b, b'\r' | b'\n') {
+                return None;
+            }
+            let ch = self.advance_char()?;
+            if ch == '\'' {
+                if self.peek() == Some(b'\'') {
+                    self.advance_char();
+                    out.push('\'');
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+
+    fn try_parse_single_line_double_quoted(&mut self) -> Result<Option<String>, String> {
+        let start_line = self.line;
+        self.advance_char(); // '"'
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if matches!(b, b'\r' | b'\n') {
+                return Ok(None);
+            }
+            let ch = self.advance_char().unwrap();
+            if ch == '"' {
+                return Ok((self.line == start_line).then_some(out));
+            }
+            if ch == '\\' {
+                if matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    return Ok(None);
+                }
+                let esc = self.advance_char().unwrap();
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    '0' => out.push('\0'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'x' => {
+                        let Ok(code) = self.read_hex_digits(2) else { return Ok(None) };
+                        let Some(decoded) = char::from_u32(code) else { return Ok(None) };
+                        out.push(decoded);
+                    }
+                    'u' => {
+                        let Ok(cp) = self.read_hex_digits(4) else { return Ok(None) };
+                        let decoded = if (0xD800..=0xDBFF).contains(&cp) {
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                self.advance_char();
+                                self.advance_char();
+                                let Ok(lo) = self.read_hex_digits(4) else { return Ok(None) };
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Ok(None);
+                                }
+                                0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
+                            } else {
+                                return Ok(None);
+                            }
+                        } else {
+                            cp
+                        };
+                        let Some(c) = char::from_u32(decoded) else { return Ok(None) };
+                        out.push(c);
+                    }
+                    'U' => {
+                        let Ok(code) = self.read_hex_digits(8) else { return Ok(None) };
+                        let Some(decoded) = char::from_u32(code) else { return Ok(None) };
+                        out.push(decoded);
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(None)
     }
 
     fn parse_single_quoted(&mut self) -> Result<String, String> {

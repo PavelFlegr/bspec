@@ -254,17 +254,19 @@ impl<'a, 's> Parser<'a, 's> {
                     let ikey = self.parse_optional_idem_key()?;
                     if self.cur.kind == TokenKind::Action {
                         let mut a = self.parse_action()?;
-                        a.idempotent = true;
-                        if a.idempotency_key.is_none() {
-                            a.idempotency_key = ikey;
+                        if a.idempotent {
+                            return Err(self.err(a.loc, "duplicate 'idempotent' clause"));
                         }
+                        a.idempotent = true;
+                        a.idempotency_key = ikey;
                         self.spec.actions.push(a);
                     } else if self.cur.kind == TokenKind::Event {
                         let mut e = self.parse_event()?;
-                        e.idempotent = true;
-                        if e.idempotency_key.is_none() {
-                            e.idempotency_key = ikey;
+                        if e.idempotent {
+                            return Err(self.err(e.loc, "duplicate 'idempotent' clause"));
                         }
+                        e.idempotent = true;
+                        e.idempotency_key = ikey;
                         self.spec.events.push(e);
                     } else {
                         return Err(self.err(self.cur.loc, "expected 'action' or 'event' after 'idempotent'"));
@@ -379,18 +381,22 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn parse_call_modifiers(&mut self, initial_best_effort: bool) -> Result<(u32, bool), String> {
-        let mut retries = 0u32;
+        let mut retries: Option<u32> = None;
         let mut best_effort = initial_best_effort;
         loop {
             if self.cur.kind == TokenKind::Retries {
-                retries = self.parse_optional_retries()?;
+                let rloc = self.cur.loc;
+                if retries.is_some() {
+                    return Err(self.err(rloc, "duplicate 'retries' clause"));
+                }
+                retries = Some(self.parse_optional_retries()?);
             } else if self.eat(&TokenKind::BestEffort) {
                 best_effort = true;
             } else {
                 break;
             }
         }
-        Ok((retries, best_effort))
+        Ok((retries.unwrap_or(0), best_effort))
     }
 
     fn parse_optional_retries(&mut self) -> Result<u32, String> {
@@ -646,16 +652,27 @@ impl<'a, 's> Parser<'a, 's> {
             let mut declared_faults = Vec::new();
             let mut calls = Vec::new();
             loop {
-                if self.eat(&TokenKind::Idempotent) {
-                    idempotent = true;
-                    if let Some(k) = self.parse_optional_idem_key()? {
-                        idempotency_key = Some(k);
+                if self.cur.kind == TokenKind::Idempotent {
+                    let iloc = self.cur.loc;
+                    self.advance();
+                    if idempotent {
+                        return Err(self.err(iloc, "duplicate 'idempotent' clause"));
                     }
+                    idempotent = true;
+                    idempotency_key = self.parse_optional_idem_key()?;
                 } else if self.cur.kind == TokenKind::Serialized {
+                    let sloc = self.cur.loc;
+                    if distributed_lock.is_some() {
+                        return Err(self.err(sloc, "duplicate 'serialized' clause"));
+                    }
                     distributed_lock = self.parse_optional_distributed_lock(&name)?;
                 } else if self.eat(&TokenKind::BestEffort) {
                     best_effort = true;
                 } else if self.cur.kind == TokenKind::TimeoutKw {
+                    let tloc = self.cur.loc;
+                    if timeout_ms.is_some() {
+                        return Err(self.err(tloc, "duplicate 'timeout' clause"));
+                    }
                     timeout_ms = self.parse_optional_timeout_ms()?;
                 } else if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "http") {
                     self.parse_http_clause(&mut http_method, &mut http_path)?;
@@ -815,7 +832,12 @@ impl<'a, 's> Parser<'a, 's> {
                     }
                 }
                 self.expect(&TokenKind::RBrace)?;
-            } else if self.eat(&TokenKind::Initial) {
+            } else if self.cur.kind == TokenKind::Initial {
+                let iloc = self.cur.loc;
+                self.advance();
+                if initial_state.is_some() {
+                    return Err(self.err(iloc, "duplicate 'initial' clause"));
+                }
                 initial_state = Some(self.expect_ident()?);
             } else if self.cur.kind == TokenKind::Index || self.cur.kind == TokenKind::Unique {
                 indexes.push(self.parse_index_decl()?);
@@ -1355,16 +1377,27 @@ impl<'a, 's> Parser<'a, 's> {
         let mut declared_faults = Vec::new();
         let mut calls = Vec::new();
         loop {
-            if self.eat(&TokenKind::Idempotent) {
-                idempotent = true;
-                if let Some(k) = self.parse_optional_idem_key()? {
-                    idempotency_key = Some(k);
+            if self.cur.kind == TokenKind::Idempotent {
+                let iloc = self.cur.loc;
+                self.advance();
+                if idempotent {
+                    return Err(self.err(iloc, "duplicate 'idempotent' clause"));
                 }
+                idempotent = true;
+                idempotency_key = self.parse_optional_idem_key()?;
             } else if self.cur.kind == TokenKind::Serialized {
+                let sloc = self.cur.loc;
+                if distributed_lock.is_some() {
+                    return Err(self.err(sloc, "duplicate 'serialized' clause"));
+                }
                 distributed_lock = self.parse_optional_distributed_lock(&name)?;
             } else if self.eat(&TokenKind::BestEffort) {
                 best_effort = true;
             } else if self.cur.kind == TokenKind::TimeoutKw {
+                let tloc = self.cur.loc;
+                if timeout_ms.is_some() {
+                    return Err(self.err(tloc, "duplicate 'timeout' clause"));
+                }
                 timeout_ms = self.parse_optional_timeout_ms()?;
             } else if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "http") {
                 self.parse_http_clause(&mut http_method, &mut http_path)?;
@@ -1412,12 +1445,19 @@ impl<'a, 's> Parser<'a, 's> {
         let mut distributed_lock = None;
         let mut calls = Vec::new();
         loop {
-            if self.eat(&TokenKind::Idempotent) {
-                idempotent = true;
-                if let Some(k) = self.parse_optional_idem_key()? {
-                    idempotency_key = Some(k);
+            if self.cur.kind == TokenKind::Idempotent {
+                let iloc = self.cur.loc;
+                self.advance();
+                if idempotent {
+                    return Err(self.err(iloc, "duplicate 'idempotent' clause"));
                 }
+                idempotent = true;
+                idempotency_key = self.parse_optional_idem_key()?;
             } else if self.cur.kind == TokenKind::Serialized {
+                let sloc = self.cur.loc;
+                if distributed_lock.is_some() {
+                    return Err(self.err(sloc, "duplicate 'serialized' clause"));
+                }
                 distributed_lock = self.parse_optional_distributed_lock(&name)?;
             } else if self.cur.kind == TokenKind::Calls {
                 calls.extend(self.parse_optional_calls()?);

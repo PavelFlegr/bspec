@@ -166,14 +166,23 @@ fn resolve_loaded_or_exit(path: &str, parsed: &ast::Spec, layer: Option<&str>) -
 /// Resolves a single target view (`target_layer` or the sole leaf view) and, when
 /// `target_layer` is `None`, also sema-checks every inner layer view so broken ancestor
 /// layers are caught consistently across `check`, `compile`, and `optimize`.
-fn resolve_single_view_or_exit(path: &str, parsed: &ast::Spec, target_layer: Option<&str>) -> ast::Spec {
-    let mut view_spec = parsed.clone();
-    if let Err(errs) = layers::resolve_layers(path, &mut view_spec, target_layer) {
-        for e in errs {
-            eprintln_lossy!("{}", e);
+/// Returns `(pre_sema_view, sema_checked_view, target_layer_idx)` so callers that rewrite or
+/// render AST headers (`optimize`) never inherit body-only calls/spawns synthesized by `sema`.
+fn resolve_single_view_full_or_exit(
+    path: &str,
+    parsed: &ast::Spec,
+    target_layer: Option<&str>,
+) -> (ast::Spec, ast::Spec, usize) {
+    let mut pre_sema = parsed.clone();
+    let target_idx = match layers::resolve_layers(path, &mut pre_sema, target_layer) {
+        Ok(idx) => idx,
+        Err(errs) => {
+            for e in errs {
+                eprintln_lossy!("{}", e);
+            }
+            process::exit(EXIT_ERROR);
         }
-        process::exit(EXIT_ERROR);
-    }
+    };
     let mut view_errors = ViewErrors::default();
     let mut view_idx = 0usize;
     if target_layer.is_none() {
@@ -185,7 +194,8 @@ fn resolve_single_view_or_exit(path: &str, parsed: &ast::Spec, target_layer: Opt
             }
         }
     }
-    if let Err(errs) = sema::sema_check(path, &mut view_spec) {
+    let mut checked = pre_sema.clone();
+    if let Err(errs) = sema::sema_check(path, &mut checked) {
         view_errors.add_view(view_idx, errs);
     }
     let messages = view_errors.into_messages();
@@ -195,7 +205,26 @@ fn resolve_single_view_or_exit(path: &str, parsed: &ast::Spec, target_layer: Opt
         }
         process::exit(EXIT_ERROR);
     }
-    view_spec
+    (pre_sema, checked, target_idx)
+}
+
+fn resolve_single_view_or_exit(path: &str, parsed: &ast::Spec, target_layer: Option<&str>) -> ast::Spec {
+    resolve_single_view_full_or_exit(path, parsed, target_layer).1
+}
+
+/// Finds the `SubsystemDecl` belonging to `target_idx` (checking `target_idx` first, then
+/// walking up `parent_idx` ancestors in the refinement chain, and finally falling back to an
+/// unattached `layer_idx: None` subsystem, without ever leaking a sibling layer's subsystem).
+fn subsystem_for_layer(spec: &ast::Spec, target_idx: usize) -> Option<&ast::SubsystemDecl> {
+    let mut cur = Some(target_idx);
+    for _ in 0..=spec.layers.len() {
+        let Some(idx) = cur else { break };
+        if let Some(sub) = spec.subsystems.iter().find(|s| s.layer_idx == Some(idx)) {
+            return Some(sub);
+        }
+        cur = spec.layers.get(idx).and_then(|l| l.parent_idx);
+    }
+    spec.subsystems.iter().find(|s| s.layer_idx.is_none())
 }
 
 /// Names of the layers a spec declares (none for an unlayered spec).
@@ -477,10 +506,16 @@ fn verify_for_optimize(label: &str, spec: &ast::Spec) -> Vec<verify::VerifyFindi
     verify::verify_spec_collect(label, spec, verify::VerifyOptions { scope: 3, json_mode: false })
 }
 
-/// Checks an optimized spec and returns its findings. The rewrites are heuristics, so the
-/// result is refused (exit 1) if it fails semantic checks or changes what a flow does.
-fn check_rewritten_spec(label: &str, original: &ast::Spec, spec: &mut ast::Spec) -> Vec<verify::VerifyFinding> {
-    if let Err(errs) = sema::sema_check(label, spec) {
+/// Checks an optimized view (`opt_pre_sema` vs `orig_pre_sema`, both prior to `sema_check`
+/// header synthesis) and returns its verification findings, exiting 1 if semantic checks fail
+/// or if the rewrite alters a flow's meaning.
+fn check_rewritten_view(
+    label: &str,
+    orig_pre_sema: &ast::Spec,
+    opt_pre_sema: &ast::Spec,
+) -> Vec<verify::VerifyFinding> {
+    let mut opt_checked = opt_pre_sema.clone();
+    if let Err(errs) = sema::sema_check(label, &mut opt_checked) {
         eprintln_lossy!("error: optimization rejected: the rewritten spec fails semantic checks:");
         for e in errs {
             eprintln_lossy!("  {}", e);
@@ -489,7 +524,7 @@ fn check_rewritten_spec(label: &str, original: &ast::Spec, spec: &mut ast::Spec)
     }
     // The verifier only sees what it reports; also refuse rewrites that change what a flow
     // does (an effect dropped, reordered or moved to another row, a lost lock).
-    let problems = optimize::rewrite_problems(original, spec);
+    let problems = optimize::rewrite_problems(orig_pre_sema, opt_pre_sema);
     if !problems.is_empty() {
         eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
         for p in problems {
@@ -497,7 +532,7 @@ fn check_rewritten_spec(label: &str, original: &ast::Spec, spec: &mut ast::Spec)
         }
         process::exit(1);
     }
-    verify_for_optimize(label, spec)
+    verify_for_optimize(label, &opt_checked)
 }
 
 fn main() {
@@ -604,7 +639,8 @@ fn run_command() {
             }
         }
         let label = paths[0].clone();
-        let spec = resolve_single_view_or_exit(&label, &raw_spec, target_layer.as_deref());
+        let (_, spec, target_idx) =
+            resolve_single_view_full_or_exit(&label, &raw_spec, target_layer.as_deref());
         let findings = verify::verify_spec_collect(
             &label,
             &spec,
@@ -622,7 +658,7 @@ fn run_command() {
             process::exit(1);
         }
         let pkg = pkg_name
-            .or_else(|| spec.subsystems.first().map(|s| s.name.clone()))
+            .or_else(|| subsystem_for_layer(&spec, target_idx).map(|s| s.name.clone()))
             .unwrap_or_else(|| "bspecgen".to_string());
         let compiled_files =
             codegen_zig::compile_to_zig(&spec, Path::new(&out_dir), &pkg).map(|r| r.files);
@@ -672,22 +708,13 @@ fn run_command() {
         };
         let old_parsed = load_or_exit(old_path);
         let new_parsed = load_or_exit(new_path);
-        let (old_view, new_view) = match target_layer.as_deref() {
-            None => (None, None),
-            Some(layer) => {
-                let in_old = layers_present(&old_parsed).iter().any(|l| l == layer);
-                let in_new = layers_present(&new_parsed).iter().any(|l| l == layer);
-                if !in_old && !in_new {
-                    eprintln_lossy!("{}: layer error: unknown layer '{}'", new_path, layer);
-                    process::exit(EXIT_ERROR);
-                }
-                let ov = if is_unlayered(&old_parsed) && !in_old { None } else { Some(layer) };
-                let nv = if is_unlayered(&new_parsed) && !in_new { None } else { Some(layer) };
-                (ov, nv)
-            }
-        };
-        let old_spec = resolve_single_view_or_exit(old_path, &old_parsed, old_view);
-        let new_spec = resolve_single_view_or_exit(new_path, &new_parsed, new_view);
+        let (old_spec, new_spec) = resolve_migrate_views_or_exit(
+            old_path,
+            &old_parsed,
+            new_path,
+            &new_parsed,
+            target_layer.as_deref(),
+        );
         let mig = diff::generate_migration_sql(&old_spec, &new_spec);
         if let Some(ref dir) = out_file {
             let out_path = Path::new(dir);
@@ -819,34 +846,134 @@ fn run_command() {
             usage_error("--in-place cannot be used on a spec with `import` statements (use --out <file>)");
         }
         let label = paths[0].clone();
-        let mut spec = resolve_single_view_or_exit(&label, &raw_spec, target_layer.as_deref());
-        let original = spec.clone();
-        // Verifying the original does not depend on the rewrite: it runs on its own thread
-        // while the rewrite is made, checked and verified, so `optimize` takes about as long
-        // as one `check` instead of two.
-        let (before, changes, after) = std::thread::scope(|scope| {
-            let original_findings = std::thread::Builder::new()
-                .name("bspec-verify-original".to_string())
-                .stack_size(deep_stack::PIPELINE_STACK_BYTES)
-                .spawn_scoped(scope, || verify_for_optimize(&label, &original))
-                .expect("failed to spawn the verifier thread");
-            let changes = optimize::optimize_spec(&mut spec);
-            // An unchanged spec has the original's findings (compared by value, not by
-            // `changes`, in case a pass rewrites something without listing it).
-            let unchanged = changes.is_empty() && spec == original;
-            let after = if unchanged { None } else { Some(check_rewritten_spec(&label, &original, &mut spec)) };
-            let before = original_findings.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let after = after.unwrap_or_else(|| before.clone());
-            (before, changes, after)
-        });
-        let introduced = optimize::findings_introduced(&before, &after);
-        if !introduced.is_empty() {
-            eprintln_lossy!("error: optimization rejected: it introduces {} new finding(s):", introduced.len());
-            for f in introduced {
-                eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
+        let (orig_pre_sema, orig_checked, target_idx) =
+            resolve_single_view_full_or_exit(&label, &raw_spec, target_layer.as_deref());
+
+        let (before, changes, after, rendered_candidate) = if target_layer.is_some() {
+            let mut opt_pre_sema = orig_pre_sema.clone();
+            let (before, changes, after) = std::thread::scope(|scope| {
+                let original_findings = std::thread::Builder::new()
+                    .name("bspec-verify-original".to_string())
+                    .stack_size(deep_stack::PIPELINE_STACK_BYTES)
+                    .spawn_scoped(scope, || verify_for_optimize(&label, &orig_checked))
+                    .expect("failed to spawn the verifier thread");
+                let changes = optimize::optimize_spec(&mut opt_pre_sema);
+                let unchanged = changes.is_empty() && opt_pre_sema == orig_pre_sema;
+                let after = if unchanged {
+                    None
+                } else {
+                    Some(check_rewritten_view(&label, &orig_pre_sema, &opt_pre_sema))
+                };
+                let before = original_findings
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                let after = after.unwrap_or_else(|| before.clone());
+                (before, changes, after)
+            });
+            let introduced = optimize::findings_introduced(&before, &after);
+            if !introduced.is_empty() {
+                eprintln_lossy!(
+                    "error: optimization rejected: it introduces {} new finding(s):",
+                    introduced.len()
+                );
+                for f in introduced {
+                    eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
+                }
+                process::exit(1);
             }
-            process::exit(1);
-        }
+            (before, changes, after, OptRenderSource::FlattenedView(opt_pre_sema, target_idx))
+        } else {
+            let inner_layers = inner_layer_names(&raw_spec);
+            let mut raw_opt = raw_spec.clone();
+            let (before, changes, after, inner_before_map) = std::thread::scope(|scope| {
+                let original_findings = std::thread::Builder::new()
+                    .name("bspec-verify-original".to_string())
+                    .stack_size(deep_stack::PIPELINE_STACK_BYTES)
+                    .spawn_scoped(scope, || verify_for_optimize(&label, &orig_checked))
+                    .expect("failed to spawn the verifier thread");
+                let changes = optimize::optimize_spec(&mut raw_opt);
+                let unchanged = changes.is_empty() && raw_opt == raw_spec;
+                let mut inner_before_map: HashMap<String, Vec<verify::VerifyFinding>> = HashMap::new();
+                let after = if unchanged {
+                    None
+                } else {
+                    let raw_problems = optimize::rewrite_problems(&raw_spec, &raw_opt);
+                    if !raw_problems.is_empty() {
+                        eprintln_lossy!(
+                            "error: optimization rejected: it changes the meaning of {} flow(s):",
+                            raw_problems.len()
+                        );
+                        for p in raw_problems {
+                            eprintln_lossy!("  {}", p);
+                        }
+                        process::exit(1);
+                    }
+                    for inner in &inner_layers {
+                        let inner_label = format!("{} [layer={}]", label, inner);
+                        let mut orig_inner_pre = raw_spec.clone();
+                        layers::resolve_layers(&inner_label, &mut orig_inner_pre, Some(inner))
+                            .expect("inner layer already validated");
+                        let mut orig_inner_checked = orig_inner_pre.clone();
+                        sema::sema_check(&inner_label, &mut orig_inner_checked)
+                            .expect("inner layer already sema-checked");
+                        let inner_before = verify_for_optimize(&inner_label, &orig_inner_checked);
+
+                        let mut opt_inner_pre = raw_opt.clone();
+                        if let Err(errs) = layers::resolve_layers(&inner_label, &mut opt_inner_pre, Some(inner)) {
+                            eprintln_lossy!(
+                                "error: optimization rejected: rewritten inner layer '{}' fails layer resolution:",
+                                inner
+                            );
+                            for e in errs {
+                                eprintln_lossy!("  {}", e);
+                            }
+                            process::exit(1);
+                        }
+                        let inner_after = check_rewritten_view(&inner_label, &orig_inner_pre, &opt_inner_pre);
+                        let inner_intro = optimize::findings_introduced(&inner_before, &inner_after);
+                        if !inner_intro.is_empty() {
+                            eprintln_lossy!(
+                                "error: optimization rejected: it introduces {} new finding(s) in inner layer '{}':",
+                                inner_intro.len(),
+                                inner
+                            );
+                            for f in inner_intro {
+                                eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
+                            }
+                            process::exit(1);
+                        }
+                        inner_before_map.insert(inner.clone(), inner_before);
+                    }
+
+                    let mut opt_leaf_pre = raw_opt.clone();
+                    if let Err(errs) = layers::resolve_layers(&label, &mut opt_leaf_pre, None) {
+                        eprintln_lossy!("error: optimization rejected: rewritten spec fails layer resolution:");
+                        for e in errs {
+                            eprintln_lossy!("  {}", e);
+                        }
+                        process::exit(1);
+                    }
+                    Some(check_rewritten_view(&label, &orig_pre_sema, &opt_leaf_pre))
+                };
+                let before = original_findings
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                let after = after.unwrap_or_else(|| before.clone());
+                (before, changes, after, inner_before_map)
+            });
+            let introduced = optimize::findings_introduced(&before, &after);
+            if !introduced.is_empty() {
+                eprintln_lossy!(
+                    "error: optimization rejected: it introduces {} new finding(s):",
+                    introduced.len()
+                );
+                for f in introduced {
+                    eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
+                }
+                process::exit(1);
+            }
+            (before, changes, after, OptRenderSource::MultiLayer(raw_opt, inner_before_map))
+        };
 
         if let Some(dest) = out_file.as_deref().or_else(|| in_place.then_some(label.as_str())) {
             let skip_in_place_write = in_place && changes.is_empty() && target_layer.is_none();
@@ -854,7 +981,7 @@ fn run_command() {
                 let rendered = render_optimized_spec_or_exit(
                     &label,
                     &raw_spec,
-                    &spec,
+                    rendered_candidate,
                     target_layer.as_deref(),
                     &before,
                 );
@@ -1042,32 +1169,77 @@ fn run_command() {
     process::exit(status);
 }
 
+/// Resolves the `(old_spec, new_spec)` pair for `bspec-rs migrate [--layer <L>]`, resolving a
+/// side that lacks `<L>` at `<L>`'s nearest ancestor in that side (matching `diff --layer <L>`).
+fn resolve_migrate_views_or_exit(
+    old_path: &str,
+    old_parsed: &ast::Spec,
+    new_path: &str,
+    new_parsed: &ast::Spec,
+    target_layer: Option<&str>,
+) -> (ast::Spec, ast::Spec) {
+    let Some(layer) = target_layer else {
+        let old_spec = resolve_single_view_or_exit(old_path, old_parsed, None);
+        let new_spec = resolve_single_view_or_exit(new_path, new_parsed, None);
+        return (old_spec, new_spec);
+    };
+    let in_old = layers_present(old_parsed).iter().any(|l| l == layer);
+    let in_new = layers_present(new_parsed).iter().any(|l| l == layer);
+    if !in_old && !in_new {
+        eprintln_lossy!("{}: layer error: unknown layer '{}'", new_path, layer);
+        process::exit(EXIT_ERROR);
+    }
+
+    let resolve_side = |path: &str, side: &ast::Spec, other: &ast::Spec, has_layer: bool| -> ast::Spec {
+        if has_layer {
+            let view = (!is_unlayered(side)).then_some(layer);
+            return resolve_single_view_or_exit(path, side, view);
+        }
+        if is_unlayered(side) {
+            return resolve_single_view_or_exit(path, side, None);
+        }
+        if let Some(ancestor) = nearest_ancestor_in(other, layer, &layers_for_pairing(side)) {
+            return resolve_single_view_or_exit(path, side, Some(&ancestor));
+        }
+        match leaf_views(side).as_slice() {
+            [whole] => resolve_single_view_or_exit(path, side, whole.as_deref()),
+            _ => ast::Spec::default(),
+        }
+    };
+
+    let old_spec = resolve_side(old_path, old_parsed, new_parsed, in_old);
+    let new_spec = resolve_side(new_path, new_parsed, old_parsed, in_new);
+    (old_spec, new_spec)
+}
+
+enum OptRenderSource {
+    MultiLayer(ast::Spec, HashMap<String, Vec<verify::VerifyFinding>>),
+    FlattenedView(ast::Spec, usize),
+}
+
 /// Renders an optimized `.bspec` file (preserving multi-layer structure when `target_layer` is
-/// `None` and no imports were flattened, or flattening the chosen `--layer` view otherwise),
-/// and verifies that the rendered text parses, resolves, passes sema, and introduces no findings.
+/// `None` even when imports were inlined, or flattening the chosen `--layer` view otherwise),
+/// and verifies that the rendered text parses, resolves, passes sema, and introduces no findings
+/// in any inner or leaf layer.
 fn render_optimized_spec_or_exit(
     label: &str,
     raw_spec: &ast::Spec,
-    resolved_optimized: &ast::Spec,
+    source: OptRenderSource,
     target_layer: Option<&str>,
     before_findings: &[verify::VerifyFinding],
 ) -> String {
-    let rendered = if target_layer.is_none() && raw_spec.imports.is_empty() {
-        let mut raw_opt = raw_spec.clone();
-        optimize::optimize_spec(&mut raw_opt);
-        let problems = optimize::rewrite_problems(raw_spec, &raw_opt);
-        if !problems.is_empty() {
-            eprintln_lossy!("error: optimization rejected: it changes the meaning of {} flow(s):", problems.len());
-            for p in problems {
-                eprintln_lossy!("  {}", p);
-            }
-            process::exit(1);
+    let (rendered, mut inner_before_map) = match source {
+        OptRenderSource::MultiLayer(mut raw_opt, inner_before_map) => {
+            // All imported files were already merged into `raw_opt` by `load_file_recursive`;
+            // clear `imports` on the self-contained `--out` artifact so re-checking it does
+            // not double-load imported declarations while preserving every layer.
+            raw_opt.imports.clear();
+            (report::render_bspec(&raw_opt), inner_before_map)
         }
-        report::render_bspec(&raw_opt)
-    } else {
-        let mut flattened = resolved_optimized.clone();
-        flatten_spec_to_single_layer(&mut flattened, target_layer);
-        report::render_bspec(&flattened)
+        OptRenderSource::FlattenedView(mut view_opt, target_idx) => {
+            flatten_spec_to_single_layer(&mut view_opt, target_layer, target_idx);
+            (report::render_bspec(&view_opt), HashMap::new())
+        }
     };
 
     let mut reparsed = ast::Spec::default();
@@ -1076,15 +1248,40 @@ fn render_optimized_spec_or_exit(
         process::exit(1);
     }
     for inner in inner_layer_names(&reparsed) {
-        if let Err(errs) = resolve_and_check_view(label, &reparsed, Some(&inner)) {
-            eprintln_lossy!("error: optimization rejected: rendered inner layer '{}' fails semantic checks:", inner);
-            for e in errs {
-                eprintln_lossy!("  {}", e);
+        let reparsed_inner = match resolve_and_check_view(label, &reparsed, Some(&inner)) {
+            Ok(v) => v,
+            Err(errs) => {
+                eprintln_lossy!(
+                    "error: optimization rejected: rendered inner layer '{}' fails semantic checks:",
+                    inner
+                );
+                for e in errs {
+                    eprintln_lossy!("  {}", e);
+                }
+                process::exit(1);
+            }
+        };
+        let before_inner = inner_before_map.entry(inner.clone()).or_insert_with(|| {
+            let inner_label = format!("{} [layer={}]", label, inner);
+            let orig_inner = resolve_and_check_view(&inner_label, raw_spec, Some(&inner))
+                .expect("inner layer already validated");
+            verify_for_optimize(&inner_label, &orig_inner)
+        });
+        let after_inner = verify_for_optimize(label, &reparsed_inner);
+        let introduced_inner = optimize::findings_introduced(before_inner, &after_inner);
+        if !introduced_inner.is_empty() {
+            eprintln_lossy!(
+                "error: optimization rejected: rendered inner layer '{}' introduces {} new finding(s):",
+                inner,
+                introduced_inner.len()
+            );
+            for f in introduced_inner {
+                eprintln_lossy!("  [{}] {}: {}", f.kind, f.subject, f.message);
             }
             process::exit(1);
         }
     }
-    let verified_view = match resolve_and_check_view(label, &reparsed, None) {
+    let verified_view = match resolve_and_check_view(label, &reparsed, target_layer) {
         Ok(v) => v,
         Err(errs) => {
             eprintln_lossy!("error: optimization rejected: rendered spec fails semantic checks:");
@@ -1106,8 +1303,10 @@ fn render_optimized_spec_or_exit(
     rendered
 }
 
-fn flatten_spec_to_single_layer(spec: &mut ast::Spec, layer_name: Option<&str>) {
+fn flatten_spec_to_single_layer(spec: &mut ast::Spec, layer_name: Option<&str>, target_idx: usize) {
     let loc = ast::SrcLoc { line: 1, col: 1, file: 0 };
+    let chosen_sub = subsystem_for_layer(spec, target_idx).cloned();
+    spec.imports.clear();
     spec.layers = match layer_name {
         Some(name) => vec![ast::LayerDecl {
             name: name.to_string(),
@@ -1124,9 +1323,13 @@ fn flatten_spec_to_single_layer(spec: &mut ast::Spec, layer_name: Option<&str>) 
             is_implicit: true,
         }],
     };
-    for sub in &mut spec.subsystems {
-        sub.layer_idx = Some(0);
-    }
+    spec.subsystems = match chosen_sub {
+        Some(mut sub) => {
+            sub.layer_idx = layer_name.map(|_| 0);
+            vec![sub]
+        }
+        None => Vec::new(),
+    };
     spec.delegates.clear();
     spec.refine_resources.clear();
     spec.refine_actions.clear();

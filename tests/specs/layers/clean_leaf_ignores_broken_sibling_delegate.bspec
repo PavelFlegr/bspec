@@ -1,0 +1,19 @@
+// Checking `--layer clean_leaf` verifies only `clean_leaf` and its ancestors, so a broken
+// `delegate` block in a sibling leaf must not reject `clean_leaf`.
+// args: --layer clean_leaf
+// expect: ok
+layer base
+resource Order {
+    states { Open }
+    initial Open
+}
+action Ship(o: Order) {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok
+}
+layer clean_leaf refines base
+layer broken_leaf refines base
+delegate to nonexistent { action Ship { InvalidState } }
+delegate to base { action Ship { InvalidState } }

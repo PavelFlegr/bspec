@@ -252,3 +252,86 @@ fn import_openapi_rejects_invalid_system_names_and_cyclic_refs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn import_openapi_handles_colliding_path_shapes_flow_merges_and_rejects_alias_bombs() {
+    let dir = std::env::temp_dir().join(format!("bspec-openapi-collide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml_path = dir.join("collide.yaml");
+    let out_bspec = dir.join("collide.bspec");
+
+    let yaml = r#"
+openapi: "3.1.0"
+components:
+  parameters:
+    IdBase: &id_base
+      in: path
+      schema: { allOf: [{ type: string }] }
+paths:
+  /v1/items/{id}:
+    get:
+      operationId: getItemById
+      parameters:
+        - { <<: *id_base, name: id }
+      responses:
+        "200": { description: ok }
+  /v1/items/{item_id}:
+    get:
+      operationId: getItemByAltId
+      parameters:
+        - &alt_p name: item_id
+          <<: *id_base
+      responses:
+        "200": { description: ok }
+    delete:
+      operationId: deleteItemByAltId
+      parameters:
+        - *alt_p
+      responses:
+        "204": { description: deleted }
+"#;
+    std::fs::write(&yaml_path, yaml).unwrap();
+
+    let import = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "import-openapi",
+            "--system",
+            "Shop",
+            yaml_path.to_str().unwrap(),
+            "--out",
+            out_bspec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(import.status.code(), Some(0), "{}", String::from_utf8_lossy(&import.stderr));
+
+    let generated = std::fs::read_to_string(&out_bspec).unwrap();
+    assert!(generated.contains("// note: omitted duplicate http GET \"/v1/items/{item_id}\""), "{generated}");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .arg("check")
+        .arg(&out_bspec)
+        .output()
+        .unwrap();
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "generated bspec failed check:\n{generated}\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Billion Laughs YAML alias bomb exits 2 cleanly in milliseconds.
+    let bomb_path = dir.join("bomb.yaml");
+    let mut bomb = String::from("a0: &a0 [x, x]\n");
+    for i in 1..=22 {
+        bomb.push_str(&format!("a{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+    }
+    std::fs::write(&bomb_path, bomb).unwrap();
+    let bomb_out = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args(["import-openapi", "--system", "Shop", bomb_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bomb_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bomb_out.stderr).contains("node limit"));
+}
