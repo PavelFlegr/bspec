@@ -137,22 +137,21 @@ pub fn check_sat_with(binary: &Path, solver: &Solver, work_budget: usize) -> Sat
         return SatResult::Unknown;
     };
     let timeout_ms = query_timeout_ms(work_budget);
-    log_query(|| format!("{}{}", query.script(), smtlib::END_QUERY));
+    let script = query.script();
+    log_query(|| format!("(push 1)\n{}(pop 1)\n", script));
     let answer = Z3Process::with_session(binary, |z3| {
-        z3.set_timeout(timeout_ms)?;
-        let mut answer = check_in_scope(z3, &query, &query.script(), timeout_ms)?;
-        if let Answer::SatOutsideI64 = answer {
+        z3.run_query(script.len(), timeout_ms, |z3| {
+            let answer = check_in_scope(z3, &query, &script, timeout_ms)?;
+            let Answer::SatOutsideI64 = answer else { return Ok(answer) };
             // z3 may give a variable the formula leaves (nearly) free a value outside i64,
             // which the verifier cannot use. Ask again for a model inside i64; without one the
             // query is undecided (the built-in solver only finds i64 models and gives up too).
-            answer = match check_in_scope(z3, &query, &query.within_i64_script(), timeout_ms)? {
+            Ok(match check_in_scope(z3, &query, &query.within_i64_script(), timeout_ms)? {
                 // SAT, only not within i64.
                 Answer::Unsat => Answer::SatOutsideI64,
                 within_i64 => within_i64,
-            };
-        }
-        z3.send(smtlib::END_QUERY)?;
-        Ok(answer)
+            })
+        })
     });
     let mut model = match answer {
         Ok(Answer::Sat(model)) => model,

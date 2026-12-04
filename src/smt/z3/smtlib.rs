@@ -1,15 +1,11 @@
 //! SMT-LIB2 text for one query, and the parsing of z3's model values.
 //!
-//! Every query runs in its own `(push 1)` ... `(pop 1)` scope of the long-lived z3 process,
-//! declaring only the variables its assertions use (the verifier allocates thousands per
-//! flow, most of them unused by any one query).
+//! A query declares only the variables its assertions use (the verifier allocates thousands
+//! per flow, most of them unused by any one query).
 
 use std::fmt::Write as _;
 
 use super::super::{BoolExpr, LinExpr, Model};
-
-/// Closes a query's scope, dropping its declarations and assertions.
-pub const END_QUERY: &str = "(pop 1)\n";
 
 /// Commands sent once to a new z3 process.
 pub const SESSION_SETUP: &str = "(set-option :print-success false)\n(set-option :produce-models true)\n(set-logic QF_LIA)\n";
@@ -48,9 +44,9 @@ impl<'a> Query<'a> {
     }
 
     /// Opens the query's scope, declares and asserts, and asks `(check-sat)`.
+    /// Declares and asserts, and asks `(check-sat)`. Sent into a fresh scope (see `process`).
     pub fn script(&self) -> String {
         let mut out = String::with_capacity(64 * (self.assertions.len() + 4));
-        out.push_str("(push 1)\n");
         for &b in &self.used_bools {
             let _ = writeln!(out, "(declare-const b{} Bool)", b);
         }

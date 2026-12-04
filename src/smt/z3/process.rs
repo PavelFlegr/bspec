@@ -37,6 +37,10 @@ pub enum Failure {
     Broken(String),
 }
 
+/// See `Z3Process::run_query`. Measured on the queries of fuzzed specs: from about 50 KB the
+/// one-off solver is faster, and below it the reset costs more than it saves.
+const ISOLATE_QUERY_BYTES: usize = 64 * 1024;
+
 /// How often a waiting query looks at the job's deadline and cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(5);
 
@@ -108,8 +112,40 @@ impl Z3Process {
         written.map_err(|e| Failure::Broken(format!("writing to z3: {}", e)))
     }
 
+    /// Runs one query (`body`) in a fresh scope with z3's time limit `timeout_ms`, leaving
+    /// nothing of it behind.
+    ///
+    /// Queries normally run between `(push 1)` and `(pop 1)`, which costs nearly nothing. But
+    /// after a push z3 solves with its incremental core, skipping the preprocessing it does
+    /// for a one-off problem, and on large queries that is several times slower (a 1.6 MB
+    /// query: 8 s vs 2 s). So a query whose text is at least `ISOLATE_QUERY_BYTES` long runs
+    /// alone between two `(reset)`s instead, which costs a few milliseconds.
+    pub fn run_query<T>(&mut self, script_len: usize, timeout_ms: u64, body: impl FnOnce(&mut Self) -> Result<T, Failure>) -> Result<T, Failure> {
+        let isolated = script_len >= ISOLATE_QUERY_BYTES;
+        if isolated {
+            self.reset()?;
+        }
+        self.set_timeout(timeout_ms)?;
+        if !isolated {
+            self.send("(push 1)\n")?;
+        }
+        let result = body(self)?;
+        if isolated {
+            self.reset()?;
+        } else {
+            self.send("(pop 1)\n")?;
+        }
+        Ok(result)
+    }
+
+    /// Clears everything, options included, and sets the session up again.
+    fn reset(&mut self) -> Result<(), Failure> {
+        self.timeout_ms = None;
+        self.send(&format!("(reset)\n{}", SESSION_SETUP))
+    }
+
     /// Sets z3's per-query time limit, unless it already is `timeout_ms`.
-    pub fn set_timeout(&mut self, timeout_ms: u64) -> Result<(), Failure> {
+    fn set_timeout(&mut self, timeout_ms: u64) -> Result<(), Failure> {
         if self.timeout_ms != Some(timeout_ms) {
             self.send(&format!("(set-option :timeout {})\n", timeout_ms))?;
             self.timeout_ms = Some(timeout_ms);

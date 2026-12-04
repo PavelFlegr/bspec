@@ -386,3 +386,24 @@ fn z3_and_builtin_agree_on_fuzzing_harness_queries() {
     }
     assert!(disagreements.is_empty(), "{} disagreements:\n{}", disagreements.len(), disagreements.join("\n"));
 }
+
+#[test]
+fn large_queries_run_isolated_and_the_session_continues() {
+    let Ok(binary) = locate_z3() else { return };
+    // A chain x_{i+1} == x_i + 1 over 3000 variables (~150 KB of text, over the size from
+    // which a query runs between resets): x_last - x_0 is exactly 2999.
+    let count = 3000;
+    let xs: Vec<LinExpr> = (0..count).map(LinExpr::var).collect();
+    let chain: Vec<BoolExpr> = (1..count).map(|i| BoolExpr::eq_lin(&xs[i], &xs[i - 1].add_constant(1))).collect();
+    let with_gap = |gap: i64| {
+        let mut assertions = chain.clone();
+        assertions.push(BoolExpr::eq_lin(&xs[count - 1], &xs[0].add_constant(gap)));
+        assertions
+    };
+    let SatResult::Sat(model) = z3_answer(&binary, 0, count, &with_gap(2999)) else { panic!("expected SAT") };
+    assert_eq!(model.ints[count - 1] - model.ints[0], 2999);
+    assert!(matches!(z3_answer(&binary, 0, count, &with_gap(3000)), SatResult::Unsat));
+    // The next small query gets a model again (the reset session was set up anew).
+    let SatResult::Sat(model) = z3_answer(&binary, 0, 1, &[BoolExpr::ge(&xs[0], &int(5))]) else { panic!("expected SAT") };
+    assert!(model.ints[0] >= 5);
+}
