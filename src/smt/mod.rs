@@ -351,12 +351,21 @@ pub struct Model {
     pub ints: Vec<i64>,
 }
 
+#[derive(Clone, Copy)]
+struct Scope {
+    bool_vars: usize,
+    int_vars: usize,
+    assertions: usize,
+    preferred: usize,
+}
+
 /// Incremental push/pop QF_LIA solver.
 pub struct Solver {
     num_bool_vars: usize,
     num_int_vars: usize,
     assertions: Vec<BoolExpr>,
-    scopes: Vec<(usize, usize, usize)>,
+    /// Per `push`: variable counts and lengths of `assertions` and `preferred` to restore.
+    scopes: Vec<Scope>,
     /// Preferred values of integer variables (see `prefer_value`).
     preferred: Vec<(usize, i64)>,
 }
@@ -373,7 +382,12 @@ impl Solver {
     }
 
     /// Asks the search to try `var == value` before anything else (in the order of these
-    /// calls). Not a constraint: the answer is the same, only the model found may differ.
+    /// calls). Not a constraint: only the model found may differ, never the answer. A
+    /// preference whose atoms cannot be represented (`x >= i64::MIN` is `i64::MIN - x <= 0`,
+    /// fine, but `x <= i64::MIN` overflows) or whose variable does not exist when checking
+    /// (created later, or dropped by `pop`) is ignored, and a search the preferences led to
+    /// give up (`Unknown`) is repeated without them. `pop` drops the preferences made since
+    /// the matching `push`.
     pub fn prefer_value(&mut self, var: usize, value: i64) {
         self.preferred.push((var, value));
     }
@@ -395,15 +409,20 @@ impl Solver {
     }
 
     pub fn push(&mut self) {
-        self.scopes
-            .push((self.num_bool_vars, self.num_int_vars, self.assertions.len()));
+        self.scopes.push(Scope {
+            bool_vars: self.num_bool_vars,
+            int_vars: self.num_int_vars,
+            assertions: self.assertions.len(),
+            preferred: self.preferred.len(),
+        });
     }
 
     pub fn pop(&mut self) {
-        if let Some((nb, ni, na)) = self.scopes.pop() {
-            self.num_bool_vars = nb;
-            self.num_int_vars = ni;
-            self.assertions.truncate(na);
+        if let Some(scope) = self.scopes.pop() {
+            self.num_bool_vars = scope.bool_vars;
+            self.num_int_vars = scope.int_vars;
+            self.assertions.truncate(scope.assertions);
+            self.preferred.truncate(scope.preferred);
         }
     }
 
@@ -415,6 +434,33 @@ impl Solver {
     /// before other ways of asking.
     pub fn check_sat_within(&self, work_budget: usize) -> SatResult {
         let work_budget = work_budget.min(MAX_SEARCH_WORK);
+        let preferred = self.representable_preferences();
+        match self.search(work_budget, &preferred) {
+            // Preferences only steer the search: one they led astray is redone without them.
+            SatResult::Unknown if !preferred.is_empty() && !cancellation::should_stop() => self.search(work_budget, &[]),
+            answer => answer,
+        }
+    }
+
+    /// The preferences `check_sat` can state: of existing variables, as atoms `x <= value` and
+    /// `x >= value` that do not overflow.
+    fn representable_preferences(&self) -> Vec<[BoolExpr; 2]> {
+        let mut atoms = Vec::new();
+        for &(var, value) in &self.preferred {
+            if var >= self.num_int_vars {
+                continue;
+            }
+            let (x, v) = (LinExpr::var(var), LinExpr::constant(value));
+            let pair = [BoolExpr::le(&x, &v), BoolExpr::ge(&x, &v)];
+            if pair.iter().all(|atom| !matches!(atom, BoolExpr::LeZero(l) if l.overflowed)) {
+                atoms.push(pair);
+            }
+        }
+        atoms
+    }
+
+    /// One CDCL(T) search over the assertions, deciding the `preferred` atoms first.
+    fn search(&self, work_budget: usize, preferred: &[[BoolExpr; 2]]) -> SatResult {
         if cancellation::should_stop() {
             return SatResult::Unknown;
         }
@@ -427,19 +473,12 @@ impl Solver {
             let lit = cnf.encode(a);
             cnf.add_clause(vec![lit]);
         }
-        let mut preferred = Vec::with_capacity(2 * self.preferred.len());
-        for &(var, value) in &self.preferred {
-            let x = LinExpr::var(var);
-            let v = LinExpr::constant(value);
-            for atom in [BoolExpr::le(&x, &v), BoolExpr::ge(&x, &v)] {
-                preferred.push(cnf.encode(&atom));
-            }
-        }
         if cnf.saw_overflow {
             return SatResult::Unknown;
         }
+        let preferred_literals = preferred.iter().flatten().map(|atom| cnf.encode(atom)).collect();
         let mut cnf = cnf.finish();
-        cnf.preferred = preferred;
+        cnf.preferred = preferred_literals;
         cdcl::solve(cnf, work_budget)
     }
 }
@@ -902,6 +941,88 @@ mod tests {
                 SatResult::Unknown => panic!("unexpected Unknown for {formula:?}"),
             }
         }
+    }
+
+    #[test]
+    fn unrepresentable_preference_leaves_the_answer_alone() {
+        // `x <= i64::MIN` overflows: the preference is ignored rather than answering Unknown.
+        for value in [i64::MIN, i64::MIN + 1, i64::MAX] {
+            let mut s = Solver::new();
+            let x = s.fresh_int();
+            s.assert(BoolExpr::ge(&LinExpr::var(x), &int(0)));
+            s.prefer_value(x, value);
+            let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT preferring {value}") };
+            assert!(m.ints[x] >= 0);
+        }
+    }
+
+    #[test]
+    fn pop_drops_the_preferences_of_its_scope() {
+        let mut s = Solver::new();
+        let x = s.fresh_int();
+        s.assert(BoolExpr::ge(&LinExpr::var(x), &int(0)));
+        s.push();
+        let y = s.fresh_int();
+        s.prefer_value(y, 5);
+        s.prefer_value(x, 7);
+        s.pop();
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert_eq!(m.ints.len(), 1);
+        // A preference made before its variable exists counts once it does, and only then.
+        let mut s = Solver::new();
+        s.prefer_value(0, 3);
+        assert!(matches!(s.check_sat(), SatResult::Sat(_)));
+        let x = s.fresh_int();
+        s.assert(BoolExpr::ge(&LinExpr::var(x), &int(0)));
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert_eq!(m.ints[x], 3);
+    }
+
+    #[test]
+    fn preferences_that_make_the_search_give_up_are_dropped() {
+        // Found by differential fuzzing: preferring these values led the integer search into
+        // coefficients it cannot handle (Unknown), while the plain search finds a model.
+        let lin = |terms: &[(usize, i64)], c: i64| {
+            terms.iter().fold(int(c), |e, &(v, k)| e.add(&LinExpr::var(v).scale(k)))
+        };
+        let le = |terms: &[(usize, i64)], c: i64| BoolExpr::LeZero(lin(terms, c));
+        let eq = |terms: &[(usize, i64)], c: i64| {
+            let negated: Vec<(usize, i64)> = terms.iter().map(|&(v, k)| (v, -k)).collect();
+            BoolExpr::and(vec![le(terms, c), le(&negated, -c)])
+        };
+        let not = BoolExpr::not;
+        let mut s = Solver::new();
+        let b: Vec<BoolExpr> = (0..3).map(|_| BoolExpr::Var(s.fresh_bool())).collect();
+        for _ in 0..3 {
+            s.fresh_int();
+        }
+        let big = 2305843009213693951;
+        let formulas = vec![
+            le(&[(0, 1)], -3),
+            le(&[(0, -1)], -3),
+            le(&[(1, 1)], -3),
+            le(&[(1, -1)], -3),
+            le(&[(2, 1)], -3),
+            le(&[(2, -1)], -3),
+            BoolExpr::and(vec![le(&[(1, 1), (2, big)], -3), le(&[(1, -1), (2, -big)], 3)]),
+            BoolExpr::or(vec![le(&[(1, 1)], -4), not(b[1].clone()), le(&[(0, 1), (1, -1), (2, 4)], -2)]),
+            BoolExpr::or(vec![le(&[(0, 1)], 6), not(b[2].clone())]),
+            b[0].clone(),
+            BoolExpr::or(vec![
+                le(&[(0, 999999937), (1, 3037000499), (2, -1)], -3),
+                not(le(&[(0, 2147483648), (1, 3), (2, 1)], -6)),
+                not(b[0].clone()),
+            ]),
+            BoolExpr::or(vec![b[2].clone(), not(eq(&[(0, 4), (1, -1), (2, -4)], 0))]),
+        ];
+        for f in &formulas {
+            s.assert(f.clone());
+        }
+        for (var, value) in [(2, -3), (2, -3), (1, -4), (1, -1), (2, 4), (1, 2), (1, -2)] {
+            s.prefer_value(var, value);
+        }
+        let SatResult::Sat(m) = s.check_sat() else { panic!("expected SAT") };
+        assert!(formulas.iter().all(|f| holds(f, &m)), "{m:?}");
     }
 }
 
