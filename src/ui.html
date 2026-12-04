@@ -226,6 +226,7 @@ let STATE = null;
 let ACTIVE_LAYER = null;
 let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'flow' | 'source'
 let ACTIVE_FLOW_ITEM = null; // 'act:<name>' | 'ev:<name>'
+let FLOW_MODE = 'business'; // 'business' | 'technical'
 let FLOW_CAM = { x: 0, y: 0, k: 1 };
 let GRAPH_SIM = { nodes: new Map(), systems: [], edges: [], raf: null, running: true, alpha: 0, layerKey: '', showLabels: false };
 let GRAPH_CAM = { x: 0, y: 0, k: 1 };
@@ -347,6 +348,7 @@ document.addEventListener('click', ev => {
     case 'flow-diagram': openFlowDiagramFor(d.key); break;
     case 'flow-modal': openFlowModal(d.kind, Number(d.id), d.title); break;
     case 'flow-item': ACTIVE_FLOW_ITEM = d.key; render(); break;
+    case 'flow-mode': FLOW_MODE = d.mode; render(); break;
     case 'delete-declaration': deleteDeclaration(d.path, d.what); break;
   }
 });
@@ -1793,6 +1795,224 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     </g>`);
 }
 
+function humanizeId(s) {
+  if (!s) return '';
+  return String(s)
+    .replace(/^.*\./, '')
+    .replace(/_/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/\b\w/g, c => c.toUpperCase())
+    .trim();
+}
+
+function humanizeQualified(s) {
+  if (!s) return '';
+  const parts = String(s).split('.');
+  if (parts.length === 2) return `${humanizeId(parts[0])}: ${humanizeId(parts[1])}`;
+  return humanizeId(s);
+}
+
+function humanizeExpr(expr) {
+  return String(expr || '')
+    .replace(/\b([a-zA-Z_]\w*)\.([a-zA-Z_]\w*)\b/g, (_, a, b) => `${humanizeId(b)}`)
+    .replace(/\s*==\s*/g, ' is ')
+    .replace(/\s*!=\s*/g, ' is not ')
+    .replace(/\s*>=\s*/g, ' ≥ ')
+    .replace(/\s*<=\s*/g, ' ≤ ')
+    .replace(/\band\b/g, 'and')
+    .replace(/\bor\b/g, 'or')
+    .replace(/_/g, ' ')
+    .trim();
+}
+
+function toBusinessSteps(stmts) {
+  const out = [];
+  const pushFlattened = list => {
+    for (const st of list || []) {
+      if (st.kind === 'tx') {
+        // Skip technical transaction & lock wrappers; keep business steps inside
+        pushFlattened(st.body);
+      } else if (st.kind === 'if') {
+        const thenB = toBusinessSteps(st.thenBody);
+        const elseB = toBusinessSteps(st.elseBody);
+        if (thenB.length || elseB.length) {
+          out.push({
+            kind: 'biz_if',
+            title: `${humanizeExpr(st.cond)}?`,
+            thenBody: thenB,
+            elseBody: elseB,
+          });
+        }
+      } else if (st.kind === 'let_call' || st.kind === 'call') {
+        const parts = (st.callee || '').split('.');
+        const sys = parts.length === 2 ? humanizeId(parts[0]) : 'External Service';
+        const act = humanizeId(parts[parts.length - 1]);
+        out.push({
+          kind: 'biz_step',
+          category: 'service',
+          badge: st.bestEffort ? `${sys} · Optional` : sys,
+          title: act,
+        });
+      } else if (st.kind === 'create' || st.kind === 'upsert') {
+        out.push({
+          kind: 'biz_step',
+          category: 'state',
+          badge: st.kind === 'upsert' ? 'Save Record' : 'New Record',
+          title: `${st.kind === 'upsert' ? 'Save' : 'Create'} ${humanizeId(st.res)}`,
+        });
+      } else if (st.kind === 'delete') {
+        out.push({
+          kind: 'biz_step',
+          category: 'state',
+          badge: 'Remove Record',
+          title: `Remove ${humanizeId(st.target)}`,
+        });
+      } else if (st.kind === 'spawn') {
+        out.push({
+          kind: 'biz_step',
+          category: 'event',
+          badge: 'Async Event',
+          title: `Emit ${humanizeId(st.event)}`,
+        });
+      } else if (st.kind === 'assign') {
+        const [lhsObj, lhsField] = (st.lhs || '').split('.');
+        // Skip low-level technical bookkeeping fields like holder_req_id / version / idempotency
+        if (lhsField && /(^id$|_id$|req_id|version|token|hash)/i.test(lhsField)) continue;
+        if (lhsField === 'state') {
+          out.push({
+            kind: 'biz_step',
+            category: 'state',
+            badge: 'Status Change',
+            title: `Mark ${humanizeId(lhsObj)} as ${humanizeId(st.rhs)}`,
+          });
+        } else if (st.rhs && /\-\s*1\b/.test(st.rhs)) {
+          out.push({
+            kind: 'biz_step',
+            category: 'state',
+            badge: 'Inventory',
+            title: `Decrease ${humanizeId(lhsField)}`,
+          });
+        } else if (st.rhs && /\+\s*1\b/.test(st.rhs)) {
+          out.push({
+            kind: 'biz_step',
+            category: 'state',
+            badge: 'Inventory',
+            title: `Restore ${humanizeId(lhsField)}`,
+          });
+        } else {
+          out.push({
+            kind: 'biz_step',
+            category: 'state',
+            badge: 'Update',
+            title: `Set ${humanizeId(lhsField)} = ${humanizeExpr(st.rhs)}`,
+          });
+        }
+      } else if (st.kind === 'assume') {
+        // Skip boilerplate non-negative / positive technical invariant guards inside tx
+        if (/available_seats\s*>=\s*0|price_cents\s*>\s*0|amount_cents\s*>\s*0/.test(st.expr || '')) continue;
+        out.push({
+          kind: 'biz_step',
+          category: 'rule',
+          badge: 'Business Rule',
+          title: `Require ${humanizeExpr(st.expr)}`,
+        });
+      } else if (st.kind === 'query') {
+        out.push({
+          kind: 'biz_step',
+          category: 'service',
+          badge: 'Lookup',
+          title: `Find ${humanizeId(st.res)}`,
+        });
+      } else if (st.kind === 'return') {
+        out.push({
+          kind: 'biz_step',
+          category: 'rule',
+          badge: 'Result',
+          title: `Return ${humanizeExpr(st.expr)}`,
+        });
+      }
+    }
+  };
+  pushFlattened(stmts);
+  return out;
+}
+
+function measureBizStep(st) {
+  if (st.kind === 'biz_if') {
+    const condW = Math.max(168, Math.min(280, st.title.length * 7.6 + 52));
+    const thenM = st.thenBody.length ? measureBizSeq(st.thenBody) : { w: 92, h: 30, items: [] };
+    const elseM = st.elseBody.length ? measureBizSeq(st.elseBody) : { w: 92, h: 30, items: [] };
+    const branchGap = 34;
+    const w = Math.max(condW, thenM.w + elseM.w + branchGap);
+    const h = 44 + 28 + Math.max(thenM.h, elseM.h) + 24;
+    return { w, h, condW, thenM, elseM, branchGap };
+  }
+  const len = Math.max((st.title || '').length, (st.badge || '').length);
+  const w = Math.max(196, Math.min(310, len * 7.5 + 48));
+  return { w, h: 52 };
+}
+
+function measureBizSeq(steps) {
+  if (!steps || !steps.length) return { w: 120, h: 34, items: [] };
+  const gapY = 22;
+  const items = steps.map(st => ({ st, m: measureBizStep(st) }));
+  const w = Math.max(...items.map(x => x.m.w));
+  const h = items.reduce((acc, x) => acc + x.m.h, 0) + gapY * (items.length - 1);
+  return { w, h, items, gapY };
+}
+
+function drawBizSeq(seq, cx, topY, svgParts) {
+  if (!seq.items.length) {
+    svgParts.push(`<rect x="${cx - 52}" y="${topY}" width="104" height="28" rx="14" fill="#161b22" stroke="#30363d" stroke-dasharray="3 3"/>
+      <text x="${cx}" y="${topY + 18}" text-anchor="middle" fill="#8b949e" font-size="11" font-family="-apple-system, BlinkMacSystemFont, sans-serif">continue</text>`);
+    return { bottomY: topY + 28 };
+  }
+  let y = topY;
+  for (let idx = 0; idx < seq.items.length; idx++) {
+    const { st, m } = seq.items[idx];
+    if (idx > 0) {
+      svgParts.push(`<line x1="${cx}" y1="${y - seq.gapY}" x2="${cx}" y2="${y - 2}" stroke="#6e7681" stroke-width="1.8" marker-end="url(#farr)"/>`);
+    }
+    const x = cx - m.w / 2;
+    if (st.kind === 'biz_if') {
+      const cw = m.condW, ch = 44;
+      const dx = cx - cw / 2, dy = topY + (y - topY);
+      const pts = `${dx + 14},${dy} ${dx + cw - 14},${dy} ${dx + cw},${dy + ch / 2} ${dx + cw - 14},${dy + ch} ${dx + 14},${dy + ch} ${dx},${dy + ch / 2}`;
+      svgParts.push(`<g>
+        <polygon points="${pts}" fill="#1d1630" stroke="#bc8cff" stroke-width="1.8"/>
+        <text x="${cx}" y="${dy + 16}" text-anchor="middle" fill="#bc8cff" font-size="9.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">DECISION</text>
+        <text x="${cx}" y="${dy + 32}" text-anchor="middle" fill="#e6edf3" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(trunc(st.title, 34))}</text>
+      </g>`);
+      const leftCx = cx - m.branchGap / 2 - m.elseM.w / 2 + (m.elseM.w - m.thenM.w) / 2;
+      const rightCx = leftCx + m.thenM.w / 2 + m.branchGap + m.elseM.w / 2;
+      const childTop = dy + ch + 28;
+      const joinY = dy + m.h - 4;
+      svgParts.push(`<path d="M ${cx - cw / 4} ${dy + ch} L ${cx - cw / 4} ${dy + ch + 12} L ${leftCx} ${dy + ch + 12} L ${leftCx} ${childTop - 2}" fill="none" stroke="#3fb950" stroke-width="1.5" marker-end="url(#farr-ok)"/>
+        <text x="${leftCx - 6}" y="${dy + ch + 10}" text-anchor="end" fill="#3fb950" font-size="10" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Yes</text>`);
+      svgParts.push(`<path d="M ${cx + cw / 4} ${dy + ch} L ${cx + cw / 4} ${dy + ch + 12} L ${rightCx} ${dy + ch + 12} L ${rightCx} ${childTop - 2}" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#farr)"/>
+        <text x="${rightCx + 6}" y="${dy + ch + 10}" text-anchor="start" fill="#8b949e" font-size="10" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">No</text>`);
+      const tEnd = drawBizSeq(m.thenM, leftCx, childTop, svgParts);
+      const eEnd = drawBizSeq(m.elseM, rightCx, childTop, svgParts);
+      svgParts.push(`<path d="M ${leftCx} ${tEnd.bottomY} L ${leftCx} ${joinY} L ${cx} ${joinY}" fill="none" stroke="#6e7681" stroke-width="1.3"/>
+        <path d="M ${rightCx} ${eEnd.bottomY} L ${rightCx} ${joinY} L ${cx} ${joinY}" fill="none" stroke="#6e7681" stroke-width="1.3"/>`);
+    } else {
+      const palette = {
+        service: { fill: '#111d2e', stroke: '#58a6ff', badge: '#79c0ff' },
+        state:   { fill: '#102117', stroke: '#3fb950', badge: '#56d364' },
+        event:   { fill: '#261d0f', stroke: '#d29922', badge: '#e3b341' },
+        rule:    { fill: '#1d1630', stroke: '#bc8cff', badge: '#d2a8ff' },
+      }[st.category] || { fill: '#161b22', stroke: '#30363d', badge: '#8b949e' };
+      svgParts.push(`<g>
+        <rect x="${x}" y="${y}" width="${m.w}" height="${m.h}" rx="12" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="1.6"/>
+        <text x="${cx}" y="${y + 18}" text-anchor="middle" fill="${palette.badge}" font-size="10" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(st.badge.toUpperCase())}</text>
+        <text x="${cx}" y="${y + 37}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(trunc(st.title, 36))}</text>
+      </g>`);
+    }
+    y += m.h + seq.gapY;
+  }
+  return { bottomY: y - seq.gapY };
+}
+
 function renderFlowDiagram(cur, container) {
   // Build effective actions & events along root -> cur chain (so refinements replace parent branches cleanly)
   const chainIds = getChainIds(cur.name).slice().reverse();
@@ -1866,34 +2086,50 @@ function renderFlowDiagram(cur, container) {
     || allItems[0];
   ACTIVE_FLOW_ITEM = selected.key;
 
+  const isBiz = FLOW_MODE === 'business';
+
   // Build SVG layout for the selected action/event
   const richBranches = [];
   const compactBranches = [];
   for (const b of selected.branches) {
     const stmts = parseFlowStmts(b.body_txt);
-    if (stmts.length) richBranches.push({ ...b, stmts, seq: measureFlowSeq(stmts) });
-    else compactBranches.push(b);
+    if (isBiz) {
+      const bizSteps = toBusinessSteps(stmts);
+      if (bizSteps.length) {
+        const bizLabel = b.category === 'Ok'
+          ? 'Success Path'
+          : `When ${humanizeId(b.category)}`;
+        richBranches.push({ ...b, bizLabel, bizSteps, seq: measureBizSeq(bizSteps) });
+      }
+      // In Business view, skip empty technical outcomes (ConcurrencyConflict, DuplicateRequest, etc.)
+    } else {
+      if (stmts.length) richBranches.push({ ...b, stmts, seq: measureFlowSeq(stmts) });
+      else compactBranches.push(b);
+    }
   }
 
   const svgParts = [];
   const colGap = 44;
   const cols = [];
-  if (compactBranches.length) {
+  if (!isBiz && compactBranches.length) {
     const maxLbl = Math.max(...compactBranches.map(b => b.label.length), 14);
     const w = Math.max(168, Math.min(250, maxLbl * 7.2 + 28));
     const h = 34 + compactBranches.length * 32 + 12;
     cols.push({ kind: 'compact', w, h, branches: compactBranches });
   }
   for (const rb of richBranches) {
-    const hdrW = Math.max(160, rb.label.length * 7.6 + 34);
+    const dispLbl = isBiz ? rb.bizLabel : rb.label;
+    const hdrW = Math.max(168, dispLbl.length * 7.8 + 40);
     const w = Math.max(rb.seq.w, hdrW);
     const h = 36 + 24 + rb.seq.h;
     cols.push({ kind: 'rich', w, h, branch: rb });
   }
 
   const totalColsW = cols.reduce((a, c) => a + c.w, 0) + colGap * Math.max(0, cols.length - 1);
-  const entryTitle = `${selected.kind === 'action' ? 'action' : 'event'} ${selected.name}(${selected.params_decl})${selected.return_type ? ' → ' + selected.return_type : ''}`;
-  const entryW = Math.max(260, entryTitle.length * 7.8 + 44);
+  const entryTitle = isBiz
+    ? humanizeId(selected.name)
+    : `${selected.kind === 'action' ? 'action' : 'event'} ${selected.name}(${selected.params_decl})${selected.return_type ? ' → ' + selected.return_type : ''}`;
+  const entryW = Math.max(240, entryTitle.length * (isBiz ? 9.2 : 7.8) + 52);
   const canvasW = Math.max(totalColsW + 120, entryW + 120, 640);
   const entryCx = canvasW / 2;
   const entryY = 30;
@@ -1902,17 +2138,19 @@ function renderFlowDiagram(cur, container) {
   const maxColH = cols.length ? Math.max(...cols.map(c => c.h)) : 60;
   const canvasH = colsTopY + maxColH + 60;
 
-  const entrySub = [
-    selected.system_name || '',
-    selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
-  ].filter(Boolean).join(' · ');
+  const entrySub = isBiz
+    ? `${selected.kind === 'action' ? 'BUSINESS PROCESS' : 'BUSINESS EVENT'}${selected.system_name ? ' · ' + humanizeId(selected.system_name) : ''}`
+    : [
+        selected.system_name || '',
+        selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
+      ].filter(Boolean).join(' · ');
   // Entry pill
   svgParts.push(`
     <g>
       <rect x="${entryCx - entryW / 2}" y="${entryY}" width="${entryW}" height="50" rx="25"
             fill="#161b22" stroke="${selected.kind === 'action' ? '#58a6ff' : '#d29922'}" stroke-width="2"/>
-      ${entrySub ? `<text x="${entryCx}" y="${entryY + 17}" text-anchor="middle" fill="${selected.idempotent ? '#56d364' : '#8b949e'}" font-size="10" font-weight="600">${esc(entrySub)}</text>` : ''}
-      <text x="${entryCx}" y="${entryY + (entrySub ? 35 : 29)}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="700" font-family="ui-monospace, monospace">${esc(entryTitle)}</text>
+      ${entrySub ? `<text x="${entryCx}" y="${entryY + 17}" text-anchor="middle" fill="${!isBiz && selected.idempotent ? '#56d364' : '#8b949e'}" font-size="10" font-weight="600" font-family="${isBiz ? '-apple-system, BlinkMacSystemFont, sans-serif' : 'inherit'}">${esc(entrySub)}</text>` : ''}
+      <text x="${entryCx}" y="${entryY + (entrySub ? 36 : 29)}" text-anchor="middle" fill="#e6edf3" font-size="${isBiz ? '14' : '12.5'}" font-weight="700" font-family="${isBiz ? '-apple-system, BlinkMacSystemFont, sans-serif' : 'ui-monospace, monospace'}">${esc(entryTitle)}</text>
     </g>`);
 
   if (cols.length) {
@@ -1946,40 +2184,58 @@ function renderFlowDiagram(cur, container) {
       } else {
         const b = c.branch;
         const isOk = b.category === 'Ok';
-        const hdrW = Math.max(150, b.label.length * 7.6 + 32);
+        const dispLbl = isBiz ? b.bizLabel : b.label;
+        const hdrW = Math.max(156, dispLbl.length * 7.8 + 36);
         svgParts.push(`<g style="cursor:pointer" data-click="flow-modal" data-kind="${selected.kind === 'action' ? 'branch' : 'handler'}" data-id="${b.id}" data-title="${esc(selected.name)} :: ${esc(b.label)}">
           <rect x="${cx - hdrW / 2}" y="${colsTopY}" width="${hdrW}" height="34" rx="17"
-                fill="${isOk ? 'rgba(63,185,80,0.15)' : 'rgba(210,153,34,0.15)'}"
-                stroke="${isOk ? '#3fb950' : '#d29922'}" stroke-width="1.6"/>
-          <text x="${cx}" y="${colsTopY + 21}" text-anchor="middle" fill="${isOk ? '#56d364' : '#e3b341'}" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">${esc(b.label)}</text>
+                fill="${isOk ? 'rgba(63,185,80,0.15)' : (isBiz ? 'rgba(248,81,73,0.15)' : 'rgba(210,153,34,0.15)')}"
+                stroke="${isOk ? '#3fb950' : (isBiz ? '#f85149' : '#d29922')}" stroke-width="1.6"/>
+          <text x="${cx}" y="${colsTopY + 21}" text-anchor="middle" fill="${isOk ? '#56d364' : (isBiz ? '#ff7b72' : '#e3b341')}" font-size="12" font-weight="700" font-family="${isBiz ? '-apple-system, BlinkMacSystemFont, sans-serif' : 'ui-monospace, monospace'}">${esc(dispLbl)}</text>
         </g>`);
         svgParts.push(`<line x1="${cx}" y1="${colsTopY + 34}" x2="${cx}" y2="${colsTopY + 58}" stroke="#6e7681" stroke-width="1.8" marker-end="url(#farr)"/>`);
-        drawFlowSeq(b.seq, cx, colsTopY + 60, svgParts);
+        if (isBiz) drawBizSeq(b.seq, cx, colsTopY + 60, svgParts);
+        else drawFlowSeq(b.seq, cx, colsTopY + 60, svgParts);
       }
     });
+  } else if (isBiz) {
+    svgParts.push(`<text x="${entryCx}" y="${colsTopY + 24}" text-anchor="middle" fill="#8b949e" font-size="13" font-family="-apple-system, BlinkMacSystemFont, sans-serif">External service call (no internal business steps)</text>`);
   }
 
   const pillsHtml = allItems.map(it => {
     const active = it.key === selected.key;
     const hasTx = it.branches.some(b => /\b(tx|transaction)\b/.test(b.body_txt || ''));
+    const label = isBiz ? humanizeId(it.name) : it.name;
     return `<button class="btn small ${active ? 'primary' : ''}" data-click="flow-item" data-key="${esc(it.key)}">
-      <span style="opacity:0.75">${it.kind === 'action' ? '⚡' : '◉'}</span> ${esc(it.name)}
-      ${hasTx ? `<span style="margin-left:4px;font-size:10px;padding:0 5px;border-radius:8px;background:rgba(57,211,195,0.2);color:#56e5d5;">TX</span>` : ''}
+      <span style="opacity:0.75">${it.kind === 'action' ? '⚡' : '◉'}</span> ${esc(label)}
+      ${!isBiz && hasTx ? `<span style="margin-left:4px;font-size:10px;padding:0 5px;border-radius:8px;background:rgba(57,211,195,0.2);color:#56e5d5;">TX</span>` : ''}
     </button>`;
   }).join('');
+
+  const legendHtml = isBiz
+    ? `<span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>External Service</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#3fb950"></span>Business State / Record</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Business Event</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Decision / Rule</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Recovery Path</span>`
+    : `<span class="leg-item"><span class="leg-swatch" style="background:#39d3c3"></span>Transactional Boundary (tx)</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Action Call / Response</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawn Event</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#3fb950"></span>State / Field Mutation</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Conditional / Return</span>`;
 
   container.innerHTML = `
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;align-items:center;">
       <span class="muted" style="margin-right:4px;">Select flow:</span>
       ${pillsHtml}
+      <span style="flex:1"></span>
+      <div style="display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;">
+        <button class="btn small ${isBiz ? 'primary' : ''}" style="border:none;border-radius:0;" data-click="flow-mode" data-mode="business">Business View</button>
+        <button class="btn small ${!isBiz ? 'primary' : ''}" style="border:none;border-radius:0;" data-click="flow-mode" data-mode="technical">Technical View</button>
+      </div>
     </div>
     <div class="graph-wrap">
       <div class="graph-legend">
-        <span class="leg-item"><span class="leg-swatch" style="background:#39d3c3"></span>Transactional Boundary (tx)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Action Call / Response</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawn Event</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#3fb950"></span>State / Field Mutation</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Conditional / Return</span>
+        ${legendHtml}
         <span class="spacer"></span>
         <div class="graph-controls">
           <button class="btn small" onclick="zoomFlow(1.2)">+</button>
