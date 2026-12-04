@@ -23,6 +23,7 @@ pub fn compile_to_rust(
 
     let files: Vec<(String, String)> = vec![
         ("Cargo.toml".to_string(), gen_cargo_toml(&crate_name)),
+        (".cargo/config.toml".to_string(), gen_cargo_config_toml()),
         ("schema.sql".to_string(), gen_schema_sql(spec)),
         ("src/lib.rs".to_string(), gen_fused_lib_rs(spec, &crate_name)),
         ("src/main.rs".to_string(), gen_main_rs(spec, &crate_name)),
@@ -35,6 +36,10 @@ pub fn compile_to_rust(
 
     for (rel, content) in files {
         let p = out_dir.join(&rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {}", parent.display(), e))?;
+        }
         fs::write(&p, content)
             .map_err(|e| format!("failed to write '{}': {}", p.display(), e))?;
         written.push(p.to_string_lossy().into_owned());
@@ -362,7 +367,7 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          tokio-postgres = \"0.7\"\n\
          tokio-postgres-rustls = \"0.13\"\n\
          deadpool-postgres = \"0.15\"\n\
-         lapin = \"4\"\n\
+         lapin = {{ version = \"4\", default-features = false, features = [\"tokio\", \"rustls--ring\", \"rustls-webpki-roots-certs\"] }}\n\
          hyper = {{ version = \"1\", features = [\"http1\", \"server\", \"client\"] }}\n\
          hyper-util = {{ version = \"0.1\", features = [\"tokio\", \"client-legacy\", \"http1\"] }}\n\
          hyper-rustls = {{ version = \"0.27\", default-features = false, features = [\"ring\", \"http1\", \"webpki-roots\", \"native-tokio\"] }}\n\
@@ -378,12 +383,19 @@ fn gen_cargo_toml(crate_name: &str) -> String {
          tracing-subscriber = {{ version = \"0.3\", features = [\"env-filter\", \"json\"] }}\n\n\
          [profile.release]\n\
          opt-level = 3\n\
-         lto = \"fat\"\n\
-         codegen-units = 1\n\
+         lto = \"thin\"\n\
          panic = \"abort\"\n\
          strip = \"symbols\"\n",
         crate_name
     )
+}
+
+fn gen_cargo_config_toml() -> String {
+    "# Fast local dev builds: run `cargo +nightly build` with Cranelift via:\n\
+     #   RUSTFLAGS=\"-Zcodegen-backend=cranelift -Clink-arg=-fuse-ld=lld\" cargo +nightly build\n\
+     [target.x86_64-unknown-linux-gnu]\n\
+     rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]\n"
+        .to_string()
 }
 
 /* ==================== 2. Auto-Parallelization Analyzer ==================== */
@@ -1954,6 +1966,7 @@ fn gen_main_rs(_spec: &Spec, crate_name: &str) -> String {
          \x20   let terminate = std::future::pending::<()>();\n\
          \x20   tokio::select! {{ _ = ctrl_c => {{}}, _ = terminate => {{}} }}\n\
          }}\n\n\
+         #[allow(deprecated)]\n\
          #[tokio::main]\n\
          async fn main() -> Result<(), Box<dyn std::error::Error>> {{\n\
          \x20   let _ = rustls::crypto::ring::default_provider().install_default();\n\
@@ -2183,10 +2196,11 @@ fn gen_dockerfile(crate_name: &str) -> String {
          # Multi-stage tuned production image (LTO native binary + distroless nonroot ~20MB)\n\
          FROM rust:1-slim-bookworm AS builder\n\
          WORKDIR /src\n\
-         RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*\n\
+         RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates lld clang && rm -rf /var/lib/apt/lists/*\n\
          \n\
          # Dependency cache layer\n\
          COPY Cargo.toml ./\n\
+         COPY .cargo ./.cargo\n\
          RUN mkdir -p src && echo 'fn main() {{}}' > src/main.rs && echo '' > src/lib.rs && cargo build --release && rm -rf src\n\
          \n\
          # Compile verified bspec service with fat LTO\n\
