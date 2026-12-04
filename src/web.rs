@@ -14,11 +14,13 @@ use crate::validate;
 use crate::verify::{json_escape_str, VerifyFinding};
 
 mod import;
+mod json;
 mod optimization;
 mod references;
 mod structure;
 mod verifier;
 use import::PreparedImport;
+use json::{opt_nullable_str, opt_str, parse_json_object, req_i64, req_str, JsonVal};
 use optimization::{NotApplied, NotPrepared, PreparedOptimization};
 use references::{MemberKind, SpecReferences};
 use structure::RenderedLayers;
@@ -783,6 +785,99 @@ fn is_refinement(db: &Db, id: i64) -> Result<Option<bool>, String> {
     Ok(db.query("SELECT is_refinement FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.int(0) != 0)?.into_iter().next())
 }
 
+/// Validates and updates (or clears) `http_method` and `http_path` on an `action` row.
+fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
+    match is_refinement(db, id)? {
+        None => return Ok(no_such("action")),
+        Some(true) => {
+            return Err("a `refine action` has no HTTP route; set it on the action it refines".to_string());
+        }
+        Some(false) => {}
+    }
+    let raw_method = opt_nullable_str(obj, "http_method")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw_path = opt_nullable_str(obj, "http_path")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (method, path) = match (raw_method, raw_path) {
+        (None, None) => (None, None),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("both 'http_method' and 'http_path' must be provided together, or both cleared".to_string());
+        }
+        (Some(m), Some(p)) => {
+            let upper = m.to_ascii_uppercase();
+            if !matches!(upper.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS") {
+                return Err(format!(
+                    "http_method must be GET, POST, PUT, PATCH, DELETE, HEAD, or OPTIONS, got {:?}",
+                    m
+                ));
+            }
+            if !p.starts_with('/') || p.chars().any(|c| c == '"' || c.is_control() || c.is_whitespace()) {
+                return Err(format!(
+                    "http_path must start with '/' and not contain quotes, whitespace, or control characters, got {:?}",
+                    p
+                ));
+            }
+            (Some(upper), Some(p))
+        }
+    };
+    db.execute(
+        "UPDATE actions SET http_method = ?, http_path = ? WHERE id = ?",
+        &[BindVal::OptText(method.as_deref()), BindVal::OptText(path.as_deref()), BindVal::Int(id)],
+    )?;
+    Ok(changed_or_not_found(db))
+}
+
+/// Updates optional metadata fields (`http_method`/`http_path`, `timeout_ms`,
+/// `distributed_lock`, `best_effort`) on an action row via `PUT /api/actions/<id>`.
+fn update_action_metadata(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
+    if is_refinement(db, id)?.is_none() {
+        return Ok(no_such("action"));
+    }
+    let mut touched = false;
+    if obj.contains_key("http_method") || obj.contains_key("http_path") {
+        update_action_http(db, id, obj)?;
+        touched = true;
+    }
+    if let Some(val) = obj.get("timeout_ms") {
+        let timeout_ms = match val {
+            JsonVal::Null => None,
+            JsonVal::Num(n) if *n >= 0 => Some(*n),
+            _ => return Err("'timeout_ms' must be a non-negative integer or null".to_string()),
+        };
+        db.execute("UPDATE actions SET timeout_ms = ? WHERE id = ?", &[BindVal::OptInt(timeout_ms), BindVal::Int(id)])?;
+        touched = true;
+    }
+    if let Some(val) = obj.get("distributed_lock") {
+        let lock = match val {
+            JsonVal::Null => None,
+            JsonVal::Str(s) => {
+                if s.chars().any(|c| c == '"' || c.is_control()) {
+                    return Err("'distributed_lock' must not contain '\"' or control characters".to_string());
+                }
+                Some(s.as_str())
+            }
+            _ => return Err("'distributed_lock' must be a string or null".to_string()),
+        };
+        db.execute("UPDATE actions SET distributed_lock = ? WHERE id = ?", &[BindVal::OptText(lock), BindVal::Int(id)])?;
+        touched = true;
+    }
+    if let Some(val) = obj.get("best_effort") {
+        let best_effort = match val {
+            JsonVal::Bool(b) => if *b { 1 } else { 0 },
+            JsonVal::Num(n) => if *n != 0 { 1 } else { 0 },
+            _ => return Err("'best_effort' must be a boolean".to_string()),
+        };
+        db.execute("UPDATE actions SET best_effort = ? WHERE id = ?", &[BindVal::Int(best_effort), BindVal::Int(id)])?;
+        touched = true;
+    }
+    if !touched {
+        return Err("expected 'http_method'/'http_path', 'timeout_ms', 'distributed_lock', or 'best_effort'".to_string());
+    }
+    Ok(Routed::State)
+}
+
 /// Deletes a system that owns no actions or events. Those are rendered under a `system X`
 /// line, which declares the system again: deleting it from under them would "succeed" while
 /// the system stayed (minus its groups). They must be deleted first.
@@ -1015,12 +1110,24 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
         }
     }
 
-    // ---- Actions: delete; faults, calls & branches ----
+    // ---- Actions: delete, metadata, faults, calls & branches ----
     if let Some(rest) = path.strip_prefix("/api/actions/") {
         if method == "DELETE" {
             // Its branches go with it (ON DELETE CASCADE).
             let Some(id) = path_id(rest) else { return Ok(no_such("action")) };
             return delete_member(db, MemberKind::Action, id, references);
+        }
+        if method == "PUT" && !rest.contains('/') {
+            let Some(id) = path_id(rest) else { return Ok(no_such("action")) };
+            let obj = parse_json_object(body)?;
+            return update_action_metadata(db, id, &obj);
+        }
+        if let Some(id_s) = rest.strip_suffix("/http") {
+            if method == "PUT" {
+                let Some(id) = path_id(id_s) else { return Ok(no_such("action")) };
+                let obj = parse_json_object(body)?;
+                return update_action_http(db, id, &obj);
+            }
         }
         if let Some(id_s) = rest.strip_suffix("/faults") {
             if method == "PUT" {
@@ -1758,20 +1865,56 @@ fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<St
     // Actions (with branches nested)
     out.push_str("],\"actions\":[");
     let actions = db.query(
-        "SELECT id, layer_id, system_name, name, is_refinement, idempotent, idempotency_key, params_decl, return_type, faults_csv, calls_csv FROM actions ORDER BY id",
+        "SELECT id, layer_id, system_name, name, is_refinement, idempotent, idempotency_key, distributed_lock, timeout_ms, best_effort, http_method, http_path, params_decl, return_type, faults_csv, calls_csv FROM actions ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.int(5) != 0, r.text(6), r.text(7), r.text(8), r.text(9), r.text(10)),
+        |r| {
+            (
+                r.int(0),
+                r.int(1),
+                r.text(2),
+                r.text(3),
+                r.int(4) != 0,
+                r.int(5) != 0,
+                r.text(6),
+                r.opt_text(7),
+                r.opt_int(8),
+                r.int(9) != 0,
+                r.opt_text(10),
+                r.opt_text(11),
+                r.text(12),
+                r.text(13),
+                r.text(14),
+                r.text(15),
+            )
+        },
     )?;
     let branches_of = db.query_grouped(
         "SELECT action_id, id, category, subcode, spawns_csv, body_txt FROM action_branches ORDER BY sort_order, id",
         &[],
         |r| (r.int(1), r.text(2), r.opt_text(3), r.text(4), r.text(5)),
     )?;
-    for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_ref, is_idem, idem_key, dlock, timeout_ms, best_effort, http_method, http_path, params, ret_ty, faults_csv, calls_csv)) in actions.iter().enumerate() {
         if i > 0 { out.push(','); }
+        let json_opt_str = |v: &Option<String>| v.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string());
+        let timeout_json = timeout_ms.map(|ms| ms.to_string()).unwrap_or_else(|| "null".to_string());
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},{},\"branches\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_ref, is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(ret_ty), json_escape_str(faults_csv), json_escape_str(calls_csv),
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"is_refinement\":{},\"idempotent\":{},\"idempotency_key\":{},\"distributed_lock\":{},\"timeout_ms\":{},\"best_effort\":{},\"http_method\":{},\"http_path\":{},\"params_decl\":{},\"return_type\":{},\"faults_csv\":{},\"calls_csv\":{},{},\"branches\":[",
+            id,
+            lid,
+            json_escape_str(sys_name),
+            json_escape_str(name),
+            is_ref,
+            is_idem,
+            json_escape_str(idem_key),
+            json_opt_str(dlock),
+            timeout_json,
+            best_effort,
+            json_opt_str(http_method),
+            json_opt_str(http_path),
+            json_escape_str(params),
+            json_escape_str(ret_ty),
+            json_escape_str(faults_csv),
+            json_escape_str(calls_csv),
             references.declaration_json(MemberKind::Action, *id)
         ));
         let branches = branches_of.get(id).map_or(&[][..], Vec::as_slice);
@@ -1789,20 +1932,29 @@ fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<St
     // Events (with state handlers nested)
     out.push_str("],\"events\":[");
     let events = db.query(
-        "SELECT id, layer_id, system_name, name, idempotent, idempotency_key, params_decl, calls_csv FROM events ORDER BY id",
+        "SELECT id, layer_id, system_name, name, idempotent, idempotency_key, distributed_lock, params_decl, calls_csv FROM events ORDER BY id",
         &[],
-        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.text(6), r.text(7)),
+        |r| (r.int(0), r.int(1), r.text(2), r.text(3), r.int(4) != 0, r.text(5), r.opt_text(6), r.text(7), r.text(8)),
     )?;
     let handlers_of = db.query_grouped(
         "SELECT event_id, id, state_name, calls_csv, spawns_csv, body_txt FROM event_handlers ORDER BY sort_order, id",
         &[],
         |r| (r.int(1), r.text(2), r.text(3), r.text(4), r.text(5)),
     )?;
-    for (i, (id, lid, sys_name, name, is_idem, idem_key, params, calls_csv)) in events.iter().enumerate() {
+    for (i, (id, lid, sys_name, name, is_idem, idem_key, dlock, params, calls_csv)) in events.iter().enumerate() {
         if i > 0 { out.push(','); }
+        let dlock_json = dlock.as_deref().map(json_escape_str).unwrap_or_else(|| "null".to_string());
         out.push_str(&format!(
-            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"params_decl\":{},\"calls_csv\":{},{},\"handlers\":[",
-            id, lid, json_escape_str(sys_name), json_escape_str(name), is_idem, json_escape_str(idem_key), json_escape_str(params), json_escape_str(calls_csv),
+            "{{\"id\":{},\"layer_id\":{},\"system_name\":{},\"name\":{},\"idempotent\":{},\"idempotency_key\":{},\"distributed_lock\":{},\"params_decl\":{},\"calls_csv\":{},{},\"handlers\":[",
+            id,
+            lid,
+            json_escape_str(sys_name),
+            json_escape_str(name),
+            is_idem,
+            json_escape_str(idem_key),
+            dlock_json,
+            json_escape_str(params),
+            json_escape_str(calls_csv),
             references.declaration_json(MemberKind::Event, *id)
         ));
         let handlers = handlers_of.get(id).map_or(&[][..], Vec::as_slice);
@@ -1834,221 +1986,6 @@ fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<St
 
     out.push(']');
     Ok(out)
-}
-
-/* ---- Minimal flat JSON object parser (zero external crates) ---- */
-
-enum JsonVal {
-    Str(String),
-    Num(i64),
-    Bool(bool),
-    Null,
-}
-
-/// Parses a flat JSON object `{"key": scalar, ...}`. Values must be strings, integers,
-/// booleans or null; anything else (nested values, fractions, trailing garbage) is an error.
-fn parse_json_object(text: &str) -> Result<HashMap<String, JsonVal>, String> {
-    let mut parser = JsonParser { text, pos: 0 };
-    let mut map = HashMap::new();
-    parser.expect_byte(b'{')?;
-    if !parser.eat_byte(b'}') {
-        loop {
-            let key = parser.parse_string()?;
-            parser.expect_byte(b':')?;
-            let value = parser.parse_scalar()?;
-            map.insert(key, value);
-            if parser.eat_byte(b',') {
-                continue;
-            }
-            parser.expect_byte(b'}')?;
-            break;
-        }
-    }
-    parser.skip_ws();
-    if parser.pos != text.len() {
-        return Err("unexpected trailing data after JSON object".to_string());
-    }
-    Ok(map)
-}
-
-struct JsonParser<'a> {
-    text: &'a str,
-    pos: usize,
-}
-
-impl JsonParser<'_> {
-    fn bytes(&self) -> &[u8] {
-        self.text.as_bytes()
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes().get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat_byte(&mut self, expected: u8) -> bool {
-        self.skip_ws();
-        if self.peek() == Some(expected) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
-        if self.eat_byte(expected) {
-            Ok(())
-        } else {
-            Err(format!("expected '{}' in JSON at byte {}", expected as char, self.pos))
-        }
-    }
-
-    fn parse_scalar(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
-            Some(b't') => self.parse_literal("true", JsonVal::Bool(true)),
-            Some(b'f') => self.parse_literal("false", JsonVal::Bool(false)),
-            Some(b'n') => self.parse_literal("null", JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_integer(),
-            Some(_) => Err(format!("unsupported JSON value at byte {}", self.pos)),
-            None => Err("unexpected end of JSON".to_string()),
-        }
-    }
-
-    fn parse_literal(&mut self, word: &str, value: JsonVal) -> Result<JsonVal, String> {
-        if self.text[self.pos..].starts_with(word) {
-            self.pos += word.len();
-            Ok(value)
-        } else {
-            Err(format!("invalid JSON literal at byte {}", self.pos))
-        }
-    }
-
-    fn parse_integer(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-            return Err(format!("only integer JSON numbers are supported (byte {})", start));
-        }
-        let n: i64 = self.text[start..self.pos]
-            .parse()
-            .map_err(|_| format!("invalid JSON integer at byte {}", start))?;
-        Ok(JsonVal::Num(n))
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.peek() != Some(b'"') {
-            return Err(format!("expected '\"' in JSON at byte {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            // Copy the run of plain characters up to the next quote or escape. Both are
-            // ASCII, so the slice boundaries always fall on UTF-8 character boundaries.
-            let run_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b'"' || b == b'\\' {
-                    break;
-                }
-                if b < 0x20 {
-                    return Err("unescaped control character in JSON string".to_string());
-                }
-                self.pos += 1;
-            }
-            out.push_str(&self.text[run_start..self.pos]);
-            match self.peek() {
-                Some(b'"') => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    self.pos += 1;
-                    out.push(self.parse_escape()?);
-                }
-                _ => return Err("unterminated JSON string".to_string()),
-            }
-        }
-    }
-
-    /// Decodes the escape after a backslash, including `\uXXXX` surrogate pairs.
-    fn parse_escape(&mut self) -> Result<char, String> {
-        let Some(esc) = self.peek() else {
-            return Err("unterminated JSON escape".to_string());
-        };
-        self.pos += 1;
-        let ch = match esc {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\u{08}',
-            b'f' => '\u{0C}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => {
-                let first = self.parse_hex4()?;
-                if (0xD800..0xDC00).contains(&first) {
-                    if !self.text[self.pos..].starts_with("\\u") {
-                        return Err("unpaired UTF-16 surrogate in JSON string".to_string());
-                    }
-                    self.pos += 2;
-                    let second = self.parse_hex4()?;
-                    if !(0xDC00..0xE000).contains(&second) {
-                        return Err("invalid UTF-16 surrogate pair in JSON string".to_string());
-                    }
-                    let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
-                    char::from_u32(code).ok_or("invalid JSON \\u escape")?
-                } else {
-                    char::from_u32(first).ok_or("unpaired UTF-16 surrogate in JSON string")?
-                }
-            }
-            _ => return Err(format!("invalid JSON escape '\\{}'", esc as char)),
-        };
-        Ok(ch)
-    }
-
-    fn parse_hex4(&mut self) -> Result<u32, String> {
-        let digits = self.text.get(self.pos..self.pos + 4).ok_or("truncated JSON \\u escape")?;
-        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid JSON \\u escape".to_string());
-        }
-        self.pos += 4;
-        Ok(u32::from_str_radix(digits, 16).map_err(|_| "invalid JSON \\u escape")?)
-    }
-}
-
-fn req_str(m: &HashMap<String, JsonVal>, k: &str) -> Result<String, String> {
-    match m.get(k) {
-        Some(JsonVal::Str(s)) => Ok(s.clone()),
-        _ => Err(format!("missing string field '{}'", k)),
-    }
-}
-
-fn opt_str(m: &HashMap<String, JsonVal>, k: &str) -> Option<String> {
-    match m.get(k) {
-        Some(JsonVal::Str(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn req_i64(m: &HashMap<String, JsonVal>, k: &str) -> Result<i64, String> {
-    match m.get(k) {
-        Some(JsonVal::Num(n)) => Ok(*n),
-        _ => Err(format!("missing integer field '{}'", k)),
-    }
 }
 
 #[cfg(test)]

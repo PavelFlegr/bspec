@@ -146,6 +146,18 @@
   .g-node { cursor: grab; }
   .g-node:active { cursor: grabbing; }
   .graph-controls { display: inline-flex; gap: 5px; align-items: center; }
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 60;
+    background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(3px);
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+  }
+  .modal-box {
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    width: min(680px, 92vw); max-height: 90vh; overflow-y: auto;
+    padding: 16px 18px; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  }
 </style>
 </head>
 <body>
@@ -159,8 +171,8 @@
   <button class="btn" onclick="resetDb()">Reset Banking Example</button>
 </header>
 
-<div id="importModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:50;align-items:center;justify-content:center;">
-  <div style="background:var(--panel);border:1px solid var(--border);border-radius:10px;width:min(760px,92vw);padding:16px 18px;">
+<div id="importModal" class="modal-bg" style="display:none;" onclick="if(event.target===this)closeImportModal()">
+  <div class="modal-box" style="max-width:760px;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <strong>Import / Replace Entire Spec in DB</strong>
       <button class="btn small" onclick="closeImportModal()">Close</button>
@@ -183,8 +195,8 @@
     </div>
     <p class="muted" style="margin:0 0 8px 0;">
       Statements: <code>let x = call Target(args)</code>, <code>call Target(args)</code>, <code>spawn Event(args)</code>,
-      <code>let t = create|upsert Res { f: v }</code>, <code>delete t</code>, <code>if cond { ... } else { ... }</code>,
-      <code>tx "Label" locks(src) { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
+      <code>let t = create|upsert Res { f: v }</code>, <code>for x in query Res by(...) { ... }</code>, <code>delete t</code>,
+      <code>if cond { ... } else { ... }</code>, <code>tx "Label" locks(src) { ... }</code>, <code>obj.field = expr</code>, <code>return expr</code>.
     </p>
     <textarea id="flowText" rows="10" placeholder="let risk = call FraudEngine.CheckRisk(src, amount)&#10;if risk > 80 {&#10;    tx &quot;FlagHighRisk&quot; {&#10;        src.state = Frozen&#10;        spawn CollectionsAlert(src)&#10;    }&#10;} else {&#10;    tx &quot;ReserveFunds&quot; {&#10;        src.reserved = src.reserved + amount&#10;    }&#10;    call Ledger.PostTransfer(src, dst, amount)&#10;}"></textarea>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
@@ -228,8 +240,11 @@ let VIEW_MODE = 'owned'; // 'owned' | 'effective' | 'graph' | 'flow' | 'source'
 let ACTIVE_FLOW_ITEM = null; // 'act:<name>' | 'ev:<name>'
 let FLOW_MODE = 'business'; // 'business' | 'technical'
 let FLOW_CAM = { x: 0, y: 0, k: 1 };
+let FLOW_VIEW_KEY = '';
 let GRAPH_SIM = { nodes: new Map(), systems: [], edges: [], raf: null, running: true, alpha: 0, layerKey: '', showLabels: false };
 let GRAPH_CAM = { x: 0, y: 0, k: 1 };
+let GRAPH_INTERACT = { dragNode: null, dragSys: null, pan: null, moved: false };
+let FLOW_INTERACT = { pan: null };
 let SELECTED_NODE = null;
 let SELECTED_EDGE = null;
 let HOVERED_EDGE = null;
@@ -335,6 +350,12 @@ function esc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function formatSerializedBadge(declName, lock) {
+  if (lock === null || lock === undefined) return '';
+  if (lock === `self:${declName}`) return '<span class="badge map">serialized</span>';
+  return `<span class="badge map">serialized("${esc(lock)}")</span>`;
 }
 
 // One delegated handler for every control whose action depends on spec data.
@@ -531,7 +552,11 @@ function render() {
           <span class="badge layer">${esc(lname)}</span>
           ${a.system_name ? `<span class="badge ext">${esc(a.system_name)}</span>` : ''}
           <b>${a.is_refinement ? 'refine ' : ''}action ${esc(a.name)}${a.params_decl ? `(${esc(a.params_decl)})` : ''}${a.return_type ? ` → ${esc(a.return_type)}` : ''}</b>
+          ${a.http_method && a.http_path != null ? `<span class="badge ext">${esc(a.http_method)} ${esc(a.http_path)}</span>` : ''}
           ${a.idempotent ? `<span class="badge ok">idempotent${a.idempotency_key ? ` by(${esc(a.idempotency_key)})` : ''}</span>` : ''}
+          ${formatSerializedBadge(a.name, a.distributed_lock)}
+          ${a.timeout_ms != null ? `<span class="badge">timeout ${esc(a.timeout_ms)}ms</span>` : ''}
+          ${a.best_effort ? `<span class="badge">best_effort</span>` : ''}
           ${a.faults_csv ? `<span class="badge map">faults { ${esc(a.faults_csv)} }</span>` : ''}
           ${a.calls_csv ? `<span class="badge ok">calls ${esc(a.calls_csv)}</span>` : ''}
         </div>
@@ -539,6 +564,7 @@ function render() {
           <button class="btn small" data-click="flow-diagram" data-key="act:${esc(memberKey(a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
+          ${!a.is_refinement ? `<button class="btn small" onclick="editActionHttp(${a.id})">HTTP Route</button>` : ''}
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
           <button class="btn small" onclick="editActionFaults(${a.id})">Edit Faults</button>
           <button class="btn small danger" data-click="delete-declaration" data-path="/api/actions/${a.id}" data-what="${a.is_refinement ? 'refine action' : 'action'} ${esc(a.name)}">Delete</button>
@@ -578,6 +604,7 @@ function render() {
           ${e.system_name ? `<span class="badge ext">${esc(e.system_name)}</span>` : ''}
           <b>event ${esc(e.name)}(${esc(e.params_decl)})</b>
           ${e.idempotent ? `<span class="badge ok">idempotent${e.idempotency_key ? ` by(${esc(e.idempotency_key)})` : ''}</span>` : ''}
+          ${formatSerializedBadge(e.name, e.distributed_lock)}
           ${e.calls_csv ? `<span class="badge ok">calls ${esc(e.calls_csv)}</span>` : ''}
         </div>
         <div>
@@ -627,8 +654,33 @@ const ownerOfMember = name => (name.includes('.') ? name.split('.')[0] : '');
 // Declarations before refinements, so a refinement's branches replace the declared ones.
 const declarationsFirst = actions => [...actions.filter(a => !a.is_refinement), ...actions.filter(a => a.is_refinement)];
 const splitCsv = csv => (csv || '').split(',').map(x => x.trim()).filter(Boolean);
-const bodyCalls = txt => [...(txt || '').matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
-const bodySpawns = txt => [...(txt || '').matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+function stripBspecComments(src) {
+  const s = String(src || '');
+  let out = '', i = 0, inStr = false;
+  while (i < s.length) {
+    if (s[i] === '"') { inStr = !inStr; out += '"'; i++; continue; }
+    if (inStr) {
+      if (s[i] === '\n') inStr = false;
+      out += s[i++];
+      continue;
+    }
+    if (s[i] === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    if (s[i] === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      if (i < s.length) i += 2;
+      out += ' ';
+      continue;
+    }
+    out += s[i++];
+  }
+  return out;
+}
+const bodyCalls = txt => [...stripBspecComments(txt).matchAll(/\bcall\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
+const bodySpawns = txt => [...stripBspecComments(txt).matchAll(/\bspawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)/g)].map(m => m[1]);
 // The header `calls` targets of an action, `refine action` or event row.
 const headerCallTargets = m => (m.resolved ? m.resolved.calls : splitCsv(m.calls_csv));
 // `{calls, spawns}` of a branch or state handler: its header lists and body statements.
@@ -655,6 +707,156 @@ function mergeBranch(branches, branch) {
 function actionRowsInResolutionOrder(layerName) {
   const rootFirst = getChainIds(layerName).slice().reverse();
   return rootFirst.flatMap(lid => declarationsFirst((STATE.actions || []).filter(a => a.layer_id === lid)));
+}
+
+// Extracts group names that appear positively in `<actor> in <Group>` within a permission body,
+// ignoring comments, string literals, field names (`x.Group`), substrings (`GroupVIP`), and
+// negated occurrences (`!(actor in Group)`, `(actor in Group) -> false`, `(actor in Group) == false`).
+function positivePermissionGroups(exprSrc) {
+  const s = stripBspecComments(exprSrc);
+  const toks = [];
+  let i = 0;
+  while (i < s.length) {
+    if (/\s/.test(s[i])) { i++; continue; }
+    if (s[i] === '"') {
+      i++;
+      while (i < s.length && s[i] !== '"' && s[i] !== '\n') i++;
+      if (s[i] === '"') i++;
+      toks.push({ t: 'str' });
+      continue;
+    }
+    const two = s.slice(i, i + 2);
+    if (['->', '=>', '==', '!=', '<=', '>='].includes(two)) {
+      toks.push({ t: two });
+      i += 2;
+      continue;
+    }
+    if ('()!.,:+-*<>'.includes(s[i])) {
+      toks.push({ t: s[i] });
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(s[i])) {
+      const st = i;
+      while (i < s.length && /[A-Za-z0-9_]/.test(s[i])) i++;
+      toks.push({ t: 'id', v: s.slice(st, i) });
+      continue;
+    }
+    if (/[0-9]/.test(s[i])) {
+      while (i < s.length && /[0-9]/.test(s[i])) i++;
+      toks.push({ t: 'num' });
+      continue;
+    }
+    i++;
+  }
+  let p = 0;
+  const peek = () => toks[p] || { t: 'eof' };
+  const isKw = kw => peek().t === 'id' && peek().v === kw;
+  const parseExpr = () => parseImplies();
+  const parseImplies = () => {
+    if (isKw('forall') || isKw('exists')) {
+      p++;
+      while (p < toks.length && peek().t !== '=>') p++;
+      if (peek().t === '=>') p++;
+      return { k: 'quant', body: parseExpr() };
+    }
+    const lhs = parseOr();
+    if (peek().t === '->') { p++; return { k: 'implies', lhs, rhs: parseImplies() }; }
+    return lhs;
+  };
+  const parseOr = () => {
+    const items = [parseAnd()];
+    while (isKw('or')) { p++; items.push(parseAnd()); }
+    return items.length === 1 ? items[0] : { k: 'or', items };
+  };
+  const parseAnd = () => {
+    const items = [parseCmp()];
+    while (isKw('and')) { p++; items.push(parseCmp()); }
+    return items.length === 1 ? items[0] : { k: 'and', items };
+  };
+  const parseCmp = () => {
+    const lhs = parseAdd();
+    if (isKw('in') && toks[p + 1]?.t === 'id') {
+      p++;
+      const grp = toks[p++].v;
+      return { k: 'in', grp };
+    }
+    if (['==', '!=', '<', '<=', '>', '>='].includes(peek().t)) {
+      const op = toks[p++].t;
+      return { k: 'cmp', op, lhs, rhs: parseAdd() };
+    }
+    return lhs;
+  };
+  const parseAdd = () => {
+    let x = parseMul();
+    while (peek().t === '+' || peek().t === '-') { p++; parseMul(); x = { k: 'atom' }; }
+    return x;
+  };
+  const parseMul = () => {
+    let x = parseUnary();
+    while (peek().t === '*') { p++; parseUnary(); x = { k: 'atom' }; }
+    return x;
+  };
+  const parseUnary = () => {
+    if (peek().t === '!') { p++; return { k: 'not', x: parseUnary() }; }
+    if (peek().t === '-') { p++; parseUnary(); return { k: 'atom' }; }
+    return parsePostfix();
+  };
+  const parsePostfix = () => {
+    let x = parsePrimary();
+    while (true) {
+      if (peek().t === '.') {
+        p++;
+        if (peek().t === 'id') p++;
+        x = { k: 'field' };
+      } else if (peek().t === '(') {
+        p++;
+        let depth = 1;
+        while (p < toks.length && depth > 0) {
+          if (toks[p].t === '(') depth++;
+          else if (toks[p].t === ')') depth--;
+          p++;
+        }
+        x = { k: 'call' };
+      } else break;
+    }
+    return x;
+  };
+  const parsePrimary = () => {
+    if (peek().t === '(') {
+      p++;
+      const inner = parseExpr();
+      if (peek().t === ')') p++;
+      return inner;
+    }
+    if (isKw('true')) { p++; return { k: 'bool', v: true }; }
+    if (isKw('false')) { p++; return { k: 'bool', v: false }; }
+    if (p < toks.length) p++;
+    return { k: 'atom' };
+  };
+  const out = new Set();
+  const collect = (node, pol) => {
+    if (!node) return;
+    if (node.k === 'in') { if (pol) out.add(node.grp); }
+    else if (node.k === 'not') collect(node.x, !pol);
+    else if (node.k === 'quant') collect(node.body, pol);
+    else if (node.k === 'implies') { collect(node.lhs, !pol); collect(node.rhs, pol); }
+    else if (node.k === 'or') node.items.forEach(it => collect(it, pol));
+    else if (node.k === 'and') {
+      if (pol && node.items.some(it => it.k === 'bool' && it.v === false)) return;
+      node.items.forEach(it => collect(it, pol));
+    } else if (node.k === 'cmp' && (node.op === '==' || node.op === '!=')) {
+      const samePol = node.op === '==';
+      if (node.rhs.k === 'bool') collect(node.lhs, (node.rhs.v === samePol) ? pol : !pol);
+      else if (node.lhs.k === 'bool') collect(node.rhs, (node.lhs.v === samePol) ? pol : !pol);
+    }
+  };
+  while (p < toks.length) {
+    const before = p;
+    collect(parseExpr(), true);
+    if (p === before) p++;
+  }
+  return out;
 }
 
 function renderSystemGraph(cur, container) {
@@ -753,13 +955,27 @@ function renderSystemGraph(cur, container) {
     const prev = GRAPH_SIM.nodes.get(id);
     const w = Math.max(175, Math.min(245, Math.max(title.length * 8.6 + 28, sub.length * 6.5 + 24)));
     const h = 58;
-    nextNodes.set(id, {
+    const nodeObj = {
       id, kind, title, sub, system: system || null, col,
       targetX: col === 0 ? 130 : col === 1 ? 470 : 810,
       x: prev ? prev.x : (col === 0 ? 130 : col === 1 ? 470 : 810),
       y: prev ? prev.y : (100 + idx * 100),
-      vx: 0, vy: 0, w, h, pinned: false
-    });
+      vx: 0, vy: 0, w, h, pinned: prev ? !!prev.pinned : false
+    };
+    if (typeof GRAPH_INTERACT !== 'undefined') {
+      if (GRAPH_INTERACT.dragNode?.node.id === id) {
+        nodeObj.pinned = true;
+        GRAPH_INTERACT.dragNode.node = nodeObj;
+      }
+      if (GRAPH_INTERACT.dragSys) {
+        const mi = GRAPH_INTERACT.dragSys.members.findIndex(m => m.id === id);
+        if (mi >= 0) {
+          nodeObj.pinned = true;
+          GRAPH_INTERACT.dragSys.members[mi] = nodeObj;
+        }
+      }
+    }
+    nextNodes.set(id, nodeObj);
   };
 
   humanGroups.forEach((g, i) => upsertLeaf(`grp:${g.name}`, 'group', g.name, g.parents_csv ? `in ${g.parents_csv}` : 'Actor Group', null, 0, i));
@@ -798,8 +1014,9 @@ function renderSystemGraph(cur, container) {
     const act = actionMap.get(p.resolved_action ?? p.action_name);
     if (!act) continue;
     const toId = `act:${act.name}`;
+    const permittedGroups = positivePermissionGroups(p.body);
     for (const g of humanGroups) {
-      if (new RegExp(`\\b${g.name}\\b`).test(p.body)) {
+      if (permittedGroups.has(g.name)) {
         addEdge(`grp:${g.name}`, toId, 'perm', 'permitted', false);
       }
     }
@@ -883,38 +1100,47 @@ function renderSystemGraph(cur, container) {
     fitGraphCamera();
   }
 
-  container.innerHTML = `
-    <div class="graph-wrap">
-      <div class="graph-legend">
-        <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Call</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Permitted</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawns</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Violation</span>
-        <span class="spacer"></span>
-        <div class="graph-controls">
-          <button class="btn small" onclick="zoomGraph(1.2)">+</button>
-          <button class="btn small" onclick="zoomGraph(1/1.2)">−</button>
-          <button class="btn small" onclick="fitGraphCamera(); drawGraphSvg();">Fit</button>
-          <button class="btn small" onclick="relayoutGraph()">Re-layout</button>
-          <button class="btn small" id="lblBtn" onclick="toggleGraphLabels()">Labels: ${GRAPH_SIM.showLabels ? 'All' : 'Hover'}</button>
-          <button class="btn small" id="physBtn" onclick="togglePhysics()">Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}</button>
+  // Reuse the mounted SVG across background verification polls so active pan/zoom/drag stays intact.
+  const existingSvg = typeof document !== 'undefined' && container.querySelector ? container.querySelector('#sysGraphSvg') : null;
+  if (!existingSvg) {
+    container.innerHTML = `
+      <div class="graph-wrap">
+        <div class="graph-legend">
+          <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Call</span>
+          <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Permitted</span>
+          <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawns</span>
+          <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Violation</span>
+          <span class="spacer"></span>
+          <div class="graph-controls">
+            <button class="btn small" onclick="zoomGraph(1.2)">+</button>
+            <button class="btn small" onclick="zoomGraph(1/1.2)">−</button>
+            <button class="btn small" onclick="fitGraphCamera(); drawGraphSvg();">Fit</button>
+            <button class="btn small" onclick="relayoutGraph()">Re-layout</button>
+            <button class="btn small" id="lblBtn" onclick="toggleGraphLabels()">Labels: ${GRAPH_SIM.showLabels ? 'All' : 'Hover'}</button>
+            <button class="btn small" id="physBtn" onclick="togglePhysics()">Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}</button>
+          </div>
         </div>
-      </div>
-      <svg id="sysGraphSvg" class="sysgraph">
-        <defs>
-          <marker id="arr-call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/></marker>
-          <marker id="arr-perm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/></marker>
-          <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/></marker>
-          <marker id="arr-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/></marker>
-        </defs>
-        <g id="graphViewport"></g>
-      </svg>
-      <div id="graphInspector" style="padding:8px 14px;background:var(--panel2);border-top:1px solid var(--border);font-size:12px;min-height:34px;color:var(--muted);">
-        Click any arrow or node to inspect bundled interactions.
-      </div>
-    </div>`;
+        <svg id="sysGraphSvg" class="sysgraph">
+          <defs>
+            <marker id="arr-call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/></marker>
+            <marker id="arr-perm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/></marker>
+            <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/></marker>
+            <marker id="arr-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/></marker>
+          </defs>
+          <g id="graphViewport"></g>
+        </svg>
+        <div id="graphInspector" style="padding:8px 14px;background:var(--panel2);border-top:1px solid var(--border);font-size:12px;min-height:34px;color:var(--muted);">
+          Click any arrow or node to inspect bundled interactions.
+        </div>
+      </div>`;
+    wireGraphInteractions();
+  } else {
+    const lblBtn = document.getElementById('lblBtn');
+    if (lblBtn) lblBtn.textContent = `Labels: ${GRAPH_SIM.showLabels ? 'All' : 'Hover'}`;
+    const physBtn = document.getElementById('physBtn');
+    if (physBtn) physBtn.textContent = `Physics: ${GRAPH_SIM.running ? 'On' : 'Off'}`;
+  }
 
-  wireGraphInteractions();
   drawGraphSvg();
   startGraphLoop();
 }
@@ -1356,14 +1582,11 @@ function togglePhysics() {
 
 function wireGraphInteractions() {
   const svg = document.getElementById('sysGraphSvg');
-  if (!svg) return;
-  let dragNode = null;
-  let dragSys = null;
-  let pan = null;
-  let moved = false;
+  if (!svg || svg.dataset.wired === '1') return;
+  svg.dataset.wired = '1';
 
   svg.addEventListener('mousemove', ev => {
-    if (dragNode || dragSys || pan) return;
+    if (GRAPH_INTERACT.dragNode || GRAPH_INTERACT.dragSys || GRAPH_INTERACT.pan) return;
     const edgeEl = ev.target.closest('.g-edge');
     const eid = edgeEl ? edgeEl.getAttribute('data-edge') : null;
     if (eid !== HOVERED_EDGE) {
@@ -1387,13 +1610,13 @@ function wireGraphInteractions() {
     const nodeEl = ev.target.closest('.g-node');
     const edgeEl = ev.target.closest('.g-edge');
     const sysEl = ev.target.closest('.g-sys');
-    moved = false;
+    GRAPH_INTERACT.moved = false;
     if (nodeEl) {
       const id = nodeEl.getAttribute('data-id');
       const n = GRAPH_SIM.nodes.get(id);
       if (!n) return;
       n.pinned = true;
-      dragNode = { node: n, startX: ev.clientX, startY: ev.clientY, origX: n.x, origY: n.y };
+      GRAPH_INTERACT.dragNode = { node: n, startX: ev.clientX, startY: ev.clientY, origX: n.x, origY: n.y };
     } else if (edgeEl) {
       const eid = edgeEl.getAttribute('data-edge');
       SELECTED_NODE = null;
@@ -1405,74 +1628,15 @@ function wireGraphInteractions() {
       if (!sys) return;
       const members = sys.members.map(id => GRAPH_SIM.nodes.get(id)).filter(Boolean);
       members.forEach(m => { m.pinned = true; });
-      dragSys = {
+      GRAPH_INTERACT.dragSys = {
         members,
         startX: ev.clientX, startY: ev.clientY,
         orig: members.map(m => ({ x: m.x, y: m.y }))
       };
     } else {
-      pan = { startX: ev.clientX, startY: ev.clientY, origX: GRAPH_CAM.x, origY: GRAPH_CAM.y };
+      GRAPH_INTERACT.pan = { startX: ev.clientX, startY: ev.clientY, origX: GRAPH_CAM.x, origY: GRAPH_CAM.y };
     }
   });
-
-  window.onmousemove = ev => {
-    if (dragNode) {
-      const dx = (ev.clientX - dragNode.startX) / GRAPH_CAM.k;
-      const dy = (ev.clientY - dragNode.startY) / GRAPH_CAM.k;
-      if (Math.hypot(dx, dy) > 3) moved = true;
-      dragNode.node.x = dragNode.origX + dx;
-      dragNode.node.y = dragNode.origY + dy;
-      drawGraphSvg();
-      if (GRAPH_SIM.running) {
-        GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.22);
-        if (!GRAPH_SIM.raf) startGraphLoop();
-      }
-    } else if (dragSys) {
-      const dx = (ev.clientX - dragSys.startX) / GRAPH_CAM.k;
-      const dy = (ev.clientY - dragSys.startY) / GRAPH_CAM.k;
-      if (Math.hypot(dx, dy) > 3) moved = true;
-      dragSys.members.forEach((m, i) => {
-        m.x = dragSys.orig[i].x + dx;
-        m.y = dragSys.orig[i].y + dy;
-        m.targetX = m.x;
-      });
-      drawGraphSvg();
-    } else if (pan) {
-      const dx = ev.clientX - pan.startX;
-      const dy = ev.clientY - pan.startY;
-      if (Math.hypot(dx, dy) > 3) moved = true;
-      GRAPH_CAM.x = pan.origX + dx;
-      GRAPH_CAM.y = pan.origY + dy;
-      drawGraphSvg();
-    }
-  };
-
-  window.onmouseup = () => {
-    if (dragNode) {
-      dragNode.node.pinned = false;
-      if (!moved) {
-        SELECTED_EDGE = null;
-        SELECTED_NODE = SELECTED_NODE === dragNode.node.id ? null : dragNode.node.id;
-        drawGraphSvg();
-      } else if (GRAPH_SIM.running) {
-        GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.2);
-        startGraphLoop();
-      }
-      dragNode = null;
-    }
-    if (dragSys) {
-      dragSys.members.forEach(m => { m.pinned = false; });
-      dragSys = null;
-    }
-    if (pan) {
-      if (!moved && (SELECTED_NODE || SELECTED_EDGE)) {
-        SELECTED_NODE = null;
-        SELECTED_EDGE = null;
-        drawGraphSvg();
-      }
-      pan = null;
-    }
-  };
 }
 
 /* ==================== Flow Diagrams (with Transactional Boundaries) ==================== */
@@ -1482,15 +1646,38 @@ function parseFlowStmts(src) {
   if (!s) return [];
   let i = 0;
   const n = s.length;
-  const skipWs = () => {
-    while (i < n) {
-      if (/\s/.test(s[i])) { i++; continue; }
-      if (s[i] === '/' && s[i + 1] === '/') {
-        while (i < n && s[i] !== '\n') i++;
+  const skipWsAt = pos => {
+    let k = pos;
+    while (k < n) {
+      if (/\s/.test(s[k])) { k++; continue; }
+      if (s[k] === '/' && s[k + 1] === '/') {
+        while (k < n && s[k] !== '\n') k++;
+        continue;
+      }
+      if (s[k] === '/' && s[k + 1] === '*') {
+        k += 2;
+        while (k < n && !(s[k] === '*' && s[k + 1] === '/')) k++;
+        if (k < n) k += 2;
         continue;
       }
       break;
     }
+    return k;
+  };
+  const skipWs = () => { i = skipWsAt(i); };
+  const collapseWsOutsideQuotes = txt => {
+    let out = '', inStr = false, prevWs = false;
+    for (let k = 0; k < txt.length; k++) {
+      const ch = txt[k];
+      if (ch === '"') { inStr = !inStr; prevWs = false; out += ch; continue; }
+      if (!inStr && /\s/.test(ch)) {
+        if (!prevWs) { out += ' '; prevWs = true; }
+        continue;
+      }
+      prevWs = false;
+      out += ch;
+    }
+    return out.trim();
   };
   const readWord = () => {
     skipWs();
@@ -1504,22 +1691,71 @@ function parseFlowStmts(src) {
     i = saved;
     return w;
   };
-  const readUntil = stopFn => {
-    const start = i;
+  const continuesAcrossNewline = (acc, nextIdx) => {
+    if (nextIdx >= n || s[nextIdx] === '}') return false;
+    const left = acc.trimEnd();
+    if (!left) return false;
+    if (/(?:->|=>|==|!=|<=|>=|[=+\-*<>,!]|\b(?:and|or|in|assume|return|create|upsert|query|find|delete|by|where))$/.test(left)) {
+      return true;
+    }
+    const tail = s.slice(nextIdx);
+    if (tail[0] === '{' && /^(?:let\s+[A-Za-z_]\w*\s*=\s*)?(?:create|upsert)\s+[A-Za-z_]\w*$/.test(left)) {
+      return true;
+    }
+    if (/^(?:by|where)\s*\(/.test(tail) && /^(?:let\s+[A-Za-z_]\w*\s*=\s*)?(?:query|find|delete)\s+[A-Za-z_]\w*$/.test(left)) {
+      return true;
+    }
+    if (/^(?:retries\b|best_effort\b)/.test(tail) && /\bcall\s+[A-Za-z_]\w*/.test(left)) {
+      return true;
+    }
+    if (/^(?:(?:and|or)\b|->|=>|==|!=|<=|>=|\+|\*|-\s+\S)/.test(tail)) {
+      return true;
+    }
+    return false;
+  };
+  const readUntil = (stopFn, multilineStmt = false) => {
+    let out = '';
     let depth = 0, bdepth = 0, inStr = false;
     while (i < n) {
       const ch = s[i];
-      if (ch === '"' && s[i - 1] !== '\\') { inStr = !inStr; i++; continue; }
-      if (!inStr) {
-        if (ch === '(' && !stopFn(ch)) depth++;
-        else if (ch === ')' && depth > 0) { depth--; i++; continue; }
-        else if (ch === '{' && !stopFn(ch)) bdepth++;
-        else if (ch === '}' && bdepth > 0) { bdepth--; i++; continue; }
-        else if (depth === 0 && bdepth === 0 && stopFn(ch)) break;
+      // bspec string literals have no backslash escape sequences: '"' always toggles the literal.
+      if (ch === '"') { inStr = !inStr; out += ch; i++; continue; }
+      if (inStr) {
+        if (ch === '\n') inStr = false;
+        out += ch;
+        i++;
+        continue;
       }
+      if (ch === '/' && s[i + 1] === '/') {
+        while (i < n && s[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && s[i + 1] === '*') {
+        i += 2;
+        while (i < n && !(s[i] === '*' && s[i + 1] === '/')) i++;
+        if (i < n) i += 2;
+        out += ' ';
+        continue;
+      }
+      if (ch === '(' && !stopFn(ch)) { depth++; out += ch; i++; continue; }
+      if (ch === ')' && depth > 0) { depth--; out += ch; i++; continue; }
+      if (ch === '{' && !stopFn(ch)) { bdepth++; out += ch; i++; continue; }
+      if (ch === '}' && bdepth > 0) { bdepth--; out += ch; i++; continue; }
+      if (depth === 0 && bdepth === 0 && stopFn(ch)) {
+        if (ch === '\n' && multilineStmt) {
+          const nextIdx = skipWsAt(i + 1);
+          if (continuesAcrossNewline(out, nextIdx)) {
+            out += ' ';
+            i = nextIdx;
+            continue;
+          }
+        }
+        break;
+      }
+      out += ch;
       i++;
     }
-    return s.slice(start, i).trim();
+    return collapseWsOutsideQuotes(out);
   };
   const parseBlock = () => {
     skipWs();
@@ -1544,7 +1780,7 @@ function parseFlowStmts(src) {
         if (s[i] === '"') {
           i++;
           const st = i;
-          while (i < n && s[i] !== '"') i++;
+          while (i < n && s[i] !== '"' && s[i] !== '\n') i++;
           label = s.slice(st, i);
           if (s[i] === '"') i++;
         } else if (s[i] !== '{' && i < n && peekWord() !== 'locks') {
@@ -1563,6 +1799,26 @@ function parseFlowStmts(src) {
         }
         const body = parseBlock();
         out.push({ kind: 'tx', label, locks, body });
+      } else if (w === 'for') {
+        readWord();
+        const varName = readWord();
+        if (peekWord() === 'in') readWord();
+        const qkw = peekWord();
+        if (qkw === 'query' || qkw === 'find') readWord();
+        const resName = readWord();
+        let filter = '';
+        const fkw = peekWord();
+        if (fkw === 'by' || fkw === 'where') {
+          readWord();
+          skipWs();
+          if (s[i] === '(') {
+            i++;
+            filter = readUntil(ch => ch === ')');
+            if (s[i] === ')') i++;
+          }
+        }
+        const body = parseBlock();
+        out.push({ kind: 'for', varName, resName, filter, body });
       } else if (w === 'if') {
         readWord();
         const cond = readUntil(ch => ch === '{');
@@ -1578,33 +1834,33 @@ function parseFlowStmts(src) {
         }
         out.push({ kind: 'if', cond, thenBody, elseBody });
       } else {
-        const line = readUntil(ch => ch === '\n' || ch === ';' || ch === '}');
-        if (s[i] === ';') i++;
+        const line = readUntil(ch => ch === '\n' || ch === ';' || ch === '}', true);
+        if (s[i] === ';' || s[i] === '\n') i++;
         if (line) {
           let m;
-          if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
+          if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/s))) {
             out.push({ kind: m[2], varName: m[1], res: m[3], fields: (m[4] || '').trim() });
-          } else if ((m = line.match(/^(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/))) {
+          } else if ((m = line.match(/^(create|upsert)\s+([A-Za-z_]\w*)(?:\s*\{(.*)\})?$/s))) {
             out.push({ kind: m[1], varName: '', res: m[2], fields: (m[3] || '').trim() });
-          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/))) {
+          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/s))) {
             out.push({ kind: 'query', varName: m[1], res: m[2], cols: (m[3] || '').trim() });
-          } else if ((m = line.match(/^(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/))) {
+          } else if ((m = line.match(/^(?:query|find)\s+([A-Za-z_]\w*)(?:\s+(?:by|where)\((.+)\))?$/s))) {
             out.push({ kind: 'query', varName: '', res: m[1], cols: (m[2] || '').trim() });
-          } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)(?:\s+by\((.+)\))?$/))) {
+          } else if ((m = line.match(/^delete\s+([A-Za-z_]\w*)(?:\s+by\((.+)\))?$/s))) {
             out.push({ kind: 'delete', target: m[1], byKey: (m[2] || '').trim() });
-          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/))) {
+          } else if ((m = line.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/s))) {
             const be = !!m[2] || /\bbest_effort\b/.test(m[5] || '');
             out.push({ kind: 'let_call', varName: m[1], callee: m[3], args: (m[4] || '').trim(), bestEffort: be });
-          } else if ((m = line.match(/^(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/))) {
+          } else if ((m = line.match(/^(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/s))) {
             const be = !!m[1] || /\bbest_effort\b/.test(m[4] || '');
             out.push({ kind: 'call', callee: m[2], args: (m[3] || '').trim(), bestEffort: be });
-          } else if ((m = line.match(/^spawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/))) {
+          } else if ((m = line.match(/^spawn\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?$/s))) {
             out.push({ kind: 'spawn', event: m[1], args: (m[2] || '').trim() });
-          } else if ((m = line.match(/^assume\s+(.+)$/))) {
+          } else if ((m = line.match(/^assume\s+(.+)$/s))) {
             out.push({ kind: 'assume', expr: m[1].trim() });
-          } else if ((m = line.match(/^return\s+(.+)$/))) {
+          } else if ((m = line.match(/^return\s+(.+)$/s))) {
             out.push({ kind: 'return', expr: m[1].trim() });
-          } else if ((m = line.match(/^([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*=\s*(.+)$/))) {
+          } else if ((m = line.match(/^([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*=\s*(.+)$/s))) {
             out.push({ kind: 'assign', lhs: m[1], rhs: m[2].trim() });
           } else {
             out.push({ kind: 'stmt', text: line });
@@ -1639,10 +1895,18 @@ function measureFlowStmt(st) {
   if (st.kind === 'tx') {
     const inner = measureFlowSeq(st.body);
     const lockTxt = st.locks && st.locks.length ? ` · locks(${st.locks.join(', ')})` : '';
-    const titleW = ((st.label ? `TX · ${st.label}` : 'TX · Transaction').length + lockTxt.length) * 7.6 + 80;
+    const titleW = Math.min(340, ((st.label ? `TX · ${st.label}` : 'TX · Transaction').length + lockTxt.length) * 7.4 + 80);
     const w = Math.max(inner.w + 48, titleW, 220);
     const h = Math.max(inner.h, 36) + 58;
     return { w, h, inner };
+  }
+  if (st.kind === 'for') {
+    const inner = measureFlowSeq(st.body);
+    const hdrTxt = `for ${st.varName} in query ${st.resName}${st.filter ? ` by(${st.filter})` : ''}`;
+    const titleW = Math.min(350, hdrTxt.length * 7.2 + 82);
+    const w = Math.max(inner.w + 48, titleW, 224);
+    const h = Math.max(inner.h, 36) + 58;
+    return { w, h, inner, hdrTxt };
   }
   if (st.kind === 'if') {
     const condW = Math.max(150, Math.min(280, st.cond.length * 7.6 + 44));
@@ -1701,14 +1965,34 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
   if (st.kind === 'tx') {
     const lockTxt = st.locks && st.locks.length ? ` · 🔒 ${st.locks.join(', ')}` : '';
     const lbl = (st.label ? `TX · ${st.label}` : 'TX · Transaction') + lockTxt;
+    const maxLblChars = Math.max(16, Math.floor((m.w - 92) / 6.9));
+    const dispLbl = trunc(lbl, maxLblChars);
     svgParts.push(`
       <g class="flow-tx">
+        <title>${esc(lbl)}</title>
         <rect x="${x}" y="${topY}" width="${m.w}" height="${m.h}" rx="12"
               fill="rgba(57, 211, 195, 0.065)" stroke="#39d3c3" stroke-width="2" stroke-dasharray="7 4"/>
-        <rect x="${x + 10}" y="${topY + 8}" width="${Math.min(m.w - 72, lbl.length * 7.4 + 24)}" height="20" rx="10"
+        <rect x="${x + 10}" y="${topY + 8}" width="${Math.min(m.w - 72, dispLbl.length * 7.2 + 24)}" height="20" rx="10"
               fill="rgba(57, 211, 195, 0.16)" stroke="rgba(57, 211, 195, 0.55)" stroke-width="1"/>
-        <text x="${x + 21}" y="${topY + 21}" fill="#56e5d5" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">${esc(lbl)}</text>
+        <text x="${x + 21}" y="${topY + 21}" fill="#56e5d5" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">${esc(dispLbl)}</text>
         <text x="${x + m.w - 12}" y="${topY + 21}" text-anchor="end" fill="#39d3c3" font-size="9.5" opacity="0.8">ATOMIC</text>
+      </g>`);
+    drawFlowSeq(m.inner, cx, topY + 38, svgParts);
+    return;
+  }
+  if (st.kind === 'for') {
+    const hdrTxt = m.hdrTxt || `for ${st.varName} in query ${st.resName}`;
+    const maxLblChars = Math.max(16, Math.floor((m.w - 86) / 6.8));
+    const dispLbl = trunc(hdrTxt, maxLblChars);
+    svgParts.push(`
+      <g class="flow-for">
+        <title>${esc(hdrTxt)}</title>
+        <rect x="${x}" y="${topY}" width="${m.w}" height="${m.h}" rx="12"
+              fill="rgba(88, 166, 255, 0.06)" stroke="#58a6ff" stroke-width="1.9" stroke-dasharray="6 3"/>
+        <rect x="${x + 10}" y="${topY + 8}" width="${Math.min(m.w - 66, dispLbl.length * 7.1 + 22)}" height="20" rx="10"
+              fill="rgba(88, 166, 255, 0.16)" stroke="rgba(88, 166, 255, 0.55)" stroke-width="1"/>
+        <text x="${x + 21}" y="${topY + 21}" fill="#79c0ff" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">${esc(dispLbl)}</text>
+        <text x="${x + m.w - 12}" y="${topY + 21}" text-anchor="end" fill="#58a6ff" font-size="9.5" opacity="0.85">LOOP</text>
       </g>`);
     drawFlowSeq(m.inner, cx, topY + 38, svgParts);
     return;
@@ -1717,11 +2001,13 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     const cw = m.condW, ch = 44;
     const dx = cx - cw / 2, dy = topY;
     const pts = `${dx + 14},${dy} ${dx + cw - 14},${dy} ${dx + cw},${dy + ch / 2} ${dx + cw - 14},${dy + ch} ${dx + 14},${dy + ch} ${dx},${dy + ch / 2}`;
+    const maxCondChars = Math.max(16, Math.floor((cw - 34) / 7.1));
     svgParts.push(`
       <g>
+        <title>if ${esc(st.cond)}</title>
         <polygon points="${pts}" fill="#1d1630" stroke="#bc8cff" stroke-width="1.8"/>
         <text x="${cx}" y="${dy + 16}" text-anchor="middle" fill="#bc8cff" font-size="9.5" font-weight="700">IF</text>
-        <text x="${cx}" y="${dy + 32}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="ui-monospace, monospace">${esc(st.cond)}</text>
+        <text x="${cx}" y="${dy + 32}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="ui-monospace, monospace">${esc(trunc(st.cond, maxCondChars))}</text>
       </g>`);
     const totalW = m.thenM.w + m.elseM.w + m.branchGap;
     const leftCx = cx - totalW / 2 + m.thenM.w / 2;
@@ -1766,7 +2052,7 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     stroke = st.kind === 'upsert' ? '#39d3c3' : '#2ea043';
     tag = st.varName ? `${st.varName} ← ${kw}` : kw;
     tagColor = st.kind === 'upsert' ? '#56e5d5' : '#3fb950';
-    mainTxt = st.fields ? `${st.res} { ${st.fields.length > 28 ? st.fields.slice(0, 27) + '…' : st.fields} }` : st.res;
+    mainTxt = st.fields ? `${st.res} { ${st.fields} }` : st.res;
   } else if (st.kind === 'query') {
     fill = '#111b2e'; stroke = '#79c0ff'; tag = st.varName ? `${st.varName} ← QUERY` : 'QUERY'; tagColor = '#79c0ff';
     mainTxt = st.cols ? `${st.res} by(${st.cols})` : `${st.res} (full scan)`;
@@ -1778,20 +2064,23 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
     mainTxt = `${st.lhs} = ${st.rhs}`;
   } else if (st.kind === 'assume') {
     fill = '#181d26'; stroke = '#79c0ff'; tag = 'ASSUME / GUARD'; tagColor = '#79c0ff';
-    mainTxt = st.expr.length > 38 ? st.expr.slice(0, 37) + '…' : st.expr;
+    mainTxt = st.expr;
   } else if (st.kind === 'return') {
     fill = '#1c132b'; stroke = '#bc8cff'; tag = 'RETURN'; tagColor = '#d2a8ff';
     mainTxt = st.expr;
   } else {
     mainTxt = st.text || '';
   }
+  const maxTagChars = Math.max(16, Math.floor((m.w - 22) / 6.2));
+  const maxMainChars = Math.max(18, Math.floor((m.w - 24) / 7.1));
   const rx = st.kind === 'return' ? 22 : 8;
   svgParts.push(`
     <g>
+      <title>${esc(tag)}: ${esc(mainTxt)}</title>
       <rect x="${x}" y="${topY}" width="${m.w}" height="${m.h}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="1.6"/>
-      <text x="${cx}" y="${topY + 16}" text-anchor="middle" fill="${tagColor}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${esc(tag)}</text>
-      <text x="${cx}" y="${topY + (st.kind === 'let_call' ? 37 : 33)}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="ui-monospace, monospace">${esc(mainTxt)}</text>
-      ${subTxt ? `<text x="${cx}" y="${topY + 46}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(subTxt)}</text>` : ''}
+      <text x="${cx}" y="${topY + 16}" text-anchor="middle" fill="${tagColor}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${esc(trunc(tag, maxTagChars))}</text>
+      <text x="${cx}" y="${topY + (st.kind === 'let_call' ? 37 : 33)}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="ui-monospace, monospace">${esc(trunc(mainTxt, maxMainChars))}</text>
+      ${subTxt ? `<text x="${cx}" y="${topY + 46}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(trunc(subTxt, maxMainChars))}</text>` : ''}
     </g>`);
 }
 
@@ -1830,6 +2119,10 @@ function humanizeExpr(expr) {
     .trim();
 }
 
+function escapeRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function toBusinessSteps(stmts) {
   const out = [];
   const pushFlattened = list => {
@@ -1837,6 +2130,17 @@ function toBusinessSteps(stmts) {
       if (st.kind === 'tx') {
         // Skip technical transaction & lock wrappers; keep business steps inside
         pushFlattened(st.body);
+      } else if (st.kind === 'for') {
+        const innerB = toBusinessSteps(st.body);
+        const title = st.filter
+          ? `For each ${humanizeId(st.resName)} (${humanizeExpr(st.filter)})`
+          : `For each ${humanizeId(st.resName)}`;
+        out.push({
+          kind: 'biz_for',
+          badge: 'Repeat For Each',
+          title,
+          body: innerB,
+        });
       } else if (st.kind === 'if') {
         const thenB = toBusinessSteps(st.thenBody);
         const elseB = toBusinessSteps(st.elseBody);
@@ -1881,8 +2185,6 @@ function toBusinessSteps(stmts) {
         });
       } else if (st.kind === 'assign') {
         const [lhsObj, lhsField] = (st.lhs || '').split('.');
-        // Skip low-level technical bookkeeping fields like holder_req_id / version / idempotency
-        if (lhsField && /(^id$|_id$|req_id|version|token|hash)/i.test(lhsField)) continue;
         if (lhsField === 'state') {
           out.push({
             kind: 'biz_step',
@@ -1890,31 +2192,28 @@ function toBusinessSteps(stmts) {
             badge: 'Status Change',
             title: `Mark ${humanizeId(lhsObj)} as ${humanizeId(st.rhs)}`,
           });
-        } else if (st.rhs && /\-\s*1\b/.test(st.rhs)) {
-          out.push({
-            kind: 'biz_step',
-            category: 'state',
-            badge: 'Inventory',
-            title: `Decrease ${humanizeId(lhsField)}`,
-          });
-        } else if (st.rhs && /\+\s*1\b/.test(st.rhs)) {
-          out.push({
-            kind: 'biz_step',
-            category: 'state',
-            badge: 'Inventory',
-            title: `Restore ${humanizeId(lhsField)}`,
-          });
         } else {
-          out.push({
-            kind: 'biz_step',
-            category: 'state',
-            badge: 'Update',
-            title: `Set ${humanizeId(lhsField)} = ${humanizeExpr(st.rhs)}`,
-          });
+          const deltaMatch = st.lhs && st.rhs
+            ? st.rhs.match(new RegExp(`^${escapeRegExp(st.lhs)}\\s*([+\\-])\\s*(.+)$`))
+            : null;
+          if (deltaMatch) {
+            const verb = deltaMatch[1] === '+' ? 'Increase' : 'Decrease';
+            out.push({
+              kind: 'biz_step',
+              category: 'state',
+              badge: 'Update',
+              title: `${verb} ${humanizeId(lhsField)} by ${humanizeExpr(deltaMatch[2])}`,
+            });
+          } else {
+            out.push({
+              kind: 'biz_step',
+              category: 'state',
+              badge: 'Update',
+              title: `Set ${humanizeId(lhsField)} = ${humanizeExpr(st.rhs)}`,
+            });
+          }
         }
       } else if (st.kind === 'assume') {
-        // Skip boilerplate non-negative / positive technical invariant guards inside tx
-        if (/available_seats\s*>=\s*0|price_cents\s*>\s*0|amount_cents\s*>\s*0/.test(st.expr || '')) continue;
         out.push({
           kind: 'biz_step',
           category: 'rule',
@@ -1943,6 +2242,13 @@ function toBusinessSteps(stmts) {
 }
 
 function measureBizStep(st) {
+  if (st.kind === 'biz_for') {
+    const inner = st.body.length ? measureBizSeq(st.body) : { w: 120, h: 30, items: [] };
+    const titleW = Math.max(196, Math.min(330, st.title.length * 7.5 + 76));
+    const w = Math.max(inner.w + 48, titleW, 224);
+    const h = Math.max(inner.h, 30) + 58;
+    return { w, h, inner };
+  }
   if (st.kind === 'biz_if') {
     const condW = Math.max(168, Math.min(280, st.title.length * 7.6 + 52));
     const thenM = st.thenBody.length ? measureBizSeq(st.thenBody) : { w: 92, h: 30, items: [] };
@@ -1979,17 +2285,29 @@ function drawBizSeq(seq, cx, topY, svgParts) {
       svgParts.push(`<line x1="${cx}" y1="${y - seq.gapY}" x2="${cx}" y2="${y - 2}" stroke="#6e7681" stroke-width="1.8" marker-end="url(#farr)"/>`);
     }
     const x = cx - m.w / 2;
-    if (st.kind === 'biz_if') {
+    if (st.kind === 'biz_for') {
+      const dispTitle = trunc(st.title, Math.max(18, Math.floor((m.w - 86) / 7.2)));
+      svgParts.push(`<g class="biz-for">
+        <title>${esc(st.title)}</title>
+        <rect x="${x}" y="${y}" width="${m.w}" height="${m.h}" rx="12" fill="rgba(88, 166, 255, 0.06)" stroke="#58a6ff" stroke-width="1.7" stroke-dasharray="6 3"/>
+        <rect x="${x + 10}" y="${y + 8}" width="${Math.min(m.w - 66, dispTitle.length * 7.2 + 24)}" height="20" rx="10" fill="rgba(88, 166, 255, 0.16)" stroke="rgba(88, 166, 255, 0.55)" stroke-width="1"/>
+        <text x="${x + 21}" y="${y + 22}" fill="#79c0ff" font-size="11" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(dispTitle)}</text>
+        <text x="${x + m.w - 12}" y="${y + 21}" text-anchor="end" fill="#58a6ff" font-size="9.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">LOOP</text>
+      </g>`);
+      drawBizSeq(m.inner, cx, y + 38, svgParts);
+    } else if (st.kind === 'biz_if') {
       const cw = m.condW, ch = 44;
-      const dx = cx - cw / 2, dy = topY + (y - topY);
+      const dx = cx - cw / 2, dy = y;
       const pts = `${dx + 14},${dy} ${dx + cw - 14},${dy} ${dx + cw},${dy + ch / 2} ${dx + cw - 14},${dy + ch} ${dx + 14},${dy + ch} ${dx},${dy + ch / 2}`;
       svgParts.push(`<g>
+        <title>${esc(st.title)}</title>
         <polygon points="${pts}" fill="#1d1630" stroke="#bc8cff" stroke-width="1.8"/>
         <text x="${cx}" y="${dy + 16}" text-anchor="middle" fill="#bc8cff" font-size="9.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">DECISION</text>
         <text x="${cx}" y="${dy + 32}" text-anchor="middle" fill="#e6edf3" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(trunc(st.title, 34))}</text>
       </g>`);
-      const leftCx = cx - m.branchGap / 2 - m.elseM.w / 2 + (m.elseM.w - m.thenM.w) / 2;
-      const rightCx = leftCx + m.thenM.w / 2 + m.branchGap + m.elseM.w / 2;
+      const totalW = m.thenM.w + m.elseM.w + m.branchGap;
+      const leftCx = cx - totalW / 2 + m.thenM.w / 2;
+      const rightCx = cx + totalW / 2 - m.elseM.w / 2;
       const childTop = dy + ch + 28;
       const joinY = dy + m.h - 4;
       svgParts.push(`<path d="M ${cx - cw / 4} ${dy + ch} L ${cx - cw / 4} ${dy + ch + 12} L ${leftCx} ${dy + ch + 12} L ${leftCx} ${childTop - 2}" fill="none" stroke="#3fb950" stroke-width="1.5" marker-end="url(#farr-ok)"/>
@@ -2008,6 +2326,7 @@ function drawBizSeq(seq, cx, topY, svgParts) {
         rule:    { fill: '#1d1630', stroke: '#bc8cff', badge: '#d2a8ff' },
       }[st.category] || { fill: '#161b22', stroke: '#30363d', badge: '#8b949e' };
       svgParts.push(`<g>
+        <title>${esc(st.badge)}: ${esc(st.title)}</title>
         <rect x="${x}" y="${y}" width="${m.w}" height="${m.h}" rx="12" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="1.6"/>
         <text x="${cx}" y="${y + 18}" text-anchor="middle" fill="${palette.badge}" font-size="10" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(st.badge.toUpperCase())}</text>
         <text x="${cx}" y="${y + 37}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(trunc(st.title, 36))}</text>
@@ -2034,6 +2353,51 @@ function humanizeOutcome(b) {
   return map[b.category] || humanizeId(b.category);
 }
 
+// Collects all called actions and spawned events already invoked inside a parsed statement list.
+function collectStmtCallsAndSpawns(stmts, calls = [], spawns = []) {
+  for (const st of stmts || []) {
+    if (st.kind === 'call' || st.kind === 'let_call') calls.push(st.callee);
+    else if (st.kind === 'spawn') spawns.push(st.event);
+    else if (st.kind === 'tx' || st.kind === 'for') collectStmtCallsAndSpawns(st.body, calls, spawns);
+    else if (st.kind === 'if') {
+      collectStmtCallsAndSpawns(st.thenBody, calls, spawns);
+      collectStmtCallsAndSpawns(st.elseBody, calls, spawns);
+    }
+  }
+  return { calls, spawns };
+}
+
+function sameFlowTarget(a, b, ownerSys) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (canonicalMemberName(a, ownerSys) === canonicalMemberName(b, ownerSys)) return true;
+  if (!a.includes('.') && b.endsWith(`.${a}`)) return true;
+  if (!b.includes('.') && a.endsWith(`.${b}`)) return true;
+  return false;
+}
+
+// Appends header-only `calls` and `spawns` (those not already invoked in `bodyTxt`) so header
+// declarations alongside non-empty flow bodies are always visible in Flow Diagrams.
+function synthesizeFlowBody(bodyTxt, headerCalls, headerSpawns, ownerSys) {
+  const base = (bodyTxt || '').trim();
+  const parsed = parseFlowStmts(base);
+  const existing = collectStmtCallsAndSpawns(parsed);
+  const extras = [];
+  for (const c of headerCalls || []) {
+    if (!existing.calls.some(ec => sameFlowTarget(ec, c, ownerSys))) {
+      extras.push(`call ${c}`);
+      existing.calls.push(c);
+    }
+  }
+  for (const sp of headerSpawns || []) {
+    if (!existing.spawns.some(es => sameFlowTarget(es, sp, ownerSys))) {
+      extras.push(`spawn ${sp}`);
+      existing.spawns.push(sp);
+    }
+  }
+  return [base, ...extras].filter(Boolean).join('\n');
+}
+
 function renderFlowDiagram(cur, container) {
   // Build effective actions & events along root -> cur chain (so refinements replace parent branches cleanly)
   const chainIds = getChainIds(cur.name).slice().reverse();
@@ -2049,6 +2413,10 @@ function renderFlowDiagram(cur, container) {
           system_name: ownerOfMember(name) || a.system_name || '',
           params_decl: a.params_decl || '', return_type: a.return_type || '',
           idempotent: !!a.idempotent, idempotency_key: a.idempotency_key || '',
+          http_method: a.http_method || null, http_path: a.http_path ?? null,
+          timeout_ms: a.timeout_ms ?? null, best_effort: !!a.best_effort,
+          distributed_lock: a.distributed_lock ?? null,
+          headerCalls: [],
           branches: [],
         });
       }
@@ -2057,15 +2425,43 @@ function renderFlowDiagram(cur, container) {
       if (!entry.return_type && a.return_type) entry.return_type = a.return_type;
       if (a.idempotent) entry.idempotent = true;
       if (a.idempotency_key) entry.idempotency_key = a.idempotency_key;
+      if (a.http_method && a.http_path != null) { entry.http_method = a.http_method; entry.http_path = a.http_path; }
+      if (a.timeout_ms != null) entry.timeout_ms = a.timeout_ms;
+      if (a.best_effort) entry.best_effort = true;
+      if (a.distributed_lock != null) entry.distributed_lock = a.distributed_lock;
+      splitCsv(a.calls_csv).forEach(c => {
+        if (!entry.headerCalls.some(ec => sameFlowTarget(ec, c, entry.system_name))) entry.headerCalls.push(c);
+      });
       for (const b of a.branches || []) {
         const bObj = {
           id: b.id, layer: lname,
           label: b.subcode != null ? `on ${b.category}("${b.subcode}")` : `on ${b.category}`,
           // null (`on X`) and "" (`on X("")`) are different branches, as in layers.rs.
           category: b.category, subcode: b.subcode ?? null,
-          body_txt: b.body_txt || splitCsv(b.spawns_csv).map(x => `spawn ${x}`).join('\n'),
+          body_txt: synthesizeFlowBody(b.body_txt, [], splitCsv(b.spawns_csv), entry.system_name),
         };
         mergeBranch(entry.branches, bObj);
+      }
+    }
+  }
+  for (const entry of actMap.values()) {
+    if (!entry.headerCalls.length) continue;
+    const allBranchCalls = [];
+    for (const b of entry.branches) {
+      collectStmtCallsAndSpawns(parseFlowStmts(b.body_txt), allBranchCalls, []);
+    }
+    const missingHeaderCalls = entry.headerCalls.filter(
+      c => !allBranchCalls.some(ec => sameFlowTarget(ec, c, entry.system_name))
+    );
+    if (missingHeaderCalls.length) {
+      const targetBranch = entry.branches.find(b => b.category === 'Ok') || entry.branches[0];
+      if (targetBranch) {
+        targetBranch.body_txt = synthesizeFlowBody(targetBranch.body_txt, missingHeaderCalls, [], entry.system_name);
+      } else {
+        entry.branches.push({
+          id: 0, layer: '', label: 'on Ok', category: 'Ok', subcode: null,
+          body_txt: missingHeaderCalls.map(c => `call ${c}`).join('\n'),
+        });
       }
     }
   }
@@ -2074,24 +2470,33 @@ function renderFlowDiagram(cur, container) {
     const lname = getLayerById(lid)?.name || '';
     for (const e of (STATE.events || []).filter(x => x.layer_id === lid)) {
       const name = memberKey(e);
+      const ownerSys = ownerOfMember(name) || e.system_name || '';
+      const evHeaderCalls = splitCsv(e.calls_csv);
+      const branches = (e.handlers || []).map(h => ({
+        id: h.id, layer: lname,
+        label: `on ${h.state_name}`, category: h.state_name, subcode: null,
+        body_txt: synthesizeFlowBody(h.body_txt, splitCsv(h.calls_csv), splitCsv(h.spawns_csv), ownerSys),
+      }));
+      if (evHeaderCalls.length && branches.length) {
+        const allHandlerCalls = [];
+        for (const b of branches) {
+          collectStmtCallsAndSpawns(parseFlowStmts(b.body_txt), allHandlerCalls, []);
+        }
+        const missingEvCalls = evHeaderCalls.filter(c => !allHandlerCalls.some(ec => sameFlowTarget(ec, c, ownerSys)));
+        if (missingEvCalls.length) {
+          const activeBranches = branches.filter(b => b.body_txt.trim());
+          const targets = activeBranches.length ? activeBranches : [branches[0]];
+          for (const tb of targets) {
+            tb.body_txt = synthesizeFlowBody(tb.body_txt, missingEvCalls, [], ownerSys);
+          }
+        }
+      }
       evList.push({
         key: `ev:${name}`, kind: 'event', name,
-        system_name: ownerOfMember(name) || e.system_name || '', params_decl: e.params_decl || '', return_type: '',
+        system_name: ownerSys, params_decl: e.params_decl || '', return_type: '',
         idempotent: !!e.idempotent, idempotency_key: e.idempotency_key || '',
-        branches: (e.handlers || []).map(h => {
-          let synth = h.body_txt || '';
-          if (!synth) {
-            const lines = [];
-            if (h.calls_csv) h.calls_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(c => lines.push(`call ${c}`));
-            if (h.spawns_csv) h.spawns_csv.split(',').map(x => x.trim()).filter(Boolean).forEach(sp => lines.push(`spawn ${sp}`));
-            synth = lines.join('\n');
-          }
-          return {
-            id: h.id, layer: lname,
-            label: `on ${h.state_name}`, category: h.state_name, subcode: null,
-            body_txt: synth,
-          };
-        }),
+        distributed_lock: e.distributed_lock ?? null,
+        branches,
       });
     }
   }
@@ -2164,7 +2569,10 @@ function renderFlowDiagram(cur, container) {
     ? `${selected.kind === 'action' ? 'BUSINESS PROCESS' : 'BUSINESS EVENT'}${selected.system_name ? ' · ' + humanizeId(selected.system_name) : ''}`
     : [
         selected.system_name || '',
+        selected.http_method && selected.http_path != null ? `${selected.http_method} ${selected.http_path}` : '',
         selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
+        selected.timeout_ms != null ? `timeout ${selected.timeout_ms}ms` : '',
+        selected.best_effort ? 'best_effort' : '',
       ].filter(Boolean).join(' · ');
   // Entry pill
   svgParts.push(`
@@ -2241,7 +2649,7 @@ function renderFlowDiagram(cur, container) {
        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Decision / Rule</span>
        <span class="leg-item"><span class="leg-swatch" style="background:#f85149"></span>Recovery Path</span>`
     : `<span class="leg-item"><span class="leg-swatch" style="background:#39d3c3"></span>Transactional Boundary (tx)</span>
-       <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Action Call / Response</span>
+       <span class="leg-item"><span class="leg-swatch" style="background:#58a6ff"></span>Action Call / Loop</span>
        <span class="leg-item"><span class="leg-swatch" style="background:#d29922"></span>Spawn Event</span>
        <span class="leg-item"><span class="leg-swatch" style="background:#3fb950"></span>State / Field Mutation</span>
        <span class="leg-item"><span class="leg-swatch" style="background:#bc8cff"></span>Conditional / Return</span>`;
@@ -2279,7 +2687,13 @@ function renderFlowDiagram(cur, container) {
       </div>
     </div>`;
 
-  fitFlowCamera(canvasW, canvasH);
+  const nextFlowViewKey = `${cur.name}:${selected.key}:${isBiz ? 'biz' : 'tech'}`;
+  if (typeof FLOW_VIEW_KEY === 'undefined' || FLOW_VIEW_KEY !== nextFlowViewKey) {
+    if (typeof FLOW_VIEW_KEY !== 'undefined') FLOW_VIEW_KEY = nextFlowViewKey;
+    fitFlowCamera(canvasW, canvasH);
+  } else if (typeof applyFlowCamera === 'function') {
+    applyFlowCamera();
+  }
   wireFlowPanZoom();
 }
 
@@ -2311,9 +2725,9 @@ function zoomFlow(factor) {
 
 function wireFlowPanZoom() {
   const svg = document.getElementById('flowSvg');
-  if (!svg) return;
-  let pan = null;
-  svg.onwheel = ev => {
+  if (!svg || svg.dataset.wired === '1') return;
+  svg.dataset.wired = '1';
+  svg.addEventListener('wheel', ev => {
     ev.preventDefault();
     const rect = svg.getBoundingClientRect();
     const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
@@ -2323,20 +2737,88 @@ function wireFlowPanZoom() {
     FLOW_CAM.y = my - ((my - FLOW_CAM.y) / FLOW_CAM.k) * nk;
     FLOW_CAM.k = nk;
     applyFlowCamera();
-  };
-  svg.onmousedown = ev => {
+  }, { passive: false });
+  svg.addEventListener('mousedown', ev => {
     if (ev.target.closest('g[data-click]')) return;
-    pan = { sx: ev.clientX, sy: ev.clientY, cx: FLOW_CAM.x, cy: FLOW_CAM.y };
-  };
-  svg.onmousemove = ev => {
-    if (!pan) return;
-    FLOW_CAM.x = pan.cx + (ev.clientX - pan.sx);
-    FLOW_CAM.y = pan.cy + (ev.clientY - pan.sy);
-    applyFlowCamera();
-  };
-  svg.onmouseup = () => { pan = null; };
-  svg.onmouseleave = () => { pan = null; };
+    FLOW_INTERACT.pan = { sx: ev.clientX, sy: ev.clientY, cx: FLOW_CAM.x, cy: FLOW_CAM.y };
+  });
 }
+
+// Single permanent window drag/pan/Escape listeners (never clobbered or leaked on re-render).
+window.addEventListener('mousemove', ev => {
+  if (VIEW_MODE === 'graph') {
+    const g = GRAPH_INTERACT;
+    if (g.dragNode) {
+      const dx = (ev.clientX - g.dragNode.startX) / GRAPH_CAM.k;
+      const dy = (ev.clientY - g.dragNode.startY) / GRAPH_CAM.k;
+      if (Math.hypot(dx, dy) > 3) g.moved = true;
+      g.dragNode.node.x = g.dragNode.origX + dx;
+      g.dragNode.node.y = g.dragNode.origY + dy;
+      drawGraphSvg();
+      if (GRAPH_SIM.running) {
+        GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.22);
+        if (!GRAPH_SIM.raf) startGraphLoop();
+      }
+    } else if (g.dragSys) {
+      const dx = (ev.clientX - g.dragSys.startX) / GRAPH_CAM.k;
+      const dy = (ev.clientY - g.dragSys.startY) / GRAPH_CAM.k;
+      if (Math.hypot(dx, dy) > 3) g.moved = true;
+      g.dragSys.members.forEach((m, i) => {
+        m.x = g.dragSys.orig[i].x + dx;
+        m.y = g.dragSys.orig[i].y + dy;
+        m.targetX = m.x;
+      });
+      drawGraphSvg();
+    } else if (g.pan) {
+      const dx = ev.clientX - g.pan.startX;
+      const dy = ev.clientY - g.pan.startY;
+      if (Math.hypot(dx, dy) > 3) g.moved = true;
+      GRAPH_CAM.x = g.pan.origX + dx;
+      GRAPH_CAM.y = g.pan.origY + dy;
+      drawGraphSvg();
+    }
+  } else if (VIEW_MODE === 'flow' && FLOW_INTERACT.pan) {
+    FLOW_CAM.x = FLOW_INTERACT.pan.cx + (ev.clientX - FLOW_INTERACT.pan.sx);
+    FLOW_CAM.y = FLOW_INTERACT.pan.cy + (ev.clientY - FLOW_INTERACT.pan.sy);
+    applyFlowCamera();
+  }
+});
+
+window.addEventListener('mouseup', () => {
+  const g = GRAPH_INTERACT;
+  if (g.dragNode) {
+    g.dragNode.node.pinned = false;
+    if (!g.moved) {
+      SELECTED_EDGE = null;
+      SELECTED_NODE = SELECTED_NODE === g.dragNode.node.id ? null : g.dragNode.node.id;
+      drawGraphSvg();
+    } else if (GRAPH_SIM.running) {
+      GRAPH_SIM.alpha = Math.max(GRAPH_SIM.alpha, 0.2);
+      startGraphLoop();
+    }
+    g.dragNode = null;
+  }
+  if (g.dragSys) {
+    g.dragSys.members.forEach(m => { m.pinned = false; });
+    g.dragSys = null;
+  }
+  if (g.pan) {
+    if (!g.moved && (SELECTED_NODE || SELECTED_EDGE)) {
+      SELECTED_NODE = null;
+      SELECTED_EDGE = null;
+      drawGraphSvg();
+    }
+    g.pan = null;
+  }
+  FLOW_INTERACT.pan = null;
+});
+
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+    closeFlowModal();
+    closeImportModal();
+  }
+});
 
 function renderVerifyPanel(layer) {
   const v = layer.verify;
@@ -2433,12 +2915,14 @@ async function submitImport() {
   pollWhilePending();
 }
 
-function promptNewLayer() {
+async function promptNewLayer() {
   const name = prompt('New layer name (e.g. compliance, qa):');
-  if (!name) return;
+  if (!name || !name.trim()) return;
   const parent = prompt('Refines parent layer (leave blank for root):', ACTIVE_LAYER || '');
-  api('POST', '/api/layers', { name: name.trim(), parent_name: (parent || '').trim(), subsystem: 'Payments' });
-  ACTIVE_LAYER = name.trim();
+  if (parent === null) return;
+  const trimmed = name.trim();
+  if (!await api('POST', '/api/layers', { name: trimmed, parent_name: parent.trim(), subsystem: 'Payments' })) return;
+  selectLayer(trimmed);
 }
 
 function addRule(layerId) {
@@ -2508,6 +2992,24 @@ function editActionReturnType(actionId) {
   const return_type = prompt('Return type (e.g. int, bool, Account, or blank for void):', a.return_type || '');
   if (return_type === null) return;
   api('PUT', `/api/actions/${actionId}/return_type`, { return_type: return_type.trim() });
+}
+
+function editActionHttp(actionId) {
+  const a = STATE.actions.find(x => x.id === actionId);
+  const curRoute = a.http_method && a.http_path != null ? `${a.http_method} ${a.http_path}` : '';
+  const raw = prompt('HTTP route (e.g. POST /v1/transfers, or blank to clear):', curRoute);
+  if (raw === null) return;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    api('PUT', `/api/actions/${actionId}/http`, { http_method: null, http_path: null });
+    return;
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 2) {
+    alert('Expected "<METHOD> </path>", e.g. POST /v1/transfers');
+    return;
+  }
+  api('PUT', `/api/actions/${actionId}/http`, { http_method: parts[0], http_path: parts[1] });
 }
 
 function editActionCalls(actionId) {
