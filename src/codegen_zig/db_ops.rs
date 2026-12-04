@@ -1123,6 +1123,7 @@ pub(super) fn emit_header_call(
             gen,
             mode,
             callee_act,
+            &[],
             var_types,
             &rname,
             &format!("{}    ", ind),
@@ -1283,6 +1284,7 @@ pub(super) fn emit_zig_failure_dispatch(
     gen: &mut StmtGen,
     mode: &FlowMode,
     callee_act: Option<&ActionDecl>,
+    call_handlers: &[CallHandler],
     var_types: &[BoundVar],
     res_ident: &str,
     ind: &str,
@@ -1302,7 +1304,7 @@ pub(super) fn emit_zig_failure_dispatch(
     };
 
     let res_unavail_m = outcome_enum_member(act, "ResourceUnavailable");
-    let mut matched: Vec<(&ErrorCategory, &Branch)> = Vec::new();
+    let mut matched: Vec<(&ErrorCategory, Option<&CallHandler>, Option<&Branch>)> = Vec::new();
     let mut seen_cats: HashSet<String> = HashSet::new();
     if let Some(ca) = callee_act {
         for cbr in &ca.branches {
@@ -1317,8 +1319,10 @@ pub(super) fn emit_zig_failure_dispatch(
             if !seen_cats.insert(cbr.category.as_str().to_string()) {
                 continue;
             }
-            if let Some(caller_br) = branches.iter().find(|b| b.category == cbr.category) {
-                matched.push((&cbr.category, caller_br));
+            let ch = call_handlers.iter().find(|h| h.category == cbr.category);
+            let br = branches.iter().find(|b| b.category == cbr.category);
+            if ch.is_some() || br.is_some() {
+                matched.push((&cbr.category, ch, br));
             }
         }
     }
@@ -1332,11 +1336,15 @@ pub(super) fn emit_zig_failure_dispatch(
     }
 
     out.push_str(&format!("{}switch ({}.outcome) {{\n", ind, res_ident));
-    for (cat, caller_br) in matched {
+    for (cat, call_h, caller_br) in matched {
         let callee_cat_m = callee_act
             .map(|ca| outcome_enum_member(ca, cat.as_str()))
             .unwrap_or_else(|| outcome_enum_member(act, cat.as_str()));
-        let caller_cat_m = outcome_enum_member(act, cat.as_str());
+        let caller_cat_m = if caller_br.is_some() {
+            outcome_enum_member(act, cat.as_str())
+        } else {
+            res_unavail_m.clone()
+        };
         out.push_str(&format!("{}    .{} => {{\n", ind, callee_cat_m));
         let mut branch_terminates = false;
         if !*in_comp {
@@ -1346,16 +1354,23 @@ pub(super) fn emit_zig_failure_dispatch(
                 ret_ty: *ret_ty,
                 branches,
                 in_comp: true,
-                current_branch: Some(caller_br),
+                current_branch: caller_br,
                 header_only_calls: &[],
             };
             let mut cv = var_types.to_vec();
-            if !caller_br.body.is_empty() {
-                branch_terminates = stmts_always_terminate(&caller_br.body);
+            let body_stmts: &[Stmt] = if let Some(ch) = call_h {
+                &ch.body
+            } else if let Some(br) = caller_br {
+                &br.body
+            } else {
+                &[]
+            };
+            if !body_stmts.is_empty() {
+                branch_terminates = stmts_always_terminate(body_stmts);
                 emit_zig_stmts(
                     gen,
                     &comp_mode,
-                    &caller_br.body,
+                    body_stmts,
                     &mut cv,
                     None,
                     None,
@@ -1364,19 +1379,21 @@ pub(super) fn emit_zig_failure_dispatch(
                 );
             }
             if !branch_terminates {
-                let mut br_body_spawns = HashSet::new();
-                collect_body_spawns(&caller_br.body, &mut br_body_spawns);
-                for sp in &caller_br.spawns {
-                    if !br_body_spawns.contains(sp) {
-                        emit_header_spawn(
-                            gen,
-                            &comp_mode,
-                            sp,
-                            &cv,
-                            None,
-                            &format!("{}        ", ind),
-                            out,
-                        );
+                if let Some(br) = caller_br {
+                    let mut br_body_spawns = HashSet::new();
+                    collect_body_spawns(body_stmts, &mut br_body_spawns);
+                    for sp in &br.spawns {
+                        if !br_body_spawns.contains(sp) {
+                            emit_header_spawn(
+                                gen,
+                                &comp_mode,
+                                sp,
+                                &cv,
+                                None,
+                                &format!("{}        ", ind),
+                                out,
+                            );
+                        }
                     }
                 }
             }
@@ -1583,6 +1600,7 @@ pub(super) fn emit_zig_parallel_batch(
                 var_name,
                 callee,
                 best_effort,
+                handlers,
                 ..
             } => {
                 let callee_act = gen.spec.actions.iter().find(|a| a.name == *callee);
@@ -1596,6 +1614,7 @@ pub(super) fn emit_zig_parallel_batch(
                         gen,
                         mode,
                         callee_act,
+                        handlers,
                         var_types,
                         &rname,
                         &format!("{}    ", ind),
@@ -1625,6 +1644,7 @@ pub(super) fn emit_zig_parallel_batch(
             StmtKind::Call {
                 callee,
                 best_effort,
+                handlers,
                 ..
             } => {
                 let callee_act = gen.spec.actions.iter().find(|a| a.name == *callee);
@@ -1637,6 +1657,7 @@ pub(super) fn emit_zig_parallel_batch(
                         gen,
                         mode,
                         callee_act,
+                        handlers,
                         var_types,
                         &rname,
                         &format!("{}    ", ind),

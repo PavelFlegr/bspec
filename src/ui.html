@@ -1782,6 +1782,28 @@ function parseFlowStmts(src) {
     if (s[i] === '}') i++;
     return out;
   };
+  const parseCallHandlersBlock = () => {
+    skipWs();
+    if (s[i] !== '{') return [];
+    i++; // consume '{'
+    const handlers = [];
+    while (true) {
+      skipWs();
+      if (i >= n || s[i] === '}') break;
+      if (peekWord() === 'on') {
+        readWord();
+        const category = readWord();
+        skipWs();
+        const body = s[i] === '{' ? parseBlock() : [];
+        if (category) handlers.push({ category, body });
+      } else {
+        i++;
+      }
+    }
+    skipWs();
+    if (s[i] === '}') i++;
+    return handlers;
+  };
   const parseList = stopAtBrace => {
     const out = [];
     while (true) {
@@ -1849,6 +1871,31 @@ function parseFlowStmts(src) {
           }
         }
         out.push({ kind: 'if', cond, thenBody, elseBody });
+      } else if (
+        w === 'call'
+        || (w === 'try' && /^try\s+call\b/.test(s.slice(i)))
+        || (w === 'let' && /^let\s+[A-Za-z_]\w*\s*=\s*(?:try\s+)?call\b/.test(s.slice(i)))
+      ) {
+        const hdr = readUntil(ch => ch === '\n' || ch === ';' || ch === '{' || ch === '}');
+        skipWs();
+        let handlers = [];
+        if (s[i] === '{') {
+          handlers = parseCallHandlersBlock();
+        } else if (s[i] === ';' || s[i] === '\n') {
+          i++;
+        }
+        let m;
+        if ((m = hdr.match(/^let\s+([A-Za-z_]\w*)\s*=\s*(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/s))) {
+          const be = !!m[2] || /\bbest_effort\b/.test(m[5] || '');
+          const rm = (m[5] || '').match(/\bretries\s+(\d+)/);
+          out.push({ kind: 'let_call', varName: m[1], callee: m[3], args: (m[4] || '').trim(), bestEffort: be, retries: rm ? Number(rm[1]) : 0, handlers });
+        } else if ((m = hdr.match(/^(try\s+)?call\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\((.*)\))?(.*)$/s))) {
+          const be = !!m[1] || /\bbest_effort\b/.test(m[4] || '');
+          const rm = (m[4] || '').match(/\bretries\s+(\d+)/);
+          out.push({ kind: 'call', callee: m[2], args: (m[3] || '').trim(), bestEffort: be, retries: rm ? Number(rm[1]) : 0, handlers });
+        } else if (hdr) {
+          out.push({ kind: 'stmt', text: hdr });
+        }
       } else {
         const line = readUntil(ch => ch === '\n' || ch === ';' || ch === '}', true);
         if (s[i] === ';' || s[i] === '\n') i++;
@@ -1946,6 +1993,24 @@ function measureFlowStmt(st) {
   else textLen = (st.text || '').length;
   const w = Math.max(176, Math.min(310, textLen * 7.4 + 34));
   const h = st.kind === 'let_call' ? 54 : 46;
+  if ((st.kind === 'call' || st.kind === 'let_call') && st.handlers && st.handlers.length) {
+    const hGap = 18;
+    const hCols = st.handlers.map(hd => {
+      const seq = hd.body && hd.body.length ? measureFlowSeq(hd.body) : { w: 120, h: 28, items: [] };
+      const pillW = Math.max(118, (`on ${hd.category}`).length * 7.4 + 28);
+      const colW = Math.max(seq.w, pillW);
+      const colH = 24 + 16 + seq.h;
+      return { hd, seq, pillW, w: colW, h: colH };
+    });
+    const rowW = hCols.reduce((a, c) => a + c.w, 0) + hGap * (hCols.length - 1);
+    const rowH = Math.max(...hCols.map(c => c.h));
+    const boxW = rowW + 24;
+    const boxH = rowH + 28;
+    const spinePad = 30;
+    const totalW = Math.max(w, boxW + spinePad);
+    const totalH = h + 22 + boxH + 14;
+    return { w: totalW, h: totalH, cardW: w, cardH: h, hCols, hGap, boxW, boxH, spinePad };
+  }
   return { w, h };
 }
 
@@ -2087,17 +2152,51 @@ function drawFlowStmt(st, m, cx, topY, svgParts) {
   } else {
     mainTxt = st.text || '';
   }
-  const maxTagChars = Math.max(16, Math.floor((m.w - 22) / 6.2));
-  const maxMainChars = Math.max(18, Math.floor((m.w - 24) / 7.1));
+  const cardW = m.cardW || m.w;
+  const cardH = m.cardH || m.h;
+  const cardX = cx - cardW / 2;
+  const maxTagChars = Math.max(16, Math.floor((cardW - 22) / 6.2));
+  const maxMainChars = Math.max(18, Math.floor((cardW - 24) / 7.1));
   const rx = st.kind === 'return' ? 22 : 8;
   svgParts.push(`
     <g>
       <title>${esc(tag)}: ${esc(mainTxt)}</title>
-      <rect x="${x}" y="${topY}" width="${m.w}" height="${m.h}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="1.6"/>
+      <rect x="${cardX}" y="${topY}" width="${cardW}" height="${cardH}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="1.6"/>
       <text x="${cx}" y="${topY + 16}" text-anchor="middle" fill="${tagColor}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">${esc(trunc(tag, maxTagChars))}</text>
       <text x="${cx}" y="${topY + (st.kind === 'let_call' ? 37 : 33)}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="ui-monospace, monospace">${esc(trunc(mainTxt, maxMainChars))}</text>
       ${subTxt ? `<text x="${cx}" y="${topY + 46}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(trunc(subTxt, maxMainChars))}</text>` : ''}
     </g>`);
+  if (m.hCols && m.hCols.length) {
+    const boxX = cx - m.w / 2 + m.spinePad;
+    const boxY = topY + cardH + 22;
+    const spineX = cx - m.w / 2 + 10;
+    const endY = topY + m.h;
+    // Green happy-path bypass down the left spine to bottom center
+    svgParts.push(`<path d="M ${cardX} ${topY + cardH / 2} L ${spineX} ${topY + cardH / 2} L ${spineX} ${endY - 6} L ${cx} ${endY - 6} L ${cx} ${endY}" fill="none" stroke="#3fb950" stroke-width="1.7"/>
+      <rect x="${spineX - 9}" y="${topY + cardH / 2 + 12}" width="20" height="14" rx="4" fill="#0d1117"/>
+      <text x="${spineX + 1}" y="${topY + cardH / 2 + 22}" text-anchor="middle" fill="#3fb950" font-size="9.5" font-weight="700">ok</text>`);
+    // Dashed amber error connector from CALL card into per-call handler box
+    svgParts.push(`<path d="M ${cx} ${topY + cardH} L ${cx} ${boxY - 2}" fill="none" stroke="#d29922" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#farr-warn)"/>
+      <rect x="${cx + 6}" y="${topY + cardH + 3}" width="52" height="14" rx="4" fill="#0d1117"/>
+      <text x="${cx + 32}" y="${topY + cardH + 13}" text-anchor="middle" fill="#e3b341" font-size="9.5" font-weight="700">on error</text>`);
+    // Per-call handler container
+    svgParts.push(`<rect x="${boxX}" y="${boxY}" width="${m.boxW}" height="${m.boxH}" rx="10" fill="rgba(210, 153, 34, 0.055)" stroke="rgba(210, 153, 34, 0.45)" stroke-width="1.4" stroke-dasharray="5 3"/>`);
+    let colLeft = boxX + 12;
+    for (const col of m.hCols) {
+      const colCx = colLeft + col.w / 2;
+      const pillY = boxY + 12;
+      svgParts.push(`<rect x="${colCx - col.pillW / 2}" y="${pillY}" width="${col.pillW}" height="24" rx="12" fill="rgba(210, 153, 34, 0.16)" stroke="#d29922" stroke-width="1.3"/>
+        <text x="${colCx}" y="${pillY + 15.5}" text-anchor="middle" fill="#e3b341" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">on ${esc(col.hd.category)}</text>`);
+      svgParts.push(`<line x1="${colCx}" y1="${pillY + 24}" x2="${colCx}" y2="${pillY + 38}" stroke="#d29922" stroke-width="1.4" marker-end="url(#farr-warn)"/>`);
+      if (col.seq.items.length) {
+        drawFlowSeq(col.seq, colCx, pillY + 40, svgParts);
+      } else {
+        svgParts.push(`<rect x="${colCx - 54}" y="${pillY + 40}" width="108" height="26" rx="13" fill="#161b22" stroke="#d29922" stroke-dasharray="3 3"/>
+          <text x="${colCx}" y="${pillY + 56.5}" text-anchor="middle" fill="#e3b341" font-size="10">return error</text>`);
+      }
+      colLeft += col.w + m.hGap;
+    }
+  }
 }
 
 function trunc(s, n) {
@@ -2172,11 +2271,16 @@ function toBusinessSteps(stmts) {
         const parts = (st.callee || '').split('.');
         const sys = parts.length === 2 ? humanizeId(parts[0]) : 'External Service';
         const act = humanizeId(parts[parts.length - 1]);
+        const handlers = (st.handlers || []).map(h => ({
+          label: humanizeOutcome({ category: h.category }),
+          body: toBusinessSteps(h.body),
+        }));
         out.push({
           kind: 'biz_step',
           category: 'service',
           badge: st.bestEffort ? `${sys} · Optional` : sys,
           title: act,
+          handlers,
         });
       } else if (st.kind === 'create' || st.kind === 'upsert') {
         out.push({
@@ -2276,6 +2380,22 @@ function measureBizStep(st) {
   }
   const len = Math.max((st.title || '').length, (st.badge || '').length);
   const w = Math.max(196, Math.min(310, len * 7.5 + 48));
+  if (st.handlers && st.handlers.length) {
+    const hGap = 18;
+    const hCols = st.handlers.map(hd => {
+      const seq = hd.body && hd.body.length ? measureBizSeq(hd.body) : { w: 120, h: 28, items: [] };
+      const pillW = Math.max(128, (`If ${hd.label}`).length * 7.4 + 28);
+      const colW = Math.max(seq.w, pillW);
+      const colH = 24 + 16 + seq.h;
+      return { hd, seq, pillW, w: colW, h: colH };
+    });
+    const rowW = hCols.reduce((a, c) => a + c.w, 0) + hGap * (hCols.length - 1);
+    const rowH = Math.max(...hCols.map(c => c.h));
+    const boxW = rowW + 24;
+    const boxH = rowH + 28;
+    const spinePad = 32;
+    return { w: Math.max(w, boxW + spinePad), h: 52 + 22 + boxH + 14, cardW: w, cardH: 52, hCols, hGap, boxW, boxH, spinePad };
+  }
   return { w, h: 52 };
 }
 
@@ -2341,12 +2461,43 @@ function drawBizSeq(seq, cx, topY, svgParts) {
         event:   { fill: '#261d0f', stroke: '#d29922', badge: '#e3b341' },
         rule:    { fill: '#1d1630', stroke: '#bc8cff', badge: '#d2a8ff' },
       }[st.category] || { fill: '#161b22', stroke: '#30363d', badge: '#8b949e' };
+      const cardW = m.cardW || m.w;
+      const cardH = m.cardH || m.h;
+      const cardX = cx - cardW / 2;
       svgParts.push(`<g>
         <title>${esc(st.badge)}: ${esc(st.title)}</title>
-        <rect x="${x}" y="${y}" width="${m.w}" height="${m.h}" rx="12" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="1.6"/>
+        <rect x="${cardX}" y="${y}" width="${cardW}" height="${cardH}" rx="12" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="1.6"/>
         <text x="${cx}" y="${y + 18}" text-anchor="middle" fill="${palette.badge}" font-size="10" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(st.badge.toUpperCase())}</text>
         <text x="${cx}" y="${y + 37}" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${esc(trunc(st.title, 36))}</text>
       </g>`);
+      if (m.hCols && m.hCols.length) {
+        const boxX = cx - m.w / 2 + m.spinePad;
+        const boxY = y + cardH + 22;
+        const spineX = cx - m.w / 2 + 10;
+        const endY = y + m.h;
+        svgParts.push(`<path d="M ${cardX} ${y + cardH / 2} L ${spineX} ${y + cardH / 2} L ${spineX} ${endY - 6} L ${cx} ${endY - 6} L ${cx} ${endY}" fill="none" stroke="#3fb950" stroke-width="1.7"/>
+          <rect x="${spineX - 9}" y="${y + cardH / 2 + 12}" width="22" height="14" rx="4" fill="#0d1117"/>
+          <text x="${spineX + 2}" y="${y + cardH / 2 + 22}" text-anchor="middle" fill="#3fb950" font-size="9.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">OK</text>`);
+        svgParts.push(`<path d="M ${cx} ${y + cardH} L ${cx} ${boxY - 2}" fill="none" stroke="#d29922" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#farr-warn)"/>
+          <rect x="${cx + 6}" y="${y + cardH + 3}" width="54" height="14" rx="4" fill="#0d1117"/>
+          <text x="${cx + 33}" y="${y + cardH + 13}" text-anchor="middle" fill="#e3b341" font-size="9.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">If Failed</text>`);
+        svgParts.push(`<rect x="${boxX}" y="${boxY}" width="${m.boxW}" height="${m.boxH}" rx="10" fill="rgba(210, 153, 34, 0.055)" stroke="rgba(210, 153, 34, 0.45)" stroke-width="1.4" stroke-dasharray="5 3"/>`);
+        let colLeft = boxX + 12;
+        for (const col of m.hCols) {
+          const colCx = colLeft + col.w / 2;
+          const pillY = boxY + 12;
+          svgParts.push(`<rect x="${colCx - col.pillW / 2}" y="${pillY}" width="${col.pillW}" height="24" rx="12" fill="rgba(210, 153, 34, 0.16)" stroke="#d29922" stroke-width="1.3"/>
+            <text x="${colCx}" y="${pillY + 15.5}" text-anchor="middle" fill="#e3b341" font-size="10.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, sans-serif">If ${esc(col.hd.label)}</text>`);
+          svgParts.push(`<line x1="${colCx}" y1="${pillY + 24}" x2="${colCx}" y2="${pillY + 38}" stroke="#d29922" stroke-width="1.4" marker-end="url(#farr-warn)"/>`);
+          if (col.seq.items.length) {
+            drawBizSeq(col.seq, colCx, pillY + 40, svgParts);
+          } else {
+            svgParts.push(`<rect x="${colCx - 52}" y="${pillY + 40}" width="104" height="26" rx="13" fill="#161b22" stroke="#d29922" stroke-dasharray="3 3"/>
+              <text x="${colCx}" y="${pillY + 56.5}" text-anchor="middle" fill="#e3b341" font-size="10" font-family="-apple-system, BlinkMacSystemFont, sans-serif">stop &amp; report</text>`);
+          }
+          colLeft += col.w + m.hGap;
+        }
+      }
     }
     y += m.h + seq.gapY;
   }
@@ -2372,8 +2523,10 @@ function humanizeOutcome(b) {
 // Collects all called actions and spawned events already invoked inside a parsed statement list.
 function collectStmtCallsAndSpawns(stmts, calls = [], spawns = []) {
   for (const st of stmts || []) {
-    if (st.kind === 'call' || st.kind === 'let_call') calls.push(st.callee);
-    else if (st.kind === 'spawn') spawns.push(st.event);
+    if (st.kind === 'call' || st.kind === 'let_call') {
+      calls.push(st.callee);
+      for (const h of st.handlers || []) collectStmtCallsAndSpawns(h.body, calls, spawns);
+    } else if (st.kind === 'spawn') spawns.push(st.event);
     else if (st.kind === 'tx' || st.kind === 'for') collectStmtCallsAndSpawns(st.body, calls, spawns);
     else if (st.kind === 'if') {
       collectStmtCallsAndSpawns(st.thenBody, calls, spawns);

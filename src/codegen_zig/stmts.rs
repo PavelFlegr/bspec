@@ -2523,6 +2523,7 @@ pub fn emit_zig_stmts(
                 retries,
                 best_effort,
                 has_arg_list,
+                handlers,
             } => {
                 let call_id = gen.fresh_id();
                 let cp = act_type_prefix(gen.spec, callee);
@@ -2572,6 +2573,7 @@ pub fn emit_zig_stmts(
                         gen,
                         mode,
                         callee_act,
+                        handlers,
                         var_types,
                         &rname,
                         &format!("{}    ", ind),
@@ -2589,6 +2591,7 @@ pub fn emit_zig_stmts(
                 retries,
                 best_effort,
                 has_arg_list,
+                handlers,
             } => {
                 let call_id = gen.fresh_id();
                 let cp = act_type_prefix(gen.spec, callee);
@@ -2641,6 +2644,7 @@ pub fn emit_zig_stmts(
                         gen,
                         mode,
                         callee_act,
+                        handlers,
                         var_types,
                         &rname,
                         &format!("{}    ", ind),

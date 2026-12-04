@@ -399,6 +399,29 @@ impl<'a, 's> Parser<'a, 's> {
         Ok((retries.unwrap_or(0), best_effort))
     }
 
+    fn parse_call_handlers(&mut self) -> Result<Vec<CallHandler>, String> {
+        if !self.eat(&TokenKind::LBrace) {
+            return Ok(Vec::new());
+        }
+        let mut handlers = Vec::new();
+        while !self.eat(&TokenKind::RBrace) {
+            if self.cur.kind == TokenKind::Eof {
+                return Err(self.err(self.cur.loc, "unterminated call handler block"));
+            }
+            let hloc = self.cur.loc;
+            self.expect(&TokenKind::On)?;
+            let cat_name = self.expect_ident()?;
+            let category = ErrorCategory::from_name(&cat_name);
+            let body = if self.cur.kind == TokenKind::LBrace {
+                self.parse_stmt_block()?
+            } else {
+                Vec::new()
+            };
+            handlers.push(CallHandler { loc: hloc, category, body });
+        }
+        Ok(handlers)
+    }
+
     fn parse_optional_retries(&mut self) -> Result<u32, String> {
         if !self.eat(&TokenKind::Retries) {
             return Ok(0);
@@ -1135,9 +1158,10 @@ impl<'a, 's> Parser<'a, 's> {
                     let callee = self.parse_qualified_name()?;
                     let (args, has_arg_list) = self.parse_call_args()?;
                     let (retries, best_effort) = self.parse_call_modifiers(is_try)?;
+                    let handlers = self.parse_call_handlers()?;
                     stmts.push(Stmt {
                         loc,
-                        kind: StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list },
+                        kind: StmtKind::LetCall { var_name, callee, args, retries, best_effort, has_arg_list, handlers },
                     });
                 }
             } else if self.eat(&TokenKind::For) {
@@ -1207,17 +1231,19 @@ impl<'a, 's> Parser<'a, 's> {
                 let callee = self.parse_qualified_name()?;
                 let (args, has_arg_list) = self.parse_call_args()?;
                 let (retries, best_effort) = self.parse_call_modifiers(true)?;
+                let handlers = self.parse_call_handlers()?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list },
+                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list, handlers },
                 });
             } else if self.eat(&TokenKind::Call) {
                 let callee = self.parse_qualified_name()?;
                 let (args, has_arg_list) = self.parse_call_args()?;
                 let (retries, best_effort) = self.parse_call_modifiers(false)?;
+                let handlers = self.parse_call_handlers()?;
                 stmts.push(Stmt {
                     loc,
-                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list },
+                    kind: StmtKind::Call { callee, args, retries, best_effort, has_arg_list, handlers },
                 });
             } else if self.eat(&TokenKind::Spawn) {
                 let event_name = self.parse_qualified_name()?;

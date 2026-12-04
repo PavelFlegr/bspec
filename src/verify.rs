@@ -544,6 +544,9 @@ pub(self) fn nested_blocks(st: &Stmt) -> Vec<&[Stmt]> {
     match &st.kind {
         StmtKind::If { then_body, else_body, .. } => vec![then_body, else_body],
         StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => vec![body],
+        StmtKind::Call { handlers, .. } | StmtKind::LetCall { handlers, .. } => {
+            handlers.iter().map(|h| h.body.as_slice()).collect()
+        }
         _ => Vec::new(),
     }
 }

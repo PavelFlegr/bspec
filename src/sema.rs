@@ -1533,11 +1533,17 @@ fn check_stmt_list(
                 callee,
                 args,
                 has_arg_list,
+                handlers,
                 ..
             } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, ret_ty)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
+                    for h in handlers.iter_mut() {
+                        let saved = sc.items.len();
+                        check_stmt_list(names, ctx, actions, events, expected_return, sc, &mut h.body, out_calls, out_spawns, errors);
+                        sc.truncate(saved);
+                    }
                     match ret_ty {
                         Some(rt) => sc.bind(names, ctx, loc, var_name, rt.clone(), errors),
                         None => {
@@ -1558,7 +1564,7 @@ fn check_stmt_list(
                     sc.bind(names, ctx, loc, var_name, ValueType::Unknown, errors);
                 }
             }
-            StmtKind::Call { callee, args, has_arg_list, .. } => {
+            StmtKind::Call { callee, args, has_arg_list, handlers, .. } => {
                 out_calls.push(callee.clone());
                 if let Some((_, param_tys, _)) = actions.iter().find(|(n, _, _)| n == callee) {
                     check_call_args(names, ctx, sc, "call", callee, loc, param_tys, args, *has_arg_list, errors);
@@ -1568,6 +1574,11 @@ fn check_stmt_list(
                         loc,
                         format!("unknown action '{}' in call", callee),
                     ));
+                }
+                for h in handlers.iter_mut() {
+                    let saved = sc.items.len();
+                    check_stmt_list(names, ctx, actions, events, expected_return, sc, &mut h.body, out_calls, out_spawns, errors);
+                    sc.truncate(saved);
                 }
             }
             StmtKind::Spawn { event_name, args, has_arg_list } => {

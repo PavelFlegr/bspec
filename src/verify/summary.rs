@@ -614,7 +614,7 @@ impl BranchEffects {
     fn new(body: &[Stmt], header_calls: &[&String], header_spawns: &[&String], calls_loc: SrcLoc, spawns_loc: SrcLoc) -> Self {
         let mut effects = Vec::new();
         for callee in header_calls {
-            let kind = StmtKind::Call { callee: (*callee).clone(), args: Vec::new(), retries: 0, best_effort: false, has_arg_list: false };
+            let kind = StmtKind::Call { callee: (*callee).clone(), args: Vec::new(), retries: 0, best_effort: false, has_arg_list: false, handlers: Vec::new() };
             effects.push(Stmt { loc: calls_loc, kind });
         }
         for event_name in header_spawns {

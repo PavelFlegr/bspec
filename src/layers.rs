@@ -768,6 +768,11 @@ fn for_each_stmt_mut(body: &mut [Stmt], f: &mut dyn FnMut(&mut Stmt)) {
                 for_each_stmt_mut(else_body, f);
             }
             StmtKind::Tx { body, .. } | StmtKind::ForQuery { body, .. } => for_each_stmt_mut(body, f),
+            StmtKind::Call { handlers, .. } | StmtKind::LetCall { handlers, .. } => {
+                for h in handlers {
+                    for_each_stmt_mut(&mut h.body, f);
+                }
+            }
             _ => {}
         }
     }

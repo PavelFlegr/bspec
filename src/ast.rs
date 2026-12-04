@@ -361,6 +361,13 @@ pub struct PermissionDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHandler {
+    pub loc: SrcLoc,
+    pub category: ErrorCategory,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StmtKind {
     LetCall {
         var_name: String,
@@ -370,6 +377,8 @@ pub enum StmtKind {
         best_effort: bool,
         /// False for the bare `call X` / `spawn X` shorthand without an argument list.
         has_arg_list: bool,
+        /// Per-call failure/compensation handlers (`call Foo(...) { on Timeout { ... } }`).
+        handlers: Vec<CallHandler>,
     },
     Call {
         callee: String,
@@ -378,6 +387,8 @@ pub enum StmtKind {
         best_effort: bool,
         /// False for the bare `call X` / `spawn X` shorthand without an argument list.
         has_arg_list: bool,
+        /// Per-call failure/compensation handlers (`call Foo(...) { on Timeout { ... } }`).
+        handlers: Vec<CallHandler>,
     },
     Spawn {
         event_name: String,

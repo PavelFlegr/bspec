@@ -40,10 +40,25 @@ impl<'a> Verifier<'a> {
                     continue;
                 };
                 let written = self.success_path_writes(&act.params, ok_stmts);
-                let has_compensation = act.branches.iter().zip(&branch_stmts).any(|(b, stmts)| {
+                let mut has_compensation = act.branches.iter().zip(&branch_stmts).any(|(b, stmts)| {
                     matches!(b.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
                         && self.compensates(&act.params, stmts, &written)
                 });
+                if !has_compensation {
+                    walk_stmts(ok_stmts, &mut |st| {
+                        if has_compensation {
+                            return;
+                        }
+                        if let StmtKind::Call { handlers, .. } | StmtKind::LetCall { handlers, .. } = &st.kind {
+                            if handlers.iter().any(|h| {
+                                matches!(h.category, ErrorCategory::Timeout | ErrorCategory::Fault(_))
+                                    && self.compensates(&act.params, &h.body, &written)
+                            }) {
+                                has_compensation = true;
+                            }
+                        }
+                    });
+                }
                 if !has_compensation {
                     let act_name = act.name.clone();
                     let act_loc = act.loc;
