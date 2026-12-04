@@ -54,6 +54,7 @@ impl SymExec<'_, '_> {
         } else {
             (Vec::new(), Vec::new())
         };
+        let has_return = loop_body_has_return(body);
         let loop_key = (!self.model_concurrency).then(|| self.next_env_key(loc, "loop_replay"));
         let entry_filter_vals: Vec<Val> = if loop_key.is_some() {
             filter_values.iter().flatten().map(|e| self.eval(e)).collect()
@@ -84,7 +85,7 @@ impl SymExec<'_, '_> {
                 let entry_filters = ex.query_filters(ridx, filter_cols, filter_values);
                 ex.require_matching_row_at_entry(ridx, &entry_filters, body_guard);
             }
-            let replay_info = if ex.replaying {
+            let replay_info = if ex.replaying && !has_return {
                 loop_key.and_then(|k| ex.loop_replays.get(&k).cloned())
             } else {
                 None
@@ -161,13 +162,13 @@ impl SymExec<'_, '_> {
                         LoopReplay {
                             entry_guard: guard.clone(),
                             loop_runs: loop_runs.clone(),
-                            ran: body_guard.clone(),
+                            ran: if has_return { BoolExpr::False } else { body_guard.clone() },
                             filters: entry_filter_vals.clone(),
                             pre_loop_types: pre_loop_types.clone(),
                             relevant_types: relevant_types.clone(),
                             slots_before: slots_before_entry.clone(),
                             slots_after,
-                            row: Some(row_handle),
+                            row: (!has_return).then_some(row_handle),
                         },
                     );
                 }
@@ -236,19 +237,28 @@ impl SymExec<'_, '_> {
         if touches_other_row {
             return false;
         }
-        let Some(&(own_slot, ref own_chosen)) = self.handles[row_handle].options.last() else {
+        // Every alias candidate of `row_handle` (previously bound parameters, queried rows,
+        // dereferenced `ref` targets, and the loop's fresh row) must leave the filter set:
+        // checking only `own_slot` would miss `if j != keep` branches that leave `keep` matching.
+        let options = self.handles[row_handle].options.clone();
+        if options.is_empty() {
             return false;
-        };
-        let own_chosen = own_chosen.clone();
-        let still_matches = BoolExpr::and(vec![
-            self.slots[own_slot].cur.alive.clone(),
-            self.filters_hold(own_slot, filters),
-        ]);
-        matches!(still_matches, BoolExpr::False)
-            || matches!(
-                self.store.query(&self.assumptions, &[body_guard.clone(), own_chosen, still_matches]),
-                SatResult::Unsat
-            )
+        }
+        for (slot, chosen) in options {
+            let still_matches = BoolExpr::and(vec![
+                self.slots[slot].cur.alive.clone(),
+                self.filters_hold(slot, filters),
+            ]);
+            if !matches!(still_matches, BoolExpr::False)
+                && !matches!(
+                    self.store.query(&self.assumptions, &[body_guard.clone(), chosen, still_matches]),
+                    SatResult::Unsat
+                )
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn loop_effects_pair(&mut self, var_name: &str, ridx: usize, body: &[Stmt]) -> (BodyEffects, BodyEffects) {

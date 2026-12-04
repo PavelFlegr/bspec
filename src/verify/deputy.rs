@@ -187,12 +187,22 @@ impl RowRelaxation {
     }
 }
 
+struct CreatedRow {
+    var_name: Option<String>,
+    ridx: usize,
+    slot: usize,
+    env_len: usize,
+    state_init: Option<Expr>,
+    field_inits: Vec<(usize, Expr)>,
+}
+
 struct ClassifyRun {
     param_rows: Option<Vec<usize>>,
     abstract_row_atoms: bool,
     debits_conclusive: bool,
     permission_params: Vec<bool>,
     fresh_permission: Option<BoolExpr>,
+    created_rows: Vec<CreatedRow>,
     memo: WriteMemo,
 }
 
@@ -240,6 +250,7 @@ struct WrittenCells<'r> {
     rows: &'r [(String, usize)],
     env: &'r Env,
     concrete_rows: bool,
+    scope: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -289,14 +300,17 @@ impl WrittenCells<'_> {
     }
 
     fn concrete_slot(&self, name: &str) -> Option<i64> {
-        if !self.concrete_rows {
-            return None;
-        }
         if name.starts_with("new ") {
             return Some(-1);
         }
+        // Created rows live at `slot >= scope` even during the abstract-row pass, so `let o = create R {...}`
+        // remains distinct from the quantifier tag `"new R"` (`-1`) instead of dropping conditions on `o`.
         match self.env.vars.iter().rev().find(|(n, _)| n == name) {
-            Some((_, Val::Int(slot))) if slot.terms.is_empty() => Some(slot.constant),
+            Some((_, Val::Int(slot)))
+                if slot.terms.is_empty() && (self.concrete_rows || slot.constant >= self.scope as i64) =>
+            {
+                Some(slot.constant)
+            }
             _ => None,
         }
     }
@@ -894,13 +908,6 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn absorb_wide_flags(&mut self, wide: &Verifier<'a>) {
-        self.stopped_at_deadline |= wide.stopped_at_deadline;
-        if wide.nonlinear_seen.get() {
-            self.nonlinear_seen.set(true);
-        }
-    }
-
     /// Maximum number of distinct row slots of one resource that `owner` can reference at once
     /// (parameters, local row bindings, and `ref`-field projections), clamped to `[scope, 16]`.
     fn flow_needed_scope(&self, owner: FlowOwner) -> usize {
@@ -1036,6 +1043,7 @@ impl<'a> Verifier<'a> {
                 _ => vec![false; params.len()],
             },
             fresh_permission: None,
+            created_rows: Vec::new(),
             memo: WriteMemo::default(),
         };
         if with_permission {
@@ -1115,6 +1123,7 @@ impl<'a> Verifier<'a> {
         self.solver.push();
         let mut env = Env::new();
         let actor = self.fresh_actor();
+        env.push("actor", Val::Int(actor.clone()));
         let mut arg_vals = Vec::with_capacity(params.len());
         for (k, p) in params.iter().enumerate() {
             let val = match (&p.ty, &run.param_rows) {
@@ -1188,7 +1197,7 @@ impl<'a> Verifier<'a> {
             self.classify_block(body, &rows, params, &mut env, &mut path, run, &mut out);
             env.vars.truncate(saved_env);
             self.solver.pop();
-            self.truncate_pre(&pre_lens);
+            self.truncate_pre(&pre_lens, &mut run.created_rows);
         }
         self.solver.pop();
         out
@@ -1198,7 +1207,7 @@ impl<'a> Verifier<'a> {
         self.pre.iter().map(|rv| rv.exists.len()).collect()
     }
 
-    fn truncate_pre(&mut self, lens: &[usize]) {
+    fn truncate_pre(&mut self, lens: &[usize], created_rows: &mut Vec<CreatedRow>) {
         for (rv, &len) in self.pre.iter_mut().zip(lens) {
             rv.exists.truncate(len);
             if !rv.state.is_empty() {
@@ -1208,20 +1217,37 @@ impl<'a> Verifier<'a> {
                 fvars.truncate(len);
             }
         }
+        for (rel_idx, rel) in self.spec.relations.iter().enumerate() {
+            if let ValueType::Resource { res_idx: Some(lr), .. } = rel.left_type {
+                self.rel_holds[rel_idx].truncate(lens[lr]);
+            }
+            if let ValueType::Resource { res_idx: Some(rr), .. } = rel.right_type {
+                for row in &mut self.rel_holds[rel_idx] {
+                    row.truncate(lens[rr]);
+                }
+            }
+        }
+        created_rows.retain(|c| c.slot < lens[c.ridx]);
     }
 
-    /// Appends a fresh created-row slot outside `0..self.opts.scope` onto `self.pre[ridx]` so it
-    /// does not inherit `pre` rules of pre-existing rows and evaluates initialized fields directly.
+    /// Appends a fresh created-row slot outside `0..self.opts.scope` onto `self.pre[ridx]` (and
+    /// expands `self.rel_holds` to cover it) so it does not inherit `pre` rules of pre-existing
+    /// rows while relations and field initializers remain evaluable under concrete aliasings.
+    #[allow(clippy::too_many_arguments)]
     fn alloc_created_row(
         &mut self,
+        var_name: &Option<String>,
         ridx: usize,
         fields: &[(String, Expr)],
         rows: &[(String, usize)],
         env: &mut Env,
         path: &WritePath,
         concrete_rows: bool,
+        created_rows: &mut Vec<CreatedRow>,
     ) -> (Val, Vec<String>) {
         let slot = self.pre[ridx].exists.len();
+        let env_len = env.vars.len();
+        let scope = self.opts.scope;
         let n_states = self.spec.resources[ridx].states.len();
         let initial_state = self.spec.resources[ridx].initial_state_idx;
         let field_defs: Vec<(String, ValueType)> = self.spec.resources[ridx]
@@ -1230,17 +1256,20 @@ impl<'a> Verifier<'a> {
             .map(|f| (f.name.clone(), f.ty.clone()))
             .collect();
         let mut tainted = Vec::new();
+        let mut state_init = None;
+        let mut field_inits = Vec::new();
 
         let state_val = if n_states > 0 {
             if let Some((_, expr)) = fields.iter().rev().find(|(n, _)| n == "state") {
                 let reads_mutated =
-                    WrittenCells { rows, env, concrete_rows }.reads_written(self.spec, &path.written, expr, None);
+                    WrittenCells { rows, env, concrete_rows, scope }.reads_written(self.spec, &path.written, expr, None);
                 if reads_mutated {
                     tainted.push("state".to_string());
                     let v = self.solver.fresh_int();
                     Self::assert_domain(&mut self.solver, v, n_states);
                     Some(LinExpr::var(v))
                 } else {
+                    state_init = Some(expr.clone());
                     Some(self.eval_expr(env, expr).into_int())
                 }
             } else if let Some(init) = initial_state {
@@ -1255,15 +1284,16 @@ impl<'a> Verifier<'a> {
         };
 
         let mut field_vals = Vec::with_capacity(field_defs.len());
-        for (fname, fty) in &field_defs {
+        for (fidx, (fname, fty)) in field_defs.iter().enumerate() {
             let val = match fields.iter().rev().find(|(n, _)| n == fname) {
                 Some((_, expr)) => {
-                    let reads_mutated =
-                        WrittenCells { rows, env, concrete_rows }.reads_written(self.spec, &path.written, expr, None);
+                    let reads_mutated = WrittenCells { rows, env, concrete_rows, scope }
+                        .reads_written(self.spec, &path.written, expr, None);
                     if reads_mutated {
                         tainted.push(fname.clone());
                         self.fresh_value_of(fty)
                     } else {
+                        field_inits.push((fidx, expr.clone()));
                         self.eval_expr(env, expr)
                     }
                 }
@@ -1280,6 +1310,30 @@ impl<'a> Verifier<'a> {
         for (fidx, val) in field_vals.into_iter().enumerate() {
             rv.fields[fidx].push(val);
         }
+        for (rel_idx, rel) in self.spec.relations.iter().enumerate() {
+            if matches!(rel.right_type, ValueType::Resource { res_idx: Some(rr), .. } if rr == ridx) {
+                for row in &mut self.rel_holds[rel_idx] {
+                    row.push(self.solver.fresh_bool());
+                }
+            }
+            if matches!(rel.left_type, ValueType::Resource { res_idx: Some(lr), .. } if lr == ridx) {
+                let right_len = match rel.right_type {
+                    ValueType::Actor => self.actor_count,
+                    ValueType::Resource { res_idx: Some(rr), .. } => self.pre[rr].exists.len(),
+                    _ => self.opts.scope,
+                };
+                let new_row = (0..right_len).map(|_| self.solver.fresh_bool()).collect();
+                self.rel_holds[rel_idx].push(new_row);
+            }
+        }
+        created_rows.push(CreatedRow {
+            var_name: var_name.clone(),
+            ridx,
+            slot,
+            env_len,
+            state_init,
+            field_inits,
+        });
         (Val::Int(LinExpr::constant(slot as i64)), tainted)
     }
 
@@ -1516,8 +1570,16 @@ impl<'a> Verifier<'a> {
                 StmtKind::Create { var_name, res_name, fields } => {
                     path.written.extend(self.cells_written_by(st, rows));
                     if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
-                        let (val, tainted) =
-                            self.alloc_created_row(ridx, fields, rows, env, path, !run.abstract_row_atoms);
+                        let (val, tainted) = self.alloc_created_row(
+                            var_name,
+                            ridx,
+                            fields,
+                            rows,
+                            env,
+                            path,
+                            !run.abstract_row_atoms,
+                            &mut run.created_rows,
+                        );
                         if let Some(v) = var_name {
                             for field in tainted {
                                 path.written.push((v.clone(), field));
@@ -1554,7 +1616,7 @@ impl<'a> Verifier<'a> {
                     self.classify_block(body, rows, params, env, &mut loop_path, run, out);
                     env.vars.truncate(saved_env);
                     self.solver.pop();
-                    self.truncate_pre(&pre_lens);
+                    self.truncate_pre(&pre_lens, &mut run.created_rows);
                     path.written = loop_path.written;
                     path.epochs_used = loop_path.epochs_used;
                     if loop_path.epoch != path.epoch {
@@ -1641,7 +1703,7 @@ impl<'a> Verifier<'a> {
         self.solver.push();
         let then_falls_through = self.classify_block(then_body, rows, params, env, path, run, out);
         self.solver.pop();
-        self.truncate_pre(&pre_lens);
+        self.truncate_pre(&pre_lens, &mut run.created_rows);
         env.vars.truncate(env_before);
         path.truncate_conditions(conditions_before);
         let then_written = path.written.split_off(written_before);
@@ -1652,7 +1714,7 @@ impl<'a> Verifier<'a> {
         self.solver.push();
         let else_falls_through = self.classify_block(else_body, rows, params, env, path, run, out);
         self.solver.pop();
-        self.truncate_pre(&pre_lens);
+        self.truncate_pre(&pre_lens, &mut run.created_rows);
         env.vars.truncate(env_before);
         path.truncate_conditions(conditions_before);
         let else_committed = else_falls_through && path.epoch != epoch_before;
@@ -1769,7 +1831,12 @@ impl<'a> Verifier<'a> {
         if self.spec.resources[ridx].fields[fidx].ty != ValueType::Int || !Self::expr_reads_field(value, target, field) {
             return ArgWrite::Debit;
         }
-        let aliasing = WrittenCells { rows, env, concrete_rows: !run.abstract_row_atoms };
+        let aliasing = WrittenCells {
+            rows,
+            env,
+            concrete_rows: !run.abstract_row_atoms,
+            scope: self.opts.scope,
+        };
         let value_reads_written = aliasing.reads_written(self.spec, &path.written, value, Some((target, field)));
         if value_reads_written && run.abstract_row_atoms {
             return ArgWrite::Debit;
@@ -1806,18 +1873,26 @@ impl<'a> Verifier<'a> {
                 SatResult::Sat(_) => ArgWrite::Debit,
             };
         }
+        let used_created = used_created_rows(&run.created_rows, target, value, &conditions);
         let reads_param = |k: usize| {
             let name = &params[k].name;
             name == target
                 || Self::expr_mentions_ident(value, name)
                 || conditions.iter().any(|(cond, _)| Self::expr_mentions_ident(cond, name))
+                || run
+                    .created_rows
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| used_created[i] && created_row_mentions_ident(c, name))
         };
         if run.abstract_row_atoms {
             let read: Vec<bool> = (0..params.len()).map(reads_param).collect();
             let Some(aliasings) = self.param_row_assignments(params, &read) else { return ArgWrite::Debit };
+            let saved_created = self.save_created_row_cells(&run.created_rows, &used_created);
             let mut worst = ArgWrite::Credit;
             for rows in aliasings {
                 if self.out_of_time() {
+                    self.restore_created_row_cells(saved_created);
                     return ArgWrite::Undecided;
                 }
                 self.solver.push();
@@ -1829,15 +1904,42 @@ impl<'a> Verifier<'a> {
                         env.push(&params[k].name, Val::Int(LinExpr::constant(slot as i64)));
                     }
                 }
+                // Re-evaluate created-row field/state initializers under this concrete parameter
+                // aliasing so conditions like `if o.acct != mine` do not stay frozen at slot 0.
+                for i in (0..run.created_rows.len()).filter(|&i| used_created[i]) {
+                    let env_len = run.created_rows[i].env_len;
+                    let cr_ridx = run.created_rows[i].ridx;
+                    let cr_slot = run.created_rows[i].slot;
+                    let state_init = run.created_rows[i].state_init.clone();
+                    let field_inits = run.created_rows[i].field_inits.clone();
+                    let mut init_env = Env { vars: env.vars[..env_len].to_vec() };
+                    for k in (0..params.len()).filter(|&k| read[k]) {
+                        if matches!(params[k].ty, ValueType::Resource { res_idx: Some(_), .. }) {
+                            init_env.push(&params[k].name, Val::Int(LinExpr::constant(rows[k] as i64)));
+                        }
+                    }
+                    if let Some(st_expr) = &state_init {
+                        let st_val = self.eval_expr(&mut init_env, st_expr).into_int();
+                        self.pre[cr_ridx].state[cr_slot] = st_val;
+                    }
+                    for (f_idx, f_expr) in &field_inits {
+                        let f_val = self.eval_expr(&mut init_env, f_expr);
+                        self.pre[cr_ridx].fields[*f_idx][cr_slot] = f_val;
+                    }
+                }
                 let result = self.write_can_decrease(env, &conditions, value, &old_value);
                 env.vars.truncate(saved);
                 self.solver.pop();
                 match result {
                     SatResult::Unsat => {}
                     SatResult::Unknown => worst = worst.max(ArgWrite::Undecided),
-                    SatResult::Sat(_) => return ArgWrite::Debit,
+                    SatResult::Sat(_) => {
+                        self.restore_created_row_cells(saved_created);
+                        return ArgWrite::Debit;
+                    }
                 }
             }
+            self.restore_created_row_cells(saved_created);
             return worst;
         }
         let query_key: Option<QueryKey> = run.param_rows.as_ref().map(|param_rows| {
@@ -1858,6 +1960,38 @@ impl<'a> Verifier<'a> {
             run.memo.by_query.insert(key, write);
         }
         write
+    }
+
+    fn save_created_row_cells(
+        &self,
+        created_rows: &[CreatedRow],
+        used: &[bool],
+    ) -> Vec<(usize, usize, Option<LinExpr>, Vec<(usize, Val)>)> {
+        let mut saved = Vec::new();
+        for (i, c) in created_rows.iter().enumerate() {
+            if !used[i] {
+                continue;
+            }
+            let st = c.state_init.as_ref().map(|_| self.pre[c.ridx].state[c.slot].clone());
+            let fields = c
+                .field_inits
+                .iter()
+                .map(|&(fidx, _)| (fidx, self.pre[c.ridx].fields[fidx][c.slot].clone()))
+                .collect();
+            saved.push((c.ridx, c.slot, st, fields));
+        }
+        saved
+    }
+
+    fn restore_created_row_cells(&mut self, saved: Vec<(usize, usize, Option<LinExpr>, Vec<(usize, Val)>)>) {
+        for (ridx, slot, st, fields) in saved {
+            if let Some(st_val) = st {
+                self.pre[ridx].state[slot] = st_val;
+            }
+            for (fidx, f_val) in fields {
+                self.pre[ridx].fields[fidx][slot] = f_val;
+            }
+        }
     }
 
     fn conditions_satisfiable(&mut self, env: &mut Env, conditions: &[&(Expr, bool)]) -> SatResult {
@@ -2104,4 +2238,49 @@ fn count_expr_ref_projections(spec: &Spec, e: &Expr, counts: &mut [usize]) {
         }
         _ => {}
     }
+}
+
+fn expr_quantifies_res(e: &Expr, ridx: usize) -> bool {
+    match &e.kind {
+        ExprKind::Quant { res_idx: Some(qr), body, .. } => *qr == ridx || expr_quantifies_res(body, ridx),
+        ExprKind::Field { target, .. } => expr_quantifies_res(target, ridx),
+        ExprKind::Unary { operand, .. } => expr_quantifies_res(operand, ridx),
+        ExprKind::Binary { lhs, rhs, .. } => expr_quantifies_res(lhs, ridx) || expr_quantifies_res(rhs, ridx),
+        ExprKind::RelCall { arg0, arg1, .. } => expr_quantifies_res(arg0, ridx) || expr_quantifies_res(arg1, ridx),
+        ExprKind::InGroup { actor, .. } => expr_quantifies_res(actor, ridx),
+        _ => false,
+    }
+}
+
+fn created_row_mentions_ident(c: &CreatedRow, ident: &str) -> bool {
+    c.state_init.as_ref().is_some_and(|e| Verifier::expr_mentions_ident(e, ident))
+        || c.field_inits.iter().any(|(_, e)| Verifier::expr_mentions_ident(e, ident))
+}
+
+fn created_row_quantifies_res(c: &CreatedRow, ridx: usize) -> bool {
+    c.state_init.as_ref().is_some_and(|e| expr_quantifies_res(e, ridx))
+        || c.field_inits.iter().any(|(_, e)| expr_quantifies_res(e, ridx))
+}
+
+fn used_created_rows(
+    created_rows: &[CreatedRow],
+    target: &str,
+    value: &Expr,
+    conditions: &[&(Expr, bool)],
+) -> Vec<bool> {
+    let mut used = vec![false; created_rows.len()];
+    for i in (0..created_rows.len()).rev() {
+        let c = &created_rows[i];
+        let by_name = c.var_name.as_deref().is_some_and(|v| {
+            v == target
+                || Verifier::expr_mentions_ident(value, v)
+                || conditions.iter().any(|(cond, _)| Verifier::expr_mentions_ident(cond, v))
+                || ((i + 1)..created_rows.len()).any(|j| used[j] && created_row_mentions_ident(&created_rows[j], v))
+        });
+        let by_quant = expr_quantifies_res(value, c.ridx)
+            || conditions.iter().any(|(cond, _)| expr_quantifies_res(cond, c.ridx))
+            || ((i + 1)..created_rows.len()).any(|j| used[j] && created_row_quantifies_res(&created_rows[j], c.ridx));
+        used[i] = by_name || by_quant;
+    }
+    used
 }

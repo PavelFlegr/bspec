@@ -115,6 +115,29 @@ impl SymExec<'_, '_> {
         }
     }
 
+    /// `create R {...}`: allocates a fresh row starting in `initial` (if declared) and applies
+    /// field initializers. When an explicit `state` initializer overrides `initial`, records the
+    /// `initial -> state` transition so liveness checks detect newly created trap states.
+    pub(super) fn exec_create(
+        &mut self,
+        ridx: usize,
+        name: &str,
+        fields: &[(String, Expr)],
+        guard: &BoolExpr,
+        loc: SrcLoc,
+    ) -> usize {
+        let slot = self.new_slot(ridx, name, SlotKind::Created);
+        let handle = self.certain_handle(slot);
+        self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::True), guard, loc);
+        if self.verifier.spec.resources[ridx].initial_state_idx.is_some() {
+            if let Some((_, state_expr)) = fields.iter().rev().find(|(fname, _)| fname == "state") {
+                self.record_state_write(handle, state_expr, guard);
+            }
+        }
+        self.apply_initializers(handle, fields, guard, loc);
+        handle
+    }
+
     pub(super) fn apply_initializers(&mut self, handle: usize, fields: &[(String, Expr)], guard: &BoolExpr, loc: SrcLoc) {
         for (fname, value) in fields {
             if let Some(cell) = field_cell_of(self.verifier.spec, self.handles[handle].ridx, fname) {

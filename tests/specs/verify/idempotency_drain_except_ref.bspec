@@ -1,0 +1,37 @@
+// A loop that skips closing a dereferenced `ref` target (`h.job`) must not mark `h.job` drained,
+// even when `h.job` was already bound by reference before the loop.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+
+resource Job {
+    states { Open, Closed }
+    initial Open
+    attempts : int
+    index (state)
+}
+
+resource Holder {
+    states { Active }
+    initial Active
+    job : ref Job
+}
+
+action DrainExceptRef(h: Holder) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Drain" locks(h, Job) {
+            assume h.job.attempts >= 0
+            for j in query Job by(state == Open) {
+                if j != h.job {
+                    j.state = Closed
+                } else {
+                    j.attempts = j.attempts + 1
+                }
+            }
+        }
+    }
+}

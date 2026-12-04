@@ -541,6 +541,10 @@ impl<'v, 'a> SymExec<'v, 'a> {
         if self.may_change_type.is_none() {
             self.analyse_changed_types(&flow.params, &[&flow.body]);
         }
+        if flow.entry_state.is_none() {
+            let actor_val = self.fresh_value(&ValueType::Actor);
+            self.bindings.push(("actor".to_string(), Binding::Scalar(actor_val)));
+        }
         for p in &flow.params {
             let binding = match resource_type(&p.ty) {
                 Some(ridx) => Binding::Row(self.bind_existing_row(ridx, &p.name, true, &BoolExpr::True)),
@@ -671,10 +675,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
             StmtKind::Create { var_name, res_name, fields } => {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
                 let name = var_name.clone().unwrap_or_else(|| format!("new {}", res_name));
-                let slot = self.new_slot(ridx, &name, SlotKind::Created);
-                let handle = self.certain_handle(slot);
-                self.write_each(handle, Cell::Alive, |_, _| Val::Bool(BoolExpr::True), guard, st.loc);
-                self.apply_initializers(handle, fields, guard, st.loc);
+                let handle = self.exec_create(ridx, &name, fields, guard, st.loc);
                 self.bind_optional(var_name, Binding::Row(handle));
             }
             StmtKind::Upsert { var_name, res_name, fields } => {
@@ -794,7 +795,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
         }
     }
 
-    fn record_state_write(&mut self, handle: usize, value: &Expr, guard: &BoolExpr) {
+    pub(super) fn record_state_write(&mut self, handle: usize, value: &Expr, guard: &BoolExpr) {
         let Some(Val::Int(before)) = self.read_cell(handle, Cell::State) else { return };
         let after = self.eval(value).into_int();
         let ridx = self.handles[handle].ridx;

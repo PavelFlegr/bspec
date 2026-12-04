@@ -1,0 +1,40 @@
+// Creating a row directly in a trap state (`create Order { tag: k, state: Stuck }`) overrides
+// `initial Open` and must record `Open -> Stuck` so liveness catches the dead-end `Stuck` state.
+// expect: finding LIVENESS_VIOLATION
+subsystem S
+layer test
+
+resource Order {
+    states { Open, Stuck, Done }
+    initial Open
+    tag : key
+}
+
+liveness FinishOrder {
+    Order: Open ~> Done
+}
+
+action CompleteOrder(o: Order) {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Complete" locks(o) {
+            assume o.state == Open
+            o.state = Done
+        }
+    }
+}
+
+action CreateStuck(k: key) idempotent by(k) {
+    on DuplicateRequest
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Create" {
+            create Order { tag: k, state: Stuck }
+        }
+    }
+}

@@ -1,0 +1,43 @@
+// Relations over `actor` and a newly created row (`assume tagged(actor, o)`) must allocate
+// relation entries for the created slot rather than folding to `false` and masking a real debit.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+
+group Customer
+
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+
+resource Order {
+    states { Open }
+    initial Open
+    acct : ref Account
+}
+
+relation owner(Actor, Account)
+relation tagged(Actor, Order)
+
+permission P on StealTaggedOrder(actor, mine, helper, victim) {
+    actor in Customer and owner(actor, mine)
+}
+
+action StealTaggedOrder(mine: Account, helper: Account, victim: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Steal" locks(mine, victim) {
+            let o = create Order { acct: helper }
+            assume tagged(actor, o)
+            if o.acct != mine {
+                victim.balance = victim.balance - 100
+            }
+        }
+    }
+}

@@ -1,0 +1,41 @@
+// Creating `Order { acct: victim }` and guarding a debit on `o.acct != mine` must re-evaluate
+// `o.acct` under distinct parameter aliasings (`mine != victim`), catching the unowned debit.
+// expect: finding CONFUSED_DEPUTY
+subsystem S
+layer test
+
+group Customer
+
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+
+resource Order {
+    states { Open }
+    initial Open
+    acct : ref Account
+}
+
+relation owner(Actor, Account)
+
+permission P on StealViaOrder(actor, mine, victim) {
+    actor in Customer and owner(actor, mine)
+}
+
+action StealViaOrder(mine: Account, victim: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Steal" locks(mine, victim) {
+            let o = create Order { acct: victim }
+            if o.acct != mine {
+                victim.balance = victim.balance - 100
+            }
+        }
+    }
+}

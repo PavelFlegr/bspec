@@ -1,0 +1,31 @@
+// A loop that returns early when `j.stop` holds may have incremented `j.skips` on earlier
+// non-stop rows; re-running the action visits those still-open rows again before returning.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+
+resource Job {
+    states { Open, Closed }
+    initial Open
+    stop : bool
+    skips : int
+    index (state)
+}
+
+action CountUntilStop() -> int idempotent {
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Count" locks(Job) {
+            for j in query Job by(state == Open) {
+                if j.stop {
+                    return 1
+                }
+                j.skips = j.skips + 1
+            }
+        }
+        assume false
+        return 0
+    }
+}

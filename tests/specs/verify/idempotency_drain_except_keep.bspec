@@ -1,0 +1,30 @@
+// A loop that closes `Open` jobs except for `keep` (incrementing `keep.attempts` instead) does
+// not drain `keep` out of the `Open` filter set, so duplicate execution increments `keep.attempts` again.
+// expect: finding NON_IDEMPOTENT_MUTATION
+subsystem S
+layer test
+
+resource Job {
+    states { Open, Closed }
+    initial Open
+    attempts : int
+    index (state)
+}
+
+action DrainExceptKeep(keep: Job) idempotent {
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Drain" locks(Job) {
+            for j in query Job by(state == Open) {
+                if j != keep {
+                    j.state = Closed
+                } else {
+                    j.attempts = j.attempts + 1
+                }
+            }
+        }
+    }
+}

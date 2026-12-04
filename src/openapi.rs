@@ -407,7 +407,7 @@ fn render_openapi_doc<'a>(doc: &'a DocValue, source_label: &str, system_name: &s
             if has_404 || !path_placeholders.is_empty() {
                 out.push_str("    on NotFound\n");
             }
-            if has_409 {
+            if has_409 || has_idem_header.is_some() {
                 out.push_str("    on DuplicateRequest\n");
             }
             for f in &faults {

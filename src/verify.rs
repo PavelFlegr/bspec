@@ -127,7 +127,9 @@ pub fn permission_dead_under(
     rule_idxs: &[usize],
     scope: usize,
 ) -> Option<bool> {
-    let mut v = Verifier::without_flows(spec, VerifyOptions { scope, json_mode: false });
+    let base_scope = scope.clamp(2, 8);
+    let effective_scope = Verifier::perm_needed_scope(spec, action_idx, base_scope);
+    let mut v = Verifier::without_flows(spec, VerifyOptions { scope: effective_scope, json_mode: false });
     for &r in rule_idxs {
         let rule = v.eval_rule(r);
         v.solver.assert(rule);
@@ -151,13 +153,38 @@ impl<'a> Verifier<'a> {
         v
     }
 
-    /// A verifier for questions about rules only: it skips summarizing the flows.
+    /// A verifier for questions about rules or permissions only: it skips summarizing the flows.
     fn without_flows(spec: &'a Spec, opts: VerifyOptions) -> Self {
         Self::with_rc_summary(
             spec,
-            VerifyOptions { scope: opts.scope.clamp(2, 8), ..opts },
+            VerifyOptions { scope: opts.scope.clamp(2, 16), ..opts },
             std::rc::Rc::new(summary::SpecSummary::build(&Spec::default(), None)),
         )
+    }
+
+    /// Builds a wider-scope flow-free verifier (up to 16 row slots per resource) with the
+    /// satisfiable rule prefix asserted, so permission checks referencing more distinct rows than
+    /// `--scope` are not refuted by pigeonhole bounds.
+    pub(self) fn with_permission_scope(&self, scope: usize) -> Self {
+        let mut v = Self::without_flows(
+            self.spec,
+            VerifyOptions { scope: scope.clamp(2, 16), json_mode: self.opts.json_mode },
+        );
+        v.deadline = self.deadline;
+        v.stopped_at_deadline = self.stopped_at_deadline;
+        let rule_exprs: Vec<BoolExpr> = (0..v.spec.rules.len()).map(|i| v.eval_rule(i)).collect();
+        let prefix = v.satisfiable_rule_prefix(&rule_exprs);
+        for rule_expr in &rule_exprs[..prefix] {
+            v.solver.assert(rule_expr.clone());
+        }
+        v
+    }
+
+    pub(self) fn absorb_wide_flags(&mut self, wide: &Verifier<'a>) {
+        self.stopped_at_deadline |= wide.stopped_at_deadline;
+        if wide.nonlinear_seen.get() {
+            self.nonlinear_seen.set(true);
+        }
     }
 
     /// Builds a wider-scope verifier (up to 16 row slots per resource) sharing `self.summary`,

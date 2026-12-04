@@ -335,3 +335,84 @@ paths:
     assert_eq!(bomb_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bomb_out.stderr).contains("node limit"));
 }
+
+#[test]
+fn import_openapi_post_with_idempotency_key_and_only_200_emits_duplicate_request_and_passes_check() {
+    let dir = std::env::temp_dir().join(format!("bspec-openapi-idem-200-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let json_path = dir.join("charges.json");
+    let out_bspec = dir.join("charges.bspec");
+
+    let json = r#"{
+        "openapi": "3.1.0",
+        "info": { "title": "Charges API" },
+        "paths": {
+            "/v1/charges": {
+                "post": {
+                    "operationId": "createCharge",
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "amount": { "type": "integer" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": { "type": "integer" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+    std::fs::write(&json_path, json).unwrap();
+
+    let import = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .args([
+            "import-openapi",
+            "--system",
+            "Billing",
+            json_path.to_str().unwrap(),
+            "--out",
+            out_bspec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(import.status.code(), Some(0), "{}", String::from_utf8_lossy(&import.stderr));
+
+    let generated = std::fs::read_to_string(&out_bspec).unwrap();
+    assert!(generated.contains("idempotent by(idempotency_key)"), "{generated}");
+    assert!(generated.contains("on DuplicateRequest"), "{generated}");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_bspec-rs"))
+        .arg("check")
+        .arg(&out_bspec)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "generated bspec failed check:\n{generated}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

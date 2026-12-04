@@ -1,0 +1,57 @@
+// Four pairwise-distinct `Account` parameters in a permission exceed default `--scope 3`;
+// permission satisfiability and cross-system call authorization scale scope to fit the parameters.
+// expect: ok
+subsystem S
+layer test
+
+group Customer
+group InternalSystem
+
+system Settlement in InternalSystem
+
+resource Account {
+    states { Active }
+    initial Active
+    balance : int
+}
+
+relation owner(Actor, Account)
+
+rule NonNeg {
+    forall a: Account => a.balance >= 0
+}
+
+permission P on SplitFourWays(actor, src, d1, d2, d3) {
+    (actor in Customer or actor in InternalSystem)
+    and (actor in InternalSystem or owner(actor, src))
+    and src != d1 and src != d2 and src != d3
+    and d1 != d2 and d1 != d3 and d2 != d3
+}
+
+action SplitFourWays(src: Account, d1: Account, d2: Account, d3: Account) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Split" locks(src, d1, d2, d3) {
+            assume src.balance >= 30
+            src.balance = src.balance - 30
+            d1.balance = d1.balance + 10
+            d2.balance = d2.balance + 10
+            d3.balance = d3.balance + 10
+        }
+    }
+}
+
+action Settlement.RunSplit(src: Account, d1: Account, d2: Account, d3: Account) calls SplitFourWays {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        call SplitFourWays(src, d1, d2, d3)
+    }
+}

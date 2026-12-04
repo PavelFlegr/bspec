@@ -1469,7 +1469,10 @@ fn render_event_decl<'a>(
 }
 
 fn format_string_literal(text: &str) -> String {
-    let body: String = text.chars().map(|c| if c == '"' || c == '\n' || c == '\r' { '?' } else { c }).collect();
+    let body: String = text
+        .chars()
+        .map(|c| if c == '"' || (c as u32) < 0x20 || c == '\x7f' { '?' } else { c })
+        .collect();
     format!("\"{}\"", body)
 }
 
@@ -1929,5 +1932,27 @@ event OrderClosed(idem: key, ord: Order) idempotent by(idem) {
         crate::sema::sema_check("ev.bspec", &mut spec).unwrap();
         let idx = ViewIndex::new(&spec);
         assert!(!idx.writers_of(0, "state").is_empty(), "OrderClosed must be recorded as state writer");
+    }
+
+    #[test]
+    fn render_bspec_sanitizes_control_characters_in_string_literals() {
+        let mut spec = Spec::default();
+        crate::parser::parse_into_spec(
+            "ctrl.bspec",
+            "subsystem S\nlayer base\naction Ping() {\n    on ResourceUnavailable\n    on Timeout\n    on Ok {\n        tx \"lbl\" {\n        }\n    }\n}\n",
+            &mut spec,
+        )
+        .unwrap();
+        spec.imports.push("bad\t\x00\x1f\x7f\"name.bspec".to_string());
+        if let StmtKind::Tx { ref mut label, .. } = spec.actions[0].branches[2].body[0].kind {
+            *label = Some("tx\x07\tdel\x7f".to_string());
+        }
+        let rendered = render_bspec(&spec);
+        assert!(rendered.contains("import \"bad?????name.bspec\""), "{rendered}");
+        assert!(rendered.contains("tx \"tx??del?\""), "{rendered}");
+
+        let mut reparsed = Spec::default();
+        crate::parser::parse_into_spec("ctrl_reparsed.bspec", &rendered, &mut reparsed)
+            .expect("sanitized output must lex and parse cleanly");
     }
 }

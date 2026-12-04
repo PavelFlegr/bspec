@@ -320,9 +320,9 @@ impl<'a> Verifier<'a> {
                     None => {
                         let state_exprs = rv.state.clone();
                         let out = self.solver.fresh_int();
-                        for i in 0..scope {
+                        for (i, st) in state_exprs.iter().enumerate() {
                             let cond = BoolExpr::eq_lin(&tgt, &LinExpr::constant(i as i64));
-                            let eq = BoolExpr::eq_lin(&LinExpr::var(out), &state_exprs[i]);
+                            let eq = BoolExpr::eq_lin(&LinExpr::var(out), st);
                             self.solver.assert(BoolExpr::implies(cond, eq));
                         }
                         Val::Int(LinExpr::var(out))
@@ -332,8 +332,8 @@ impl<'a> Verifier<'a> {
                         match fvals[0] {
                             Val::Int(_) => {
                                 let out = self.solver.fresh_int();
-                                for i in 0..scope {
-                                    if let Val::Int(ref slot_e) = fvals[i] {
+                                for (i, fval) in fvals.iter().enumerate() {
+                                    if let Val::Int(ref slot_e) = fval {
                                         let cond = BoolExpr::eq_lin(&tgt, &LinExpr::constant(i as i64));
                                         let eq = BoolExpr::eq_lin(&LinExpr::var(out), slot_e);
                                         self.solver.assert(BoolExpr::implies(cond, eq));
@@ -343,8 +343,8 @@ impl<'a> Verifier<'a> {
                             }
                             Val::Bool(_) => {
                                 let out = self.solver.fresh_bool();
-                                for i in 0..scope {
-                                    if let Val::Bool(ref slot_b) = fvals[i] {
+                                for (i, fval) in fvals.iter().enumerate() {
+                                    if let Val::Bool(ref slot_b) = fval {
                                         let cond = BoolExpr::eq_lin(&tgt, &LinExpr::constant(i as i64));
                                         let iff = BoolExpr::and(vec![
                                             BoolExpr::implies(BoolExpr::Var(out), slot_b.clone()),
@@ -486,13 +486,12 @@ impl<'a> Verifier<'a> {
             } => {
                 let ridx = res_idx.expect("resolved res_idx");
                 let exists_vars = self.pre[ridx].exists.clone();
-                let mut items = Vec::with_capacity(scope);
-                for i in 0..scope {
+                let mut items = Vec::with_capacity(exists_vars.len());
+                for (i, alive) in exists_vars.into_iter().enumerate() {
                     let saved = env.vars.len();
                     env.push(var_name, Val::Int(LinExpr::constant(i as i64)));
                     let b = self.eval_expr(env, body).into_bool();
                     env.vars.truncate(saved);
-                    let alive = exists_vars[i].clone();
                     if *is_forall {
                         items.push(BoolExpr::implies(alive, b));
                     } else {
@@ -634,57 +633,62 @@ impl<'a> Verifier<'a> {
             let perms: Vec<usize> = (0..self.spec.permissions.len())
                 .filter(|&i| self.spec.permissions[i].action_idx == Some(action_idx))
                 .collect();
-            self.solver.push();
-            let actor_v = self.solver.fresh_int();
-            Self::assert_domain(&mut self.solver, actor_v, self.actor_count);
-            match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), None) {
-                SatResult::Sat(_) if perms.len() > 1 => {
-                    for &pi in &perms {
-                        match self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), Some(pi)) {
+            let perm_scope = Self::perm_needed_scope(self.spec, action_idx, self.opts.scope);
+            let (any, each) = if perm_scope > self.opts.scope {
+                let mut wide = self.with_permission_scope(perm_scope);
+                let res = wide.check_action_permissions_satisfiable(action_idx, &perms);
+                self.absorb_wide_flags(&wide);
+                res
+            } else {
+                self.check_action_permissions_satisfiable(action_idx, &perms)
+            };
+            let act_name = self.spec.actions[action_idx].name.clone();
+            let act_loc = self.spec.actions[action_idx].loc;
+            match any {
+                SatResult::Sat(_) => {
+                    for (pi, res) in each {
+                        match res {
                             SatResult::Sat(_) => {}
                             SatResult::Unsat => {
                                 let perm_name = &self.spec.permissions[pi].name;
                                 self.report(
                                     "DEAD_PERMISSION",
-                                    &act.name,
+                                    &act_name,
                                     None,
-                                    act.loc,
+                                    act_loc,
                                     &format!(
                                         "Permission '{}' of '{}' can never be satisfied under current rules (another permission still admits callers); it is dead.",
-                                        perm_name, act.name
+                                        perm_name, act_name
                                     ),
                                     Some(format!("{{\"permission\":{}}}", json_escape_str(perm_name))),
                                 )
                             }
                             SatResult::Unknown => {
-                                self.report_inconclusive(&act.name, None, act.loc, "permission satisfiability")
+                                self.report_inconclusive(&act_name, None, act_loc, "permission satisfiability")
                             }
                         }
                     }
                 }
-                SatResult::Sat(_) => {}
                 SatResult::Unsat => self.report(
                     "DEAD_PERMISSION",
-                    &act.name,
+                    &act_name,
                     None,
-                    act.loc,
+                    act_loc,
                     "No actor can ever satisfy the permissions for this action under current rules.",
                     None,
                 ),
                 SatResult::Unknown => {
-                    self.report_inconclusive(&act.name, None, act.loc, "permission satisfiability")
+                    self.report_inconclusive(&act_name, None, act_loc, "permission satisfiability")
                 }
             }
-            self.solver.pop();
         }
 
         // 4. Cross-system call authorization.
-        if let Some(caller_sys_idx) = act.system_idx {
+        if let Some(caller_sys_idx) = self.spec.actions[action_idx].system_idx {
             let caller_sys_name = self.spec.systems[caller_sys_idx].name.clone();
-            let caller_slot = (self.opts.scope + caller_sys_idx) as i64;
-            let calls = act.calls.clone();
-            let act_name = act.name.clone();
-            let act_loc = act.loc;
+            let calls = self.spec.actions[action_idx].calls.clone();
+            let act_name = self.spec.actions[action_idx].name.clone();
+            let act_loc = self.spec.actions[action_idx].loc;
             for callee_name in calls {
                 let Some(callee_idx) = self.spec.actions.iter().position(|a| a.name == callee_name) else {
                     continue;
@@ -697,9 +701,7 @@ impl<'a> Verifier<'a> {
                 if !callee_has_perms {
                     continue;
                 }
-                self.solver.push();
-                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
-                self.solver.pop();
+                let permitted = self.check_system_permitted_to_call(caller_sys_idx, callee_idx);
                 if matches!(permitted, SatResult::Unknown) {
                     self.report_inconclusive(&act_name, None, act_loc, "system call authorization");
                 } else if matches!(permitted, SatResult::Unsat) {
@@ -721,6 +723,89 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+    }
+
+    fn check_action_permissions_satisfiable(
+        &mut self,
+        action_idx: usize,
+        perms: &[usize],
+    ) -> (SatResult, Vec<(usize, SatResult)>) {
+        self.solver.push();
+        let actor_v = self.solver.fresh_int();
+        Self::assert_domain(&mut self.solver, actor_v, self.actor_count);
+        let any = self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), None);
+        let mut each = Vec::new();
+        if matches!(any, SatResult::Sat(_)) && perms.len() > 1 {
+            for &pi in perms {
+                let res = self.check_action_permitted_for(action_idx, LinExpr::var(actor_v), Some(pi));
+                each.push((pi, res));
+            }
+        }
+        self.solver.pop();
+        (any, each)
+    }
+
+    fn check_system_permitted_to_call(&mut self, caller_sys_idx: usize, callee_idx: usize) -> SatResult {
+        let perm_scope = Self::perm_needed_scope(self.spec, callee_idx, self.opts.scope);
+        if perm_scope > self.opts.scope {
+            let mut wide = self.with_permission_scope(perm_scope);
+            let caller_slot = (wide.opts.scope + caller_sys_idx) as i64;
+            wide.solver.push();
+            let res = wide.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
+            wide.solver.pop();
+            self.absorb_wide_flags(&wide);
+            res
+        } else {
+            let caller_slot = (self.opts.scope + caller_sys_idx) as i64;
+            self.solver.push();
+            let res = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
+            self.solver.pop();
+            res
+        }
+    }
+
+    /// Minimum bounded scope (clamped to `[base_scope, 16]`) needed so all resource parameters
+    /// mentioned by `action_idx`'s permissions plus distinct `ref`-field projections in those
+    /// permissions can denote distinct rows simultaneously without hitting pigeonhole bounds.
+    pub(super) fn perm_needed_scope(spec: &Spec, action_idx: usize, base_scope: usize) -> usize {
+        let act = &spec.actions[action_idx];
+        let mut res_counts = vec![0usize; spec.resources.len()];
+        let mut actor_slots = 1usize;
+        for (k, p) in act.params.iter().enumerate() {
+            let mentioned = spec
+                .permissions
+                .iter()
+                .filter(|perm| perm.action_idx == Some(action_idx))
+                .any(|perm| perm.param_names.get(k + 1).is_some_and(|name| Self::expr_mentions_ident(&perm.body, name)));
+            if !mentioned {
+                continue;
+            }
+            match p.ty {
+                ValueType::Resource { res_idx: Some(r), .. } => res_counts[r] += 1,
+                ValueType::Actor => actor_slots += 1,
+                _ => {}
+            }
+        }
+        let mut seen_res_projs: Vec<(usize, String)> = Vec::new();
+        let mut seen_actor_projs: Vec<String> = Vec::new();
+        for perm in spec.permissions.iter().filter(|p| p.action_idx == Some(action_idx)) {
+            collect_perm_projections(
+                spec,
+                &perm.body,
+                &perm.param_names[1..],
+                &mut seen_res_projs,
+                &mut seen_actor_projs,
+            );
+        }
+        for (r, _) in seen_res_projs {
+            res_counts[r] += 1;
+        }
+        actor_slots += seen_actor_projs.len();
+        let mut needed = base_scope.max(actor_slots);
+        for c in res_counts {
+            needed = needed.max(c);
+        }
+        needed.clamp(base_scope, 16)
     }
 
     fn stmts_use_tx_locks(stmts: &[Stmt]) -> bool {
@@ -954,7 +1039,6 @@ impl<'a> Verifier<'a> {
 
         if let Some(caller_sys_idx) = ev.system_idx {
             let caller_sys_name = self.spec.systems[caller_sys_idx].name.clone();
-            let caller_slot = (self.opts.scope + caller_sys_idx) as i64;
             let ev_name = ev.name.clone();
             let ev_loc = ev.loc;
             let mut all_calls: Vec<String> = ev.calls.clone();
@@ -972,9 +1056,7 @@ impl<'a> Verifier<'a> {
                 if !self.spec.permissions.iter().any(|p| p.action_idx == Some(callee_idx)) {
                     continue;
                 }
-                self.solver.push();
-                let permitted = self.check_action_permitted_for(callee_idx, LinExpr::constant(caller_slot), None);
-                self.solver.pop();
+                let permitted = self.check_system_permitted_to_call(caller_sys_idx, callee_idx);
                 if matches!(permitted, SatResult::Unknown) {
                     self.report_inconclusive(&ev_name, None, ev_loc, "system call authorization");
                 } else if matches!(permitted, SatResult::Unsat) {
@@ -1175,6 +1257,80 @@ struct SpawnCallGraph {
     adj: Vec<Vec<usize>>,
     spawn_edges: Vec<(usize, usize)>,
     node_names: Vec<String>,
+}
+
+fn perm_projection_path(e: &Expr, param_names: &[String]) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident { name, state_val_idx: None, system_idx: None, .. } => {
+            if let Some(k) = param_names.iter().position(|n| n == name) {
+                Some(format!("$p{}", k))
+            } else {
+                Some(name.clone())
+            }
+        }
+        ExprKind::Field { target, field, .. } => {
+            perm_projection_path(target, param_names).map(|base| format!("{}.{}", base, field))
+        }
+        _ => None,
+    }
+}
+
+fn collect_perm_projections(
+    spec: &Spec,
+    e: &Expr,
+    param_names: &[String],
+    seen_res: &mut Vec<(usize, String)>,
+    seen_actor: &mut Vec<String>,
+) {
+    match &e.kind {
+        ExprKind::Field { target, field_idx: Some(fidx), res_idx: Some(ridx), .. } => {
+            if let Some(f) = spec.resources.get(*ridx).and_then(|r| r.fields.get(*fidx)) {
+                let key = perm_projection_path(e, param_names)
+                    .unwrap_or_else(|| format!("@{}:{}:{}", e.loc.file, e.loc.line, e.loc.col));
+                match f.ty {
+                    ValueType::Resource { res_idx: Some(target_ridx), .. } => {
+                        let entry = (target_ridx, key);
+                        if !seen_res.contains(&entry) {
+                            seen_res.push(entry);
+                        }
+                    }
+                    ValueType::Actor => {
+                        if !seen_actor.contains(&key) {
+                            seen_actor.push(key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            collect_perm_projections(spec, target, param_names, seen_res, seen_actor);
+        }
+        ExprKind::Field { target, .. } => {
+            collect_perm_projections(spec, target, param_names, seen_res, seen_actor);
+        }
+        ExprKind::Unary { operand, .. } => {
+            collect_perm_projections(spec, operand, param_names, seen_res, seen_actor);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_perm_projections(spec, lhs, param_names, seen_res, seen_actor);
+            collect_perm_projections(spec, rhs, param_names, seen_res, seen_actor);
+        }
+        ExprKind::RelCall { arg0, arg1, .. } => {
+            collect_perm_projections(spec, arg0, param_names, seen_res, seen_actor);
+            collect_perm_projections(spec, arg1, param_names, seen_res, seen_actor);
+        }
+        ExprKind::InGroup { actor, .. } => {
+            collect_perm_projections(spec, actor, param_names, seen_res, seen_actor);
+        }
+        ExprKind::Quant { res_idx: Some(r), var_name, body, .. } => {
+            let key = format!("$q:{}:{}:{}:{}", e.loc.file, e.loc.line, e.loc.col, var_name);
+            let entry = (*r, key);
+            if !seen_res.contains(&entry) {
+                seen_res.push(entry);
+            }
+            collect_perm_projections(spec, body, param_names, seen_res, seen_actor);
+        }
+        _ => {}
+    }
 }
 
 fn row_aliasing_count(count: usize, scope: usize) -> usize {
