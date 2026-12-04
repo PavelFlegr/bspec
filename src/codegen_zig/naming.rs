@@ -11,10 +11,27 @@ pub fn sanitize_pkg(s: &str) -> String {
             out.push('_');
         }
     }
-    if out.is_empty() || out.chars().next().unwrap().is_ascii_digit() || is_zig_keyword_or_prim(&out) {
+    if out.is_empty()
+        || out.chars().next().unwrap().is_ascii_digit()
+        || is_zig_keyword_or_prim(&out)
+    {
         format!("bspec_{}", out)
     } else {
         out
+    }
+}
+
+/// Caps a PostgreSQL identifier at 63 bytes (`NAMEDATALEN - 1`) using deterministic 64-bit FNV-1a.
+pub fn cap_pg_ident(raw: &str) -> String {
+    if raw.len() <= 63 {
+        raw.to_string()
+    } else {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in raw.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{}_{:016x}", &raw[..46], hash)
     }
 }
 
@@ -93,6 +110,16 @@ pub fn to_snake_raw(s: &str) -> String {
     } else {
         out
     }
+}
+
+fn unique_snake(base: &str, used: &mut HashSet<String>) -> String {
+    let mut candidate = base.to_string();
+    let mut suffix = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{}_{}", base, suffix);
+        suffix += 1;
+    }
+    candidate
 }
 
 pub fn is_zig_int_prim(s: &str) -> bool {
@@ -202,6 +229,7 @@ fn is_app_top_level_reserved(s: &str) -> bool {
             | "Runtime"
             | "Metrics"
             | "TraceCtx"
+            | "IdempClaim"
             | "SystemUrls"
             | "TxFail"
             | "SERVICE_NAME"
@@ -209,44 +237,131 @@ fn is_app_top_level_reserved(s: &str) -> bool {
     )
 }
 
-/// Struct field identifier in Zig (escapes keywords/primitives and reserved resource methods).
+fn is_struct_method_reserved(s: &str) -> bool {
+    matches!(
+        s,
+        "format"
+            | "validate"
+            | "from_row"
+            | "fromRow"
+            | "write_json"
+            | "writeJson"
+            | "from_json_obj"
+            | "fromJsonObj"
+            | "clone_to_arena"
+            | "cloneToArena"
+    )
+}
+
+fn is_enum_method_reserved(s: &str) -> bool {
+    matches!(
+        s,
+        "implies" | "fromName" | "asStr" | "fromDb" | "parent" | "matches" | "httpStatus" | "fromStr"
+    )
+}
+
+pub fn escape_zig_struct_ident(raw: &str) -> String {
+    if is_zig_keyword_or_prim(raw) || is_struct_method_reserved(raw) {
+        format!("@\"{}\"", raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Fallback struct/variable identifier in Zig (escapes keywords/primitives and reserved resource methods).
 pub fn zig_struct_field(s: &str) -> String {
-    let raw = to_snake_raw(s);
-    if is_zig_keyword_or_prim(&raw)
-        || matches!(raw.as_str(), "format" | "validate" | "from_row" | "fromRow" | "write_json" | "writeJson" | "from_json_obj" | "fromJsonObj")
-    {
-        format!("@\"{}\"", raw)
+    escape_zig_struct_ident(&to_snake_raw(s))
+}
+
+/// Collision-free enum member helper within a single Zig enum.
+pub fn unique_enum_member(s: &str, used: &mut HashSet<String>) -> String {
+    let base = to_pascal_raw(s);
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while is_enum_method_reserved(&candidate) || !used.insert(candidate.clone()) {
+        candidate = format!("{}_{}", base, suffix);
+        suffix += 1;
+    }
+    if is_zig_keyword_or_prim(&candidate) {
+        format!("@\"{}\"", candidate)
     } else {
-        raw
+        candidate
     }
 }
 
-/// System URL struct field identifier in Zig.
-pub fn zig_sys_field(s: &str) -> String {
-    let raw = to_snake_raw(s);
-    if is_zig_keyword_or_prim(&raw) || matches!(raw.as_str(), "default_base" | "fromEnv") {
-        format!("@\"{}\"", raw)
-    } else {
-        raw
+pub fn group_enum_member(spec: &Spec, group_name: &str) -> String {
+    let mut used = HashSet::new();
+    for g in &spec.groups {
+        let m = unique_enum_member(&g.name, &mut used);
+        if g.name == group_name {
+            return m;
+        }
     }
+    unique_enum_member(group_name, &mut used)
 }
 
-/// Enum member identifier in Zig.
-pub fn zig_enum_member(s: &str) -> String {
-    let raw = to_pascal_raw(s);
-    if is_zig_keyword_or_prim(&raw)
-        || matches!(raw.as_str(), "implies" | "fromName" | "asStr" | "fromDb" | "parent" | "matches" | "httpStatus")
-    {
-        format!("@\"{}\"", raw)
-    } else {
-        raw
+pub fn state_enum_member(r: &ResourceDecl, state_name: &str) -> String {
+    let mut used = HashSet::new();
+    for st in &r.states {
+        let m = unique_enum_member(st, &mut used);
+        if st == state_name {
+            return m;
+        }
     }
+    unique_enum_member(state_name, &mut used)
 }
 
-/// Action/event/relation method suffix on `Runtime`.
-/// For qualified names like `Sys.Act`, encodes the dot distinctly from `_` when needed via `to_snake_raw`
-/// and callers can disambiguate by index if two names normalize identically.
-pub fn fn_slug(name: &str) -> String {
+pub fn resolve_action_outcomes(act: &ActionDecl) -> Vec<(ErrorCategory, String)> {
+    let builtins = [
+        ErrorCategory::Ok,
+        ErrorCategory::Unauthorized,
+        ErrorCategory::InvalidState,
+        ErrorCategory::RuleViolation,
+        ErrorCategory::ResourceUnavailable,
+        ErrorCategory::Timeout,
+        ErrorCategory::NotFound,
+        ErrorCategory::ConcurrencyConflict,
+        ErrorCategory::DuplicateRequest,
+    ];
+    let mut seen_cats = HashSet::new();
+    let mut used_zig = HashSet::new();
+    let mut out = Vec::new();
+
+    for b in builtins {
+        let cname = b.as_str().to_string();
+        if seen_cats.insert(cname.clone()) {
+            let zm = unique_enum_member(&cname, &mut used_zig);
+            out.push((b, zm));
+        }
+    }
+    for br in &act.branches {
+        let cname = br.category.as_str().to_string();
+        if seen_cats.insert(cname.clone()) {
+            let zm = unique_enum_member(&cname, &mut used_zig);
+            out.push((br.category.clone(), zm));
+        }
+    }
+    for df in &act.declared_faults {
+        if seen_cats.insert(df.clone()) {
+            let zm = unique_enum_member(df, &mut used_zig);
+            out.push((ErrorCategory::Fault(df.clone()), zm));
+        }
+    }
+    out
+}
+
+pub fn outcome_enum_member(act: &ActionDecl, cat_name: &str) -> String {
+    for (cat, zm) in resolve_action_outcomes(act) {
+        if cat.as_str() == cat_name {
+            return zm;
+        }
+    }
+    let mut used = HashSet::new();
+    unique_enum_member(cat_name, &mut used)
+}
+
+/// Raw slug for a single name (`Sys.Act` -> `sys__act`).
+pub fn fn_slug_raw(name: &str) -> String {
     if let Some((sys, item)) = name.split_once('.') {
         format!("{}__{}", to_snake_raw(sys), to_snake_raw(item))
     } else {
@@ -254,8 +369,81 @@ pub fn fn_slug(name: &str) -> String {
     }
 }
 
-pub fn to_screaming(s: &str) -> String {
-    fn_slug(s).to_ascii_uppercase()
+/// Collision-free action method/metric slug across `spec.actions`.
+pub fn act_fn_slug(spec: &Spec, act_name: &str) -> String {
+    let mut used = HashSet::new();
+    for a in &spec.actions {
+        let s = unique_snake(&fn_slug_raw(&a.name), &mut used);
+        if a.name == act_name {
+            return s;
+        }
+    }
+    fn_slug_raw(act_name)
+}
+
+/// Collision-free event handler slug across `spec.events`.
+pub fn ev_fn_slug(spec: &Spec, ev_name: &str) -> String {
+    let mut used = HashSet::new();
+    for e in &spec.events {
+        let s = unique_snake(&fn_slug_raw(&e.name), &mut used);
+        if e.name == ev_name {
+            return s;
+        }
+    }
+    fn_slug_raw(ev_name)
+}
+
+/// Collision-free relation helper/table slug across `spec.relations`.
+pub fn rel_fn_slug(spec: &Spec, rel_name: &str) -> String {
+    let mut used = HashSet::new();
+    for rel in &spec.relations {
+        let s = unique_snake(&fn_slug_raw(&rel.name), &mut used);
+        if rel.name == rel_name {
+            return s;
+        }
+    }
+    fn_slug_raw(rel_name)
+}
+
+/// Collision-free `SYSTEM_<IDENT>` suffix across `spec.systems`.
+pub fn sys_screaming_ident(spec: &Spec, sys_name: &str) -> String {
+    let mut used = HashSet::new();
+    for s in &spec.systems {
+        let base = fn_slug_raw(&s.name).to_ascii_uppercase();
+        let mut cand = base.clone();
+        let mut suffix = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{}_{}", base, suffix);
+            suffix += 1;
+        }
+        if s.name == sys_name {
+            return cand;
+        }
+    }
+    fn_slug_raw(sys_name).to_ascii_uppercase()
+}
+
+/// Collision-free `SystemUrls.<field>` identifier across `spec.systems`.
+pub fn sys_url_field(spec: &Spec, sys_name: &str) -> String {
+    let mut used = HashSet::new();
+    used.insert("default_base".to_string());
+    used.insert("fromEnv".to_string());
+    for s in &spec.systems {
+        let cand = unique_snake(&to_snake_raw(&s.name), &mut used);
+        if s.name == sys_name {
+            return if is_zig_keyword_or_prim(&cand) {
+                format!("@\"{}\"", cand)
+            } else {
+                cand
+            };
+        }
+    }
+    let raw = to_snake_raw(sys_name);
+    if is_zig_keyword_or_prim(&raw) {
+        format!("@\"{}\"", raw)
+    } else {
+        raw
+    }
 }
 
 /// Raw SQL snake_case identifier (without quotes).
@@ -263,14 +451,27 @@ pub fn sql_raw_ident(s: &str) -> String {
     to_snake_raw(s).replace('"', "\"\"")
 }
 
-/// Double-quoted SQL identifier for `schema.sql` DDL (`"order"`, `"limit"`, `"user"`, etc.).
-pub fn sql_ddl_quote(s: &str) -> String {
-    format!("\"{}\"", sql_raw_ident(s))
+/// Collision-free raw SQL table name (and `load_<slug>` suffix) across `spec.resources`.
+pub fn res_sql_table(spec: &Spec, res_name: &str) -> String {
+    let mut used = HashSet::new();
+    // Reserve system tables so a user resource named `OutboxEvents` or `IdempotencyKeys` never collides!
+    used.insert("idempotency_keys".to_string());
+    used.insert("outbox_events".to_string());
+    for r in &spec.resources {
+        let cand = unique_snake(&sql_raw_ident(&r.name), &mut used);
+        if r.name == res_name {
+            return cand;
+        }
+    }
+    sql_raw_ident(res_name)
 }
 
-/// Double-quoted SQL identifier escaped for embedding inside a Zig string literal (`\"order\"`).
-pub fn sql_zig_quote(s: &str) -> String {
-    format!("\\\"{}\\\"", sql_raw_ident(s))
+pub fn res_sql_ddl_quote(spec: &Spec, res_name: &str) -> String {
+    format!("\"{}\"", res_sql_table(spec, res_name))
+}
+
+pub fn res_sql_zig_quote(spec: &Spec, res_name: &str) -> String {
+    format!("\\\"{}\\\"", res_sql_table(spec, res_name))
 }
 
 /// Escapes an arbitrary string for embedding inside a Zig string literal `"..."`.
@@ -292,22 +493,93 @@ pub fn zig_str_lit(s: &str) -> String {
     out
 }
 
-/// Filters user-declared fields on a resource so built-in `id`, `version`, and (when stateful) `state`
-/// columns/fields are never duplicated.
-pub fn resource_user_fields(r: &ResourceDecl) -> Vec<&FieldDecl> {
+#[derive(Debug, Clone)]
+pub struct ResolvedField<'a> {
+    pub decl: &'a FieldDecl,
+    pub sql_col: String,
+    pub zig_field: String,
+}
+
+impl<'a> ResolvedField<'a> {
+    pub fn sql_ddl_quote(&self) -> String {
+        format!("\"{}\"", self.sql_col)
+    }
+
+    pub fn sql_zig_quote(&self) -> String {
+        format!("\\\"{}\\\"", self.sql_col)
+    }
+}
+
+/// Resolves all user-declared fields on `r` with collision-free SQL column and Zig struct field names.
+/// Preserves coexisting `fooBar` and `foo_bar` fields (`foo_bar`, `foo_bar_2`) and maps user fields
+/// named `id` or `version` (e.g. `id: int`, `version: bool`) to `f_id` / `f_version` so internal
+/// row identity (`id: []const u8`) and optimistic locking (`version: i64`) never collide.
+pub fn resolve_resource_fields(r: &ResourceDecl) -> Vec<ResolvedField<'_>> {
     let has_states = !r.states.is_empty();
-    let mut seen_cols = HashSet::new();
+    let mut used_raw = HashSet::new();
+    used_raw.insert("id".to_string());
+    used_raw.insert("version".to_string());
+    if has_states {
+        used_raw.insert("state".to_string());
+    }
+
     let mut out = Vec::new();
     for f in &r.fields {
-        let col = sql_raw_ident(&f.name);
-        if col == "id" || col == "version" || (has_states && col == "state") {
+        if has_states && f.name == "state" {
             continue;
         }
-        if seen_cols.insert(col) {
-            out.push(f);
-        }
+        let raw_base = sql_raw_ident(&f.name);
+        let preferred = if raw_base == "id"
+            || raw_base == "version"
+            || (has_states && raw_base == "state")
+        {
+            format!("f_{}", raw_base)
+        } else {
+            raw_base
+        };
+        let sql_col = unique_snake(&preferred, &mut used_raw);
+        let zig_field = escape_zig_struct_ident(&sql_col);
+        out.push(ResolvedField {
+            decl: f,
+            sql_col,
+            zig_field,
+        });
     }
     out
+}
+
+pub fn find_resource_field<'a>(r: &'a ResourceDecl, bspec_name: &str) -> Option<ResolvedField<'a>> {
+    resolve_resource_fields(r)
+        .into_iter()
+        .find(|rf| rf.decl.name == bspec_name)
+}
+
+pub fn res_field_zig_ident(r: &ResourceDecl, bspec_name: &str) -> String {
+    if !r.states.is_empty() && bspec_name == "state" {
+        return "state".to_string();
+    }
+    if let Some(rf) = find_resource_field(r, bspec_name) {
+        return rf.zig_field;
+    }
+    zig_struct_field(bspec_name)
+}
+
+pub fn res_col_sql_raw(r: &ResourceDecl, bspec_col_name: &str) -> String {
+    if !r.states.is_empty() && bspec_col_name == "state" {
+        return "state".to_string();
+    }
+    if let Some(rf) = find_resource_field(r, bspec_col_name) {
+        return rf.sql_col;
+    }
+    sql_raw_ident(bspec_col_name)
+}
+
+pub fn res_col_ddl_quote(r: &ResourceDecl, bspec_col_name: &str) -> String {
+    format!("\"{}\"", res_col_sql_raw(r, bspec_col_name))
+}
+
+pub fn res_col_zig_quote(r: &ResourceDecl, bspec_col_name: &str) -> String {
+    format!("\\\"{}\\\"", res_col_sql_raw(r, bspec_col_name))
 }
 
 pub fn res_type_ident(spec: &Spec, res_name: &str) -> String {
@@ -343,11 +615,13 @@ pub fn act_type_prefix(spec: &Spec, act_name: &str) -> String {
 }
 
 pub fn zig_field_type(spec: &Spec, r: &ResourceDecl, ty: &ValueType) -> String {
-    let _ = (spec, r);
+    let _ = r;
     match ty {
         ValueType::Int => "i64".to_string(),
         ValueType::Bool => "bool".to_string(),
-        ValueType::State { res_idx } => format!("{}State", res_type_ident(spec, &spec.resources[*res_idx].name)),
+        ValueType::State { res_idx } => {
+            format!("{}State", res_type_ident(spec, &spec.resources[*res_idx].name))
+        }
         ValueType::Key | ValueType::Actor | ValueType::Resource { .. } | ValueType::Unknown => {
             "[]const u8".to_string()
         }
@@ -392,9 +666,15 @@ pub fn zig_zero_expr(spec: &Spec, ty: &ValueType, struct_for_res: bool) -> Strin
         ValueType::State { res_idx } => {
             let r = &spec.resources[*res_idx];
             let def = r.initial_state.as_deref().unwrap_or_else(|| r.states[0].as_str());
-            format!("{}State.{}", res_type_ident(spec, &r.name), zig_enum_member(def))
+            format!(
+                "{}State.{}",
+                res_type_ident(spec, &r.name),
+                state_enum_member(r, def)
+            )
         }
-        ValueType::Resource { name, .. } if struct_for_res => format!("{}{{}}", res_type_ident(spec, name)),
+        ValueType::Resource { name, .. } if struct_for_res => {
+            format!("{}{{}}", res_type_ident(spec, name))
+        }
         _ => "\"\"".to_string(),
     }
 }
@@ -406,7 +686,11 @@ pub fn zig_zero_param(spec: &Spec, ty: &ValueType) -> String {
         ValueType::State { res_idx } => {
             let r = &spec.resources[*res_idx];
             let def = r.initial_state.as_deref().unwrap_or_else(|| r.states[0].as_str());
-            format!("{}State.{}", res_type_ident(spec, &r.name), zig_enum_member(def))
+            format!(
+                "{}State.{}",
+                res_type_ident(spec, &r.name),
+                state_enum_member(r, def)
+            )
         }
         ValueType::Resource { name, .. } => format!("&({}{{}})", res_type_ident(spec, name)),
         _ => "\"\"".to_string(),

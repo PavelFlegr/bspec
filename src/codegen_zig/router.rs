@@ -10,34 +10,49 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20       var arena_impl = std.heap.ArenaAllocator.init(bfa.allocator());\n\
          \x20       defer arena_impl.deinit();\n\
          \x20       const arena = arena_impl.allocator();\n\n\
+         \x20       // Validate request framing up front before probes, OIDC, or body reads so\n\
+         \x20       // bodiless POST/PUT/PATCH requests cannot trigger `Server.zig` discard assertions\n\
+         \x20       // and oversized bodies never drain gigabytes on keep-alive sockets.\n\
+         \x20       if (req.head.content_length) |cl| {\n\
+         \x20           if (cl > 1024 * 1024) {\n\
+         \x20               req.respond(\"{\\\"error\\\":\\\"payload_too_large\\\"}\", .{ .status = .payload_too_large, .keep_alive = false, .extra_headers = &.{.{ .name = \"content-type\", .value = \"application/json\" }} }) catch {};\n\
+         \x20               return false;\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       if (req.head.method.requestHasBody() and req.head.transfer_encoding == .none and req.head.content_length == null) {\n\
+         \x20           req.respond(\"{\\\"error\\\":\\\"length_required\\\"}\", .{ .status = .length_required, .keep_alive = false, .extra_headers = &.{.{ .name = \"content-type\", .value = \"application/json\" }} }) catch {};\n\
+         \x20           return false;\n\
+         \x20       }\n\n\
          \x20       const req_method = req.head.method;\n\
          \x20       const req_keep_alive = req.head.keep_alive;\n\
+         \x20       const early_keep_alive = req_keep_alive and !req_method.requestHasBody();\n\
          \x20       const full_target = arena.dupe(u8, req.head.target) catch return false;\n\
          \x20       const q_pos = std.mem.indexOfScalar(u8, full_target, '?');\n\
          \x20       const path = if (q_pos) |qp| full_target[0..qp] else full_target;\n\
          \x20       const query = if (q_pos) |qp| full_target[qp + 1 ..] else \"\";\n\n\
-         \x20       // Probes & Prometheus metrics\n\
+         \x20       // Probes & Prometheus metrics (never drain unread request bodies on early return)\n\
          \x20       if (std.mem.eql(u8, path, \"/healthz\")) {\n\
-         \x20           req.respond(\"ok\", .{ .status = .ok, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
-         \x20           return req_keep_alive;\n\
+         \x20           req.respond(\"ok\", .{ .status = .ok, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
+         \x20           return early_keep_alive;\n\
          \x20       }\n\
          \x20       if (std.mem.eql(u8, path, \"/readyz\")) {\n\
          \x20           const ready = self.isReady();\n\
-         \x20           req.respond(if (ready) \"ready\" else \"not ready\", .{ .status = if (ready) .ok else .service_unavailable, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
-         \x20           return req_keep_alive;\n\
+         \x20           req.respond(if (ready) \"ready\" else \"not ready\", .{ .status = if (ready) .ok else .service_unavailable, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain\" }} }) catch return false;\n\
+         \x20           return early_keep_alive;\n\
          \x20       }\n\
          \x20       if (std.mem.eql(u8, path, \"/metrics\")) {\n\
          \x20           const body = self.metrics.renderPrometheus(arena) catch \"\";\n\
-         \x20           req.respond(body, .{ .status = .ok, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain; version=0.0.4\" }} }) catch return false;\n\
-         \x20           return req_keep_alive;\n\
+         \x20           req.respond(body, .{ .status = .ok, .keep_alive = early_keep_alive, .extra_headers = &.{.{ .name = \"content-type\", .value = \"text/plain; version=0.0.4\" }} }) catch return false;\n\
+         \x20           return early_keep_alive;\n\
          \x20       }\n\n\
-         \x20       _ = self.metrics.http_inflight.fetchAdd(1, .monotonic);\n\
-         \x20       defer _ = self.metrics.http_inflight.fetchSub(1, .monotonic);\n\n\
+         \x20       _ = self.metrics.http_inflight.fetchAdd(1, .release);\n\
+         \x20       defer _ = self.metrics.http_inflight.fetchSub(1, .release);\n\n\
          \x20       // Copy header slices onto `arena` BEFORE initializing the body reader (which invalidates `head_buffer`!).\n\
          \x20       var incoming_tp: ?[]const u8 = null;\n\
          \x20       var auth_hdr: ?[]const u8 = null;\n\
          \x20       var x_actor: ?[]const u8 = null;\n\
          \x20       var x_groups: ?[]const u8 = null;\n\
+         \x20       var x_internal_token: ?[]const u8 = null;\n\
          \x20       var idemp_key: ?[]const u8 = null;\n\
          \x20       var hit = req.iterateHeaders();\n\
          \x20       while (hit.next()) |h| {\n\
@@ -45,43 +60,69 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20           if (std.ascii.eqlIgnoreCase(h.name, \"authorization\")) auth_hdr = arena.dupe(u8, h.value) catch null;\n\
          \x20           if (std.ascii.eqlIgnoreCase(h.name, \"x-actor\")) x_actor = arena.dupe(u8, h.value) catch null;\n\
          \x20           if (std.ascii.eqlIgnoreCase(h.name, \"x-groups\")) x_groups = arena.dupe(u8, h.value) catch null;\n\
+         \x20           if (std.ascii.eqlIgnoreCase(h.name, \"x-internal-token\")) x_internal_token = arena.dupe(u8, h.value) catch null;\n\
          \x20           if (std.ascii.eqlIgnoreCase(h.name, \"idempotency-key\")) idemp_key = arena.dupe(u8, h.value) catch null;\n\
          \x20       }\n\
          \x20       const tc = nextTraceCtx(self.io, incoming_tp);\n\n\
-         \x20       // OIDC Bearer verification (reject malformed/non-Bearer Authorization header with 401 when OIDC enabled)\n\
+         \x20       // Internal service authentication (`BSPEC_INTERNAL_TOKEN` + `x-actor` for declared systems)\n\
          \x20       var verified_actor: ?[]const u8 = null;\n\
+         \x20       var verified_is_system: bool = false;\n\
          \x20       var jwt_groups_list: std.ArrayList(Group) = .empty;\n\
-         \x20       if (auth_hdr) |ah_raw| {\n\
-         \x20           const ah = std.mem.trim(u8, ah_raw, \" \\t\");\n\
-         \x20           if (ah.len > 7 and std.ascii.eqlIgnoreCase(ah[0..7], \"Bearer \")) {\n\
-         \x20               const tok = std.mem.trim(u8, ah[7..], \" \\t\");\n\
-         \x20               if (tok.len == 0) {\n\
-         \x20                   if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20                       req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                       return req_keep_alive;\n\
-         \x20                   }\n\
-         \x20               } else if (self.oidc_verifier.verifyBearer(arena, &self.http_client, tok)) |vt| {\n\
-         \x20                   verified_actor = vt.actor;\n\
-         \x20                   for (vt.group_names) |gn| {\n\
-         \x20                       if (Group.fromName(gn)) |g| jwt_groups_list.append(arena, g) catch {};\n\
-         \x20                   }\n\
-         \x20               } else |_| {\n\
-         \x20                   if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20                       req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20                       return req_keep_alive;\n\
-         \x20                   }\n\
+         \x20       const valid_internal_tok = if (self.internal_token) |expected_tok|\n\
+         \x20           (if (x_internal_token) |got_tok| constantTimeTokenEql(expected_tok, got_tok) else false)\n\
+         \x20       else\n\
+         \x20           false;\n\
+         \x20       if (valid_internal_tok) {\n\
+         \x20           if (x_actor) |xa| {\n\
+         \x20               if (isDeclaredSystem(xa)) {\n\
+         \x20                   verified_actor = xa;\n\
+         \x20                   verified_is_system = true;\n\
          \x20               }\n\
-         \x20           } else if (self.oidc_verifier.cfg.enabled) {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"invalid_authorization_header\\\"}\", .{ .status = .unauthorized, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20               return req_keep_alive;\n\
+         \x20           }\n\
+         \x20       }\n\n\
+         \x20       // OIDC Bearer verification when not already authenticated as a declared internal system\n\
+         \x20       if (verified_actor == null) {\n\
+         \x20           if (auth_hdr) |ah_raw| {\n\
+         \x20               const ah = std.mem.trim(u8, ah_raw, \" \\t\");\n\
+         \x20               if (ah.len > 7 and std.ascii.eqlIgnoreCase(ah[0..7], \"Bearer \")) {\n\
+         \x20                   const tok = std.mem.trim(u8, ah[7..], \" \\t\");\n\
+         \x20                   if (tok.len == 0) {\n\
+         \x20                       if (self.oidc_verifier.cfg.enabled) {\n\
+         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                           return early_keep_alive;\n\
+         \x20                       }\n\
+         \x20                   } else if (self.oidc_verifier.verifyBearer(arena, &self.http_client, tok)) |vt| {\n\
+         \x20                       verified_actor = vt.actor;\n\
+         \x20                       verified_is_system = false;\n\
+         \x20                       for (vt.group_names) |gn| {\n\
+         \x20                           if (Group.fromName(gn)) |g| jwt_groups_list.append(arena, g) catch {};\n\
+         \x20                       }\n\
+         \x20                   } else |_| {\n\
+         \x20                       if (self.oidc_verifier.cfg.enabled) {\n\
+         \x20                           req.respond(\"{\\\"error\\\":\\\"invalid_token\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                           return early_keep_alive;\n\
+         \x20                       }\n\
+         \x20                   }\n\
+         \x20               } else if (self.oidc_verifier.cfg.enabled) {\n\
+         \x20                   req.respond(\"{\\\"error\\\":\\\"invalid_authorization_header\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                   return early_keep_alive;\n\
+         \x20               }\n\
          \x20           }\n\
          \x20       }\n\
          \x20       if (verified_actor == null) {\n\
          \x20           if (self.oidc_verifier.cfg.enabled and !self.oidc_verifier.cfg.dev_allow_x_actor) {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
-         \x20               return req_keep_alive;\n\
+         \x20               req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20               return early_keep_alive;\n\
          \x20           }\n\
-         \x20           verified_actor = x_actor;\n\
+         \x20           const allow_dev_sys = !self.oidc_verifier.cfg.enabled and self.oidc_verifier.cfg.dev_allow_x_actor and self.internal_token == null;\n\
+         \x20           if (x_actor) |xa| {\n\
+         \x20               if (isDeclaredSystem(xa) and !allow_dev_sys) {\n\
+         \x20                   req.respond(\"{\\\"error\\\":\\\"unauthorized\\\"}\", .{ .status = .unauthorized, .keep_alive = early_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+         \x20                   return early_keep_alive;\n\
+         \x20               }\n\
+         \x20               verified_actor = xa;\n\
+         \x20               verified_is_system = allow_dev_sys and isDeclaredSystem(xa);\n\
+         \x20           }\n\
          \x20           if (x_groups) |xg| {\n\
          \x20               var git = std.mem.splitScalar(u8, xg, ',');\n\
          \x20               while (git.next()) |gn| {\n\
@@ -91,13 +132,6 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20           }\n\
          \x20       }\n\
          \x20       const jwt_groups = jwt_groups_list.items;\n\n\
-         \x20       // Enforce 1 MiB body cap (`413 Payload Too Large` + `keep_alive = false`)\n\
-         \x20       if (req.head.content_length) |cl| {\n\
-         \x20           if (cl > 1024 * 1024) {\n\
-         \x20               req.respond(\"{\\\"error\\\":\\\"payload_too_large\\\"}\", .{ .status = .payload_too_large, .keep_alive = false, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch {};\n\
-         \x20               return false;\n\
-         \x20           }\n\
-         \x20       }\n\
          \x20       var body_buf: [4096]u8 = undefined;\n\
          \x20       const reader = req.readerExpectContinue(&body_buf) catch return false;\n\
          \x20       const body_bytes = reader.allocRemaining(arena, .limited(1024 * 1024)) catch |err| switch (err) {\n\
@@ -122,9 +156,12 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
          \x20       }\n\n",
     );
 
-    out.push_str("        _ = .{ req_method, query, json_obj, verified_actor, jwt_groups, idemp_key };\n");
+    out.push_str(
+        "        _ = .{ req_method, query, json_obj, verified_actor, verified_is_system, jwt_groups, idemp_key };\n",
+    );
     for act in &spec.actions {
-        let asn = fn_slug(&act.name);
+        let asn = act_fn_slug(spec, &act.name);
+        let ok_m = outcome_enum_member(act, "Ok");
         let rpc_path = zig_str_lit(&format!("/actions/{}", act.name));
         let (route_cond, tmpl_opt) = if let Some(ref hp) = act.http_path {
             let method_enum = match act.http_method.as_deref().unwrap_or("POST") {
@@ -179,7 +216,6 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
             );
         }
 
-        // Use collision-free `__p_<idx>` and `__p_<idx>_id` local variables!
         let mut call_args = Vec::new();
         for (pi, p) in act.params.iter().enumerate() {
             let pvar = format!("__p_{}", pi);
@@ -236,7 +272,7 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                 }
                 ValueType::Resource { name: rname, .. } => {
                     let rp = res_type_ident(spec, rname);
-                    let tbl = sql_zig_quote(rname);
+                    let tbl = res_sql_zig_quote(spec, rname);
                     let id_expr = if let Some(ref pe) = path_extract {
                         format!("{} orelse getParamStr(arena, json_obj, query, {})", pe, pname_lit)
                     } else {
@@ -261,17 +297,13 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                     ));
                     call_args.push(format!("&{}", pvar));
                 }
-                // Key AND Actor parameters read the named parameter from path/JSON/query (never blindly overwritten by `verified_actor`!)
                 _ => {
                     let s_expr = if let Some(ref pe) = path_extract {
                         format!("{} orelse getParamStr(arena, json_obj, query, {})", pe, pname_lit)
                     } else {
                         format!("getParamStr(arena, json_obj, query, {})", pname_lit)
                     };
-                    out.push_str(&format!(
-                        "            const {}: []const u8 = {};\n",
-                        pvar, s_expr
-                    ));
+                    out.push_str(&format!("            const {}: []const u8 = {};\n", pvar, s_expr));
                     call_args.push(pvar);
                 }
             }
@@ -286,13 +318,12 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
             format!(", {}", call_args.join(", "))
         };
 
-        // `idemp_key` passed to `action_*` is the HTTP `Idempotency-Key` header (`action_*` itself handles typed `idempotent by(param)` fallback!)
         out.push_str(&format!(
-            "            const r = self.action_{}(arena, &tc, verified_actor orelse \"\", jwt_groups, idemp_key{});\n\
+            "            const r = self.action_{}(arena, &tc, verified_actor orelse \"\", verified_is_system, jwt_groups, idemp_key{});\n\
              \x20           const dt_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds - t0, 1000)));\n\
              \x20           const wall_t1: u64 = @truncate(@as(u96, @bitCast(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds)));\n\
              \x20           _ = self.metrics.act_{}_us_sum.fetchAdd(dt_us, .monotonic);\n\
-             \x20           if (r.outcome == .Ok) _ = self.metrics.act_{}_ok.fetchAdd(1, .monotonic) else _ = self.metrics.act_{}_err.fetchAdd(1, .monotonic);\n\
+             \x20           if (r.outcome == .{}) _ = self.metrics.act_{}_ok.fetchAdd(1, .monotonic) else _ = self.metrics.act_{}_err.fetchAdd(1, .monotonic);\n\
              \x20           const st = r.outcome.httpStatus();\n\
              \x20           self.emitOtelSpan(tc, {}, wall_t0, wall_t1, @intFromEnum(st));\n\
              \x20           var rw: Io.Writer.Allocating = .init(arena);\n\
@@ -301,15 +332,17 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
             asn,
             extra,
             asn,
+            ok_m,
             asn,
             asn,
             zig_str_lit(&act.name)
         ));
 
         if let Some(ref rt) = act.return_type {
-            out.push_str(
-                "            if (r.outcome == .Ok) {\n                if (r.value) |rv| {\n                    rw.writer.writeAll(\",\\\"value\\\":\") catch {};\n",
-            );
+            out.push_str(&format!(
+                "            if (r.outcome == .{}) {{\n                if (r.value) |rv| {{\n                    rw.writer.writeAll(\",\\\"value\\\":\") catch {{}};\n",
+                ok_m
+            ));
             match rt {
                 ValueType::Int => {
                     out.push_str("                    rw.writer.print(\"{d}\", .{rv}) catch {};\n")
@@ -414,22 +447,33 @@ pub fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
          const Io = std.Io;\n\
          const net = std.Io.net;\n\
          const app = @import(\"app.zig\");\n\n\
+         const MAX_OPEN_CONNECTIONS: usize = 256;\n\
+         var g_open_conns: std.atomic.Value(usize) = .init(0);\n\
          var g_shutdown: std.atomic.Value(bool) = .init(false);\n\n\
          fn onSignal(_: std.posix.SIG) callconv(.c) void {{\n\
-         \x20   g_shutdown.store(true, .monotonic);\n\
+         \x20   g_shutdown.store(true, .release);\n\
          }}\n\n\
          fn watchShutdown(rt: *app.Runtime) void {{\n\
-         \x20   while (!g_shutdown.load(.monotonic)) {{\n\
+         \x20   while (!g_shutdown.load(.acquire)) {{\n\
          \x20       rt.io.sleep(Io.Duration.fromMilliseconds(100), .awake) catch break;\n\
          \x20   }}\n\
          \x20   std.log.info(\"SIGTERM/SIGINT received, draining in-flight HTTP & AMQP work...\", .{{}});\n\
-         \x20   rt.draining.store(true, .monotonic);\n\
+         \x20   rt.beginDrain();\n\
          \x20   var waited_ms: usize = 0;\n\
-         \x20   while ((rt.metrics.http_inflight.load(.monotonic) > 0 or rt.metrics.events_inflight.load(.monotonic) > 0) and waited_ms < 10_000) {{\n\
+         \x20   while ((rt.metrics.http_inflight.load(.acquire) > 0 or rt.metrics.events_inflight.load(.acquire) > 0) and waited_ms < 10_000) {{\n\
          \x20       rt.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch break;\n\
          \x20       waited_ms += 50;\n\
-         \x20   }}\n\
-         \x20   std.process.exit(0);\n\
+         \x20   }}\n",
+        pkg = pkg
+    ));
+    if has_events {
+        out.push_str(
+            "    // Allow consumer sessions a final tick to flush pending basicAck frames.\n\
+             \x20   rt.io.sleep(Io.Duration.fromMilliseconds(30), .awake) catch {};\n",
+        );
+    }
+    out.push_str(&format!(
+        "    std.process.exit(0);\n\
          }}\n\n\
          pub fn main(init: std.process.Init) !void {{\n\
          \x20   const sa = std.posix.Sigaction{{\n\
@@ -452,30 +496,35 @@ pub fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
          \x20           port = std.fmt.parseInt(u16, la[c + 1 ..], 10) catch port;\n\
          \x20       }}\n\
          \x20   }}\n\
-         \x20   const otlp_ep = env.get(\"OTEL_EXPORTER_OTLP_ENDPOINT\");\n\n\
+         \x20   const otlp_ep = env.get(\"OTEL_EXPORTER_OTLP_ENDPOINT\");\n\
+         \x20   const internal_token = env.get(\"BSPEC_INTERNAL_TOKEN\");\n\n\
          \x20   const urls = app.SystemUrls.fromEnv(env);\n\
          \x20   const oidc_cfg = app.oidc.OidcConfig.fromEnv(env);\n\n\
-         \x20   var rt = app.Runtime.init(gpa, io, db_url, amqp_url, amqp_exchange, urls, oidc_cfg, otlp_ep);\n\
-         \x20   defer rt.deinit();\n\
-         \x20   rt.setupAmqp() catch |err| {{\n\
-         \x20       std.log.warn(\"AMQP setup failed (will retry): {{}}\", .{{err}});\n\
-         \x20   }};\n\n\
-         \x20   var bg_group: Io.Group = .init;\n\
-         \x20   defer bg_group.cancel(io);\n\
-         \x20   try bg_group.concurrent(io, watchShutdown, .{{&rt}});\n",
+         \x20   var rt = app.Runtime.init(gpa, io, db_url, amqp_url, amqp_exchange, urls, oidc_cfg, otlp_ep, internal_token);\n\
+         \x20   defer rt.deinit();\n",
         pkg = pkg
     ));
     if has_events {
         out.push_str(
-            "    var event_job_buf: [256]app.Runtime.EventJob = undefined;\n\
-             \x20   var event_job_q: Io.Queue(app.Runtime.EventJob) = .init(&event_job_buf);\n\
-             \x20   const event_workers = std.fmt.parseInt(usize, env.get(\"EVENT_WORKERS\") orelse \"8\", 10) catch 8;\n\
+            "    rt.setupAmqp() catch |err| {\n\
+             \x20       std.log.warn(\"AMQP setup failed (will retry in background): {}\", .{err});\n\
+             \x20   };\n",
+        );
+    }
+    out.push_str(
+        "\n    var bg_group: Io.Group = .init;\n\
+         \x20   defer bg_group.cancel(io);\n\
+         \x20   try bg_group.concurrent(io, watchShutdown, .{&rt});\n",
+    );
+    if has_events {
+        out.push_str(
+            "    const event_workers = std.fmt.parseInt(usize, env.get(\"EVENT_WORKERS\") orelse \"8\", 10) catch 8;\n\
              \x20   try bg_group.concurrent(io, app.Runtime.runOutboxRelay, .{&rt});\n\
              \x20   for (0..event_workers) |_| {\n\
-             \x20       try bg_group.concurrent(io, app.Runtime.runEventWorker, .{ &rt, &event_job_q });\n\
+             \x20       try bg_group.concurrent(io, app.Runtime.runEventWorker, .{&rt});\n\
              \x20   }\n\
              \x20   for (app.SPEC_EVENT_QUEUES, 0..) |q, qidx| {\n\
-             \x20       try bg_group.concurrent(io, app.Runtime.runEventConsumer, .{ &rt, qidx, q, &event_job_q });\n\
+             \x20       try bg_group.concurrent(io, app.Runtime.runEventConsumer, .{ &rt, qidx, q });\n\
              \x20   }\n",
         );
     }
@@ -484,21 +533,30 @@ pub fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
          \x20   var server = try listen_addr.listen(io, .{ .reuse_address = true });\n\
          \x20   defer server.deinit(io);\n\
          \x20   std.log.info(\"{s} listening on 0.0.0.0:{d}\", .{ app.SERVICE_NAME, port });\n\n\
-         \x20   while (true) {\n\
+         \x20   while (!rt.draining.load(.acquire)) {\n\
          \x20       const stream = server.accept(io) catch continue;\n\
+         \x20       const prev = g_open_conns.fetchAdd(1, .monotonic);\n\
+         \x20       if (prev >= MAX_OPEN_CONNECTIONS) {\n\
+         \x20           _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         \x20           stream.close(io);\n\
+         \x20           continue;\n\
+         \x20       }\n\
          \x20       bg_group.concurrent(io, handleConn, .{ &rt, stream }) catch {\n\
+         \x20           _ = g_open_conns.fetchSub(1, .monotonic);\n\
          \x20           stream.close(io);\n\
          \x20       };\n\
          \x20   }\n\
          }\n\n\
          fn handleConn(rt: *app.Runtime, stream: net.Stream) void {\n\
+         \x20   defer _ = g_open_conns.fetchSub(1, .monotonic);\n\
          \x20   defer stream.close(rt.io);\n\
+         \x20   app.setSocketTimeoutMs(stream.socket.handle, 30_000);\n\
          \x20   var read_buf: [8192]u8 = undefined;\n\
          \x20   var write_buf: [8192]u8 = undefined;\n\
          \x20   var sr = stream.reader(rt.io, &read_buf);\n\
          \x20   var sw = stream.writer(rt.io, &write_buf);\n\
          \x20   var http_srv = std.http.Server.init(&sr.interface, &sw.interface);\n\
-         \x20   while (true) {\n\
+         \x20   while (!rt.draining.load(.acquire)) {\n\
          \x20       var req = http_srv.receiveHead() catch break;\n\
          \x20       if (!rt.handleHttp(&req)) break;\n\
          \x20   }\n\

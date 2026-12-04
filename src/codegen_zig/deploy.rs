@@ -10,8 +10,15 @@ fn openapi_type_schema(spec: &Spec, ty: &ValueType) -> String {
         ValueType::Bool => "{\"type\": \"boolean\"}".to_string(),
         ValueType::Resource { name, .. } => {
             if let Some(r) = spec.resources.iter().find(|r| r.name == *name) {
+                let rfields = resolve_resource_fields(r);
+                let has_user_id = rfields.iter().any(|rf| rf.decl.name == "id");
+                let has_user_ver = rfields.iter().any(|rf| rf.decl.name == "version");
                 let mut props = Vec::new();
-                props.push("\"id\": {\"type\": \"string\"}".to_string());
+                if !has_user_id {
+                    props.push("\"id\": {\"type\": \"string\"}".to_string());
+                } else {
+                    props.push("\"$pk\": {\"type\": \"string\"}".to_string());
+                }
                 if !r.states.is_empty() {
                     let states: Vec<String> = r.states.iter().map(|s| json_quote(s)).collect();
                     props.push(format!(
@@ -19,7 +26,8 @@ fn openapi_type_schema(spec: &Spec, ty: &ValueType) -> String {
                         states.join(", ")
                     ));
                 }
-                for f in resource_user_fields(r) {
+                for rf in rfields {
+                    let f = rf.decl;
                     if f.is_pii {
                         continue;
                     }
@@ -30,7 +38,11 @@ fn openapi_type_schema(spec: &Spec, ty: &ValueType) -> String {
                     };
                     props.push(format!("{}: {}", json_quote(&f.name), fty));
                 }
-                props.push("\"version\": {\"type\": \"integer\", \"format\": \"int64\"}".to_string());
+                if !has_user_ver {
+                    props.push("\"version\": {\"type\": \"integer\", \"format\": \"int64\"}".to_string());
+                } else {
+                    props.push("\"$version\": {\"type\": \"integer\", \"format\": \"int64\"}".to_string());
+                }
                 format!("{{\"type\": \"object\", \"properties\": {{{}}}}}", props.join(", "))
             } else {
                 "{\"type\": \"string\"}".to_string()
@@ -238,11 +250,13 @@ pub fn gen_dockerfile(pkg: &str) -> String {
          ARG ZIG_VERSION=0.17.0\n\
          RUN apt-get update && apt-get install -y --no-install-recommends \\\n\
          \x20   ca-certificates curl xz-utils gcc libc6-dev libpq-dev librabbitmq-dev \\\n\
-         \x20   && ARCH=\"$(uname -m)\" \\\n\
-         \x20   && curl -fsSL \"https://ziglang.org/download/${{ZIG_VERSION}}/zig-${{ARCH}}-linux-${{ZIG_VERSION}}.tar.xz\" -o /tmp/zig.tar.xz \\\n\
+         \x20   && case \"$(uname -m)\" in x86_64|amd64) ZIG_ARCH=x86_64 ;; aarch64|arm64) ZIG_ARCH=aarch64 ;; *) ZIG_ARCH=\"$(uname -m)\" ;; esac \\\n\
+         \x20   && (curl -fsSL \"https://ziglang.org/download/${{ZIG_VERSION}}/zig-${{ZIG_ARCH}}-linux-${{ZIG_VERSION}}.tar.xz\" -o /tmp/zig.tar.xz \\\n\
+         \x20       || curl -fsSL \"https://ziglang.org/builds/zig-${{ZIG_ARCH}}-linux-${{ZIG_VERSION}}.tar.xz\" -o /tmp/zig.tar.xz) \\\n\
          \x20   && mkdir -p /opt/zig \\\n\
          \x20   && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 \\\n\
-         \x20   && rm -f /tmp/zig.tar.xz\n\
+         \x20   && rm -f /tmp/zig.tar.xz \\\n\
+         \x20   && rm -rf /var/lib/apt/lists/*\n\
          ENV PATH=\"/opt/zig:${{PATH}}\"\n\
          WORKDIR /app\n\
          COPY . .\n\

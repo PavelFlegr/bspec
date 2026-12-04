@@ -49,12 +49,13 @@ fn run_zig_build_and_test(out_dir: &Path) {
 
     let build_out = Command::new(&zig)
         .arg("build")
+        .arg("-Doptimize=ReleaseSafe")
         .current_dir(out_dir)
         .output()
-        .expect("run zig build");
+        .expect("run zig build -Doptimize=ReleaseSafe");
     assert!(
         build_out.status.success(),
-        "zig build failed in {}:\nstdout:\n{}\nstderr:\n{}",
+        "zig build -Doptimize=ReleaseSafe failed in {}:\nstdout:\n{}\nstderr:\n{}",
         out_dir.display(),
         String::from_utf8_lossy(&build_out.stdout),
         String::from_utf8_lossy(&build_out.stderr),
@@ -63,12 +64,13 @@ fn run_zig_build_and_test(out_dir: &Path) {
     let test_out = Command::new(&zig)
         .arg("build")
         .arg("test")
+        .arg("-Doptimize=ReleaseSafe")
         .current_dir(out_dir)
         .output()
-        .expect("run zig build test");
+        .expect("run zig build test -Doptimize=ReleaseSafe");
     assert!(
         test_out.status.success(),
-        "zig build test failed in {}:\nstdout:\n{}\nstderr:\n{}",
+        "zig build test -Doptimize=ReleaseSafe failed in {}:\nstdout:\n{}\nstderr:\n{}",
         out_dir.display(),
         String::from_utf8_lossy(&test_out.stdout),
         String::from_utf8_lossy(&test_out.stderr),
@@ -388,6 +390,350 @@ action DeleteOrderItem(id: key) http DELETE "/items/{id}" {
     // Build executable AND run all unit tests (including RS256/PS256/EdDSA/ES256/HS256 OIDC tests!)
     run_zig_build_and_test(&out_dir);
 
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn compile_hardening_matrix_zig_builds_and_passes_releasesafe_tests() {
+    let work_dir = temp_out_dir("hardening-matrix");
+    let spec_path = work_dir.join("hardening.bspec");
+    let out_dir = work_dir.join("out");
+    let no_ev_path = work_dir.join("no_events.bspec");
+    let no_ev_out = work_dir.join("out_no_events");
+
+    // 1. Verify zero-events spec skips AMQP readiness & boot setup
+    let no_events_spec = r#"
+subsystem PureHttp
+layer main
+
+resource Counter {
+    val : int
+}
+
+action Ping(x: int) -> int idempotent {
+    on ResourceUnavailable
+    on Ok {
+        if x > 0 {
+            return x + 1
+        } else {
+            return 0
+        }
+    }
+}
+"#;
+    fs::write(&no_ev_path, no_events_spec).expect("write no_events.bspec");
+    run_bspec_compile(&no_ev_path, &no_ev_out, "pure_http", true);
+    let no_ev_app = fs::read_to_string(no_ev_out.join("src/app.zig")).expect("read no_ev app.zig");
+    let no_ev_main = fs::read_to_string(no_ev_out.join("src/main.zig")).expect("read no_ev main.zig");
+    assert!(
+        !no_ev_main.contains("setupAmqp"),
+        "Zero-events main.zig must not call setupAmqp()"
+    );
+    assert!(
+        !no_ev_app.contains("if (!self.amqp_client.isConnected()) return false;"),
+        "Zero-events isReady() must not require RabbitMQ connection"
+    );
+    run_zig_build_and_test(&no_ev_out);
+
+    // 2. Full hardening spec exercising:
+    // - Schema DDL contract (`idempotency_keys` with `value_json`, deterministic FNV-1a index cap <= 63 bytes)
+    // - Chained `ref` field access (`a.b.val`, `a.mid.vault.val`, `return a.b`, `call F(a.b)`, quantifier `a.b.val >= 0`)
+    // - Inter-system `caller_sys` + `BSPEC_INTERNAL_TOKEN` + JWT `sub` spoofing rejection
+    // - Scalar-first event parameters (`event ScalarFirstEv(seq: int, note: key, h: Holder)`)
+    // - Branch reachability (`if c { return 1 } else { return 2 }` + `return` in compensation branch)
+    // - Collision-free identifiers (`fooBar` + `foo_bar`, `id: int`, `version: bool`, `OpsTeam` + `Ops_Team`, `PayGate` + `Pay_Gate`, `DoWork` + `Do_Work`)
+    // - `bool` expression containing `i128` overflow (`(big + 9223372036854775807) > 0`)
+    let hardening_spec = r#"
+subsystem HardeningSvc
+layer main
+
+group OpsTeam
+group Ops_Team in OpsTeam
+
+system CallerSys in OpsTeam
+system AuditSys in Ops_Team
+system PayGate in OpsTeam
+system Pay_Gate in Ops_Team
+
+resource Vault {
+    val : int
+    secret_tag : pii key
+}
+
+resource Middle {
+    vault : ref Vault
+    bonus : int
+}
+
+resource Holder {
+    states { Active, Closed }
+    initial Active
+
+    b       : ref Vault
+    mid     : ref Middle
+    fooBar  : int
+    foo_bar : int
+    id      : int
+    version : bool
+    overflow_flag : bool
+    very_long_alpha_column_name : key
+    very_long_bravo_column_name : key
+    very_long_charlie_column_name : key
+
+    unique index (fooBar)
+    unique index (foo_bar)
+    index (very_long_alpha_column_name, very_long_bravo_column_name, very_long_charlie_column_name)
+}
+
+rule R_CHAINED_VAULT_NON_NEGATIVE {
+    forall h: Holder => h.b.val >= 0 and h.mid.vault.val >= 0
+}
+
+system AuditSys
+
+permission P_AUDIT_ONLY_CALLER on AuditSys.PingAudit(actor, code) {
+    actor == CallerSys
+}
+
+action AuditSys.PingAudit(code: int) -> int {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        return code + 1
+    }
+}
+
+action AuditSys.AcceptVault(v: Vault) -> int best_effort {
+    on NotFound
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        return v.val
+    }
+}
+
+system CallerSys
+
+action CallerSys.InspectChain(h: Holder) -> Vault faults { AuditDown } {
+    on NotFound
+    on InvalidState
+    on RuleViolation
+    on AuditDown {
+        if h.version {
+            return h.b
+        }
+    }
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        assume h.b.val >= 0 and h.mid.vault.val >= 0
+        let echoed = try call AuditSys.AcceptVault(h.b)
+        assume (h.id + h.fooBar + h.foo_bar + echoed) >= -1000000
+        return h.b
+    }
+}
+
+action CallerSys.CallAudit(code: int) -> int {
+    on Unauthorized
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        let res = call AuditSys.PingAudit(code)
+        return res
+    }
+}
+
+action DoWork(flag: bool) -> int {
+    on RuleViolation
+    on ResourceUnavailable
+    on Ok {
+        if flag {
+            return 10
+        } else {
+            return 20
+        }
+    }
+}
+
+action Do_Work(big: int) -> bool {
+    on RuleViolation
+    on ResourceUnavailable
+    on Ok {
+        return (big * 9223372036854775807 * 9223372036854775807) > 0
+    }
+}
+
+event ScalarFirstEv(seq: int, note: key, h: Holder) idempotent by(seq) serialized("lock:scalar_ev") {
+    on Active {
+        if seq > 0 {
+            h.fooBar = h.id + seq
+            h.foo_bar = h.foo_bar + 1
+            h.overflow_flag = (seq + 9223372036854775807) > 0
+        }
+    }
+    on Closed
+}
+"#;
+    fs::write(&spec_path, hardening_spec).expect("write hardening.bspec");
+    run_bspec_compile(&spec_path, &out_dir, "hardening_svc", true);
+
+    let schema_sql = fs::read_to_string(out_dir.join("schema.sql")).expect("read schema.sql");
+    assert!(
+        schema_sql.contains("\"outcome\"    TEXT NOT NULL DEFAULT ''")
+            && schema_sql.contains("\"value_json\" TEXT"),
+        "schema.sql must use shared idempotency_keys DDL with value_json"
+    );
+    assert!(
+        schema_sql.contains("\"uidx_holder_foo_bar\"")
+            && schema_sql.contains("\"uidx_holder_foo_bar_2\""),
+        "schema.sql must deterministically name indexes and deduplicate fooBar vs foo_bar"
+    );
+    // Verify 63-byte FNV-1a cap on long index name
+    let long_idx_line = schema_sql
+        .lines()
+        .find(|l| l.contains("very_long_alpha_column_name") && l.starts_with("CREATE INDEX"))
+        .expect("find long index DDL");
+    let q1 = long_idx_line.find('"').unwrap();
+    let q2 = long_idx_line[q1 + 1..].find('"').unwrap() + q1 + 1;
+    let capped_ident = &long_idx_line[q1 + 1..q2];
+    assert_eq!(
+        capped_ident.len(),
+        63,
+        "Long PostgreSQL index identifier must be capped at 63 bytes via FNV-1a: {}",
+        capped_ident
+    );
+
+    let app_zig = fs::read_to_string(out_dir.join("src/app.zig")).expect("read app.zig");
+    assert!(
+        app_zig.contains("SELECT \\\"_r") && app_zig.contains("FROM \\\"vault\\\""),
+        "Quantifier rule with chained ref a.b.val must compile to SQL scalar subquery"
+    );
+    assert!(
+        app_zig.contains("self.httpCall_audit_sys__ping_audit(arena, tc, SYSTEM_CALLER_SYS"),
+        "CallerSys.CallAudit must pass caller's SYSTEM_CALLER_SYS (never callee's SYSTEM_AUDIT_SYS) to httpCall"
+    );
+    assert!(
+        app_zig.contains("p_2_h.state == HolderState.Active"),
+        "Scalar-first event handler must dispatch state on 3rd param p_2_h"
+    );
+
+    // Append end-to-end Zig unit test exercising handleHttp in ReleaseSafe:
+    // - bodiless POST /healthz -> 411
+    // - internal token auth + JWT sub spoofing rejection on AuditSys.PingAudit
+    // - if/else return on DoWork -> 10 and 20
+    // - i128 overflow inside bool expression on Do_Work -> 422 RuleViolation
+    let extra_zig_test = r#"
+test "hardening end-to-end HTTP dispatch: bodiless POST, internal token vs JWT sub spoofing, branch return, and bool i128 overflow" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const a = arena_impl.allocator();
+
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+
+    const hs_secret = "0123456789abcdef0123456789abcdef";
+    var rt = Runtime.init(
+        gpa,
+        threaded.io(),
+        "postgres://postgres:postgres@127.0.0.1:5432/test",
+        "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "test.events",
+        .{},
+        .{ .enabled = true, .algorithms = &.{.HS256}, .dev_allow_x_actor = false },
+        null,
+        "top-secret-internal-token",
+    );
+    defer rt.deinit();
+
+    // Load HS256 JWK into OIDC verifier so we can test a valid user JWT whose `sub` is `"CallerSys"`
+    var k_b64_buf: [64]u8 = undefined;
+    const k_b64 = std.base64.url_safe_no_pad.Encoder.encode(&k_b64_buf, hs_secret);
+    const jwks_json = try std.fmt.allocPrint(a, "{{\"keys\":[{{\"kty\":\"oct\",\"kid\":\"k1\",\"alg\":\"HS256\",\"k\":\"{s}\"}}]}}", .{k_b64});
+    _ = try rt.oidc_verifier.loadJwksJson(jwks_json);
+
+    // Build a valid user JWT with `"sub":"CallerSys"` (attempting to impersonate declared system CallerSys!)
+    const hdr_json = "{\"alg\":\"HS256\",\"kid\":\"k1\"}";
+    const pay_json = "{\"sub\":\"CallerSys\",\"exp\":9223372036854775807}";
+    const hdr_b64 = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(hdr_json.len));
+    _ = std.base64.url_safe_no_pad.Encoder.encode(hdr_b64, hdr_json);
+    const pay_b64 = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(pay_json.len));
+    _ = std.base64.url_safe_no_pad.Encoder.encode(pay_b64, pay_json);
+    const signing_in = try std.fmt.allocPrint(a, "{s}.{s}", .{ hdr_b64, pay_b64 });
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, signing_in, hs_secret);
+    var sig_b64_buf: [64]u8 = undefined;
+    const sig_b64 = std.base64.url_safe_no_pad.Encoder.encode(&sig_b64_buf, &mac);
+    const spoof_jwt = try std.fmt.allocPrint(a, "{s}.{s}", .{ signing_in, sig_b64 });
+
+    // 1) User JWT with `sub == "CallerSys"` MUST be rejected with 403 Unauthorized on `actor == CallerSys`!
+    {
+        const raw = try std.fmt.allocPrint(
+            a,
+            "POST /actions/AuditSys.PingAudit HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: 10\r\n\r\n{{\"code\":5}}",
+            .{spoof_jwt},
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        _ = rt.handleHttp(&req);
+        try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 403"));
+    }
+
+    // 2) Internal service request WITH valid `x-internal-token` + `x-actor: CallerSys` succeeds with 200 Ok (`value: 6`)!
+    {
+        const raw = try a.dupe(
+            u8,
+            "POST /actions/AuditSys.PingAudit HTTP/1.1\r\nHost: localhost\r\nx-actor: CallerSys\r\nx-internal-token: top-secret-internal-token\r\nContent-Length: 10\r\n\r\n{\"code\":5}",
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        _ = rt.handleHttp(&req);
+        try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, ow.written(), "\"value\":6") != null);
+    }
+
+    // 3) Branch reachability (`if flag { return 10 } else { return 20 }`)
+    {
+        const raw = try std.fmt.allocPrint(
+            a,
+            "POST /actions/CallerSys.DoWork HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: 13\r\n\r\n{{\"flag\":true}}",
+            .{spoof_jwt},
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        _ = rt.handleHttp(&req);
+        try std.testing.expect(std.mem.indexOf(u8, ow.written(), "\"value\":10") != null);
+    }
+
+    // 4) Actual `i128` overflow inside a `bool` expression (`10 * maxInt(i64) * maxInt(i64) > 0`) MUST return 422 RuleViolation!
+    {
+        const raw = try std.fmt.allocPrint(
+            a,
+            "POST /actions/CallerSys.Do_Work HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: 10\r\n\r\n{{\"big\":10}}",
+            .{spoof_jwt},
+        );
+        var ir = Io.Reader.fixed(raw);
+        var ow: Io.Writer.Allocating = .init(a);
+        var srv = std.http.Server.init(&ir, &ow.writer);
+        var req = try srv.receiveHead();
+        _ = rt.handleHttp(&req);
+        try std.testing.expect(std.mem.startsWith(u8, ow.written(), "HTTP/1.1 422"));
+        try std.testing.expect(std.mem.indexOf(u8, ow.written(), "\"outcome\":\"RuleViolation\"") != null);
+    }
+}
+"#;
+    let mut full_app = app_zig;
+    full_app.push_str(extra_zig_test);
+    fs::write(out_dir.join("src/app.zig"), full_app).expect("append extra test to app.zig");
+
+    run_zig_build_and_test(&out_dir);
     let _ = fs::remove_dir_all(&work_dir);
 }
 

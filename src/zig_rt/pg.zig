@@ -10,8 +10,10 @@ const PGresult = opaque {};
 
 const CONNECTION_OK: c_int = 0;
 const PQTRANS_IDLE: c_int = 0;
+const PQTRANS_INERROR: c_int = 3;
 const PGRES_COMMAND_OK: c_int = 1;
 const PGRES_TUPLES_OK: c_int = 2;
+const PG_DIAG_SQLSTATE: c_int = 'C';
 
 extern "c" fn PQconnectdb(conninfo: [*:0]const u8) ?*PGconn;
 extern "c" fn PQstatus(conn: *const PGconn) c_int;
@@ -41,7 +43,9 @@ extern "c" fn PQfname(res: *const PGresult, column_number: c_int) ?[*:0]const u8
 extern "c" fn PQgetisnull(res: *const PGresult, row_number: c_int, column_number: c_int) c_int;
 extern "c" fn PQgetvalue(res: *const PGresult, row_number: c_int, column_number: c_int) ?[*:0]const u8;
 extern "c" fn PQgetlength(res: *const PGresult, row_number: c_int, column_number: c_int) c_int;
+extern "c" fn PQcmdStatus(res: *PGresult) ?[*:0]const u8;
 extern "c" fn PQcmdTuples(res: *PGresult) ?[*:0]const u8;
+extern "c" fn PQresultErrorField(res: *const PGresult, fieldcode: c_int) ?[*:0]const u8;
 extern "c" fn PQclear(res: *PGresult) void;
 
 fn dupeZ(a: Allocator, s: []const u8) Allocator.Error![:0]u8 {
@@ -53,6 +57,7 @@ fn dupeZ(a: Allocator, s: []const u8) Allocator.Error![:0]u8 {
 pub const PgError = error{
     ConnectionFailed,
     QueryError,
+    UniqueViolation,
     OutOfMemory,
 };
 
@@ -155,6 +160,45 @@ pub const PgConn = struct {
         }
     }
 
+    /// Ensures the connection is not left in an open or aborted transaction block.
+    pub fn ensureIdle(self: *PgConn) void {
+        if (!self.broken and PQstatus(self.raw) == CONNECTION_OK and PQtransactionStatus(self.raw) != PQTRANS_IDLE) {
+            if (PQexec(self.raw, "ROLLBACK")) |res| {
+                PQclear(res);
+            } else {
+                self.broken = true;
+            }
+        }
+    }
+
+    /// Commits an active transaction only when PostgreSQL has not marked the transaction aborted,
+    /// and verifies `PQcmdStatus` reports `"COMMIT"` rather than a silent `"ROLLBACK"`.
+    pub fn commit(self: *PgConn) PgError!void {
+        if (PQstatus(self.raw) != CONNECTION_OK) {
+            self.broken = true;
+            return PgError.ConnectionFailed;
+        }
+        if (PQtransactionStatus(self.raw) == PQTRANS_INERROR) {
+            self.ensureIdle();
+            return PgError.QueryError;
+        }
+        const res = PQexec(self.raw, "COMMIT") orelse {
+            self.broken = true;
+            return PgError.ConnectionFailed;
+        };
+        defer PQclear(res);
+        const st = PQresultStatus(res);
+        if (st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK) {
+            if (PQstatus(self.raw) != CONNECTION_OK) self.broken = true;
+            self.ensureIdle();
+            return PgError.QueryError;
+        }
+        const cmd = if (PQcmdStatus(res)) |p| std.mem.span(p) else "";
+        if (!std.mem.eql(u8, cmd, "COMMIT")) {
+            return PgError.QueryError;
+        }
+    }
+
     fn getOrPrepare(self: *PgConn, sql: [:0]const u8, n_params: c_int) PgError![:0]const u8 {
         if (self.prepared.get(sql)) |entry| {
             if (entry.n_params != n_params) return PgError.QueryError;
@@ -232,6 +276,11 @@ pub const PgConn = struct {
         const st = PQresultStatus(res);
         if (st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK) {
             if (PQstatus(self.raw) != CONNECTION_OK) self.broken = true;
+            if (PQresultErrorField(res, PG_DIAG_SQLSTATE)) |sqlstate_ptr| {
+                if (std.mem.eql(u8, std.mem.span(sqlstate_ptr), "23505")) {
+                    return PgError.UniqueViolation;
+                }
+            }
             return PgError.QueryError;
         }
 
@@ -330,13 +379,7 @@ pub const PgPool = struct {
 
     pub fn release(self: *PgPool, conn: *PgConn) void {
         // Ensure no open or aborted transaction / row lock ever leaks into the idle pool.
-        if (!conn.broken and PQstatus(conn.raw) == CONNECTION_OK and PQtransactionStatus(conn.raw) != PQTRANS_IDLE) {
-            if (PQexec(conn.raw, "ROLLBACK")) |res| {
-                PQclear(res);
-            } else {
-                conn.broken = true;
-            }
-        }
+        conn.ensureIdle();
 
         if (conn.broken or PQstatus(conn.raw) != CONNECTION_OK or PQtransactionStatus(conn.raw) != PQTRANS_IDLE) {
             conn.close();

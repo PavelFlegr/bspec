@@ -14,8 +14,11 @@ pub struct ExprCtx<'a> {
     pub vars: &'a [BoundVar],
     pub tx_conn_expr: &'a str,
     pub caller_actor_expr: &'a str,
+    pub caller_is_system_expr: &'a str,
     pub jwt_groups_expr: &'a str,
     pub ov_var: Option<&'a str>,
+    pub eval_err_var: Option<&'a str>,
+    pub use_zig_try: bool,
 }
 
 /// Returns all state indices in `res` that match `target_idx` (itself plus any transitive children via `state_parent_map`).
@@ -45,8 +48,14 @@ pub fn matching_state_indices(res: &ResourceDecl, target_idx: usize) -> Vec<usiz
 /// Returns true if evaluating `e` can perform integer arithmetic or narrowing that needs an overflow flag `ov: *bool`.
 pub fn expr_needs_overflow_flag(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Unary { op: UnaryOp::Neg, .. } => true,
-        ExprKind::Unary { op: UnaryOp::Not, operand } => expr_needs_overflow_flag(operand),
+        ExprKind::Unary {
+            op: UnaryOp::Neg, ..
+        } => true,
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => expr_needs_overflow_flag(operand),
+        ExprKind::Field { target, .. } => expr_needs_overflow_flag(target),
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => true,
             _ => expr_needs_overflow_flag(lhs) || expr_needs_overflow_flag(rhs),
@@ -55,10 +64,41 @@ pub fn expr_needs_overflow_flag(e: &Expr) -> bool {
         ExprKind::RelCall { arg0, arg1, .. } => {
             expr_needs_overflow_flag(arg0) || expr_needs_overflow_flag(arg1)
         }
-        // Quantifiers run in PostgreSQL using arbitrary-precision NUMERIC, though outer bound expressions may not need ov unless arithmetic
         ExprKind::Quant { body, .. } => expr_needs_overflow_flag(body),
         _ => false,
     }
+}
+
+/// Returns true if evaluating `e` in Zig can fail with `TxFail.Db` or `TxFail.NotFound`
+/// (from SQL quantifiers, relation lookups, or loading a referenced resource via `ref`).
+pub fn expr_can_fail(e: &Expr, as_resource_struct: bool) -> bool {
+    if as_resource_struct && matches!(e.kind, ExprKind::Field { .. }) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Quant { .. } | ExprKind::RelCall { .. } => true,
+        ExprKind::Field { target, .. } => {
+            matches!(target.kind, ExprKind::Field { .. }) || expr_can_fail(target, false)
+        }
+        ExprKind::Unary { operand, .. } => expr_can_fail(operand, false),
+        ExprKind::Binary { lhs, rhs, .. } => expr_can_fail(lhs, false) || expr_can_fail(rhs, false),
+        ExprKind::InGroup { actor, .. } => expr_can_fail(actor, false),
+        _ => false,
+    }
+}
+
+fn resolve_target_res<'a>(
+    target: &Expr,
+    res_idx: Option<usize>,
+    vars: &[BoundVar],
+    spec: &'a Spec,
+) -> Option<&'a ResourceDecl> {
+    res_idx
+        .and_then(|ri| spec.resources.get(ri))
+        .or_else(|| match infer_expr_type(target, vars, spec) {
+            ValueType::Resource { name, .. } => spec.resources.iter().find(|r| r.name == name),
+            _ => None,
+        })
 }
 
 pub fn infer_expr_type(e: &Expr, vars: &[BoundVar], spec: &Spec) -> ValueType {
@@ -91,19 +131,7 @@ pub fn infer_expr_type(e: &Expr, vars: &[BoundVar], spec: &Spec) -> ValueType {
             res_idx,
             ..
         } => {
-            if field == "id" {
-                return ValueType::Key;
-            }
-            if field == "version" {
-                return ValueType::Int;
-            }
-            let r_opt = res_idx
-                .and_then(|ri| spec.resources.get(ri))
-                .or_else(|| match infer_expr_type(target, vars, spec) {
-                    ValueType::Resource { name, .. } => spec.resources.iter().find(|r| r.name == name),
-                    _ => None,
-                });
-            if let Some(r) = r_opt {
+            if let Some(r) = resolve_target_res(target, *res_idx, vars, spec) {
                 if field == "state" && !r.states.is_empty() {
                     if let Some(ri) = spec.resources.iter().position(|x| x.name == r.name) {
                         return ValueType::State { res_idx: ri };
@@ -113,10 +141,20 @@ pub fn infer_expr_type(e: &Expr, vars: &[BoundVar], spec: &Spec) -> ValueType {
                     return f.ty.clone();
                 }
             }
+            if field == "id" {
+                return ValueType::Key;
+            }
+            if field == "version" {
+                return ValueType::Int;
+            }
             ValueType::Unknown
         }
-        ExprKind::Unary { op: UnaryOp::Neg, .. } => ValueType::Int,
-        ExprKind::Unary { op: UnaryOp::Not, .. }
+        ExprKind::Unary {
+            op: UnaryOp::Neg, ..
+        } => ValueType::Int,
+        ExprKind::Unary {
+            op: UnaryOp::Not, ..
+        }
         | ExprKind::InGroup { .. }
         | ExprKind::RelCall { .. }
         | ExprKind::Quant { .. } => ValueType::Bool,
@@ -128,12 +166,52 @@ pub fn infer_expr_type(e: &Expr, vars: &[BoundVar], spec: &Spec) -> ValueType {
 }
 
 fn is_state_lit(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::Ident { state_val_idx: Some(_), .. })
+    matches!(
+        e.kind,
+        ExprKind::Ident {
+            state_val_idx: Some(_),
+            ..
+        }
+    )
+}
+
+fn is_system_lit(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Ident {
+            system_idx: Some(_),
+            ..
+        }
+    )
+}
+
+fn is_caller_actor_var(e: &Expr, ctx: &ExprCtx) -> bool {
+    if ctx.caller_actor_expr.is_empty() || ctx.caller_actor_expr == "\"\"" {
+        return false;
+    }
+    if let ExprKind::Ident {
+        name,
+        system_idx: None,
+        state_val_idx: None,
+        ..
+    } = &e.kind
+    {
+        if let Some(bv) = ctx.vars.iter().rev().find(|v| v.bspec_name == *name) {
+            return bv.zig_ident == ctx.caller_actor_expr;
+        }
+    }
+    false
 }
 
 /* ==================== 1. Pure In-Memory Rule Emitter (`validate()`) ==================== */
 
-fn infer_rule_expr_type(e: &Expr, var_name: &str, r: &ResourceDecl, ridx: usize, spec: &Spec) -> ValueType {
+fn infer_rule_expr_type(
+    e: &Expr,
+    var_name: &str,
+    r: &ResourceDecl,
+    ridx: usize,
+    spec: &Spec,
+) -> ValueType {
     let _ = spec;
     if e.ty != ValueType::Unknown {
         return e.ty.clone();
@@ -163,44 +241,58 @@ fn infer_rule_expr_type(e: &Expr, var_name: &str, r: &ResourceDecl, ridx: usize,
         ExprKind::Field { target, field, .. } => {
             if let ExprKind::Ident { name, .. } = &target.kind {
                 if name == var_name {
-                    if field == "id" {
-                        return ValueType::Key;
-                    }
-                    if field == "version" {
-                        return ValueType::Int;
-                    }
                     if field == "state" && !r.states.is_empty() {
                         return ValueType::State { res_idx: ridx };
                     }
                     if let Some(f) = r.fields.iter().find(|f| f.name == *field) {
                         return f.ty.clone();
                     }
+                    if field == "id" {
+                        return ValueType::Key;
+                    }
+                    if field == "version" {
+                        return ValueType::Int;
+                    }
                 }
             }
             ValueType::Unknown
         }
-        ExprKind::Unary { op: UnaryOp::Neg, .. } => ValueType::Int,
+        ExprKind::Unary {
+            op: UnaryOp::Neg, ..
+        } => ValueType::Int,
         _ => ValueType::Bool,
     }
 }
 
-fn emit_rule_int128(e: &Expr, var_name: &str, r: &ResourceDecl, ov_var: &str, spec: &Spec) -> Option<String> {
+fn emit_rule_int128(
+    e: &Expr,
+    var_name: &str,
+    r: &ResourceDecl,
+    ov_var: &str,
+    spec: &Spec,
+) -> Option<String> {
     match &e.kind {
         ExprKind::IntLit(n) => Some(format!("@as(i128, {})", n)),
         ExprKind::Field { target, field, .. } => {
             if let ExprKind::Ident { name, .. } = &target.kind {
                 if name == var_name {
+                    if let Some(rf) = find_resource_field(r, field) {
+                        if rf.decl.ty == ValueType::Int {
+                            return Some(format!("@as(i128, self.{})", rf.zig_field));
+                        }
+                        return None;
+                    }
                     if field == "version" {
                         return Some("@as(i128, self.version)".to_string());
-                    }
-                    if r.fields.iter().any(|f| f.name == *field && f.ty == ValueType::Int) {
-                        return Some(format!("@as(i128, self.{})", zig_struct_field(field)));
                     }
                 }
             }
             None
         }
-        ExprKind::Unary { op: UnaryOp::Neg, operand } => {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
             let inner = emit_rule_int128(operand, var_name, r, ov_var, spec)?;
             Some(format!("checkedNeg({}, &{})", inner, ov_var))
         }
@@ -229,13 +321,20 @@ fn emit_rule_state(e: &Expr, var_name: &str, r: &ResourceDecl, spec: &Spec) -> O
             Some(format!(
                 "{}State.{}",
                 res_type_ident(spec, &rr.name),
-                zig_enum_member(&rr.states[*si])
+                state_enum_member(rr, &rr.states[*si])
             ))
         }
         ExprKind::Field { target, field, .. } => {
             if let ExprKind::Ident { name, .. } = &target.kind {
-                if name == var_name && field == "state" && !r.states.is_empty() {
-                    return Some("self.state".to_string());
+                if name == var_name {
+                    if field == "state" && !r.states.is_empty() {
+                        return Some("self.state".to_string());
+                    }
+                    if let Some(rf) = find_resource_field(r, field) {
+                        if matches!(rf.decl.ty, ValueType::State { .. }) {
+                            return Some(format!("self.{}", rf.zig_field));
+                        }
+                    }
                 }
             }
             None
@@ -246,9 +345,14 @@ fn emit_rule_state(e: &Expr, var_name: &str, r: &ResourceDecl, spec: &Spec) -> O
 
 fn emit_rule_str_id(e: &Expr, var_name: &str, r: &ResourceDecl, spec: &Spec) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident { name, system_idx, .. } => {
+        ExprKind::Ident {
+            name, system_idx, ..
+        } => {
             if let Some(si) = system_idx {
-                return Some(format!("SYSTEM_{}", to_screaming(&spec.systems[*si].name)));
+                return Some(format!(
+                    "SYSTEM_{}",
+                    sys_screaming_ident(spec, &spec.systems[*si].name)
+                ));
             }
             if name == var_name {
                 return Some("self.id".to_string());
@@ -258,16 +362,17 @@ fn emit_rule_str_id(e: &Expr, var_name: &str, r: &ResourceDecl, spec: &Spec) -> 
         ExprKind::Field { target, field, .. } => {
             if let ExprKind::Ident { name, .. } = &target.kind {
                 if name == var_name {
-                    if field == "id" {
-                        return Some("self.id".to_string());
-                    }
-                    if let Some(f) = r.fields.iter().find(|f| f.name == *field) {
+                    if let Some(rf) = find_resource_field(r, field) {
                         if matches!(
-                            f.ty,
+                            rf.decl.ty,
                             ValueType::Key | ValueType::Actor | ValueType::Resource { .. }
                         ) {
-                            return Some(format!("self.{}", zig_struct_field(field)));
+                            return Some(format!("self.{}", rf.zig_field));
                         }
+                        return None;
+                    }
+                    if field == "id" {
+                        return Some("self.id".to_string());
                     }
                 }
             }
@@ -289,17 +394,20 @@ pub fn emit_rule_expr(
         ExprKind::BoolLit(b) => Some(if *b { "true" } else { "false" }.to_string()),
         ExprKind::Field { target, field, .. } => {
             if let ExprKind::Ident { name, .. } = &target.kind {
-                if name == var_name
-                    && r.fields
-                        .iter()
-                        .any(|f| f.name == *field && f.ty == ValueType::Bool)
-                {
-                    return Some(format!("self.{}", zig_struct_field(field)));
+                if name == var_name {
+                    if let Some(rf) = find_resource_field(r, field) {
+                        if rf.decl.ty == ValueType::Bool {
+                            return Some(format!("self.{}", rf.zig_field));
+                        }
+                    }
                 }
             }
             None
         }
-        ExprKind::Unary { op: UnaryOp::Not, operand } => {
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => {
             let inner = emit_rule_expr(operand, var_name, r, ridx, ov_var, spec)?;
             Some(format!("!({})", inner))
         }
@@ -392,14 +500,15 @@ pub fn emit_rule_expr(
             }
             _ => None,
         },
-        // Quant, RelCall, InGroup require DB / Runtime context and are evaluated via `validateDbRules`
         _ => None,
     }
 }
 
 /* ==================== 2. Runtime Expression Emitter (Permissions & Action/Event Bodies) ==================== */
 
-fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
+/// Emits a Zig struct value/pointer expression for `e` of `ValueType::Resource`.
+/// When `e` is a `ref` field (`a.b` or `a.b.c`), loads the referenced row from PostgreSQL via `self.load_<res>`.
+pub fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
     match &e.kind {
         ExprKind::Ident { name, .. } => {
             if let Some(bv) = ctx.vars.iter().rev().find(|v| v.bspec_name == *name) {
@@ -407,11 +516,39 @@ fn emit_res_struct_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             }
             zig_struct_field(name)
         }
-        ExprKind::Field { target, field, .. } => {
-            format!("{}.{}", emit_res_struct_expr(target, ctx, spec), zig_struct_field(field))
+        ExprKind::Field { .. } => {
+            if let ValueType::Resource { name: rname, .. } = infer_expr_type(e, ctx.vars, spec) {
+                let slug = res_sql_table(spec, &rname);
+                let rp = res_type_ident(spec, &rname);
+                let fk_id = emit_str_id_expr(e, ctx, spec);
+                if ctx.use_zig_try {
+                    return format!(
+                        "(self.load_{}(arena, {}, {}) catch |__le| switch (__le) {{ error.NotFound => return false, else => return pg.PgError.QueryError }})",
+                        slug, ctx.tx_conn_expr, fk_id
+                    );
+                } else if let Some(ev) = ctx.eval_err_var {
+                    return format!(
+                        "(self.load_{}(arena, {}, {}) catch |__le| blk_ld: {{ if ({} == null) {} = __le; break :blk_ld {}{{}}; }})",
+                        slug, ctx.tx_conn_expr, fk_id, ev, ev, rp
+                    );
+                } else {
+                    return format!(
+                        "(self.load_{}(arena, {}, {}) catch {}{{}})",
+                        slug, ctx.tx_conn_expr, fk_id, rp
+                    );
+                }
+            }
+            emit_str_id_expr(e, ctx, spec)
         }
         _ => emit_str_id_expr(e, ctx, spec),
     }
+}
+
+fn target_zig_field(target: &Expr, res_idx: Option<usize>, field: &str, ctx: &ExprCtx, spec: &Spec) -> String {
+    if let Some(r) = resolve_target_res(target, res_idx, ctx.vars, spec) {
+        return res_field_zig_ident(r, field);
+    }
+    zig_struct_field(field)
 }
 
 pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
@@ -423,7 +560,7 @@ pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             state_val_idx,
         } => {
             if let Some(si) = system_idx {
-                return format!("SYSTEM_{}", to_screaming(&spec.systems[*si].name));
+                return format!("SYSTEM_{}", sys_screaming_ident(spec, &spec.systems[*si].name));
             }
             if let (Some(ri), Some(si)) = (state_res_idx, state_val_idx) {
                 return zig_str_lit(&spec.resources[*ri].states[*si]);
@@ -439,21 +576,37 @@ pub fn emit_str_id_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             }
             zig_struct_field(name)
         }
-        ExprKind::Field { target, field, .. } => {
+        ExprKind::Field {
+            target,
+            field,
+            res_idx,
+            ..
+        } => {
             let base = emit_res_struct_expr(target, ctx, spec);
+            let r_opt = resolve_target_res(target, *res_idx, ctx.vars, spec);
+            if let Some(r) = r_opt {
+                if field == "state" && !r.states.is_empty() {
+                    return format!("{}.state.asStr()", base);
+                }
+                if let Some(rf) = find_resource_field(r, field) {
+                    return match rf.decl.ty {
+                        ValueType::Int => format!("fmtInt(arena, {}.{})", base, rf.zig_field),
+                        ValueType::Bool => format!("fmtBool({}.{})", base, rf.zig_field),
+                        ValueType::State { .. } => format!("{}.{}.asStr()", base, rf.zig_field),
+                        _ => format!("{}.{}", base, rf.zig_field),
+                    };
+                }
+            }
             if field == "id" {
                 return format!("{}.id", base);
             }
-            if field == "state" {
-                return format!("{}.state.asStr()", base);
-            }
+            let zf = target_zig_field(target, *res_idx, field, ctx, spec);
             let fty = infer_expr_type(e, ctx.vars, spec);
             match fty {
-                ValueType::Int => format!("fmtInt(arena, {}.{})", base, zig_struct_field(field)),
-                ValueType::Bool => format!("fmtBool({}.{})", base, zig_struct_field(field)),
-                ValueType::State { .. } => format!("{}.{}.asStr()", base, zig_struct_field(field)),
-                // Key, Actor, AND Resource foreign-key (`ref`) fields on structs are all `[]const u8`!
-                _ => format!("{}.{}", base, zig_struct_field(field)),
+                ValueType::Int => format!("fmtInt(arena, {}.{})", base, zf),
+                ValueType::Bool => format!("fmtBool({}.{})", base, zf),
+                ValueType::State { .. } => format!("{}.{}.asStr()", base, zf),
+                _ => format!("{}.{}", base, zf),
             }
         }
         _ => match infer_expr_type(e, ctx.vars, spec) {
@@ -478,7 +631,7 @@ pub fn emit_state_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                 return format!(
                     "{}State.{}",
                     res_type_ident(spec, &rr.name),
-                    zig_enum_member(&rr.states[*si])
+                    state_enum_member(rr, &rr.states[*si])
                 );
             }
             if let Some(bv) = ctx.vars.iter().rev().find(|v| v.bspec_name == *name) {
@@ -486,8 +639,15 @@ pub fn emit_state_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             }
             zig_struct_field(name)
         }
-        ExprKind::Field { target, field, .. } => {
-            format!("{}.{}", emit_res_struct_expr(target, ctx, spec), zig_struct_field(field))
+        ExprKind::Field {
+            target,
+            field,
+            res_idx,
+            ..
+        } => {
+            let base = emit_res_struct_expr(target, ctx, spec);
+            let zf = target_zig_field(target, *res_idx, field, ctx, spec);
+            format!("{}.{}", base, zf)
         }
         _ => "unreachable".to_string(),
     }
@@ -507,12 +667,25 @@ pub fn emit_int128_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                 format!("@as(i128, {})", zig_struct_field(name))
             }
         }
-        ExprKind::Field { target, field, .. } => {
+        ExprKind::Field {
+            target,
+            field,
+            res_idx,
+            ..
+        } => {
             let base = emit_res_struct_expr(target, ctx, spec);
-            format!("@as(i128, {}.{})", base, zig_struct_field(field))
+            let zf = target_zig_field(target, *res_idx, field, ctx, spec);
+            format!("@as(i128, {}.{})", base, zf)
         }
-        ExprKind::Unary { op: UnaryOp::Neg, operand } => {
-            format!("checkedNeg({}, {})", emit_int128_expr(operand, ctx, spec), ov_ref)
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
+            format!(
+                "checkedNeg({}, {})",
+                emit_int128_expr(operand, ctx, spec),
+                ov_ref
+            )
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let l = emit_int128_expr(lhs, ctx, spec);
@@ -538,9 +711,15 @@ pub fn emit_i64_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                 zig_struct_field(name)
             }
         }
-        ExprKind::Field { target, field, .. } => {
+        ExprKind::Field {
+            target,
+            field,
+            res_idx,
+            ..
+        } => {
             let base = emit_res_struct_expr(target, ctx, spec);
-            format!("{}.{}", base, zig_struct_field(field))
+            let zf = target_zig_field(target, *res_idx, field, ctx, spec);
+            format!("{}.{}", base, zf)
         }
         _ => {
             let ov_ref = ctx
@@ -553,14 +732,18 @@ pub fn emit_i64_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
 }
 
 /// Typed value emitter for `Assign`, `Create`, `Upsert`, `Return`, and `Call` arguments.
-pub fn emit_typed_value_expr(e: &Expr, expected_ty: &ValueType, ctx: &ExprCtx, spec: &Spec) -> String {
+pub fn emit_typed_value_expr(
+    e: &Expr,
+    expected_ty: &ValueType,
+    ctx: &ExprCtx,
+    spec: &Spec,
+) -> String {
     match expected_ty {
         ValueType::Int => emit_i64_expr(e, ctx, spec),
         ValueType::Bool => emit_bool_expr(e, ctx, spec),
         ValueType::State { .. } => emit_state_expr(e, ctx, spec),
         ValueType::Key | ValueType::Actor => emit_str_id_expr(e, ctx, spec),
         ValueType::Resource { .. } => {
-            // Note: callers wanting struct value vs `.id` select explicitly; this returns struct value (`*T` deref'd or `T`).
             if let ExprKind::Ident { name, .. } = &e.kind {
                 if let Some(bv) = ctx.vars.iter().rev().find(|v| v.bspec_name == *name) {
                     if bv.is_ptr {
@@ -590,8 +773,15 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                 zig_struct_field(name)
             }
         }
-        ExprKind::Field { target, field, .. } => {
-            format!("{}.{}", emit_res_struct_expr(target, ctx, spec), zig_struct_field(field))
+        ExprKind::Field {
+            target,
+            field,
+            res_idx,
+            ..
+        } => {
+            let base = emit_res_struct_expr(target, ctx, spec);
+            let zf = target_zig_field(target, *res_idx, field, ctx, spec);
+            format!("{}.{}", base, zf)
         }
         ExprKind::InGroup {
             actor,
@@ -599,10 +789,11 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             ..
         } => {
             format!(
-                "self.checkGroup({}, {}, .{}, {})",
+                "self.checkGroup({}, {}, {}, .{}, {})",
                 emit_str_id_expr(actor, ctx, spec),
                 ctx.caller_actor_expr,
-                zig_enum_member(group_name),
+                ctx.caller_is_system_expr,
+                group_enum_member(spec, group_name),
                 ctx.jwt_groups_expr
             )
         }
@@ -612,13 +803,25 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
             arg1,
             ..
         } => {
-            format!(
-                "(self.checkRel_{}(arena, {}, {}, {}) catch false)",
-                fn_slug(name),
-                ctx.tx_conn_expr,
-                emit_str_id_expr(arg0, ctx, spec),
-                emit_str_id_expr(arg1, ctx, spec)
-            )
+            let rsn = rel_fn_slug(spec, name);
+            let a0 = emit_str_id_expr(arg0, ctx, spec);
+            let a1 = emit_str_id_expr(arg1, ctx, spec);
+            if ctx.use_zig_try {
+                format!(
+                    "(try self.checkRel_{}(arena, {}, {}, {}))",
+                    rsn, ctx.tx_conn_expr, a0, a1
+                )
+            } else if let Some(ev) = ctx.eval_err_var {
+                format!(
+                    "(self.checkRel_{}(arena, {}, {}, {}) catch blk_rel: {{ if ({} == null) {} = TxFail.Db; break :blk_rel false; }})",
+                    rsn, ctx.tx_conn_expr, a0, a1, ev, ev
+                )
+            } else {
+                format!(
+                    "(self.checkRel_{}(arena, {}, {}, {}) catch false)",
+                    rsn, ctx.tx_conn_expr, a0, a1
+                )
+            }
         }
         ExprKind::Unary {
             op: UnaryOp::Not,
@@ -700,7 +903,21 @@ pub fn emit_bool_expr(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
                     _ => {
                         let l = emit_str_id_expr(lhs, ctx, spec);
                         let r = emit_str_id_expr(rhs, ctx, spec);
-                        if is_eq {
+                        let caller_vs_sys = (is_caller_actor_var(lhs, ctx) && is_system_lit(rhs))
+                            || (is_caller_actor_var(rhs, ctx) && is_system_lit(lhs));
+                        if caller_vs_sys {
+                            if is_eq {
+                                format!(
+                                    "({} and std.mem.eql(u8, {}, {}))",
+                                    ctx.caller_is_system_expr, l, r
+                                )
+                            } else {
+                                format!(
+                                    "(!{} or !std.mem.eql(u8, {}, {}))",
+                                    ctx.caller_is_system_expr, l, r
+                                )
+                            }
+                        } else if is_eq {
                             format!("std.mem.eql(u8, {}, {})", l, r)
                         } else {
                             format!("!std.mem.eql(u8, {}, {})", l, r)
@@ -738,8 +955,19 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
         format!("${}", self.params.len())
     }
 
-    fn find_qvar(&self, name: &str) -> Option<&QuantAlias> {
-        self.qvars.iter().rev().find(|q| q.bspec_var == name)
+    fn find_qvar(&self, name: &str) -> Option<QuantAlias> {
+        self.qvars.iter().rev().find(|q| q.bspec_var == name).cloned()
+    }
+
+    fn resolve_sql_target_res(&self, target: &Expr, res_idx: Option<usize>) -> Option<&'a ResourceDecl> {
+        res_idx
+            .and_then(|ri| self.spec.resources.get(ri))
+            .or_else(|| match self.infer_sql_expr_type(target) {
+                ValueType::Resource { name, .. } => {
+                    self.spec.resources.iter().find(|r| r.name == name)
+                }
+                _ => None,
+            })
     }
 
     fn infer_sql_expr_type(&self, e: &Expr) -> ValueType {
@@ -764,7 +992,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                 if let Some(qa) = self.find_qvar(name) {
                     let ri = self.spec.resources.iter().position(|r| r.name == qa.res_name);
                     return ValueType::Resource {
-                        name: qa.res_name.clone(),
+                        name: qa.res_name,
                         res_idx: ri,
                     };
                 }
@@ -776,23 +1004,10 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                 res_idx,
                 ..
             } => {
-                if field == "id" {
-                    return ValueType::Key;
-                }
-                if field == "version" {
-                    return ValueType::Int;
-                }
-                let r_opt = res_idx
-                    .and_then(|ri| self.spec.resources.get(ri))
-                    .or_else(|| match self.infer_sql_expr_type(target) {
-                        ValueType::Resource { name, .. } => {
-                            self.spec.resources.iter().find(|r| r.name == name)
-                        }
-                        _ => None,
-                    });
-                if let Some(r) = r_opt {
+                if let Some(r) = self.resolve_sql_target_res(target, *res_idx) {
                     if field == "state" && !r.states.is_empty() {
-                        if let Some(ri) = self.spec.resources.iter().position(|x| x.name == r.name) {
+                        if let Some(ri) = self.spec.resources.iter().position(|x| x.name == r.name)
+                        {
                             return ValueType::State { res_idx: ri };
                         }
                     }
@@ -800,9 +1015,17 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                         return f.ty.clone();
                     }
                 }
+                if field == "id" {
+                    return ValueType::Key;
+                }
+                if field == "version" {
+                    return ValueType::Int;
+                }
                 ValueType::Unknown
             }
-            ExprKind::Unary { op: UnaryOp::Neg, .. } => ValueType::Int,
+            ExprKind::Unary {
+                op: UnaryOp::Neg, ..
+            } => ValueType::Int,
             ExprKind::Binary {
                 op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
                 ..
@@ -816,7 +1039,9 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
             ExprKind::Ident { name, .. } => self.find_qvar(name).is_some(),
             ExprKind::Field { target, .. } => self.expr_uses_qvar(target),
             ExprKind::Unary { operand, .. } => self.expr_uses_qvar(operand),
-            ExprKind::Binary { lhs, rhs, .. } => self.expr_uses_qvar(lhs) || self.expr_uses_qvar(rhs),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_uses_qvar(lhs) || self.expr_uses_qvar(rhs)
+            }
             ExprKind::InGroup { actor, .. } => self.expr_uses_qvar(actor),
             ExprKind::RelCall { arg0, arg1, .. } => {
                 self.expr_uses_qvar(arg0) || self.expr_uses_qvar(arg1)
@@ -824,6 +1049,52 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
             ExprKind::Quant { .. } => true,
             _ => false,
         }
+    }
+
+    /// Emits direct column access (`"_q0"."val"`) or scalar subquery chains
+    /// (`(SELECT "_r1"."val" FROM "b" "_r1" WHERE "_r1"."id" = "_q0"."b")`) for `ref` fields of arbitrary depth.
+    fn emit_sql_field_access(
+        &mut self,
+        target: &Expr,
+        field: &str,
+        res_idx: Option<usize>,
+        cast_numeric: bool,
+    ) -> Option<String> {
+        let r_opt = self.resolve_sql_target_res(target, res_idx);
+        let col_zig_q = if let Some(r) = r_opt {
+            if r.fields.iter().any(|f| f.name == field) || (!r.states.is_empty() && field == "state") {
+                res_col_zig_quote(r, field)
+            } else {
+                format!("\\\"{}\\\"", sql_raw_ident(field))
+            }
+        } else {
+            format!("\\\"{}\\\"", sql_raw_ident(field))
+        };
+
+        if let ExprKind::Ident { name, .. } = &target.kind {
+            if let Some(qa) = self.find_qvar(name) {
+                return Some(if cast_numeric {
+                    format!("(\\\"{}\\\".{}::numeric)", qa.sql_alias, col_zig_q)
+                } else {
+                    format!("\\\"{}\\\".{}", qa.sql_alias, col_zig_q)
+                });
+            }
+        }
+
+        let r = r_opt?;
+        let fk_sql = self.emit_sql_text(target);
+        let ref_alias = format!("_r{}", self.next_alias);
+        self.next_alias += 1;
+        let tbl_zig_q = res_sql_zig_quote(self.spec, &r.name);
+        let sel = if cast_numeric {
+            format!("\\\"{}\\\".{}::numeric", ref_alias, col_zig_q)
+        } else {
+            format!("\\\"{}\\\".{}", ref_alias, col_zig_q)
+        };
+        Some(format!(
+            "(SELECT {} FROM {} \\\"{}\\\" WHERE \\\"{}\\\".\\\"id\\\" = {})",
+            sel, tbl_zig_q, ref_alias, ref_alias, fk_sql
+        ))
     }
 
     fn emit_sql_num(&mut self, e: &Expr) -> String {
@@ -839,18 +1110,14 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
         }
         match &e.kind {
             ExprKind::IntLit(n) => format!("({}::numeric)", n),
-            ExprKind::Field { target, field, .. } => {
-                if let ExprKind::Ident { name, .. } = &target.kind {
-                    if let Some(qa) = self.find_qvar(name) {
-                        return format!(
-                            "(\\\"{}\\\".{}::numeric)",
-                            qa.sql_alias,
-                            sql_zig_quote(field)
-                        );
-                    }
-                }
-                "0::numeric".to_string()
-            }
+            ExprKind::Field {
+                target,
+                field,
+                res_idx,
+                ..
+            } => self
+                .emit_sql_field_access(target, field, *res_idx, true)
+                .unwrap_or_else(|| "0::numeric".to_string()),
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 operand,
@@ -890,14 +1157,14 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                 }
                 "''".to_string()
             }
-            ExprKind::Field { target, field, .. } => {
-                if let ExprKind::Ident { name, .. } = &target.kind {
-                    if let Some(qa) = self.find_qvar(name) {
-                        return format!("\\\"{}\\\".{}", qa.sql_alias, sql_zig_quote(field));
-                    }
-                }
-                "''".to_string()
-            }
+            ExprKind::Field {
+                target,
+                field,
+                res_idx,
+                ..
+            } => self
+                .emit_sql_field_access(target, field, *res_idx, false)
+                .unwrap_or_else(|| "''".to_string()),
             _ => "''".to_string(),
         }
     }
@@ -910,14 +1177,14 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
         }
         match &e.kind {
             ExprKind::BoolLit(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-            ExprKind::Field { target, field, .. } => {
-                if let ExprKind::Ident { name, .. } = &target.kind {
-                    if let Some(qa) = self.find_qvar(name) {
-                        return format!("\\\"{}\\\".{}", qa.sql_alias, sql_zig_quote(field));
-                    }
-                }
-                "FALSE".to_string()
-            }
+            ExprKind::Field {
+                target,
+                field,
+                res_idx,
+                ..
+            } => self
+                .emit_sql_field_access(target, field, *res_idx, false)
+                .unwrap_or_else(|| "FALSE".to_string()),
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 operand,
@@ -928,12 +1195,10 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                 group_idx,
             } => {
                 let actor_col = self.emit_sql_text(actor);
-                let gidx_opt = group_idx.or_else(|| {
-                    self.spec.groups.iter().position(|g| g.name == *group_name)
-                });
+                let gidx_opt = group_idx
+                    .or_else(|| self.spec.groups.iter().position(|g| g.name == *group_name));
                 let mut parts = Vec::new();
                 if let Some(want_gi) = gidx_opt {
-                    // Check systems whose declared groups imply `want_gi`
                     let mut sys_lits = Vec::new();
                     for sys in &self.spec.systems {
                         let matches_sys = sys.group_idxs.iter().any(|&sg| {
@@ -954,17 +1219,20 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                         parts.push(format!("({} IN ({}))", actor_col, sys_lits.join(", ")));
                     }
                 }
-                // Also if `actor_col` equals the current HTTP caller AND the caller has `group_name` via JWT
                 let caller_in_grp = format!(
-                    "self.checkGroup({}, {}, .{}, {})",
+                    "self.checkGroup({}, {}, {}, .{}, {})",
                     self.ctx.caller_actor_expr,
                     self.ctx.caller_actor_expr,
-                    zig_enum_member(group_name),
+                    self.ctx.caller_is_system_expr,
+                    group_enum_member(self.spec, group_name),
                     self.ctx.jwt_groups_expr
                 );
                 let p_in = self.add_param(format!("fmtBool({})", caller_in_grp));
                 let p_act = self.add_param(self.ctx.caller_actor_expr.to_string());
-                parts.push(format!("(({}::boolean) AND {} <> '' AND {} = {})", p_in, p_act, actor_col, p_act));
+                parts.push(format!(
+                    "(({}::boolean) AND {} <> '' AND {} = {})",
+                    p_in, p_act, actor_col, p_act
+                ));
                 format!("({})", parts.join(" OR "))
             }
             ExprKind::RelCall {
@@ -975,7 +1243,8 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
             } => {
                 let a0 = self.emit_sql_text(arg0);
                 let a1 = self.emit_sql_text(arg1);
-                let rel_tbl = format!("\\\"rel_{}\\\"", sql_raw_ident(name));
+                let rel_tbl_raw = cap_pg_ident(&format!("rel_{}", rel_fn_slug(self.spec, name)));
+                let rel_tbl = format!("\\\"{}\\\"", rel_tbl_raw);
                 format!(
                     "EXISTS (SELECT 1 FROM {} WHERE \\\"left_id\\\" = {} AND \\\"right_id\\\" = {})",
                     rel_tbl, a0, a1
@@ -1035,7 +1304,6 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                         }
                         ValueType::State { res_idx } => {
                             let res = &self.spec.resources[res_idx];
-                            // Honor `state_parent_map` when comparing against a state literal
                             if let ExprKind::Ident {
                                 state_val_idx: Some(si),
                                 ..
@@ -1045,7 +1313,9 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                                     let col = self.emit_sql_text(lhs);
                                     let matches: Vec<String> = matching_state_indices(res, *si)
                                         .into_iter()
-                                        .map(|idx| format!("'{}'", res.states[idx].replace('\'', "''")))
+                                        .map(|idx| {
+                                            format!("'{}'", res.states[idx].replace('\'', "''"))
+                                        })
                                         .collect();
                                     return if is_eq {
                                         format!("({} IN ({}))", col, matches.join(", "))
@@ -1063,7 +1333,9 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
                                     let col = self.emit_sql_text(rhs);
                                     let matches: Vec<String> = matching_state_indices(res, *si)
                                         .into_iter()
-                                        .map(|idx| format!("'{}'", res.states[idx].replace('\'', "''")))
+                                        .map(|idx| {
+                                            format!("'{}'", res.states[idx].replace('\'', "''"))
+                                        })
                                         .collect();
                                     return if is_eq {
                                         format!("({} IN ({}))", col, matches.join(", "))
@@ -1113,7 +1385,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
     ) -> String {
         let alias = format!("_q{}", self.next_alias);
         self.next_alias += 1;
-        let tbl = sql_zig_quote(res_name);
+        let tbl = res_sql_zig_quote(self.spec, res_name);
         self.qvars.push(QuantAlias {
             bspec_var: var_name.to_string(),
             res_name: res_name.to_string(),
@@ -1123,7 +1395,7 @@ impl<'a, 'b> SqlBuilder<'a, 'b> {
         self.qvars.pop();
         if is_forall {
             format!(
-                "NOT EXISTS (SELECT 1 FROM {} \\\"{}\\\" WHERE NOT ({}))",
+                "NOT EXISTS (SELECT 1 FROM {} \\\"{}\\\" WHERE ({}) IS NOT TRUE)",
                 tbl, alias, cond_sql
             )
         } else {
@@ -1159,8 +1431,20 @@ pub fn emit_quant_sql_call(e: &Expr, ctx: &ExprCtx, spec: &Spec) -> String {
     } else {
         format!("&.{{ {} }}", builder.params.join(", "))
     };
-    format!(
-        "self.evalSqlBool(arena, {}, \"{}\", {})",
-        ctx.tx_conn_expr, sql, params_str
-    )
+    if ctx.use_zig_try {
+        format!(
+            "(try self.evalSqlBool(arena, {}, \"{}\", {}))",
+            ctx.tx_conn_expr, sql, params_str
+        )
+    } else if let Some(ev) = ctx.eval_err_var {
+        format!(
+            "(self.evalSqlBool(arena, {}, \"{}\", {}) catch blk_sql: {{ if ({} == null) {} = TxFail.Db; break :blk_sql false; }})",
+            ctx.tx_conn_expr, sql, params_str, ev, ev
+        )
+    } else {
+        format!(
+            "(self.evalSqlBool(arena, {}, \"{}\", {}) catch false)",
+            ctx.tx_conn_expr, sql, params_str
+        )
+    }
 }
