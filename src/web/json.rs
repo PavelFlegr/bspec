@@ -100,8 +100,15 @@ impl JsonParser<'_> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
+        let digits_start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(format!("invalid JSON integer at byte {}", start));
+        }
+        if self.bytes()[digits_start] == b'0' && self.pos - digits_start > 1 {
+            return Err(format!("leading zeros are not allowed in JSON numbers (byte {})", start));
         }
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(format!("only integer JSON numbers are supported (byte {})", start));
@@ -220,5 +227,22 @@ pub(super) fn req_i64(m: &HashMap<String, JsonVal>, k: &str) -> Result<i64, Stri
     match m.get(k) {
         Some(JsonVal::Num(n)) => Ok(*n),
         _ => Err(format!("missing integer field '{}'", k)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc8259_integers_reject_leading_zeros_while_allowing_zero_and_minus_zero() {
+        assert_eq!(req_i64(&parse_json_object("{\"n\":0}").unwrap(), "n").unwrap(), 0);
+        assert_eq!(req_i64(&parse_json_object("{\"n\":-0}").unwrap(), "n").unwrap(), 0);
+        assert_eq!(req_i64(&parse_json_object("{\"n\":42}").unwrap(), "n").unwrap(), 42);
+        assert_eq!(req_i64(&parse_json_object("{\"n\":-42}").unwrap(), "n").unwrap(), -42);
+
+        for bad in ["{\"n\":00}", "{\"n\":007}", "{\"n\":-00}", "{\"n\":-01}", "{\"n\":-}"] {
+            assert!(parse_json_object(bad).is_err(), "accepted invalid JSON integer: {}", bad);
+        }
     }
 }

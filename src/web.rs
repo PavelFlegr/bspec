@@ -39,6 +39,9 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// The same for the response: a client that reads a large response a few bytes at a time
 /// is cut off after this long, freeing its connection slot.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
+/// Write budget for a 503 sent directly on the accept thread when all connection slots are
+/// full: short enough that zero-window sockets cannot stall the accept loop.
+const REJECT_DEADLINE: Duration = Duration::from_millis(50);
 const MAX_OPEN_CONNECTIONS: usize = 64;
 /// Largest `.bspec` source accepted by /api/import (the request body may be larger
 /// because of JSON escaping).
@@ -276,7 +279,7 @@ fn accept_connections(
 ) {
     let open_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("accept error: {}", e);
@@ -284,19 +287,21 @@ fn accept_connections(
             }
         };
         if open_connections.load(Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
-            // Written on the accept thread, so it must not wait on a slow client.
-            let busy = Response::error("503 Service Unavailable", "too many open connections");
-            write_response_by(&mut stream, &busy, true, Instant::now() + Duration::from_secs(1));
+            write_503_and_close(stream);
             continue;
         }
         let slot = ConnectionSlot::take(&open_connections);
         let jobs = jobs.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
         let verifier = verifier.clone();
-        thread::spawn(move || {
+        // Dropping the unspawned closure on OS thread-creation failure (`EAGAIN`) releases
+        // `slot` and closes `stream` instead of panicking the accept thread.
+        if let Err(e) = thread::Builder::new().name("bspec-http".into()).spawn(move || {
             let _slot = slot;
             handle_connection(stream, &jobs, &allowed_hosts, &verifier);
-        });
+        }) {
+            eprintln!("failed to spawn connection thread: {}", e);
+        }
     }
 }
 
@@ -708,15 +713,23 @@ fn write_response(stream: &mut TcpStream, response: &Response) {
     write_response_by(stream, response, true, Instant::now() + RESPONSE_DEADLINE);
 }
 
+/// Rejects an excess connection on the accept thread with a bounded 50ms write timeout and
+/// immediate shutdown so stalled/zero-window clients cannot block new accepts.
+fn write_503_and_close(mut stream: TcpStream) {
+    let busy = Response::error("503 Service Unavailable", "too many open connections");
+    write_response_by(&mut stream, &busy, true, Instant::now() + REJECT_DEADLINE);
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 /// Writes the response, giving up at `deadline`: per-write timeouts alone let a client that
 /// reads a few bytes at a time hold its connection slot for as long as it likes.
-/// Every response forbids framing: the studio's buttons replace or reset the whole DB, so
-/// a page that framed it could trick a user into clicking them (clickjacking).
+/// Every response forbids framing and external script/style/connect origins: the studio UI
+/// is self-contained, and framing could trick a user into replacing or resetting the DB.
 /// Without `with_body` (a HEAD request) the body is left out; `Content-Length` still gives
 /// its size, as for the GET.
 fn write_response_by(stream: &mut TcpStream, response: &Response, with_body: bool, deadline: Instant) {
     let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         response.status,
         response.content_type,
         response.body.len()
@@ -785,11 +798,179 @@ fn is_refinement(db: &Db, id: i64) -> Result<Option<bool>, String> {
     Ok(db.query("SELECT is_refinement FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.int(0) != 0)?.into_iter().next())
 }
 
+/// Parses and validates `{param}` placeholders in an HTTP path, returning `(normalized_shape, placeholders)`
+/// where every `{param}` in `normalized_shape` is replaced by `{}`.
+fn parse_http_path_template(path: &str) -> Result<(String, Vec<String>), String> {
+    let mut norm_path = String::new();
+    let mut placeholders = Vec::new();
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '}' {
+            return Err(format!("HTTP path {:?} has unbalanced '{{...}}' braces", path));
+        }
+        if ch != '{' {
+            norm_path.push(ch);
+            continue;
+        }
+        let mut pname = String::new();
+        let mut closed = false;
+        for inner in chars.by_ref() {
+            if inner == '{' {
+                return Err(format!("HTTP path {:?} has unbalanced '{{...}}' braces", path));
+            }
+            if inner == '}' {
+                closed = true;
+                break;
+            }
+            pname.push(inner);
+        }
+        if !closed {
+            return Err(format!("HTTP path {:?} has unbalanced '{{...}}' braces", path));
+        }
+        if pname.is_empty() {
+            return Err(format!("HTTP path {:?} has an empty '{{}}' parameter placeholder", path));
+        }
+        validate::identifier("HTTP path parameter", &pname)
+            .map_err(|_| format!("HTTP path parameter '{{{}}}' in {:?} is not a valid identifier", pname, path))?;
+        if placeholders.contains(&pname) {
+            return Err(format!("duplicate HTTP path parameter '{{{}}}' in {:?}", pname, path));
+        }
+        norm_path.push_str("{}");
+        placeholders.push(pname);
+    }
+    Ok((norm_path, placeholders))
+}
+
+/// Checks `{param}` placeholders against a base action's stored `params_decl` (`name: type, ...`),
+/// catching unknown or `bool` path parameters even if a layer view currently fails resolution.
+fn check_placeholders_against_params_decl(action_name: &str, params_decl: &str, placeholders: &[String]) -> Result<(), String> {
+    let declared: Vec<(&str, &str)> = params_decl
+        .split(',')
+        .filter_map(|entry| {
+            let (name, ty) = entry.trim().split_once(':')?;
+            Some((name.trim(), ty.trim()))
+        })
+        .collect();
+    for pname in placeholders {
+        match declared.iter().find(|(n, _)| *n == pname.as_str()) {
+            None => {
+                return Err(format!(
+                    "HTTP path parameter '{{{}}}' on action '{}' is not a declared parameter",
+                    pname, action_name
+                ));
+            }
+            Some((_, "bool")) => {
+                return Err(format!(
+                    "HTTP path parameter '{{{}}}' on action '{}' cannot have type 'bool'",
+                    pname, action_name
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validates HTTP route bindings across a resolved view: `{param}` parameter existence and
+/// non-`bool` type on the effective action, plus duplicate `(system, method, route_shape)` routes.
+fn check_resolved_http_routes(spec: &crate::ast::Spec) -> Result<(), String> {
+    let mut seen_routes: Vec<(Option<usize>, &str, String, &str)> = Vec::new();
+    for act in &spec.actions {
+        let (Some(method), Some(path)) = (&act.http_method, &act.http_path) else {
+            continue;
+        };
+        let (norm_path, placeholders) = parse_http_path_template(path)?;
+        for pname in &placeholders {
+            match act.params.iter().find(|p| &p.name == pname) {
+                None => {
+                    return Err(format!(
+                        "HTTP path parameter '{{{}}}' on action '{}' is not a declared parameter",
+                        pname, act.name
+                    ));
+                }
+                Some(p) if p.ty == crate::ast::ValueType::Bool => {
+                    return Err(format!(
+                        "HTTP path parameter '{{{}}}' on action '{}' cannot have type 'bool'",
+                        pname, act.name
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some((_, _, _, prev_act)) = seen_routes
+            .iter()
+            .find(|(sys, m, np, _)| *sys == act.system_idx && *m == method.as_str() && np == &norm_path)
+        {
+            return Err(format!(
+                "duplicate HTTP route `{} \"{}\"` on action '{}' (conflicts with action '{}')",
+                method, path, act.name, prev_act
+            ));
+        }
+        seen_routes.push((act.system_idx, method.as_str(), norm_path, act.name.as_str()));
+    }
+    Ok(())
+}
+
+/// Checks HTTP routes in every resolving layer view affected by an edit in `layer_id`.
+fn validate_http_routes_in_affected_views(db: &Db, layer_id: i64) -> Result<(), String> {
+    let Some(edited_layer) = db
+        .query("SELECT name FROM layers WHERE id = ?", &[BindVal::Int(layer_id)], |r| r.text(0))?
+        .into_iter()
+        .next()
+    else {
+        return Ok(());
+    };
+    let source = db.render_all_bspec()?;
+    let Ok(parsed) = db::parse_source("db.bspec", &source) else {
+        return Ok(());
+    };
+    let explicit_layers: Vec<&crate::ast::LayerDecl> = parsed.layers.iter().filter(|l| !l.is_implicit).collect();
+    if explicit_layers.is_empty() {
+        let mut view_spec = parsed;
+        if crate::layers::resolve_layers("db.bspec", &mut view_spec, None).is_ok() {
+            check_resolved_http_routes(&view_spec)?;
+        }
+        return Ok(());
+    }
+    let depends_on_edited = |start: &str| {
+        let mut cur = Some(start);
+        for _ in 0..=explicit_layers.len() {
+            let Some(name) = cur else { return false };
+            if name == edited_layer {
+                return true;
+            }
+            cur = explicit_layers
+                .iter()
+                .find(|l| l.name == name)
+                .and_then(|l| l.parent_name.as_deref());
+        }
+        false
+    };
+    for layer in &explicit_layers {
+        if !depends_on_edited(&layer.name) {
+            continue;
+        }
+        let mut view_spec = parsed.clone();
+        if crate::layers::resolve_layers("db.bspec", &mut view_spec, Some(&layer.name)).is_ok() {
+            check_resolved_http_routes(&view_spec)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates and updates (or clears) `http_method` and `http_path` on an `action` or `refine action` row.
 fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
-    if is_refinement(db, id)?.is_none() {
+    let Some((layer_id, is_ref, action_name, params_decl)) = db
+        .query(
+            "SELECT layer_id, is_refinement, name, params_decl FROM actions WHERE id = ?",
+            &[BindVal::Int(id)],
+            |r| (r.int(0), r.int(1) != 0, r.text(2), r.text(3)),
+        )?
+        .into_iter()
+        .next()
+    else {
         return Ok(no_such("action"));
-    }
+    };
     let raw_method = opt_nullable_str(obj, "http_method")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -815,6 +996,10 @@ fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Resul
                     p
                 ));
             }
+            let (_, placeholders) = parse_http_path_template(&p)?;
+            if !is_ref {
+                check_placeholders_against_params_decl(&action_name, &params_decl, &placeholders)?;
+            }
             (Some(upper), Some(p))
         }
     };
@@ -822,20 +1007,55 @@ fn update_action_http(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Resul
         "UPDATE actions SET http_method = ?, http_path = ? WHERE id = ?",
         &[BindVal::OptText(method.as_deref()), BindVal::OptText(path.as_deref()), BindVal::Int(id)],
     )?;
-    Ok(changed_or_not_found(db))
+    if method.is_some() {
+        validate_http_routes_in_affected_views(db, layer_id)?;
+    }
+    Ok(Routed::State)
+}
+
+/// Parses an update to a declaration's distributed lock:
+/// - `"serialized": true` sets bare `serialized`, stored as `self:<decl_name>` (matching the
+///   parser and `Db::render_layer_bspec`, so a system-owned action declared as `F` stores
+///   `self:F` and renders `serialized` before layer resolution qualifies it to `self:Sys.F`);
+/// - `"serialized": false` or `"distributed_lock": null` clears the lock;
+/// - `"distributed_lock": "<key>"` stores an explicit lock key verbatim without rewriting it.
+fn parse_lock_update(obj: &HashMap<String, JsonVal>, decl_name: &str) -> Result<Option<Option<String>>, String> {
+    if obj.contains_key("serialized") && obj.contains_key("distributed_lock") {
+        return Err("specify either 'serialized' or 'distributed_lock', not both".to_string());
+    }
+    if let Some(val) = obj.get("serialized") {
+        return match val {
+            JsonVal::Bool(true) => Ok(Some(Some(format!("self:{}", decl_name)))),
+            JsonVal::Bool(false) => Ok(Some(None)),
+            _ => Err("'serialized' must be a boolean".to_string()),
+        };
+    }
+    if let Some(val) = obj.get("distributed_lock") {
+        return match val {
+            JsonVal::Null => Ok(Some(None)),
+            JsonVal::Str(s) => {
+                if s.chars().any(|c| c == '"' || c.is_control()) {
+                    return Err("'distributed_lock' must not contain '\"' or control characters".to_string());
+                }
+                Ok(Some(Some(s.clone())))
+            }
+            _ => Err("'distributed_lock' must be a string or null".to_string()),
+        };
+    }
+    Ok(None)
 }
 
 /// Updates optional metadata fields (`http_method`/`http_path`, `timeout_ms`,
-/// `distributed_lock`, `best_effort`) on an action row via `PUT /api/actions/<id>`.
+/// `serialized`/`distributed_lock`, `best_effort`) on an action row via `PUT /api/actions/<id>`.
 fn update_action_metadata(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
-    if is_refinement(db, id)?.is_none() {
+    let Some(action_name) = db
+        .query("SELECT name FROM actions WHERE id = ?", &[BindVal::Int(id)], |r| r.text(0))?
+        .into_iter()
+        .next()
+    else {
         return Ok(no_such("action"));
-    }
+    };
     let mut touched = false;
-    if obj.contains_key("http_method") || obj.contains_key("http_path") {
-        update_action_http(db, id, obj)?;
-        touched = true;
-    }
     if let Some(val) = obj.get("timeout_ms") {
         let timeout_ms = match val {
             JsonVal::Null => None,
@@ -845,18 +1065,11 @@ fn update_action_metadata(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> R
         db.execute("UPDATE actions SET timeout_ms = ? WHERE id = ?", &[BindVal::OptInt(timeout_ms), BindVal::Int(id)])?;
         touched = true;
     }
-    if let Some(val) = obj.get("distributed_lock") {
-        let lock = match val {
-            JsonVal::Null => None,
-            JsonVal::Str(s) => {
-                if s.chars().any(|c| c == '"' || c.is_control()) {
-                    return Err("'distributed_lock' must not contain '\"' or control characters".to_string());
-                }
-                Some(s.as_str())
-            }
-            _ => return Err("'distributed_lock' must be a string or null".to_string()),
-        };
-        db.execute("UPDATE actions SET distributed_lock = ? WHERE id = ?", &[BindVal::OptText(lock), BindVal::Int(id)])?;
+    if let Some(lock) = parse_lock_update(obj, &action_name)? {
+        db.execute(
+            "UPDATE actions SET distributed_lock = ? WHERE id = ?",
+            &[BindVal::OptText(lock.as_deref()), BindVal::Int(id)],
+        )?;
         touched = true;
     }
     if let Some(val) = obj.get("best_effort") {
@@ -868,9 +1081,32 @@ fn update_action_metadata(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> R
         db.execute("UPDATE actions SET best_effort = ? WHERE id = ?", &[BindVal::Int(best_effort), BindVal::Int(id)])?;
         touched = true;
     }
-    if !touched {
-        return Err("expected 'http_method'/'http_path', 'timeout_ms', 'distributed_lock', or 'best_effort'".to_string());
+    if obj.contains_key("http_method") || obj.contains_key("http_path") {
+        update_action_http(db, id, obj)?;
+        touched = true;
     }
+    if !touched {
+        return Err("expected 'http_method'/'http_path', 'timeout_ms', 'serialized', 'distributed_lock', or 'best_effort'".to_string());
+    }
+    Ok(Routed::State)
+}
+
+/// Updates optional metadata fields (`serialized` / `distributed_lock`) on an event row via `PUT /api/events/<id>`.
+fn update_event_metadata(db: &Db, id: i64, obj: &HashMap<String, JsonVal>) -> Result<Routed, String> {
+    let Some(event_name) = db
+        .query("SELECT name FROM events WHERE id = ?", &[BindVal::Int(id)], |r| r.text(0))?
+        .into_iter()
+        .next()
+    else {
+        return Ok(no_such("event"));
+    };
+    let Some(lock) = parse_lock_update(obj, &event_name)? else {
+        return Err("expected 'serialized' or 'distributed_lock'".to_string());
+    };
+    db.execute(
+        "UPDATE events SET distributed_lock = ? WHERE id = ?",
+        &[BindVal::OptText(lock.as_deref()), BindVal::Int(id)],
+    )?;
     Ok(Routed::State)
 }
 
@@ -1029,8 +1265,8 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
             validate::identifier("name", &name)?;
             validate::optional_identifier("mapped_to", &mapped_to)?;
             db.execute(
-                "UPDATE resource_states SET name = ?, mapped_to = ? WHERE id = ?",
-                &[BindVal::Text(&name), BindVal::Text(&mapped_to), BindVal::Int(id)],
+                "UPDATE resource_states SET name = ?, mapped_to = ?, map_order = CASE WHEN ? = '' THEN NULL ELSE map_order END WHERE id = ?",
+                &[BindVal::Text(&name), BindVal::Text(&mapped_to), BindVal::Text(mapped_to.trim()), BindVal::Int(id)],
             )?;
             return Ok(changed_or_not_found(db));
         }
@@ -1178,11 +1414,12 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
                     Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
                     _ => 0,
                 };
-                let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
-                validate::optional_identifier("idempotency_key", &ikey)?;
+                let raw_key = opt_str(&obj, "idempotency_key").unwrap_or_default();
+                validate::optional_identifier("idempotency_key", &raw_key)?;
+                let ikey = if val == 0 { "" } else { raw_key.trim() };
                 db.execute(
                     "UPDATE actions SET idempotent = ?, idempotency_key = ? WHERE id = ?",
-                    &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
+                    &[BindVal::Int(val), BindVal::Text(ikey), BindVal::Int(id)],
                 )?;
                 return Ok(changed_or_not_found(db));
             }
@@ -1243,6 +1480,11 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
             let Some(id) = path_id(rest) else { return Ok(no_such("event")) };
             return delete_member(db, MemberKind::Event, id, references);
         }
+        if method == "PUT" && !rest.contains('/') {
+            let Some(id) = path_id(rest) else { return Ok(no_such("event")) };
+            let obj = parse_json_object(body)?;
+            return update_event_metadata(db, id, &obj);
+        }
         if let Some(id_s) = rest.strip_suffix("/idempotent") {
             if method == "PUT" {
                 let Some(id) = path_id(id_s) else { return Ok(no_such("event")) };
@@ -1252,11 +1494,12 @@ fn route(method: &str, path: &str, body: &str, db: &Db, references: Option<&Spec
                     Some(JsonVal::Num(n)) => if *n != 0 { 1 } else { 0 },
                     _ => 0,
                 };
-                let ikey = opt_str(&obj, "idempotency_key").unwrap_or_default();
-                validate::optional_identifier("idempotency_key", &ikey)?;
+                let raw_key = opt_str(&obj, "idempotency_key").unwrap_or_default();
+                validate::optional_identifier("idempotency_key", &raw_key)?;
+                let ikey = if val == 0 { "" } else { raw_key.trim() };
                 db.execute(
                     "UPDATE events SET idempotent = ?, idempotency_key = ? WHERE id = ?",
-                    &[BindVal::Int(val), BindVal::Text(&ikey), BindVal::Int(id)],
+                    &[BindVal::Int(val), BindVal::Text(ikey), BindVal::Int(id)],
                 )?;
                 return Ok(changed_or_not_found(db));
             }
@@ -1760,7 +2003,7 @@ fn state_members_after_layers(db: &Db, references: &SpecReferences) -> Result<St
             id, lid, json_escape_str(name), is_ref, json_escape_str(init_st)
         ));
         let states = db.query(
-            "SELECT id, name, mapped_to FROM resource_states WHERE resource_id = ? ORDER BY id",
+            "SELECT id, name, mapped_to FROM resource_states WHERE resource_id = ? AND is_state != 0 ORDER BY id",
             &[BindVal::Int(*id)],
             |r| (r.int(0), r.text(1), r.text(2)),
         )?;

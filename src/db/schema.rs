@@ -40,7 +40,9 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
          resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE, \
          name        TEXT NOT NULL, \
-         mapped_to   TEXT NOT NULL DEFAULT ''",
+         mapped_to   TEXT NOT NULL DEFAULT '', \
+         is_state    INTEGER NOT NULL DEFAULT 1, \
+         map_order   INTEGER",
     ),
     (
         "resource_fields",
@@ -255,57 +257,63 @@ impl Db {
     ///
     /// `PRAGMA foreign_keys` is disabled before beginning the transaction because SQLite makes
     /// `PRAGMA foreign_keys` a no-op inside an active transaction, and `rebuild_table` drops
-    /// and replaces parent tables whose rows must not cascade-delete child tables.
+    /// and replaces parent tables whose rows must not cascade-delete child tables. It is
+    /// unconditionally restored to `ON` once the transaction has committed or rolled back
+    /// (or if `begin_write` itself failed), so callers never inherit a connection with
+    /// foreign-key enforcement silently turned off.
     pub(super) fn init_schema(&self) -> Result<(), String> {
         let reference = Self::open_schema_reference()?;
         self.exec("PRAGMA foreign_keys = OFF;")?;
-        self.begin_write()?;
-        let outcome = (|| {
-            let is_new_db = !self.table_exists("layers")?;
-            for (table, columns) in SCHEMA {
-                if self.table_exists(table)? {
-                    self.upgrade_table(table, columns, &reference.table_columns(table)?)
-                        .map_err(|e| format!("cannot upgrade table '{}' of this database: {}", table, e))?;
-                } else {
-                    self.exec(&create_table_sql(table, columns))?;
+        let outcome = self.begin_write().and_then(|()| {
+            let result = (|| {
+                let is_new_db = !self.table_exists("layers")?;
+                for (table, columns) in SCHEMA {
+                    if self.table_exists(table)? {
+                        self.upgrade_table(table, columns, &reference.table_columns(table)?)
+                            .map_err(|e| format!("cannot upgrade table '{}' of this database: {}", table, e))?;
+                    } else {
+                        self.exec(&create_table_sql(table, columns))?;
+                    }
                 }
+                for (index, table, column) in INDEXES {
+                    self.exec(&format!("CREATE INDEX IF NOT EXISTS {} ON {} ({});", index, table, column))?;
+                }
+                if is_new_db {
+                    self.execute(
+                        "INSERT INTO meta (key, value) VALUES (?, 'pending')",
+                        &[BindVal::Text(SEED_EXAMPLE_KEY)],
+                    )?;
+                }
+                let data_version = if is_new_db {
+                    DATA_VERSION
+                } else {
+                    self.query("PRAGMA user_version", &[], |r| r.int(0))?[0]
+                };
+                if data_version < 1 {
+                    self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
+                }
+                if data_version < 2 {
+                    self.exec(EMPTY_LOCKS_TO_NULL)?;
+                }
+                // Versions 2 and 3 convert subcodes the same way; a DB older than 2 needs it only
+                // once. Version 3 also rewrites a lone deliberately imported `on X("")` of a version-2
+                // DB as `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
+                if data_version < 3 {
+                    self.exec(EMPTY_SUBCODES_TO_NULL)?;
+                }
+                if data_version < 4 {
+                    self.exec(QUALIFIED_OWNERS_FROM_QUALIFIER)?;
+                }
+                self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
+            })()
+            .and_then(|()| self.commit());
+            if result.is_err() {
+                self.rollback();
             }
-            for (index, table, column) in INDEXES {
-                self.exec(&format!("CREATE INDEX IF NOT EXISTS {} ON {} ({});", index, table, column))?;
-            }
-            if is_new_db {
-                self.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, 'pending')",
-                    &[BindVal::Text(SEED_EXAMPLE_KEY)],
-                )?;
-            }
-            let data_version = if is_new_db {
-                DATA_VERSION
-            } else {
-                self.query("PRAGMA user_version", &[], |r| r.int(0))?[0]
-            };
-            if data_version < 1 {
-                self.exec("UPDATE actions SET timeout_ms = NULL WHERE timeout_ms = 0;")?;
-            }
-            if data_version < 2 {
-                self.exec(EMPTY_LOCKS_TO_NULL)?;
-            }
-            // Versions 2 and 3 convert subcodes the same way; a DB older than 2 needs it only
-            // once. Version 3 also rewrites a lone deliberately imported `on X("")` of a version-2
-            // DB as `on X`: such DBs cannot tell it from the seed's '' (and it is rarely meant).
-            if data_version < 3 {
-                self.exec(EMPTY_SUBCODES_TO_NULL)?;
-            }
-            if data_version < 4 {
-                self.exec(QUALIFIED_OWNERS_FROM_QUALIFIER)?;
-            }
-            self.exec(&format!("PRAGMA user_version = {};", DATA_VERSION))
-        })()
-        .and_then(|()| self.commit());
-        if outcome.is_err() {
-            self.rollback();
-        }
-        outcome
+            result
+        });
+        let restore = self.exec("PRAGMA foreign_keys = ON;");
+        outcome.and(restore)
     }
 
     pub(super) fn table_exists(&self, table: &str) -> Result<bool, String> {

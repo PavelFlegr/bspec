@@ -130,22 +130,33 @@ impl Db {
             } else {
                 out.push_str(&format!("resource {} {{\n", name));
             }
-            let states = self.query(
-                "SELECT name, mapped_to FROM resource_states WHERE resource_id = ? ORDER BY id",
+            let state_rows = self.query(
+                "SELECT id, name, mapped_to, is_state, map_order FROM resource_states WHERE resource_id = ? ORDER BY id",
                 &[BindVal::Int(rid)],
-                |r| (r.text(0), r.text(1)),
+                |r| (r.int(0), r.text(1), r.text(2), r.int(3) != 0, r.opt_int(4)),
             )?;
-            if !states.is_empty() {
-                let names: Vec<&str> = states.iter().map(|(n, _)| n.as_str()).collect();
-                out.push_str(&format!("    states {{ {} }}\n", names.join(", ")));
+            let declared_states: Vec<&str> = state_rows
+                .iter()
+                .filter(|(_, _, _, is_state, _)| *is_state)
+                .map(|(_, name, _, _, _)| name.as_str())
+                .collect();
+            if !declared_states.is_empty() {
+                out.push_str(&format!("    states {{ {} }}\n", declared_states.join(", ")));
             }
             if !is_ref && !init_st.is_empty() {
                 out.push_str(&format!("    initial {}\n", init_st));
             }
-            for (sn, mapped) in &states {
-                if !mapped.trim().is_empty() {
-                    out.push_str(&format!("    map {} -> {}\n", sn, mapped));
-                }
+            // Render `map` clauses in authored `map_order` first; rows inserted without an
+            // explicit `map_order` (Studio API edits, seed rows, or upgraded older DBs) follow
+            // in `id` order.
+            let mut maps: Vec<(Option<i64>, i64, &str, &str)> = state_rows
+                .iter()
+                .filter(|(_, _, mapped, _, _)| !mapped.trim().is_empty())
+                .map(|(id, name, mapped, _, map_order)| (*map_order, *id, name.as_str(), mapped.as_str()))
+                .collect();
+            maps.sort_by_key(|(map_order, id, _, _)| (map_order.is_none(), map_order.unwrap_or(0), *id));
+            for (_, _, sn, mapped) in maps {
+                out.push_str(&format!("    map {} -> {}\n", sn, mapped));
             }
             let fields = self.query(
                 "SELECT name, field_type FROM resource_fields WHERE resource_id = ? ORDER BY id",

@@ -352,6 +352,12 @@ function esc(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function formatSerializedClause(declName, lock) {
+  if (lock === null || lock === undefined) return '';
+  if (lock === `self:${declName}`) return 'serialized';
+  return `serialized("${lock}")`;
+}
+
 function formatSerializedBadge(declName, lock) {
   if (lock === null || lock === undefined) return '';
   if (lock === `self:${declName}`) return '<span class="badge map">serialized</span>';
@@ -563,6 +569,9 @@ function render() {
         <div>
           <button class="btn small" data-click="flow-diagram" data-key="act:${esc(memberKey(a))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('actions', ${a.id})">Idempotency</button>
+          <button class="btn small" onclick="editSerialized('actions', ${a.id})">Serialized</button>
+          <button class="btn small" onclick="editActionTimeout(${a.id})">Timeout</button>
+          <button class="btn small" onclick="editActionBestEffort(${a.id})">Best-Effort</button>
           ${!a.is_refinement ? `<button class="btn small" onclick="editActionReturnType(${a.id})">Return Type</button>` : ''}
           <button class="btn small" onclick="editActionHttp(${a.id})">HTTP Route</button>
           <button class="btn small" onclick="editActionCalls(${a.id})">Edit Calls</button>
@@ -610,6 +619,7 @@ function render() {
         <div>
           <button class="btn small" data-click="flow-diagram" data-key="ev:${esc(memberKey(e))}">Flow Diagram</button>
           <button class="btn small" onclick="editIdempotency('events', ${e.id})">Idempotency</button>
+          <button class="btn small" onclick="editSerialized('events', ${e.id})">Serialized</button>
           <button class="btn small danger" data-click="delete-declaration" data-path="/api/events/${e.id}" data-what="event ${esc(e.name)}">Delete</button>
         </div>
       </div>
@@ -909,13 +919,20 @@ function renderSystemGraph(cur, container) {
 
   const findings = cur.verify?.findings || [];
   const badCalls = new Set();
-  const badCycles = new Set();
+  // Cycle findings list canonical node names joined by " -> "; split into directed hop pairs
+  // so only actual cycle edges turn red and short names never substring-match longer ones.
+  const badActionCycleEdges = new Set();
+  const badSpawnCycleEdges = new Set();
   for (const f of findings) {
     if (f.kind === 'UNAUTHORIZED_SYSTEM_CALL' && f.counterexample) {
       badCalls.add(`${f.counterexample.caller_system}->${f.counterexample.target_action}`);
     }
-    if ((f.kind === 'ACTION_CALL_CYCLE' || f.kind === 'EVENT_SPAWN_CYCLE') && f.counterexample?.cycle) {
-      badCycles.add(f.counterexample.cycle);
+    if ((f.kind === 'ACTION_CALL_CYCLE' || f.kind === 'EVENT_SPAWN_CYCLE') && typeof f.counterexample?.cycle === 'string') {
+      const hops = f.counterexample.cycle.split(' -> ').map(s => s.trim()).filter(Boolean);
+      const targetSet = f.kind === 'ACTION_CALL_CYCLE' ? badActionCycleEdges : badSpawnCycleEdges;
+      for (let i = 0; i + 1 < hops.length; i++) {
+        targetSet.add(`${hops[i]}->${hops[i + 1]}`);
+      }
     }
   }
 
@@ -939,12 +956,6 @@ function renderSystemGraph(cur, container) {
     }
   }
   const systems = Array.from(systemMap.values());
-  const eventNodeId = evName => {
-    const ev = events.find(x => x.name === evName);
-    if (!ev) return null;
-    const owner = eventOwner(ev);
-    return owner ? `sys:${owner}` : `ev:${ev.name}`;
-  };
 
   const humanGroups = groups.filter(g => !systems.some(s => (s.groups_csv || '').split(',').map(x => x.trim()).includes(g.name)));
 
@@ -1028,11 +1039,13 @@ function renderSystemGraph(cur, container) {
     for (const calleeName of a.calls) {
       if (!actionMap.has(calleeName)) continue;
       const isUnauth = badCalls.has(`${a.system_name}->${calleeName}`);
-      const isCyc = Array.from(badCycles).some(c => c.includes(a.name) && c.includes(calleeName));
+      const edgeHop = `${a.name}->${calleeName}`;
+      const isCyc = badActionCycleEdges.has(edgeHop) || badSpawnCycleEdges.has(edgeHop);
       addEdge(fromId, `act:${calleeName}`, 'call', 'calls', isUnauth || isCyc);
     }
     for (const sp of a.spawns) {
-      addEdge(fromId, `ev:${sp.event}`, 'spawn', `on ${sp.via}`, false);
+      const isCyc = badSpawnCycleEdges.has(`${a.name}->${sp.event}`);
+      addEdge(fromId, `ev:${sp.event}`, 'spawn', `on ${sp.via}`, isCyc);
     }
   }
 
@@ -1042,16 +1055,18 @@ function renderSystemGraph(cur, container) {
     const owner = eventOwner(e);
     for (const calleeName of headerCallTargets(e)) {
       const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
-      addEdge(fromId, `act:${calleeName}`, 'call', 'calls', !!isUnauth);
+      const isCyc = badSpawnCycleEdges.has(`${e.name}->${calleeName}`);
+      addEdge(fromId, `act:${calleeName}`, 'call', 'calls', Boolean(isUnauth || isCyc));
     }
     for (const h of e.handlers) {
       const targets = outcomeTargets(h);
       for (const calleeName of targets.calls) {
         const isUnauth = owner && badCalls.has(`${owner}->${calleeName}`);
-        addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, !!isUnauth);
+        const isCyc = badSpawnCycleEdges.has(`${e.name}->${calleeName}`);
+        addEdge(fromId, `act:${calleeName}`, 'call', `on ${h.state_name} calls`, Boolean(isUnauth || isCyc));
       }
       for (const targetEv of targets.spawns) {
-        const isCyc = Array.from(badCycles).some(c => c.includes(e.name) && c.includes(targetEv));
+        const isCyc = badSpawnCycleEdges.has(`${e.name}->${targetEv}`);
         addEdge(fromId, `ev:${targetEv}`, 'spawn', `on ${h.state_name}`, isCyc);
       }
     }
@@ -1492,7 +1507,8 @@ function updateGraphInspector() {
       const rel = GRAPH_SIM.edges.filter(e => e.from === n.id || e.to === n.id);
       el.innerHTML = `<b style="color:var(--text);">${esc(n.title)}</b>: ` +
         (rel.length ? rel.map(e => {
-          const other = GRAPH_SIM.nodes.get(e.from === n.id ? e.to : e.from)?.title;
+          const otherId = e.from === n.id ? e.to : e.from;
+          const other = GRAPH_SIM.nodes.get(otherId)?.title || otherId;
           const dir = e.from === n.id ? `→ ${other}` : `← ${other}`;
           return `<span class="badge">${esc(dir)} (${esc(e.label)})</span>`;
         }).join('') : 'No connections in this layer.');
@@ -2416,6 +2432,7 @@ function renderFlowDiagram(cur, container) {
           http_method: a.http_method || null, http_path: a.http_path ?? null,
           timeout_ms: a.timeout_ms ?? null, best_effort: !!a.best_effort,
           distributed_lock: a.distributed_lock ?? null,
+          serializedClause: formatSerializedClause(a.name, a.distributed_lock),
           headerCalls: [],
           branches: [],
         });
@@ -2428,7 +2445,10 @@ function renderFlowDiagram(cur, container) {
       if (a.http_method && a.http_path != null) { entry.http_method = a.http_method; entry.http_path = a.http_path; }
       if (a.timeout_ms != null) entry.timeout_ms = a.timeout_ms;
       if (a.best_effort) entry.best_effort = true;
-      if (a.distributed_lock != null) entry.distributed_lock = a.distributed_lock;
+      if (a.distributed_lock != null) {
+        entry.distributed_lock = a.distributed_lock;
+        entry.serializedClause = formatSerializedClause(a.name, a.distributed_lock);
+      }
       splitCsv(a.calls_csv).forEach(c => {
         if (!entry.headerCalls.some(ec => sameFlowTarget(ec, c, entry.system_name))) entry.headerCalls.push(c);
       });
@@ -2496,6 +2516,7 @@ function renderFlowDiagram(cur, container) {
         system_name: ownerSys, params_decl: e.params_decl || '', return_type: '',
         idempotent: !!e.idempotent, idempotency_key: e.idempotency_key || '',
         distributed_lock: e.distributed_lock ?? null,
+        serializedClause: formatSerializedClause(e.name, e.distributed_lock),
         branches,
       });
     }
@@ -2556,7 +2577,17 @@ function renderFlowDiagram(cur, container) {
   const entryTitle = isBiz
     ? humanizeId(selected.name)
     : `${selected.kind === 'action' ? 'action' : 'event'} ${selected.name}(${selected.params_decl})${selected.return_type ? ' → ' + selected.return_type : ''}`;
-  const entryW = Math.max(240, entryTitle.length * (isBiz ? 9.2 : 7.8) + 52);
+  const entrySub = isBiz
+    ? `${selected.kind === 'action' ? 'BUSINESS PROCESS' : 'BUSINESS EVENT'}${selected.system_name ? ' · ' + humanizeId(selected.system_name) : ''}`
+    : [
+        selected.system_name || '',
+        selected.http_method && selected.http_path != null ? `${selected.http_method} ${selected.http_path}` : '',
+        selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
+        selected.serializedClause || formatSerializedClause(selected.name, selected.distributed_lock),
+        selected.timeout_ms != null ? `timeout ${selected.timeout_ms}ms` : '',
+        selected.best_effort ? 'best_effort' : '',
+      ].filter(Boolean).join(' · ');
+  const entryW = Math.max(240, entryTitle.length * (isBiz ? 9.2 : 7.8) + 52, entrySub ? entrySub.length * 6.2 + 44 : 0);
   const canvasW = Math.max(totalColsW + 120, entryW + 120, 640);
   const entryCx = canvasW / 2;
   const entryY = 30;
@@ -2564,16 +2595,6 @@ function renderFlowDiagram(cur, container) {
   const colsTopY = dispatchY + 28;
   const maxColH = cols.length ? Math.max(...cols.map(c => c.h)) : 60;
   const canvasH = colsTopY + maxColH + 60;
-
-  const entrySub = isBiz
-    ? `${selected.kind === 'action' ? 'BUSINESS PROCESS' : 'BUSINESS EVENT'}${selected.system_name ? ' · ' + humanizeId(selected.system_name) : ''}`
-    : [
-        selected.system_name || '',
-        selected.http_method && selected.http_path != null ? `${selected.http_method} ${selected.http_path}` : '',
-        selected.idempotent ? (selected.idempotency_key ? `idempotent by(${selected.idempotency_key})` : 'idempotent') : '',
-        selected.timeout_ms != null ? `timeout ${selected.timeout_ms}ms` : '',
-        selected.best_effort ? 'best_effort' : '',
-      ].filter(Boolean).join(' · ');
   // Entry pill
   svgParts.push(`
     <g>
@@ -2933,7 +2954,8 @@ function addRule(layerId) {
 }
 
 function editRule(id) {
-  const r = STATE.rules.find(x => x.id === id);
+  const r = STATE?.rules?.find(x => x.id === id);
+  if (!r) return;
   const name = prompt('Rule name:', r.name);
   if (name === null) return;
   const body = prompt('Rule expression:', r.body);
@@ -2969,8 +2991,9 @@ function addSystem(layerId) {
 }
 
 function editIdempotency(kind, id) {
-  const list = kind === 'actions' ? STATE.actions : STATE.events;
-  const item = list.find(x => x.id === id);
+  const list = kind === 'actions' ? STATE?.actions : STATE?.events;
+  const item = list?.find(x => x.id === id);
+  if (!item) return;
   const curVal = item.idempotent ? (item.idempotency_key || 'natural') : 'off';
   const res = prompt(
     'Idempotency mode:\n- Enter a key parameter name (e.g. req_id) for key-based deduplication\n- Enter "natural" for intrinsic SMT idempotency\n- Leave blank or "off" to disable',
@@ -2987,15 +3010,68 @@ function editIdempotency(kind, id) {
   }
 }
 
+function editSerialized(kind, id) {
+  const list = kind === 'actions' ? STATE?.actions : STATE?.events;
+  const item = list?.find(x => x.id === id);
+  if (!item) return;
+  const isSelfLock = item.distributed_lock === `self:${item.name}`;
+  const curVal = item.distributed_lock == null
+    ? 'off'
+    : isSelfLock
+      ? 'self'
+      : `"${item.distributed_lock}"`;
+  const res = prompt(
+    'Distributed lock (serialized):\n- Enter "self" (or "serialized" / "true") for bare `serialized`\n- Enter a lock key (or quoted "lock-key") for `serialized("...")`\n- Leave blank or "off" to clear',
+    curVal
+  );
+  if (res === null) return;
+  const v = res.trim();
+  if (!v || v.toLowerCase() === 'off' || v.toLowerCase() === 'false' || v.toLowerCase() === 'none') {
+    api('PUT', `/api/${kind}/${id}`, { distributed_lock: null });
+  } else if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+    api('PUT', `/api/${kind}/${id}`, { distributed_lock: v.slice(1, -1) });
+  } else if (v.toLowerCase() === 'self' || v.toLowerCase() === 'serialized' || v.toLowerCase() === 'true') {
+    api('PUT', `/api/${kind}/${id}`, { serialized: true });
+  } else {
+    api('PUT', `/api/${kind}/${id}`, { distributed_lock: v });
+  }
+}
+
+function editActionTimeout(actionId) {
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
+  const curVal = a.timeout_ms != null ? String(a.timeout_ms) : '';
+  const raw = prompt('Timeout in milliseconds (e.g. 250 or 250ms, or blank to clear):', curVal);
+  if (raw === null) return;
+  const trimmed = raw.trim().replace(/ms$/i, '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'off' || trimmed.toLowerCase() === 'none') {
+    api('PUT', `/api/actions/${actionId}`, { timeout_ms: null });
+    return;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    alert('Timeout must be a non-negative integer in milliseconds (e.g. 250), or blank to clear');
+    return;
+  }
+  api('PUT', `/api/actions/${actionId}`, { timeout_ms: Number(trimmed) });
+}
+
+function editActionBestEffort(actionId) {
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
+  api('PUT', `/api/actions/${actionId}`, { best_effort: !a.best_effort });
+}
+
 function editActionReturnType(actionId) {
-  const a = STATE.actions.find(x => x.id === actionId);
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
   const return_type = prompt('Return type (e.g. int, bool, Account, or blank for void):', a.return_type || '');
   if (return_type === null) return;
   api('PUT', `/api/actions/${actionId}/return_type`, { return_type: return_type.trim() });
 }
 
 function editActionHttp(actionId) {
-  const a = STATE.actions.find(x => x.id === actionId);
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
   const curRoute = a.http_method && a.http_path != null ? `${a.http_method} ${a.http_path}` : '';
   const raw = prompt('HTTP route (e.g. POST /v1/transfers, or blank to clear):', curRoute);
   if (raw === null) return;
@@ -3013,14 +3089,16 @@ function editActionHttp(actionId) {
 }
 
 function editActionCalls(actionId) {
-  const a = STATE.actions.find(x => x.id === actionId);
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
   const calls_csv = prompt('Called actions (comma-separated, e.g. Ledger.PostTransfer):', a.calls_csv);
   if (calls_csv === null) return;
   api('PUT', `/api/actions/${actionId}/calls`, { calls_csv: calls_csv.trim() });
 }
 
 function editActionFaults(actionId) {
-  const a = STATE.actions.find(x => x.id === actionId);
+  const a = STATE?.actions?.find(x => x.id === actionId);
+  if (!a) return;
   const faults_csv = prompt('Declared infrastructure faults (comma-separated, blank for none):', a.faults_csv);
   if (faults_csv === null) return;
   api('PUT', `/api/actions/${actionId}/faults`, { faults_csv: faults_csv.trim() });
