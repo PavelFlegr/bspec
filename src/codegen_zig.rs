@@ -1459,13 +1459,18 @@ fn emit_zig_stmts(
                 ));
                 let inner_ind = format!("{}        ", ind);
                 for l in locks {
-                    if let Some((_, rvar, ValueType::Resource { name: rname, .. }, _)) =
+                    if let Some((_, rvar, ValueType::Resource { name: rname, .. }, is_ptr)) =
                         var_types.iter().rev().find(|(n, _, _, _)| n == l)
                     {
                         let tbl = to_sql_quoted(rname);
+                        let rp = to_pascal(rname);
+                        let deref = if *is_ptr { ".*" } else { "" };
                         out.push_str(&format!(
-                            "{}_ = __tx.query(arena, \"SELECT 1 FROM {} WHERE id = $1 FOR UPDATE\", &.{{ {}.id }}) catch {{ __tx_err = TxFail.Db; break :__tx_blk; }};\n",
-                            inner_ind, tbl, rvar
+                            "{}{{\n\
+                             {}    const __lr = __tx.query(arena, \"SELECT * FROM {} WHERE id = $1 FOR UPDATE\", &.{{ {}.id }}) catch {{ __tx_err = TxFail.Db; break :__tx_blk; }};\n\
+                             {}    if (__lr.rows.len > 0) {}{} = {}.fromRow(__lr.rows[0]);\n\
+                             {}}}\n",
+                            inner_ind, inner_ind, tbl, rvar, inner_ind, rvar, deref, rp, inner_ind
                         ));
                     } else if let Some(res) = spec.resources.iter().find(|r| r.name == *l) {
                         let tbl = to_sql_quoted(&res.name);
