@@ -1,7 +1,7 @@
 mod db_ops;
 mod deploy;
 mod expr;
-mod naming;
+pub(crate) mod naming;
 mod router;
 mod runtime;
 mod schema;

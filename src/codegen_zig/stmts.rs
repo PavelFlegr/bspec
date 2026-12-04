@@ -609,7 +609,9 @@ pub(super) fn emit_break_outcome(mode: &FlowMode, cat: &str) -> String {
             )
         }
         FlowMode::Event { .. } => {
-            let ok = matches!(cat, "Ok" | "InvalidState");
+            // An event handler stops cleanly (ACK) when its state guard fails or a `query`
+            // finds no matching row, keeping any earlier committed `tx` blocks intact.
+            let ok = matches!(cat, "Ok" | "InvalidState" | "NotFound");
             format!("break :__body_blk {}", if ok { "true" } else { "false" })
         }
     }
@@ -719,48 +721,12 @@ fn assume_fail_cat(mode: &FlowMode) -> &'static str {
     }
 }
 
-fn emit_lock_key_expr(
-    lock_spec: &str,
-    vars: &[BoundVar],
-    scope_prefix: &str,
-    spec: &Spec,
-) -> String {
-    if let Some(bv) = vars.iter().find(|v| v.bspec_name == lock_spec) {
-        let ctx = ExprCtx {
-            vars,
-            tx_conn_expr: "null",
-            caller_actor_expr: "\"\"",
-            caller_is_system_expr: "false",
-            jwt_groups_expr: "&.{}",
-            ov_var: None,
-            eval_err_var: None,
-            use_zig_try: false,
-        };
-        let fake_expr = Expr {
-            loc: SrcLoc {
-                line: 0,
-                col: 0,
-                file: 0,
-            },
-            kind: ExprKind::Ident {
-                name: bv.bspec_name.clone(),
-                state_res_idx: None,
-                state_val_idx: None,
-                system_idx: None,
-            },
-            ty: bv.ty.clone(),
-            origin_layer: 0,
-        };
-        let val_s = emit_str_id_expr(&fake_expr, &ctx, spec);
-        format!(
-            "(std.fmt.allocPrint(arena, \"{}:{{s}}\", .{{ {} }}) catch {})",
-            scope_prefix.replace('"', "\\\""),
-            val_s,
-            zig_str_lit(lock_spec)
-        )
-    } else {
-        zig_str_lit(lock_spec)
-    }
+/// Returns the Zig string literal for a `distributed_lock` key. In resolved `Spec`s,
+/// `distributed_lock` (`"self:Pay.Charge"` for bare `serialized` or `"shedlock:fx:cancel"`
+/// for `serialized("shedlock:fx:cancel")`) is already the exact global lock key shared
+/// across all actions and events.
+fn emit_lock_key_expr(lock_spec: &str) -> String {
+    zig_str_lit(lock_spec)
 }
 
 pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &mut String) {
@@ -856,7 +822,6 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
     let res_unavail_m = outcome_enum_member(act, "ResourceUnavailable");
     let timeout_m = outcome_enum_member(act, "Timeout");
     let dup_m = outcome_enum_member(act, "DuplicateRequest");
-    let nf_m = outcome_enum_member(act, "NotFound");
     let ok_m = outcome_enum_member(act, "Ok");
 
     // 1. Enforce ALL permissions declared on this action (`p1 or p2 or ...`) before acquiring locks!
@@ -901,6 +866,7 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
             }
             let ov_name = format!("__perm_ov_{}", pi);
             let ee_name = format!("__perm_ee_{}", pi);
+            let nf_name = format!("__perm_nf_{}", pi);
             let can_fail = expr_can_fail(&perm.body, false);
             out.push_str(&format!(
                 "            if (!__auth_ok) {{\n                var {}: bool = false;\n                _ = .{{ &{} }};\n",
@@ -908,8 +874,8 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
             ));
             if can_fail {
                 out.push_str(&format!(
-                    "                var {}: ?TxFail = null;\n                _ = .{{ &{} }};\n",
-                    ee_name, ee_name
+                    "                var {}: ?TxFail = null;\n                var {}: bool = false;\n                _ = .{{ &{}, &{} }};\n",
+                    ee_name, nf_name, ee_name, nf_name
                 ));
             }
             let pctx = ExprCtx {
@@ -922,12 +888,16 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
                 eval_err_var: if can_fail { Some(&ee_name) } else { None },
                 use_zig_try: false,
             };
-            let cond = emit_bool_expr(&perm.body, &pctx, spec);
+            let cond = if can_fail {
+                emit_perm_bool_expr(&perm.body, &pctx, &nf_name, spec)
+            } else {
+                emit_bool_expr(&perm.body, &pctx, spec)
+            };
             out.push_str(&format!("                const __p_cond = {};\n", cond));
             if can_fail {
                 out.push_str(&format!(
-                    "                if ({}) |__ee| return .{{ .outcome = if (__ee == TxFail.NotFound) .{} else .{} }};\n",
-                    ee_name, nf_m, res_unavail_m
+                    "                if ({}) |_| return .{{ .outcome = .{} }};\n",
+                    ee_name, res_unavail_m
                 ));
             }
             out.push_str(&format!(
@@ -945,7 +915,7 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
     // The advisory lock connection is reused across all subsequent DB operations (`__pinned_conn`)
     // so a serialized action never holds more than 1 pooled connection simultaneously.
     if let Some(ref dlock) = act.distributed_lock {
-        let lk_expr = emit_lock_key_expr(dlock, &var_types, &act.name, spec);
+        let lk_expr = emit_lock_key_expr(dlock);
         out.push_str(&format!(
             "        const __lock_key: []const u8 = {};\n\
              \x20       const __adv_conn = self.acquireAdvisoryLock(arena, __lock_key) orelse return .{{ .outcome = .{} }};\n\
@@ -954,6 +924,25 @@ pub fn emit_zig_action(spec: &Spec, has_db_rules: bool, act: &ActionDecl, out: &
              \x20       _ = .{{ &__pinned_conn }};\n",
             lk_expr, res_unavail_m
         ));
+        // Reload resource parameters after acquiring the advisory lock so pre-lock snapshots
+        // cannot trigger false optimistic-lock conflicts or stale non-`tx` guards.
+        let nf_m = outcome_enum_member(act, "NotFound");
+        for bv in &var_types {
+            if let ValueType::Resource { name: rname, .. } = &bv.ty {
+                let rp = res_type_ident(spec, rname);
+                let tbl = res_sql_zig_quote(spec, rname);
+                let deref = if bv.is_ptr { ".*" } else { "" };
+                out.push_str(&format!(
+                    "        {{\n\
+                     \x20           const __rl_id = {}.id;\n\
+                     \x20           const __rl_q = __adv_conn.query(arena, \"SELECT * FROM {} WHERE \\\"id\\\" = $1\", &.{{__rl_id}}) catch return .{{ .outcome = .{} }};\n\
+                     \x20           if (__rl_q.rows.len == 0) return .{{ .outcome = .{} }};\n\
+                     \x20           {}{} = {}.fromRow(__rl_q.rows[0]);\n\
+                     \x20       }}\n",
+                    bv.zig_ident, tbl, res_unavail_m, nf_m, bv.zig_ident, deref, rp
+                ));
+            }
+        }
     } else {
         out.push_str(
             "        const __pinned_conn: ?*pg.PgConn = null;\n\
@@ -1322,7 +1311,7 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
 
     // Event distributed lock (`serialized(...)`), pinned onto `__pinned_conn`
     if let Some(ref dlock) = ev.distributed_lock {
-        let lk_expr = emit_lock_key_expr(dlock, &var_types, &format!("event:{}", ev.name), spec);
+        let lk_expr = emit_lock_key_expr(dlock);
         out.push_str(&format!(
             "        const __lock_key: []const u8 = {};\n\
              \x20       const __adv_conn = self.acquireAdvisoryLock(arena, __lock_key) orelse return false;\n\
@@ -1331,6 +1320,24 @@ pub fn emit_zig_event_handler(spec: &Spec, has_db_rules: bool, ev: &EventDecl, o
              \x20       _ = .{{ &__pinned_conn }};\n",
             lk_expr
         ));
+        // Reload resource parameters after acquiring the advisory lock so concurrent updates
+        // completed while waiting for the lock are reflected in handler dispatch and saves.
+        for bv in &var_types {
+            if let ValueType::Resource { name: rname, .. } = &bv.ty {
+                let rp = res_type_ident(spec, rname);
+                let tbl = res_sql_zig_quote(spec, rname);
+                let deref = if bv.is_ptr { ".*" } else { "" };
+                out.push_str(&format!(
+                    "        {{\n\
+                     \x20           const __rl_id = {}.id;\n\
+                     \x20           const __rl_q = __adv_conn.query(arena, \"SELECT * FROM {} WHERE \\\"id\\\" = $1\", &.{{__rl_id}}) catch return false;\n\
+                     \x20           if (__rl_q.rows.len == 0) return true;\n\
+                     \x20           {}{} = {}.fromRow(__rl_q.rows[0]);\n\
+                     \x20       }}\n",
+                    bv.zig_ident, tbl, bv.zig_ident, deref, rp
+                ));
+            }
+        }
     } else {
         out.push_str(
             "        const __pinned_conn: ?*pg.PgConn = null;\n\

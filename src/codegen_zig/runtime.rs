@@ -841,11 +841,25 @@ fn emit_action_outcome_types(spec: &Spec, act: &ActionDecl, out: &mut String) {
     }
     out.push_str("        };\n    }\n\n    pub fn fromStr(s: []const u8) ?@This() {\n");
     for (c, zm) in &outcomes {
-        out.push_str(&format!(
-            "        if (std.mem.eql(u8, s, {})) return .{};\n",
-            zig_str_lit(c.as_str()),
-            zm
-        ));
+        let tag_str = zm
+            .strip_prefix("@\"")
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(zm.as_str());
+        let raw_str = c.as_str();
+        if tag_str == raw_str {
+            out.push_str(&format!(
+                "        if (std.mem.eql(u8, s, {})) return .{};\n",
+                zig_str_lit(raw_str),
+                zm
+            ));
+        } else {
+            out.push_str(&format!(
+                "        if (std.mem.eql(u8, s, {}) or std.mem.eql(u8, s, {})) return .{};\n",
+                zig_str_lit(tag_str),
+                zig_str_lit(raw_str),
+                zm
+            ));
+        }
     }
     out.push_str("        return null;\n    }\n};\n\n");
 
@@ -1126,6 +1140,9 @@ fn emit_runtime_struct(
          \x20   pub fn acquireAdvisoryLock(self: *Runtime, arena: Allocator, lock_key: []const u8) ?*pg.PgConn {\n\
          \x20       const conn = self.pg_pool.acquire() catch return null;\n\
          \x20       _ = conn.query(arena, \"SELECT pg_advisory_lock(hashtextextended($1, 0))\", &.{lock_key}) catch {\n\
+         \x20           // Mark `broken` before releasing so post-exec OOM closes the backend session\n\
+         \x20           // rather than pooling a connection that may already hold the advisory lock.\n\
+         \x20           conn.broken = true;\n\
          \x20           self.pg_pool.release(conn);\n\
          \x20           return null;\n\
          \x20       };\n\
@@ -1700,11 +1717,26 @@ fn emit_outbox_and_event_runtime(spec: &Spec, has_db_rules: bool, out: &mut Stri
          \x20           // Discard any stale acks from prior connection generations before consuming.\n\
          \x20           var stale_buf: [32]AckMsg = undefined;\n\
          \x20           while ((sess.ack_q.getUncancelable(self.io, &stale_buf, 0) catch 0) > 0) {}\n\
-         \x20           conn.basicQos(32) catch continue;\n\
-         \x20           conn.basicConsume(queue_name, queue_name) catch continue;\n\
+         \x20           conn.basicQos(32) catch {\n\
+         \x20               self.amqp_client.topology_ready.store(false, .release);\n\
+         \x20               self.setupAmqp() catch {};\n\
+         \x20               self.io.sleep(Io.Duration.fromMilliseconds(500), .awake) catch break;\n\
+         \x20               continue;\n\
+         \x20           };\n\
+         \x20           conn.basicConsume(queue_name, queue_name) catch {\n\
+         \x20               self.amqp_client.topology_ready.store(false, .release);\n\
+         \x20               self.setupAmqp() catch {};\n\
+         \x20               self.io.sleep(Io.Duration.fromMilliseconds(500), .awake) catch break;\n\
+         \x20               continue;\n\
+         \x20           };\n\
+         \x20           var consume_err = false;\n\
          \x20           while (!self.draining.load(.acquire)) {\n\
          \x20               flushSessionAcks(self.io, sess, conn, gen);\n\
-         \x20               const maybe_del = conn.nextDeliveryTimeout(self.gpa, 10) catch break;\n\
+         \x20               const maybe_del = conn.nextDeliveryTimeout(self.gpa, 10) catch {\n\
+         \x20                   self.amqp_client.topology_ready.store(false, .release);\n\
+         \x20                   consume_err = true;\n\
+         \x20                   break;\n\
+         \x20               };\n\
          \x20               if (maybe_del) |del| {\n\
          \x20                   self.gpa.free(del.routing_key);\n\
          \x20                   job_q.putOne(self.io, .{\n\
@@ -1718,9 +1750,13 @@ fn emit_outbox_and_event_runtime(spec: &Spec, has_db_rules: bool, out: &mut Stri
          \x20                       conn.basicNack(del.delivery_tag) catch {};\n\
          \x20                       self.gpa.free(del.body);\n\
          \x20                       if (del.traceparent) |tp| self.gpa.free(tp);\n\
+         \x20                       consume_err = true;\n\
          \x20                       break;\n\
          \x20                   };\n\
          \x20               }\n\
+         \x20           }\n\
+         \x20           if (consume_err and !self.draining.load(.acquire)) {\n\
+         \x20               self.io.sleep(Io.Duration.fromMilliseconds(200), .awake) catch break;\n\
          \x20           }\n\
          \x20           // On graceful drain, wait for in-flight workers and flush their pending ACKs before closing channel.\n\
          \x20           if (self.draining.load(.acquire)) {\n\

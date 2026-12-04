@@ -626,7 +626,13 @@ fn serialized_clause(decl_name: &str, distributed_lock: Option<&str>) -> String 
 fn string_literal(text: &str) -> String {
     let body: String = text
         .chars()
-        .map(|c| if c == '"' || c == '\n' || c == '\r' { '?' } else { c })
+        .map(|c| {
+            if c == '"' || (c as u32) < 0x20 || c == '\x7f' {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
     format!("\"{}\"", body)
 }
@@ -992,5 +998,29 @@ fn write_expr_bare(out: &mut String, e: &Expr, slot: ExprSlot) {
             out.push_str(" => ");
             write_expr(out, body, ExprSlot::WHOLE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_literal_sanitizes_quotes_and_all_ascii_control_chars_for_lexer() {
+        assert_eq!(string_literal("ok-lock:1"), "\"ok-lock:1\"");
+        assert_eq!(
+            string_literal("a\"b\tc\0d\x1fe\x7ff\ng\rh"),
+            "\"a?b?c?d?e?f?g?h\""
+        );
+        let spec_src = format!(
+            "layer base\naction Run() serialized({}) {{ on ResourceUnavailable on Timeout on Ok }}\n",
+            string_literal("bad\t\0\x7f\"lock")
+        );
+        let parsed = crate::db::parse_source("sanitized.bspec", &spec_src)
+            .expect("rendered string literal must always lex and parse");
+        assert_eq!(
+            parsed.actions[0].distributed_lock.as_deref(),
+            Some("bad????lock")
+        );
     }
 }

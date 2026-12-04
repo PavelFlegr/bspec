@@ -381,6 +381,7 @@ pub const AmqpClient = struct {
     }
 
     fn setupLocked(self: *AmqpClient, event_queues: []const []const u8) AmqpError!void {
+        self.topology_ready.store(false, .release);
         if (self.pub_conn) |old| {
             old.close();
             self.pub_conn = null;
@@ -417,20 +418,16 @@ pub const AmqpClient = struct {
     pub fn publish(self: *AmqpClient, routing_key: []const u8, body: []const u8, traceparent: ?[]const u8) AmqpError!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (!self.topology_ready.load(.acquire)) {
+        // Re-declare full topology (exchange, DLX, DLQs, queues, and bindings) whenever
+        // `topology_ready` was cleared or the publisher connection dropped, so an ephemeral
+        // broker restart never silently drops published events as unroutable.
+        if (!self.topology_ready.load(.acquire) or self.pub_conn == null or !self.pub_conn.?.connected) {
             try self.setupLocked(self.event_queues);
-        } else if (self.pub_conn == null or !self.pub_conn.?.connected) {
-            if (self.pub_conn) |old| {
-                old.close();
-                self.pub_conn = null;
-            }
-            const conn = try AmqpConn.connect(self.gpa, self.url);
-            errdefer conn.close();
-            try conn.confirmSelect();
-            try conn.exchangeDeclare(self.exchange, "topic");
-            self.pub_conn = conn;
         }
-        return self.pub_conn.?.basicPublish(self.exchange, routing_key, body, traceparent);
+        self.pub_conn.?.basicPublish(self.exchange, routing_key, body, traceparent) catch |err| {
+            self.topology_ready.store(false, .release);
+            return err;
+        };
     }
 
     pub fn isConnected(self: *AmqpClient) bool {

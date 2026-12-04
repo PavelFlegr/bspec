@@ -31,8 +31,23 @@ pub fn cap_pg_ident(raw: &str) -> String {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        format!("{}_{:016x}", &raw[..46], hash)
+        let mut cut = 46;
+        while !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}_{:016x}", &raw[..cut], hash)
     }
+}
+
+/// Capped PostgreSQL `CHECK` constraint name for a stateful resource's `"state"` column.
+pub fn state_check_sql_name(tbl_raw: &str) -> String {
+    cap_pg_ident(&format!("{}_state_check", tbl_raw))
+}
+
+/// Capped PostgreSQL index name (`idx_<table>_<cols>` or `uidx_<table>_<cols>`).
+pub fn idx_sql_name(tbl_raw: &str, resolved_cols: &[String], is_unique: bool) -> String {
+    let prefix = if is_unique { "uidx" } else { "idx" };
+    cap_pg_ident(&format!("{}_{}_{}", prefix, tbl_raw, resolved_cols.join("_")))
 }
 
 pub fn to_pascal_raw(s: &str) -> String {
@@ -403,6 +418,11 @@ pub fn rel_fn_slug(spec: &Spec, rel_name: &str) -> String {
         }
     }
     fn_slug_raw(rel_name)
+}
+
+/// Capped PostgreSQL table name (`rel_<slug>`) for a declared `relation`.
+pub fn rel_sql_table(spec: &Spec, rel_name: &str) -> String {
+    cap_pg_ident(&format!("rel_{}", rel_fn_slug(spec, rel_name)))
 }
 
 /// Collision-free `SYSTEM_<IDENT>` suffix across `spec.systems`.
