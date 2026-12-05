@@ -1586,32 +1586,45 @@ fn emit_outbox_and_event_runtime(spec: &Spec, has_db_rules: bool, out: &mut Stri
          \x20               defer self.pg_pool.release(conn);\n\
          \x20               if (conn.simpleQuery(\"BEGIN\")) |_| {\n\
          \x20                   var tx_aborted = false;\n\
-         \x20                   if (conn.query(a, \"SELECT \\\"id\\\", \\\"event_name\\\", \\\"payload_json\\\"::text FROM \\\"outbox_events\\\" WHERE \\\"published_at\\\" IS NULL ORDER BY \\\"id\\\" LIMIT 64 FOR UPDATE SKIP LOCKED\", &.{})) |res| {\n\
-         \x20                       for (res.rows) |row| {\n\
-         \x20                           if (self.draining.load(.acquire)) break;\n\
-         \x20                           const oid = row.getIdxStr(0);\n\
-         \x20                           const ev_name = row.getIdxStr(1);\n\
-         \x20                           const payload_json = row.getIdxStr(2);\n\
-         \x20                           var body: []const u8 = payload_json;\n\
-         \x20                           var tp: ?[]const u8 = null;\n\
-         \x20                           if (std.json.parseFromSlice(std.json.Value, a, payload_json, .{})) |parsed| {\n\
-         \x20                               if (parsed.value == .object) {\n\
-         \x20                                   if (parsed.value.object.get(\"payload\")) |pv| if (pv == .string) { body = pv.string; };\n\
-         \x20                                   if (parsed.value.object.get(\"traceparent\")) |tv| if (tv == .string) { tp = tv.string; };\n\
-         \x20                               }\n\
-         \x20                           } else |_| {}\n\
-         \x20                           if (self.amqp_client.publish(ev_name, body, tp)) |_| {\n\
-         \x20                               _ = conn.query(a, \"UPDATE \\\"outbox_events\\\" SET \\\"published_at\\\" = NOW() WHERE \\\"id\\\" = $1::bigint\", &.{oid}) catch {\n\
+         \x20                   if (conn.query(a, \"SELECT \\\"id\\\", \\\"event_name\\\", \\\"payload_json\\\"::text FROM \\\"outbox_events\\\" WHERE \\\"published_at\\\" IS NULL ORDER BY \\\"id\\\" LIMIT 128 FOR UPDATE SKIP LOCKED\", &.{})) |res| {\n\
+         \x20                       if (res.rows.len > 0 and !self.draining.load(.acquire)) {\n\
+         \x20                           var msgs_buf: [128]amqp.PublishMsg = undefined;\n\
+         \x20                           var id_list: std.ArrayListUnmanaged(u8) = .empty;\n\
+         \x20                           var n_msgs: usize = 0;\n\
+         \x20                           for (res.rows) |row| {\n\
+         \x20                               if (n_msgs >= msgs_buf.len) break;\n\
+         \x20                               const oid = row.getIdxStr(0);\n\
+         \x20                               const ev_name = row.getIdxStr(1);\n\
+         \x20                               const payload_json = row.getIdxStr(2);\n\
+         \x20                               var body: []const u8 = payload_json;\n\
+         \x20                               var tp: ?[]const u8 = null;\n\
+         \x20                               if (std.json.parseFromSlice(std.json.Value, a, payload_json, .{})) |parsed| {\n\
+         \x20                                   if (parsed.value == .object) {\n\
+         \x20                                       if (parsed.value.object.get(\"payload\")) |pv| if (pv == .string) { body = pv.string; };\n\
+         \x20                                       if (parsed.value.object.get(\"traceparent\")) |tv| if (tv == .string) { tp = tv.string; };\n\
+         \x20                                   }\n\
+         \x20                               } else |_| {}\n\
+         \x20                               if (n_msgs > 0) id_list.append(a, ',') catch {};\n\
+         \x20                               id_list.appendSlice(a, oid) catch {};\n\
+         \x20                               msgs_buf[n_msgs] = .{ .routing_key = ev_name, .body = body, .traceparent = tp };\n\
+         \x20                               n_msgs += 1;\n\
+         \x20                           }\n\
+         \x20                           if (n_msgs > 0) {\n\
+         \x20                               if (self.amqp_client.publishBatch(msgs_buf[0..n_msgs])) |_| {\n\
+         \x20                                   _ = conn.query(a, \"UPDATE \\\"outbox_events\\\" SET \\\"published_at\\\" = NOW() WHERE \\\"id\\\" = ANY(string_to_array($1, ',')::bigint[])\", &.{id_list.items}) catch {\n\
+         \x20                                       _ = conn.simpleQuery(\"ROLLBACK\") catch {};\n\
+         \x20                                       tx_aborted = true;\n\
+         \x20                                       had_err = true;\n\
+         \x20                                   };\n\
+         \x20                                   if (!tx_aborted) {\n\
+         \x20                                       _ = self.metrics.outbox_published.fetchAdd(@intCast(n_msgs), .monotonic);\n\
+         \x20                                       published = n_msgs;\n\
+         \x20                                   }\n\
+         \x20                               } else |_| {\n\
          \x20                                   _ = conn.simpleQuery(\"ROLLBACK\") catch {};\n\
          \x20                                   tx_aborted = true;\n\
          \x20                                   had_err = true;\n\
-         \x20                                   break;\n\
-         \x20                               };\n\
-         \x20                               _ = self.metrics.outbox_published.fetchAdd(1, .monotonic);\n\
-         \x20                               published += 1;\n\
-         \x20                           } else |_| {\n\
-         \x20                               had_err = true;\n\
-         \x20                               break;\n\
+         \x20                               }\n\
          \x20                           }\n\
          \x20                       }\n\
          \x20                   } else |_| {\n\
@@ -1717,7 +1730,7 @@ fn emit_outbox_and_event_runtime(spec: &Spec, has_db_rules: bool, out: &mut Stri
          \x20           // Discard any stale acks from prior connection generations before consuming.\n\
          \x20           var stale_buf: [32]AckMsg = undefined;\n\
          \x20           while ((sess.ack_q.getUncancelable(self.io, &stale_buf, 0) catch 0) > 0) {}\n\
-         \x20           conn.basicQos(32) catch {\n\
+         \x20           conn.basicQos(128) catch {\n\
          \x20               self.amqp_client.topology_ready.store(false, .release);\n\
          \x20               self.setupAmqp() catch {};\n\
          \x20               self.io.sleep(Io.Duration.fromMilliseconds(500), .awake) catch break;\n\
