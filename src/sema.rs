@@ -339,7 +339,7 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     /* Check helper functions: typecheck bodies and reject recursive call cycles */
     report_duplicates(names, "fn", spec.functions.iter().map(|f| (f.name.as_str(), f.loc)), &mut errors);
     for f in &mut spec.functions {
-        let mut sc = Scope::new();
+        let mut sc = Scope::for_flow(f.layer_idx);
         for p in &f.params {
             sc.push(&p.name, p.ty.clone(), p.loc);
         }
