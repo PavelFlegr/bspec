@@ -362,6 +362,16 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
                 ValueType::Resource { .. } => {
                     out.push_str("                    rv.writeJson(&rw.writer) catch {};\n")
                 }
+                ValueType::List { .. } => {
+                    out.push_str(
+                        "                    rw.writer.writeByte('[') catch {};\n\
+                         \x20                   for (rv, 0..) |__item, __i| {\n\
+                         \x20                       if (__i > 0) rw.writer.writeByte(',') catch {};\n\
+                         \x20                       __item.writeJson(&rw.writer) catch {};\n\
+                         \x20                   }\n\
+                         \x20                   rw.writer.writeByte(']') catch {};\n",
+                    );
+                }
                 _ => out.push_str("                    writeJsonStr(&rw.writer, rv) catch {};\n"),
             }
             out.push_str("                }\n            }\n");

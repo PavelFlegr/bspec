@@ -1603,6 +1603,10 @@ impl<'s> ReferenceCollector<'s, '_> {
                 }
                 StmtKind::Assume { cond } => self.expr(cond),
                 StmtKind::FnCall { args, .. } => args.iter().for_each(|a| self.expr(a)),
+                StmtKind::ReturnQuery { res_name, filter_values, .. } => {
+                    self.add(DeclKind::ResourceType, res_name, stmt.loc);
+                    filter_values.iter().flatten().for_each(|v| self.expr(v));
+                }
                 StmtKind::If { cond, then_body, else_body } => {
                     self.expr(cond);
                     let saved = self.bound_vars.len();
@@ -2145,6 +2149,14 @@ fn subst_stmts(
             }
             StmtKind::Return { value } => StmtKind::Return {
                 value: subst_expr(value, expr_map, local_map),
+            },
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => StmtKind::ReturnQuery {
+                res_name: res_name.clone(),
+                filter_cols: filter_cols.clone(),
+                filter_values: filter_values
+                    .iter()
+                    .map(|o| o.as_ref().map(|e| subst_expr(e, expr_map, local_map)))
+                    .collect(),
             },
             StmtKind::Assume { cond } => StmtKind::Assume {
                 cond: subst_expr(cond, expr_map, local_map),

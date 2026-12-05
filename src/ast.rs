@@ -40,6 +40,7 @@ pub enum ValueType {
     Key,
     Actor,
     Resource { name: String, res_idx: Option<usize> },
+    List { name: String, res_idx: Option<usize> },
     State { res_idx: usize },
 }
 
@@ -195,6 +196,7 @@ pub struct GroupDecl {
     pub loc: SrcLoc,
     pub layer_idx: usize,
     pub parents: Vec<String>,
+    pub privileged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +431,11 @@ pub enum StmtKind {
     },
     Return {
         value: Expr,
+    },
+    ReturnQuery {
+        res_name: String,
+        filter_cols: Vec<String>,
+        filter_values: Vec<Option<Expr>>,
     },
     Assume {
         cond: Expr,

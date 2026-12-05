@@ -8,6 +8,16 @@ fn openapi_type_schema(spec: &Spec, ty: &ValueType) -> String {
     match ty {
         ValueType::Int => "{\"type\": \"integer\", \"format\": \"int64\"}".to_string(),
         ValueType::Bool => "{\"type\": \"boolean\"}".to_string(),
+        ValueType::List { name, .. } => {
+            let elem = openapi_type_schema(
+                spec,
+                &ValueType::Resource {
+                    name: name.clone(),
+                    res_idx: None,
+                },
+            );
+            format!("{{\"type\": \"array\", \"items\": {}}}", elem)
+        }
         ValueType::Resource { name, .. } => {
             if let Some(r) = spec.resources.iter().find(|r| r.name == *name) {
                 let rfields = resolve_resource_fields(r);

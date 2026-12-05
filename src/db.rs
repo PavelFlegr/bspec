@@ -105,8 +105,13 @@ impl Db {
         for g in &spec.groups {
             let pcsv = g.parents.join(", ");
             self.execute(
-                "INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, ?, ?)",
-                &[BindVal::Int(lid_for(g.layer_idx)), BindVal::Text(&g.name), BindVal::Text(&pcsv)],
+                "INSERT INTO groups (layer_id, name, parents_csv, privileged) VALUES (?, ?, ?, ?)",
+                &[
+                    BindVal::Int(lid_for(g.layer_idx)),
+                    BindVal::Text(&g.name),
+                    BindVal::Text(&pcsv),
+                    BindVal::Int(if g.privileged { 1 } else { 0 }),
+                ],
             )?;
         }
 

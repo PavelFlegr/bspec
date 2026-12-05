@@ -1098,7 +1098,7 @@ fn collect_effects(
             block(body, &mut body_types, out);
         }
         StmtKind::Tx { body, .. } => block(body, &mut types.clone(), out),
-        StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::Assume { .. } | StmtKind::FnCall { .. } => {}
+        StmtKind::Spawn { .. } | StmtKind::Return { .. } | StmtKind::ReturnQuery { .. } | StmtKind::Assume { .. } | StmtKind::FnCall { .. } => {}
     }
 }
 

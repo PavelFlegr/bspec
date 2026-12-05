@@ -152,6 +152,11 @@ impl<'a> Verifier<'a> {
                     res_name,
                     filter_cols,
                     ..
+                }
+                | StmtKind::ReturnQuery {
+                    res_name,
+                    filter_cols,
+                    ..
                 } => {
                     out.push((
                         subject.to_string(),

@@ -584,7 +584,7 @@ pub(self) fn walk_stmts<'s>(stmts: &'s [Stmt], visit: &mut impl FnMut(&'s Stmt))
 
 pub(self) fn block_always_returns(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|st| match &st.kind {
-        StmtKind::Return { .. } => true,
+        StmtKind::Return { .. } | StmtKind::ReturnQuery { .. } => true,
         StmtKind::Tx { body, .. } => block_always_returns(body),
         StmtKind::If { then_body, else_body, .. } => block_always_returns(then_body) && block_always_returns(else_body),
         _ => false,

@@ -187,6 +187,13 @@ impl<'a, 's> Parser<'a, 's> {
             Ok(ValueType::Key)
         } else if name == "Actor" {
             Ok(ValueType::Actor)
+        } else if !is_ref && name == "list" && self.eat(&TokenKind::Lt) {
+            let elem = self.expect_ident()?;
+            self.expect(&TokenKind::Gt)?;
+            Ok(ValueType::List {
+                name: elem,
+                res_idx: None,
+            })
         } else {
             Ok(ValueType::Resource {
                 name,
@@ -220,7 +227,13 @@ impl<'a, 's> Parser<'a, 's> {
                 }
                 TokenKind::Group => {
                     self.ensure_default_layer();
-                    let g = self.parse_group()?;
+                    let g = self.parse_group(false)?;
+                    self.spec.groups.push(g);
+                }
+                TokenKind::Ident(ref s) if s == "privileged" => {
+                    self.ensure_default_layer();
+                    self.advance();
+                    let g = self.parse_group(true)?;
                     self.spec.groups.push(g);
                 }
                 TokenKind::Resource => {
@@ -797,7 +810,7 @@ impl<'a, 's> Parser<'a, 's> {
         })
     }
 
-    fn parse_group(&mut self) -> Result<GroupDecl, String> {
+    fn parse_group(&mut self, privileged: bool) -> Result<GroupDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Group)?;
         let name = self.expect_ident()?;
@@ -815,6 +828,7 @@ impl<'a, 's> Parser<'a, 's> {
             loc,
             layer_idx: self.current_layer,
             parents,
+            privileged,
         })
     }
 
@@ -1258,11 +1272,23 @@ impl<'a, 's> Parser<'a, 's> {
                     kind: StmtKind::Spawn { event_name, args, has_arg_list },
                 });
             } else if self.eat(&TokenKind::Return) {
-                let value = self.parse_expr()?;
-                stmts.push(Stmt {
-                    loc,
-                    kind: StmtKind::Return { value },
-                });
+                if self.eat(&TokenKind::Query) {
+                    let (res_name, filter_cols, filter_values) = self.parse_query_body()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::ReturnQuery {
+                            res_name,
+                            filter_cols,
+                            filter_values,
+                        },
+                    });
+                } else {
+                    let value = self.parse_expr()?;
+                    stmts.push(Stmt {
+                        loc,
+                        kind: StmtKind::Return { value },
+                    });
+                }
             } else if self.eat(&TokenKind::Assume) {
                 let cond = self.parse_expr()?;
                 stmts.push(Stmt {

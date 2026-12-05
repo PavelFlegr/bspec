@@ -786,7 +786,7 @@ fn resolve_type(
     res_names: &[String],
     errors: &mut Vec<String>,
 ) {
-    if let ValueType::Resource { name, res_idx } = ty {
+    if let ValueType::Resource { name, res_idx } | ValueType::List { name, res_idx } = ty {
         match res_names.iter().position(|n| n == name) {
             Some(idx) => *res_idx = Some(idx),
             None => {
@@ -815,6 +815,7 @@ fn check_relation_param(
         ValueType::Int => "int",
         ValueType::Bool => "bool",
         ValueType::Key => "key",
+        ValueType::List { .. } => "list",
         // Unknown was already reported by `resolve_type`; State cannot be written as a type.
         ValueType::Actor | ValueType::Resource { .. } | ValueType::Unknown | ValueType::State { .. } => return,
     };
@@ -1841,6 +1842,30 @@ fn check_stmt_list(
                         names,
                         loc,
                         "`return` used in an action/event with no declared return type".to_string(),
+                    )),
+                }
+            }
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => {
+                let Some(ridx) = ctx.resources.iter().position(|r| r.name == *res_name) else {
+                    errors.push(fmt_err(
+                        names,
+                        loc,
+                        format!("unknown resource '{}' in return query", res_name),
+                    ));
+                    continue;
+                };
+                check_query_filters(names, ctx, sc, "return query", ridx, loc, filter_cols, filter_values, errors);
+                match expected_return {
+                    Some(ValueType::List { res_idx: Some(er), .. }) if *er == ridx => {}
+                    None => errors.push(fmt_err(
+                        names,
+                        loc,
+                        "`return query` used in an action with no declared list<...> return type".to_string(),
+                    )),
+                    Some(_) => errors.push(fmt_err(
+                        names,
+                        loc,
+                        format!("`return query {}` does not match action return type", res_name),
                     )),
                 }
             }

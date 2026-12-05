@@ -25,7 +25,8 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
          layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
          name        TEXT NOT NULL, \
-         parents_csv TEXT NOT NULL DEFAULT ''",
+         parents_csv TEXT NOT NULL DEFAULT '', \
+         privileged  INTEGER NOT NULL DEFAULT 0",
     ),
     (
         "resources",

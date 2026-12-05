@@ -435,7 +435,7 @@ fn collect_field_reads_scoped<'e>(expr: &'e Expr, quantified: &mut Vec<(&'e str,
 
 impl<'a> Verifier<'a> {
     pub(super) fn verify_confused_deputy(&mut self) {
-        let (staff_gidx, internal_gidx) = self.deputy_trusted_groups();
+        let trusted_groups = self.deputy_trusted_groups();
         let mut flow_effects: Option<DeputyFlows> = None;
         for aidx in 0..self.spec.actions.len() {
             if self.out_of_time() {
@@ -469,8 +469,7 @@ impl<'a> Verifier<'a> {
                 &params,
                 &perms_for_act,
                 &key_selected,
-                staff_gidx,
-                internal_gidx,
+                &trusted_groups,
                 wide_verifier.as_mut(),
             );
 
@@ -504,8 +503,7 @@ impl<'a> Verifier<'a> {
                                 &perms_for_act,
                                 ridx,
                                 unowned,
-                                staff_gidx,
-                                internal_gidx,
+                                &trusted_groups,
                             );
                             self.absorb_wide_flags(wide);
                             res
@@ -516,8 +514,7 @@ impl<'a> Verifier<'a> {
                             &perms_for_act,
                             ridx,
                             unowned,
-                            staff_gidx,
-                            internal_gidx,
+                            &trusted_groups,
                         ),
                     };
                     match result {
@@ -542,8 +539,7 @@ impl<'a> Verifier<'a> {
                                     &perms_for_act,
                                     ridx,
                                     &unowned,
-                                    staff_gidx,
-                                    internal_gidx,
+                                    &trusted_groups,
                                 );
                                 self.absorb_wide_flags(wide);
                                 res
@@ -554,8 +550,7 @@ impl<'a> Verifier<'a> {
                                 &perms_for_act,
                                 ridx,
                                 &unowned,
-                                staff_gidx,
-                                internal_gidx,
+                                &trusted_groups,
                             ),
                         };
                         if !matches!(result, SatResult::Unsat) {
@@ -615,8 +610,7 @@ impl<'a> Verifier<'a> {
         params: &[ParamDecl],
         perms_for_act: &[usize],
         debits: &[(usize, String, SrcLoc, ArgWrite)],
-        staff_gidx: Option<usize>,
-        internal_gidx: Option<usize>,
+        trusted_groups: &[usize],
         mut wide_verifier: Option<&mut Verifier<'a>>,
     ) {
         let act_name = self.spec.actions[action_idx].name.clone();
@@ -637,8 +631,7 @@ impl<'a> Verifier<'a> {
                             perms_for_act,
                             *ridx,
                             &[],
-                            staff_gidx,
-                            internal_gidx,
+                            trusted_groups,
                         );
                         self.absorb_wide_flags(wide);
                         res
@@ -649,8 +642,7 @@ impl<'a> Verifier<'a> {
                         perms_for_act,
                         *ridx,
                         &[],
-                        staff_gidx,
-                        internal_gidx,
+                        trusted_groups,
                     ),
                 };
                 match permitted {
@@ -1090,10 +1082,14 @@ impl<'a> Verifier<'a> {
         writes
     }
 
-    fn deputy_trusted_groups(&self) -> (Option<usize>, Option<usize>) {
-        let staff = self.spec.groups.iter().position(|g| g.name == "Staff" || g.name == "Admin");
-        let internal = self.spec.groups.iter().position(|g| g.name == "InternalSystem");
-        (staff, internal)
+    fn deputy_trusted_groups(&self) -> Vec<usize> {
+        self.spec
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.privileged || g.name == "Staff" || g.name == "Admin" || g.name == "InternalSystem")
+            .map(|(i, _)| i)
+            .collect()
     }
 
     fn actor_outside_group(&self, actor: &LinExpr, gidx: usize) -> BoolExpr {
@@ -1140,8 +1136,7 @@ impl<'a> Verifier<'a> {
         }
         run.fresh_permission = None;
         if !permissions.is_empty() {
-            let (staff, internal) = self.deputy_trusted_groups();
-            for gidx in [staff, internal].into_iter().flatten() {
+            for gidx in self.deputy_trusted_groups() {
                 let outside = self.actor_outside_group(&actor, gidx);
                 self.solver.assert(outside);
             }
@@ -2033,14 +2028,13 @@ impl<'a> Verifier<'a> {
         perms_for_act: &[usize],
         ridx: usize,
         unowned: &[ArgRow],
-        staff_gidx: Option<usize>,
-        internal_gidx: Option<usize>,
+        trusted_groups: &[usize],
     ) -> SatResult {
         let mut relevant = self.params_mentioned_by_permissions(action_idx, params.len());
         for &(ArgRow::Param(k) | ArgRow::ParamRef(k, _)) in unowned {
             relevant[k] = true;
         }
-        if self.unrelated_actor_refuted_unaliased(params, perms_for_act, ridx, unowned, staff_gidx, internal_gidx) {
+        if self.unrelated_actor_refuted_unaliased(params, perms_for_act, ridx, unowned, trusted_groups) {
             return SatResult::Unsat;
         }
         let mut outcome = SatResult::Unsat;
@@ -2054,8 +2048,7 @@ impl<'a> Verifier<'a> {
                 ridx,
                 unowned,
                 rows.as_deref(),
-                staff_gidx,
-                internal_gidx,
+                trusted_groups,
             ) {
                 SatResult::Sat(m) => return SatResult::Sat(m),
                 SatResult::Unknown => outcome = SatResult::Unknown,
@@ -2072,11 +2065,10 @@ impl<'a> Verifier<'a> {
         perms_for_act: &[usize],
         ridx: usize,
         unowned: &[ArgRow],
-        staff_gidx: Option<usize>,
-        internal_gidx: Option<usize>,
+        trusted_groups: &[usize],
     ) -> bool {
         self.solver.push();
-        for group in [staff_gidx, internal_gidx].into_iter().flatten() {
+        for &group in trusted_groups {
             self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[group][0])));
         }
         let mut arg_vals = Vec::with_capacity(params.len());
@@ -2117,8 +2109,7 @@ impl<'a> Verifier<'a> {
         ridx: usize,
         unowned: &[ArgRow],
         rows: Option<&[usize]>,
-        staff_gidx: Option<usize>,
-        internal_gidx: Option<usize>,
+        trusted_groups: &[usize],
     ) -> SatResult {
         self.solver.push();
         let mut row_vals = Vec::with_capacity(params.len());
@@ -2133,11 +2124,8 @@ impl<'a> Verifier<'a> {
                 _ => row_vals.push(LinExpr::constant(0)),
             }
         }
-        if let Some(sg) = staff_gidx {
-            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[sg][0])));
-        }
-        if let Some(ig) = internal_gidx {
-            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[ig][0])));
+        for &tg in trusted_groups {
+            self.solver.assert(BoolExpr::not(BoolExpr::Var(self.actor_in_group[tg][0])));
         }
         for &row in unowned {
             let authority = match row {

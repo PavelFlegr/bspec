@@ -1499,6 +1499,7 @@ fn format_param_type(ty: &ValueType) -> String {
         ValueType::Key => "key".to_string(),
         ValueType::Actor => "Actor".to_string(),
         ValueType::Resource { name, .. } => name.clone(),
+        ValueType::List { name, .. } => format!("list<{}>", name),
         _ => "int".to_string(),
     }
 }
@@ -1613,6 +1614,14 @@ fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));
+            }
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => {
+                lines.push(format!(
+                    "{}return query {}{}",
+                    pad,
+                    res_name,
+                    format_query_filter(filter_cols, filter_values)
+                ));
             }
             StmtKind::Tx { label, locks, body } => {
                 let lock_clause = if locks.is_empty() {

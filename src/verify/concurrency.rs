@@ -623,7 +623,7 @@ impl<'a> Verifier<'a> {
                         local_filtered.push((var_name.clone(), col.clone()));
                     }
                 }
-                StmtKind::Return { .. } | StmtKind::Query { var_name: None, .. } | StmtKind::FnCall { .. } => {}
+                StmtKind::Return { .. } | StmtKind::ReturnQuery { .. } | StmtKind::Query { var_name: None, .. } | StmtKind::FnCall { .. } => {}
             }
         }
     }

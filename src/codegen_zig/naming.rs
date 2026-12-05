@@ -645,6 +645,7 @@ pub fn zig_field_type(spec: &Spec, r: &ResourceDecl, ty: &ValueType) -> String {
         ValueType::Key | ValueType::Actor | ValueType::Resource { .. } | ValueType::Unknown => {
             "[]const u8".to_string()
         }
+        ValueType::List { name, .. } => format!("[]const {}", res_type_ident(spec, name)),
     }
 }
 
@@ -656,6 +657,7 @@ pub fn zig_value_type(spec: &Spec, ty: &ValueType, struct_for_res: bool) -> Stri
             format!("{}State", res_type_ident(spec, &spec.resources[*res_idx].name))
         }
         ValueType::Resource { name, .. } if struct_for_res => res_type_ident(spec, name),
+        ValueType::List { name, .. } => format!("[]const {}", res_type_ident(spec, name)),
         _ => "[]const u8".to_string(),
     }
 }
@@ -695,6 +697,7 @@ pub fn zig_zero_expr(spec: &Spec, ty: &ValueType, struct_for_res: bool) -> Strin
         ValueType::Resource { name, .. } if struct_for_res => {
             format!("{}{{}}", res_type_ident(spec, name))
         }
+        ValueType::List { .. } => "&.{}".to_string(),
         _ => "\"\"".to_string(),
     }
 }

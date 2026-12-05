@@ -780,7 +780,7 @@ impl<'v, 'a> SymExec<'v, 'a> {
                 let Some(ridx) = self.resource_idx(res_name) else { return };
                 self.exec_loop(st.loc, var_name, ridx, (filter_cols, filter_values), body, guard);
             }
-            StmtKind::FnCall { .. } => {}
+            StmtKind::FnCall { .. } | StmtKind::ReturnQuery { .. } => {}
         }
     }
 

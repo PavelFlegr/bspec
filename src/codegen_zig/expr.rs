@@ -524,7 +524,7 @@ pub fn emit_rule_expr(
                             format!("!std.mem.eql(u8, {}, {})", l, rs)
                         })
                     }
-                    ValueType::Unknown => None,
+                    ValueType::Unknown | ValueType::List { .. } => None,
                 }
             }
             _ => None,
@@ -843,7 +843,7 @@ pub fn emit_typed_value_expr(
             }
             emit_res_struct_expr(e, ctx, spec)
         }
-        ValueType::Unknown => match infer_expr_type(e, ctx.vars, spec) {
+        ValueType::Unknown | ValueType::List { .. } => match infer_expr_type(e, ctx.vars, spec) {
             ValueType::Int => emit_i64_expr(e, ctx, spec),
             ValueType::Bool => emit_bool_expr(e, ctx, spec),
             ValueType::State { .. } => emit_state_expr(e, ctx, spec),

@@ -79,15 +79,16 @@ impl Db {
 
         // Groups
         let groups = self.query(
-            "SELECT name, parents_csv FROM groups WHERE layer_id = ? ORDER BY id",
+            "SELECT name, parents_csv, privileged FROM groups WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.text(0), r.text(1)),
+            |r| (r.text(0), r.text(1), r.int(2) != 0),
         )?;
-        for (name, parents) in groups {
+        for (name, parents, privileged) in groups {
+            let pfx = if privileged { "privileged " } else { "" };
             if parents.trim().is_empty() {
-                out.push_str(&format!("group {}\n", name));
+                out.push_str(&format!("{}group {}\n", pfx, name));
             } else {
-                out.push_str(&format!("group {} in {}\n", name, parents));
+                out.push_str(&format!("{}group {} in {}\n", pfx, name, parents));
             }
         }
         out.push('\n');
@@ -677,6 +678,7 @@ pub(super) fn format_param_type(ty: &ValueType) -> String {
         ValueType::Key => "key".to_string(),
         ValueType::Actor => "Actor".to_string(),
         ValueType::Resource { name, .. } => name.clone(),
+        ValueType::List { name, .. } => format!("list<{}>", name),
         _ => "int".to_string(),
     }
 }
@@ -805,6 +807,14 @@ pub(super) fn format_stmts(stmts: &[Stmt], indent: usize) -> String {
             }
             StmtKind::Return { value } => {
                 lines.push(format!("{}return {}", pad, format_expr(value)));
+            }
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => {
+                lines.push(format!(
+                    "{}return query {}{}",
+                    pad,
+                    res_name,
+                    format_query_filter(filter_cols, filter_values)
+                ));
             }
             StmtKind::Tx { label, locks, body } => {
                 let lock_clause = if locks.is_empty() {

@@ -48,7 +48,7 @@ impl<'a> StmtGen<'a> {
 
 pub fn stmt_always_terminates(st: &Stmt) -> bool {
     match &st.kind {
-        StmtKind::Return { .. } => true,
+        StmtKind::Return { .. } | StmtKind::ReturnQuery { .. } => true,
         StmtKind::If {
             then_body,
             else_body,
@@ -219,6 +219,9 @@ fn scan_stmt_effects(
                 eff.writes.insert("__outbox__".to_string());
             }
             StmtKind::Assume { .. } | StmtKind::Return { .. } | StmtKind::FnCall { .. } => {}
+            StmtKind::ReturnQuery { res_name, .. } => {
+                eff.reads.insert(res_name.clone());
+            }
         }
     }
 }
@@ -2844,6 +2847,35 @@ pub fn emit_zig_stmts(
                 }
             },
             StmtKind::FnCall { .. } => {}
+            StmtKind::ReturnQuery {
+                res_name,
+                filter_cols,
+                filter_values,
+            } => {
+                let id = gen.fresh_id();
+                let vec_name = format!("__rq_{}", id);
+                emit_zig_pg_query_slice(
+                    gen,
+                    mode,
+                    res_name,
+                    filter_cols,
+                    filter_values,
+                    var_types,
+                    &vec_name,
+                    active_tx,
+                    ind,
+                    out,
+                );
+                if let FlowMode::Action { act, .. } = mode {
+                    let ok_m = outcome_enum_member(act, "Ok");
+                    out.push_str(&format!(
+                        "{}break :__body_blk .{{ .outcome = .{}, .value = {} }};\n",
+                        ind, ok_m, vec_name
+                    ));
+                } else {
+                    out.push_str(&format!("{}break :__body_blk true;\n", ind));
+                }
+            }
         }
 
         if terminates_here {

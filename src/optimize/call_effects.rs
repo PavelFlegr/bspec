@@ -455,6 +455,9 @@ impl Scanner<'_> {
             }
             StmtKind::Tx { body, .. } => self.scan_block(body),
             StmtKind::FnCall { args, .. } => args.iter().for_each(|a| self.scan_expr(a)),
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => {
+                self.scan_filter(res_name, filter_cols, filter_values);
+            }
         }
     }
 

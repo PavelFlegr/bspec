@@ -556,6 +556,14 @@ impl Tracer<'_> {
                     touches: Vec::new(),
                 });
             }
+            StmtKind::ReturnQuery { res_name, filter_cols, filter_values } => {
+                out.push(Effect::Call {
+                    text: format!("return query {} ({:?}, {:?})", res_name, filter_cols, filter_values.len()),
+                    locks,
+                    writes: Vec::new(),
+                    touches: Vec::new(),
+                });
+            }
         }
     }
 }

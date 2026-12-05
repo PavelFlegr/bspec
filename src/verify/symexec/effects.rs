@@ -278,6 +278,7 @@ impl EffectScanner<'_> {
                 StmtKind::Query { var_name: None, .. }
                 | StmtKind::Spawn { .. }
                 | StmtKind::Return { .. }
+                | StmtKind::ReturnQuery { .. }
                 | StmtKind::FnCall { .. }
                 | StmtKind::Assume { .. } => {}
             }

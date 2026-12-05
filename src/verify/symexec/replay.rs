@@ -518,7 +518,7 @@ fn collect_stmt_types(
                 collect_stmt_types(spec, else_body, types, call_stack, visited_actions);
             }
             StmtKind::Tx { body, .. } => collect_stmt_types(spec, body, types, call_stack, visited_actions),
-            StmtKind::FnCall { .. } => {}
+            StmtKind::FnCall { .. } | StmtKind::ReturnQuery { .. } => {}
         }
     }
 }
@@ -618,7 +618,7 @@ fn collect_non_var_stmt_types(
             StmtKind::Tx { body, .. } => {
                 collect_non_var_stmt_types(spec, body, ignore_var, types, call_stack, visited_actions);
             }
-            StmtKind::FnCall { .. } => {}
+            StmtKind::FnCall { .. } | StmtKind::ReturnQuery { .. } => {}
         }
     }
 }
