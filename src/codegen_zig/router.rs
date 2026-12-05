@@ -460,10 +460,13 @@ pub fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
     out.push_str(&format!(
         "//! Compiled Zig 0.17 cloud-native server ({pkg}).\n\
          const std = @import(\"std\");\n\
+         const builtin = @import(\"builtin\");\n\
          const Io = std.Io;\n\
          const net = std.Io.net;\n\
          const app = @import(\"app.zig\");\n\n\
-         const MAX_OPEN_CONNECTIONS: usize = 256;\n\
+         const DEFAULT_MAX_OPEN_CONNECTIONS: usize = 8192;\n\
+         const DEFAULT_HTTP_WORKERS: usize = 64;\n\
+         const READY_QUEUE_CAP: usize = 8192;\n\
          var g_open_conns: std.atomic.Value(usize) = .init(0);\n\
          var g_shutdown: std.atomic.Value(bool) = .init(false);\n\n\
          fn onSignal(_: std.posix.SIG) callconv(.c) void {{\n\
@@ -545,22 +548,119 @@ pub fn gen_main_zig(spec: &Spec, pkg: &str) -> String {
         );
     }
     out.push_str(
-        "\n    const listen_addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(port) };\n\
-         \x20   var server = try listen_addr.listen(io, .{ .reuse_address = true });\n\
+        "\n    const max_open_conns = std.fmt.parseInt(usize, env.get(\"MAX_OPEN_CONNECTIONS\") orelse \"8192\", 10) catch DEFAULT_MAX_OPEN_CONNECTIONS;\n\
+         \x20   const http_workers = std.fmt.parseInt(usize, env.get(\"HTTP_WORKERS\") orelse \"64\", 10) catch DEFAULT_HTTP_WORKERS;\n\
+         \x20   const listen_addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(port) };\n\
+         \x20   var server = try listen_addr.listen(io, .{ .reuse_address = true, .kernel_backlog = 4096 });\n\
          \x20   defer server.deinit(io);\n\
-         \x20   std.log.info(\"{s} listening on 0.0.0.0:{d}\", .{ app.SERVICE_NAME, port });\n\n\
-         \x20   while (!rt.draining.load(.acquire)) {\n\
-         \x20       const stream = server.accept(io) catch continue;\n\
-         \x20       const prev = g_open_conns.fetchAdd(1, .monotonic);\n\
-         \x20       if (prev >= MAX_OPEN_CONNECTIONS) {\n\
-         \x20           _ = g_open_conns.fetchSub(1, .monotonic);\n\
-         \x20           stream.close(io);\n\
-         \x20           continue;\n\
+         \x20   std.log.info(\"{s} listening on 0.0.0.0:{d} (reactor=epoll, max_conns={d}, workers={d})\", .{ app.SERVICE_NAME, port, max_open_conns, http_workers });\n\n\
+         \x20   if (comptime builtin.os.tag == .linux) {\n\
+         \x20       const linux = std.os.linux;\n\
+         \x20       const ep_raw = linux.epoll_create1(linux.EPOLL.CLOEXEC);\n\
+         \x20       const ep_fd: i32 = @intCast(ep_raw);\n\
+         \x20       if (ep_fd < 0) return error.SystemResources;\n\
+         \x20       defer _ = linux.close(ep_fd);\n\n\
+         \x20       var ready_buf: [READY_QUEUE_CAP]i32 = undefined;\n\
+         \x20       var ready_q: Io.Queue(i32) = .init(&ready_buf);\n\n\
+         \x20       // Start bounded blocking worker pool (1:1 with PgPool) + epoll reactor loop.\n\
+         \x20       for (0..http_workers) |_| {\n\
+         \x20           try bg_group.concurrent(io, runHttpWorker, .{ &rt, ep_fd, &ready_q });\n\
          \x20       }\n\
-         \x20       bg_group.concurrent(io, handleConn, .{ &rt, stream }) catch {\n\
-         \x20           _ = g_open_conns.fetchSub(1, .monotonic);\n\
-         \x20           stream.close(io);\n\
-         \x20       };\n\
+         \x20       try bg_group.concurrent(io, runEpollReactor, .{ &rt, ep_fd, &ready_q });\n\n\
+         \x20       while (!rt.draining.load(.acquire)) {\n\
+         \x20           const stream = server.accept(io) catch continue;\n\
+         \x20           const prev = g_open_conns.fetchAdd(1, .monotonic);\n\
+         \x20           if (prev >= max_open_conns) {\n\
+         \x20               _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         \x20               stream.close(io);\n\
+         \x20               continue;\n\
+         \x20           }\n\
+         \x20           const fd: i32 = stream.socket.handle;\n\
+         \x20           app.setSocketTimeoutMs(fd, 30_000);\n\
+         \x20           var ev = linux.epoll_event{\n\
+         \x20               .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT,\n\
+         \x20               .data = .{ .fd = fd },\n\
+         \x20           };\n\
+         \x20           const add_rc: isize = @bitCast(linux.epoll_ctl(ep_fd, linux.EPOLL.CTL_ADD, fd, &ev));\n\
+         \x20           if (add_rc < 0) {\n\
+         \x20               _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         \x20               _ = linux.close(fd);\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   } else {\n\
+         \x20       while (!rt.draining.load(.acquire)) {\n\
+         \x20           const stream = server.accept(io) catch continue;\n\
+         \x20           const prev = g_open_conns.fetchAdd(1, .monotonic);\n\
+         \x20           if (prev >= max_open_conns) {\n\
+         \x20               _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         \x20               stream.close(io);\n\
+         \x20               continue;\n\
+         \x20           }\n\
+         \x20           bg_group.concurrent(io, handleConn, .{ &rt, stream }) catch {\n\
+         \x20               _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         \x20               stream.close(io);\n\
+         \x20           };\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         fn closeClientFd(ep_fd: i32, fd: i32) void {\n\
+         \x20   const linux = std.os.linux;\n\
+         \x20   _ = linux.epoll_ctl(ep_fd, linux.EPOLL.CTL_DEL, fd, null);\n\
+         \x20   _ = linux.close(fd);\n\
+         \x20   _ = g_open_conns.fetchSub(1, .monotonic);\n\
+         }\n\n\
+         fn runEpollReactor(rt: *app.Runtime, ep_fd: i32, ready_q: *Io.Queue(i32)) void {\n\
+         \x20   const linux = std.os.linux;\n\
+         \x20   var events: [256]linux.epoll_event = undefined;\n\
+         \x20   while (!rt.draining.load(.acquire)) {\n\
+         \x20       const n_raw: isize = @bitCast(linux.epoll_wait(ep_fd, &events, events.len, 100));\n\
+         \x20       if (n_raw <= 0) continue;\n\
+         \x20       const n: usize = @intCast(n_raw);\n\
+         \x20       for (events[0..n]) |ev| {\n\
+         \x20           const fd = ev.data.fd;\n\
+         \x20           if ((ev.events & (linux.EPOLL.ERR | linux.EPOLL.HUP)) != 0 and (ev.events & linux.EPOLL.IN) == 0) {\n\
+         \x20               closeClientFd(ep_fd, fd);\n\
+         \x20               continue;\n\
+         \x20           }\n\
+         \x20           const put_n = ready_q.putUncancelable(rt.io, &.{fd}, 0) catch 0;\n\
+         \x20           if (put_n == 0) {\n\
+         \x20               // Queue full under extreme overload: fail fast so client retries.\n\
+         \x20               closeClientFd(ep_fd, fd);\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         fn runHttpWorker(rt: *app.Runtime, ep_fd: i32, ready_q: *Io.Queue(i32)) void {\n\
+         \x20   const linux = std.os.linux;\n\
+         \x20   var read_buf: [8192]u8 = undefined;\n\
+         \x20   var write_buf: [8192]u8 = undefined;\n\
+         \x20   while (!rt.draining.load(.acquire)) {\n\
+         \x20       const fd = ready_q.getOne(rt.io) catch break;\n\
+         \x20       const stream = net.Stream{ .socket = .{ .handle = fd, .address = .{ .ip4 = net.Ip4Address.unspecified(0) } } };\n\
+         \x20       var sr = stream.reader(rt.io, &read_buf);\n\
+         \x20       var sw = stream.writer(rt.io, &write_buf);\n\
+         \x20       var http_srv = std.http.Server.init(&sr.interface, &sw.interface);\n\
+         \x20       var keep_alive = false;\n\
+         \x20       while (!rt.draining.load(.acquire)) {\n\
+         \x20           var req = http_srv.receiveHead() catch {\n\
+         \x20               keep_alive = false;\n\
+         \x20               break;\n\
+         \x20           };\n\
+         \x20           keep_alive = rt.handleHttp(&req);\n\
+         \x20           if (!keep_alive) break;\n\
+         \x20           // Only stay on this worker if another pipelined request is already buffered.\n\
+         \x20           if (sr.interface.bufferedLen() == 0) break;\n\
+         \x20       }\n\
+         \x20       if (keep_alive and !rt.draining.load(.acquire)) {\n\
+         \x20           var ev = linux.epoll_event{\n\
+         \x20               .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT,\n\
+         \x20               .data = .{ .fd = fd },\n\
+         \x20           };\n\
+         \x20           const mod_rc: isize = @bitCast(linux.epoll_ctl(ep_fd, linux.EPOLL.CTL_MOD, fd, &ev));\n\
+         \x20           if (mod_rc < 0) closeClientFd(ep_fd, fd);\n\
+         \x20       } else {\n\
+         \x20           closeClientFd(ep_fd, fd);\n\
+         \x20       }\n\
          \x20   }\n\
          }\n\n\
          fn handleConn(rt: *app.Runtime, stream: net.Stream) void {\n\
