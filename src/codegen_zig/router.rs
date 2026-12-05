@@ -1,6 +1,7 @@
 use crate::ast::*;
 
 use super::naming::*;
+use super::stmts::collect_callee_effects;
 
 pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
     out.push_str(
@@ -165,7 +166,7 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
     out.push_str(
         "        _ = .{ req_method, query, json_obj, verified_actor, verified_is_system, jwt_groups, idemp_key, safe_body_keep_alive };\n",
     );
-    for act in &spec.actions {
+    for (aidx, act) in spec.actions.iter().enumerate() {
         let asn = act_fn_slug(spec, &act.name);
         let ok_m = outcome_enum_member(act, "Ok");
         let rpc_path = zig_str_lit(&format!("/actions/{}", act.name));
@@ -202,12 +203,48 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
             )
         };
 
+        let cache_res_idx: Option<usize> = if act.http_method.as_deref() == Some("GET")
+            && !spec.permissions.iter().any(|p| p.action_idx == Some(aidx))
+        {
+            match act.return_type {
+                Some(ValueType::List { res_idx: Some(ridx), .. }) => Some(ridx),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut invalidated_res_idxs: Vec<usize> = Vec::new();
+        let eff = collect_callee_effects(spec, &act.name);
+        for wname in &eff.writes {
+            if let Some(ri) = spec.resources.iter().position(|r| &r.name == wname) {
+                if !invalidated_res_idxs.contains(&ri) {
+                    invalidated_res_idxs.push(ri);
+                }
+            }
+        }
+        invalidated_res_idxs.sort_unstable();
+
         out.push_str(&format!(
             "        if ({}) {{\n\
              \x20           const t0 = Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;\n\
              \x20           const wall_t0: u64 = @truncate(@as(u96, @bitCast(Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds)));\n",
             route_cond
         ));
+        if let Some(cridx) = cache_res_idx {
+            out.push_str(&format!(
+                "            const __cache_gen = self.read_cache.gen({});\n\
+                 \x20           if (req_method == .GET) {{\n\
+                 \x20               if (self.read_cache.get({}, full_target, arena)) |__cached_body| {{\n\
+                 \x20                   const dt_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds - t0, 1000)));\n\
+                 \x20                   _ = self.metrics.act_{}_us_sum.fetchAdd(dt_us, .monotonic);\n\
+                 \x20                   _ = self.metrics.act_{}_ok.fetchAdd(1, .monotonic);\n\
+                 \x20                   req.respond(__cached_body, .{{ .status = .ok, .keep_alive = safe_body_keep_alive, .extra_headers = &.{{ .{{ .name = \"content-type\", .value = \"application/json\" }}, .{{ .name = \"x-cache\", .value = \"HIT\" }}, .{{ .name = \"traceparent\", .value = tc.headerStr() }} }} }}) catch return false;\n\
+                 \x20                   return safe_body_keep_alive;\n\
+                 \x20               }}\n\
+                 \x20           }}\n",
+                cridx, cridx, asn, asn
+            ));
+        }
 
         let has_res_params = act
             .params
@@ -377,9 +414,25 @@ pub fn emit_zig_http_router(spec: &Spec, out: &mut String) {
             out.push_str("                }\n            }\n");
         }
 
+        out.push_str("            rw.writer.writeByte('}') catch {};\n");
+        if let Some(cridx) = cache_res_idx {
+            out.push_str(&format!(
+                "            if (r.outcome == .{}) self.read_cache.put({}, full_target, rw.written(), __cache_gen);\n",
+                ok_m, cridx
+            ));
+        }
+        if !invalidated_res_idxs.is_empty() {
+            out.push_str(&format!("            if (r.outcome == .{}) {{\n", ok_m));
+            for ri in &invalidated_res_idxs {
+                out.push_str(&format!(
+                    "                self.read_cache.invalidate({});\n",
+                    ri
+                ));
+            }
+            out.push_str("            }\n");
+        }
         out.push_str(
-            "            rw.writer.writeByte('}') catch {};\n\
-             \x20           req.respond(rw.written(), .{ .status = st, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
+            "            req.respond(rw.written(), .{ .status = st, .keep_alive = safe_body_keep_alive, .extra_headers = &.{ .{ .name = \"content-type\", .value = \"application/json\" }, .{ .name = \"traceparent\", .value = tc.headerStr() } } }) catch return false;\n\
              \x20           return safe_body_keep_alive;\n\
              \x20       }\n",
         );

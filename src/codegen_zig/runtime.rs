@@ -927,14 +927,104 @@ fn emit_runtime_struct(
     out: &mut String,
 ) {
     let has_events = !spec.events.is_empty();
-    out.push_str(
-        "pub const Runtime = struct {\n\
+    let n_res = spec.resources.len().max(1);
+    out.push_str(&format!(
+        "pub const ReadCache = struct {{\n\
+         \x20   const NUM_SHARDS: usize = 16;\n\
+         \x20   const MAX_PER_SHARD: usize = 256;\n\
+         \x20   const Entry = struct {{ gen: u64, body: []u8 }};\n\
+         \x20   const Shard = struct {{\n\
+         \x20       mu: Io.Mutex = .init,\n\
+         \x20       map: std.StringHashMapUnmanaged(Entry) = .empty,\n\
+         \x20   }};\n\
+         \x20   gpa: Allocator,\n\
+         \x20   io: Io,\n\
+         \x20   gens: [{n_res}]std.atomic.Value(u64),\n\
+         \x20   shards: [NUM_SHARDS]Shard,\n\n\
+         \x20   pub fn init(gpa: Allocator, io: Io) ReadCache {{\n\
+         \x20       var gens: [{n_res}]std.atomic.Value(u64) = undefined;\n\
+         \x20       for (&gens) |*g| g.* = .init(1);\n\
+         \x20       var shards: [NUM_SHARDS]Shard = undefined;\n\
+         \x20       for (&shards) |*s| s.* = .{{}};\n\
+         \x20       return .{{ .gpa = gpa, .io = io, .gens = gens, .shards = shards }};\n\
+         \x20   }}\n\n\
+         \x20   pub fn deinit(self: *ReadCache) void {{\n\
+         \x20       for (&self.shards) |*s| {{\n\
+         \x20           var it = s.map.iterator();\n\
+         \x20           while (it.next()) |kv| {{\n\
+         \x20               self.gpa.free(kv.key_ptr.*);\n\
+         \x20               self.gpa.free(kv.value_ptr.body);\n\
+         \x20           }}\n\
+         \x20           s.map.deinit(self.gpa);\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   pub fn gen(self: *ReadCache, ridx: usize) u64 {{\n\
+         \x20       if (ridx >= self.gens.len) return 0;\n\
+         \x20       return self.gens[ridx].load(.acquire);\n\
+         \x20   }}\n\n\
+         \x20   pub fn invalidate(self: *ReadCache, ridx: usize) void {{\n\
+         \x20       if (ridx >= self.gens.len) return;\n\
+         \x20       _ = self.gens[ridx].fetchAdd(1, .release);\n\
+         \x20   }}\n\n\
+         \x20   pub fn get(self: *ReadCache, ridx: usize, key: []const u8, arena: Allocator) ?[]const u8 {{\n\
+         \x20       if (ridx >= self.gens.len) return null;\n\
+         \x20       const cur_gen = self.gens[ridx].load(.acquire);\n\
+         \x20       const idx: usize = @intCast(std.hash.Wyhash.hash(0, key) & (NUM_SHARDS - 1));\n\
+         \x20       const sh = &self.shards[idx];\n\
+         \x20       sh.mu.lockUncancelable(self.io);\n\
+         \x20       defer sh.mu.unlock(self.io);\n\
+         \x20       if (sh.map.get(key)) |ent| {{\n\
+         \x20           if (ent.gen == cur_gen) {{\n\
+         \x20               return arena.dupe(u8, ent.body) catch null;\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       return null;\n\
+         \x20   }}\n\n\
+         \x20   pub fn put(self: *ReadCache, ridx: usize, key: []const u8, body: []const u8, expected_gen: u64) void {{\n\
+         \x20       if (ridx >= self.gens.len) return;\n\
+         \x20       if (self.gens[ridx].load(.acquire) != expected_gen) return;\n\
+         \x20       const idx: usize = @intCast(std.hash.Wyhash.hash(0, key) & (NUM_SHARDS - 1));\n\
+         \x20       const sh = &self.shards[idx];\n\
+         \x20       sh.mu.lockUncancelable(self.io);\n\
+         \x20       defer sh.mu.unlock(self.io);\n\
+         \x20       if (self.gens[ridx].load(.acquire) != expected_gen) return;\n\
+         \x20       if (sh.map.getPtr(key)) |ent| {{\n\
+         \x20           const dup_b = self.gpa.dupe(u8, body) catch return;\n\
+         \x20           self.gpa.free(ent.body);\n\
+         \x20           ent.body = dup_b;\n\
+         \x20           ent.gen = expected_gen;\n\
+         \x20           return;\n\
+         \x20       }}\n\
+         \x20       if (sh.map.count() >= MAX_PER_SHARD) {{\n\
+         \x20           var it = sh.map.iterator();\n\
+         \x20           while (it.next()) |kv| {{\n\
+         \x20               self.gpa.free(kv.key_ptr.*);\n\
+         \x20               self.gpa.free(kv.value_ptr.body);\n\
+         \x20           }}\n\
+         \x20           sh.map.clearRetainingCapacity();\n\
+         \x20       }}\n\
+         \x20       const dup_k = self.gpa.dupe(u8, key) catch return;\n\
+         \x20       const dup_b = self.gpa.dupe(u8, body) catch {{\n\
+         \x20           self.gpa.free(dup_k);\n\
+         \x20           return;\n\
+         \x20       }};\n\
+         \x20       sh.map.put(self.gpa, dup_k, .{{ .gen = expected_gen, .body = dup_b }}) catch {{\n\
+         \x20           self.gpa.free(dup_k);\n\
+         \x20           self.gpa.free(dup_b);\n\
+         \x20       }};\n\
+         \x20   }}\n\
+         }};\n\n\
+         pub const Runtime = struct {{\n\
          \x20   gpa: Allocator,\n\
          \x20   io: Io,\n\
          \x20   pg_pool: pg.PgPool,\n\
          \x20   amqp_client: amqp.AmqpClient,\n\
          \x20   http_client: std.http.Client,\n\
-         \x20   urls: SystemUrls,\n\
+         \x20   read_cache: ReadCache,\n",
+        n_res = n_res
+    ));
+    out.push_str(
+        "    urls: SystemUrls,\n\
          \x20   oidc_verifier: oidc.OidcVerifier,\n\
          \x20   internal_token: ?[]const u8 = null,\n\
          \x20   metrics: Metrics = .{},\n\
@@ -972,6 +1062,7 @@ fn emit_runtime_struct(
          \x20           .pg_pool = pg.PgPool.init(gpa, io, db_url, 64),\n\
          \x20           .amqp_client = amqp.AmqpClient.init(gpa, io, amqp_url, amqp_exchange, SPEC_EVENT_QUEUES),\n\
          \x20           .http_client = .{ .allocator = gpa, .io = io },\n\
+         \x20           .read_cache = ReadCache.init(gpa, io),\n\
          \x20           .urls = urls,\n\
          \x20           .oidc_verifier = oidc.OidcVerifier.init(gpa, io, oidc_cfg),\n\
          \x20           .internal_token = norm_itok,\n\
@@ -1014,7 +1105,8 @@ fn emit_runtime_struct(
         );
     }
     out.push_str(
-        "        self.oidc_verifier.deinit();\n\
+        "        self.read_cache.deinit();\n\
+         \x20       self.oidc_verifier.deinit();\n\
          \x20       self.amqp_client.deinit();\n\
          \x20       self.pg_pool.deinit();\n\
          \x20       self.http_client.deinit();\n\
