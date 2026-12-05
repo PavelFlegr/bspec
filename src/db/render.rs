@@ -79,16 +79,15 @@ impl Db {
 
         // Groups
         let groups = self.query(
-            "SELECT name, parents_csv, privileged FROM groups WHERE layer_id = ? ORDER BY id",
+            "SELECT name, parents_csv FROM groups WHERE layer_id = ? ORDER BY id",
             &[BindVal::Int(layer.id)],
-            |r| (r.text(0), r.text(1), r.int(2) != 0),
+            |r| (r.text(0), r.text(1)),
         )?;
-        for (name, parents, privileged) in groups {
-            let pfx = if privileged { "privileged " } else { "" };
+        for (name, parents) in groups {
             if parents.trim().is_empty() {
-                out.push_str(&format!("{}group {}\n", pfx, name));
+                out.push_str(&format!("group {}\n", name));
             } else {
-                out.push_str(&format!("{}group {} in {}\n", pfx, name, parents));
+                out.push_str(&format!("group {} in {}\n", name, parents));
             }
         }
         out.push('\n');
@@ -226,6 +225,30 @@ impl Db {
                 "permission {} on {}({}) {{\n    {}\n}}\n\n",
                 name, act, params, body
             ));
+        }
+
+        // Policies
+        let pols = self.query(
+            "SELECT res_name, field_name, cond_txt FROM policies WHERE layer_id = ? ORDER BY id",
+            &[BindVal::Int(layer.id)],
+            |r| (r.text(0), r.text(1), r.text(2)),
+        )?;
+        if !pols.is_empty() {
+            let mut by_res: Vec<(String, Vec<(String, String)>)> = Vec::new();
+            for (rn, fnm, cond) in pols {
+                if let Some((_, list)) = by_res.iter_mut().find(|(r, _)| *r == rn) {
+                    list.push((fnm, cond));
+                } else {
+                    by_res.push((rn, vec![(fnm, cond)]));
+                }
+            }
+            for (rn, rules) in by_res {
+                out.push_str(&format!("policy {} {{\n", rn));
+                for (fnm, cond) in rules {
+                    out.push_str(&format!("    mutate {} if {}\n", fnm, cond));
+                }
+                out.push_str("}\n\n");
+            }
         }
 
         // Helper functions

@@ -196,7 +196,23 @@ pub struct GroupDecl {
     pub loc: SrcLoc,
     pub layer_idx: usize,
     pub parents: Vec<String>,
-    pub privileged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRule {
+    pub loc: SrcLoc,
+    /// Field name, `"state"`, or `"*"` for any field.
+    pub field: String,
+    pub cond: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDecl {
+    pub loc: SrcLoc,
+    pub layer_idx: usize,
+    pub res_name: String,
+    pub res_idx: Option<usize>,
+    pub rules: Vec<PolicyRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +577,7 @@ pub struct Spec {
     pub rules: Vec<RuleDecl>,
     pub liveness: Vec<LivenessDecl>,
     pub permissions: Vec<PermissionDecl>,
+    pub policies: Vec<PolicyDecl>,
     pub actions: Vec<ActionDecl>,
     pub events: Vec<EventDecl>,
     pub functions: Vec<FnDecl>,

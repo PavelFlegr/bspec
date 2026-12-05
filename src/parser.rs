@@ -227,14 +227,13 @@ impl<'a, 's> Parser<'a, 's> {
                 }
                 TokenKind::Group => {
                     self.ensure_default_layer();
-                    let g = self.parse_group(false)?;
+                    let g = self.parse_group()?;
                     self.spec.groups.push(g);
                 }
-                TokenKind::Ident(ref s) if s == "privileged" => {
+                TokenKind::Ident(ref s) if s == "policy" => {
                     self.ensure_default_layer();
-                    self.advance();
-                    let g = self.parse_group(true)?;
-                    self.spec.groups.push(g);
+                    let p = self.parse_policy()?;
+                    self.spec.policies.push(p);
                 }
                 TokenKind::Resource => {
                     self.ensure_default_layer();
@@ -810,7 +809,7 @@ impl<'a, 's> Parser<'a, 's> {
         })
     }
 
-    fn parse_group(&mut self, privileged: bool) -> Result<GroupDecl, String> {
+    fn parse_group(&mut self) -> Result<GroupDecl, String> {
         let loc = self.cur.loc;
         self.expect(&TokenKind::Group)?;
         let name = self.expect_ident()?;
@@ -828,7 +827,41 @@ impl<'a, 's> Parser<'a, 's> {
             loc,
             layer_idx: self.current_layer,
             parents,
-            privileged,
+        })
+    }
+
+    fn parse_policy(&mut self) -> Result<PolicyDecl, String> {
+        let loc = self.cur.loc;
+        self.advance(); // consume contextual "policy"
+        let res_name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut rules = Vec::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let rloc = self.cur.loc;
+            let verb = self.expect_ident()?;
+            if verb != "mutate" {
+                return Err(self.err(rloc, format!("expected 'mutate' in policy block, got '{}'", verb)));
+            }
+            let field = if self.eat(&TokenKind::Star) {
+                "*".to_string()
+            } else {
+                self.expect_field_name()?
+            };
+            self.expect(&TokenKind::If)?;
+            let cond = self.parse_expr()?;
+            rules.push(PolicyRule {
+                loc: rloc,
+                field,
+                cond,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(PolicyDecl {
+            loc,
+            layer_idx: self.current_layer,
+            res_name,
+            res_idx: None,
+            rules,
         })
     }
 

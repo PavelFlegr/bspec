@@ -435,6 +435,7 @@ fn collect_field_reads_scoped<'e>(expr: &'e Expr, quantified: &mut Vec<(&'e str,
 
 impl<'a> Verifier<'a> {
     pub(super) fn verify_confused_deputy(&mut self) {
+        self.verify_policies();
         let trusted_groups = self.deputy_trusted_groups();
         let mut flow_effects: Option<DeputyFlows> = None;
         for aidx in 0..self.spec.actions.len() {
@@ -482,7 +483,9 @@ impl<'a> Verifier<'a> {
                 }
             }
             for ridx in types {
-                if !self.resource_has_ownership(ridx) {
+                if !self.resource_has_ownership(ridx)
+                    || self.spec.policies.iter().any(|p| p.res_idx == Some(ridx))
+                {
                     continue;
                 }
                 let rname = self.spec.resources[ridx].name.clone();
@@ -1082,12 +1085,162 @@ impl<'a> Verifier<'a> {
         writes
     }
 
+    fn verify_policies(&mut self) {
+        if self.spec.policies.is_empty() {
+            return;
+        }
+        for aidx in 0..self.spec.actions.len() {
+            if self.out_of_time() {
+                return;
+            }
+            let act_name = self.spec.actions[aidx].name.clone();
+            let params = self.spec.actions[aidx].params.clone();
+            let branches = self.spec.actions[aidx].branches.clone();
+            let perms_for_act: Vec<usize> = (0..self.spec.permissions.len())
+                .filter(|&i| self.spec.permissions[i].action_idx == Some(aidx))
+                .collect();
+
+            // Collect (target_name, field_name, res_idx, param_idx_opt, loc) for every Assign in this action.
+            let mut writes: Vec<(String, String, usize, Option<usize>, SrcLoc)> = Vec::new();
+            let mut local_types: std::collections::HashMap<String, (usize, Option<usize>)> =
+                std::collections::HashMap::new();
+            for (k, p) in params.iter().enumerate() {
+                if let ValueType::Resource { res_idx: Some(ridx), .. } = p.ty {
+                    local_types.insert(p.name.clone(), (ridx, Some(k)));
+                }
+            }
+            for br in &branches {
+                walk_stmts(&br.body, &mut |st| match &st.kind {
+                    StmtKind::Create { var_name: Some(v), res_name, .. }
+                    | StmtKind::Upsert { var_name: Some(v), res_name, .. }
+                    | StmtKind::Query { var_name: Some(v), res_name, .. }
+                    | StmtKind::ForQuery { var_name: v, res_name, .. } => {
+                        if let Some(ridx) = self.spec.resources.iter().position(|r| r.name == *res_name) {
+                            local_types.insert(v.clone(), (ridx, None));
+                        }
+                    }
+                    StmtKind::Assign { target_name, field_name, .. } => {
+                        if let Some(&(ridx, pidx)) = local_types.get(target_name) {
+                            let key = (target_name.clone(), field_name.clone(), ridx, pidx, st.loc);
+                            if !writes.iter().any(|w| w.0 == key.0 && w.1 == key.1 && w.2 == key.2) {
+                                writes.push(key);
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+            }
+
+            for (_tname, field_name, ridx, pidx, loc) in writes {
+                if !self.spec.policies.iter().any(|p| p.res_idx == Some(ridx)) {
+                    continue;
+                }
+                let rname = self.spec.resources[ridx].name.clone();
+                let matching_conds: Vec<Expr> = self
+                    .spec
+                    .policies
+                    .iter()
+                    .filter(|p| p.res_idx == Some(ridx))
+                    .flat_map(|p| p.rules.iter())
+                    .filter(|r| r.field == "*" || r.field == field_name)
+                    .map(|r| r.cond.clone())
+                    .collect();
+
+                if matching_conds.is_empty() {
+                    self.report(
+                        "POLICY_VIOLATION",
+                        &act_name,
+                        None,
+                        loc,
+                        &format!(
+                            "Policy violation: '{}' mutates '{}.{}', but 'policy {}' has no `mutate` rule allowing it.",
+                            act_name, rname, field_name, rname
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"resource\":{},\"field\":{},\"issue\":\"no matching mutate rule in policy\"}}",
+                            json_escape_str(&act_name),
+                            json_escape_str(&rname),
+                            json_escape_str(&field_name)
+                        )),
+                    );
+                    continue;
+                }
+
+                // SMT proof: Permissions(actor, args) => OR(matching_conds(actor, target))
+                self.solver.push();
+                let actor = LinExpr::constant(0);
+                let mut arg_vals = Vec::with_capacity(params.len());
+                for p in &params {
+                    let val = match p.ty {
+                        ValueType::Resource { res_idx: Some(p_ridx), .. } => {
+                            let row = self.fresh_row();
+                            self.assert_row_exists(p_ridx, &row);
+                            row
+                        }
+                        _ => self.fresh_value_of(&p.ty),
+                    };
+                    arg_vals.push(val);
+                }
+                let target_val = match pidx {
+                    Some(k) => arg_vals[k].clone(),
+                    None => {
+                        let row = self.fresh_row();
+                        self.assert_row_exists(ridx, &row);
+                        row
+                    }
+                };
+                if !perms_for_act.is_empty() {
+                    let mut any_perm = Vec::new();
+                    for &pi in &perms_for_act {
+                        let perm = &self.spec.permissions[pi];
+                        let mut penv = Env::new();
+                        penv.push(&perm.param_names[0], Val::Int(actor.clone()));
+                        for (k, val) in arg_vals.iter().enumerate() {
+                            penv.push(&perm.param_names[k + 1], val.clone());
+                        }
+                        any_perm.push(self.eval_expr(&mut penv, &perm.body).into_bool());
+                    }
+                    self.solver.assert(BoolExpr::or(any_perm));
+                }
+                let mut any_allowed = Vec::new();
+                for cond in &matching_conds {
+                    let mut cenv = Env::new();
+                    cenv.push("actor", Val::Int(actor.clone()));
+                    cenv.push("self", target_val.clone());
+                    any_allowed.push(self.eval_expr(&mut cenv, cond).into_bool());
+                }
+                self.solver.assert(BoolExpr::not(BoolExpr::or(any_allowed)));
+                let res = self.solver.check_sat();
+                self.solver.pop();
+
+                if matches!(res, SatResult::Sat(_)) {
+                    self.report(
+                        "POLICY_VIOLATION",
+                        &act_name,
+                        None,
+                        loc,
+                        &format!(
+                            "Policy violation: '{}' allows an actor to mutate '{}.{}' without satisfying 'policy {}'.",
+                            act_name, rname, field_name, rname
+                        ),
+                        Some(format!(
+                            "{{\"action\":{},\"resource\":{},\"field\":{},\"issue\":\"permission does not imply policy\"}}",
+                            json_escape_str(&act_name),
+                            json_escape_str(&rname),
+                            json_escape_str(&field_name)
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
     fn deputy_trusted_groups(&self) -> Vec<usize> {
         self.spec
             .groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| g.privileged || g.name == "Staff" || g.name == "Admin" || g.name == "InternalSystem")
+            .filter(|(_, g)| g.name == "Staff" || g.name == "Admin" || g.name == "InternalSystem")
             .map(|(i, _)| i)
             .collect()
     }

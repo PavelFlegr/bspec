@@ -25,8 +25,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
          layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
          name        TEXT NOT NULL, \
-         parents_csv TEXT NOT NULL DEFAULT '', \
-         privileged  INTEGER NOT NULL DEFAULT 0",
+         parents_csv TEXT NOT NULL DEFAULT ''",
     ),
     (
         "resources",
@@ -91,6 +90,14 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
          action_name TEXT NOT NULL, \
          params_csv  TEXT NOT NULL, \
          body        TEXT NOT NULL",
+    ),
+    (
+        "policies",
+        "id          INTEGER PRIMARY KEY AUTOINCREMENT, \
+         layer_id    INTEGER NOT NULL REFERENCES layers(id) ON DELETE CASCADE, \
+         res_name    TEXT NOT NULL, \
+         field_name  TEXT NOT NULL, \
+         cond_txt    TEXT NOT NULL",
     ),
     (
         "functions",
@@ -182,6 +189,7 @@ const INDEXES: &[(&str, &str, &str)] = &[
     ("rules_by_layer", "rules", "layer_id"),
     ("liveness_rules_by_layer", "liveness_rules", "layer_id"),
     ("permissions_by_layer", "permissions", "layer_id"),
+    ("policies_by_layer", "policies", "layer_id"),
     ("functions_by_layer", "functions", "layer_id"),
     ("actions_by_layer", "actions", "layer_id"),
     ("action_branches_by_action", "action_branches", "action_id"),

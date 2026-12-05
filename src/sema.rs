@@ -337,6 +337,49 @@ pub fn sema_check(filename: &str, spec: &mut Spec) -> Result<(), Vec<String>> {
     }
 
     /* Check helper functions: typecheck bodies and reject recursive call cycles */
+    for pol in &mut spec.policies {
+        let Some(ridx) = ctx.resources.iter().position(|r| r.name == pol.res_name) else {
+            errors.push(fmt_err(
+                names,
+                pol.loc,
+                format!("unknown resource '{}' in policy", pol.res_name),
+            ));
+            continue;
+        };
+        pol.res_idx = Some(ridx);
+        let r = &ctx.resources[ridx];
+        for pr in &mut pol.rules {
+            if pr.field != "*" && pr.field != "state" {
+                if ctx.members.field_only_below(&r.name, &pr.field, pol.layer_idx) {
+                    errors.push(fmt_err(names, pr.loc, lower_layer_member_error("field", &pr.field)));
+                } else if !r.fields.iter().any(|(n, _)| n == &pr.field) {
+                    errors.push(fmt_err(
+                        names,
+                        pr.loc,
+                        format!("unknown field '{}' on resource '{}' in policy", pr.field, r.name),
+                    ));
+                }
+            }
+            let mut sc = Scope::for_flow(pol.layer_idx);
+            sc.push("actor", ValueType::Actor, pr.loc);
+            sc.push(
+                "self",
+                ValueType::Resource {
+                    name: r.name.clone(),
+                    res_idx: Some(ridx),
+                },
+                pr.loc,
+            );
+            let ty = check_expr(names, &ctx, &mut sc, &mut pr.cond, None, &mut errors);
+            if ty != ValueType::Unknown && ty != ValueType::Bool {
+                errors.push(fmt_err(
+                    names,
+                    pr.loc,
+                    format!("policy rule condition on '{}.{}' must evaluate to bool", r.name, pr.field),
+                ));
+            }
+        }
+    }
     report_duplicates(names, "fn", spec.functions.iter().map(|f| (f.name.as_str(), f.loc)), &mut errors);
     for f in &mut spec.functions {
         let mut sc = Scope::for_flow(f.layer_idx);

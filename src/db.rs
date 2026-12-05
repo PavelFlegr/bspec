@@ -105,13 +105,8 @@ impl Db {
         for g in &spec.groups {
             let pcsv = g.parents.join(", ");
             self.execute(
-                "INSERT INTO groups (layer_id, name, parents_csv, privileged) VALUES (?, ?, ?, ?)",
-                &[
-                    BindVal::Int(lid_for(g.layer_idx)),
-                    BindVal::Text(&g.name),
-                    BindVal::Text(&pcsv),
-                    BindVal::Int(if g.privileged { 1 } else { 0 }),
-                ],
+                "INSERT INTO groups (layer_id, name, parents_csv) VALUES (?, ?, ?)",
+                &[BindVal::Int(lid_for(g.layer_idx)), BindVal::Text(&g.name), BindVal::Text(&pcsv)],
             )?;
         }
 
@@ -258,6 +253,21 @@ impl Db {
                     BindVal::Text(&body),
                 ],
             )?;
+        }
+
+        for pol in &spec.policies {
+            for pr in &pol.rules {
+                let cond = format_expr(&pr.cond);
+                self.execute(
+                    "INSERT INTO policies (layer_id, res_name, field_name, cond_txt) VALUES (?, ?, ?, ?)",
+                    &[
+                        BindVal::Int(lid_for(pol.layer_idx)),
+                        BindVal::Text(&pol.res_name),
+                        BindVal::Text(&pr.field),
+                        BindVal::Text(&cond),
+                    ],
+                )?;
+            }
         }
 
         for f in &spec.functions {

@@ -1,0 +1,40 @@
+// A Moderator mutating Profile.post_count violates policy Profile, which only allows
+// the profile owner (actor in User and owns_profile(actor, self)) to mutate post_count.
+// expect: finding POLICY_VIOLATION
+subsystem S
+layer test
+
+group User
+group Moderator
+
+resource Profile {
+    states { Active, Suspended }
+    initial Active
+    post_count : int
+}
+
+relation owns_profile(Actor, Profile)
+
+policy Profile {
+    mutate state      if actor in Moderator
+    mutate post_count if actor in User and owns_profile(actor, self)
+}
+
+permission P_SUSPEND on SuspendAndWipe(actor, target) {
+    actor in Moderator
+}
+
+action SuspendAndWipe(target: Profile) {
+    on Unauthorized
+    on NotFound
+    on InvalidState
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Wipe" locks(target) {
+            target.state = Suspended
+            target.post_count = 0
+        }
+    }
+}

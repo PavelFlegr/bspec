@@ -1,0 +1,33 @@
+// Mutating a field not listed in `policy Profile` is rejected by default-deny.
+// expect: finding POLICY_VIOLATION
+subsystem S
+layer test
+
+group Moderator
+
+resource Profile {
+    states { Active, Suspended }
+    initial Active
+    email_hash : pii key
+}
+
+policy Profile {
+    mutate state if actor in Moderator
+}
+
+permission P_EDIT on EditEmail(actor, target, h) {
+    actor in Moderator
+}
+
+action EditEmail(target: Profile, h: key) {
+    on Unauthorized
+    on NotFound
+    on ConcurrencyConflict
+    on ResourceUnavailable
+    on Timeout
+    on Ok {
+        tx "Edit" locks(target) {
+            target.email_hash = h
+        }
+    }
+}
